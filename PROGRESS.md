@@ -4,29 +4,52 @@
 
 ## 現在の状態
 
-**PPI 経路が入力 CSV から出力まで端から端まで通る。** `kagigata run --mode ppi` が
-公式イメージの中で実 GPU から `pharmacophores.csv` / `.pml` / `kagiana_query.csv` /
-`provenance.json` まで出す。残るのは低分子経路の頭部（ドッキング）、膜（M4.5）、
-検証と公開（M5）。
+**M0〜M5 が通った。両ユースケースと膜オプションが端から端まで動き、検証系を
+5 系流した。** 残っているのは GHCR への公開（**トークンの権限待ち**。下記）と、
+既定の 20 ns での通し。
 
 Draft PR: https://github.com/ytworks/kagigata/pull/1（ブランチ `m0-environment-cli-doctor`）
 
 | マイルストーン | 状態 |
 |---|---|
-| M0 環境・イメージ・doctor | **済**。公式イメージがビルドされ、中で `doctor --require-cuda` が exit 0 |
+| M0 環境・イメージ・doctor | **済**。イメージがビルドされ、中で `doctor --require-cuda` が exit 0 |
 | M1 CLI 契約・入力検証・run ディレクトリ | **済** |
-| M2 共通尾部をフィクスチャ上で完成（MD 無し） | **済**（`test_tail_integration.py`） |
-| M3 GPU プール・MD スーパーバイザ・cuPotential | **済**（下記「M3 の結果」）。MPS 有りも実測した |
-| M4 両ユースケース端から端まで | **PPI は済**（`run --mode ppi` が通る）。低分子（ドッキング）は未着手 |
-| M4.4 最初の実走ゲート | **済**（実軌道が解析に流れた。下記「M4 の結果」） |
-| M4.5 膜オプション | 未着手（設定のみ） |
-| M5 検証と公開 | 未着手 |
+| M2 共通尾部をフィクスチャ上で完成 | **済** |
+| M3 GPU プール・MD スーパーバイザ・cuPotential | **済**（MPS も実測） |
+| M4 両ユースケース端から端まで | **済**（PPI と低分子） |
+| M4.4 最初の実走ゲート | **済** |
+| M4.5 膜オプション | **済**（グリコフォリン A で通し） |
+| M5 検証と公開 | **検証は済**（5 系）。**GHCR は権限待ち** |
 
-テスト: `tests/unit` 425 件（CPU のみ）＋ `tests/gpu` 5 件。
+テスト: `tests/unit` 466 件（CPU のみ）＋ `tests/gpu` 5 件。
+ゲート: ruff、行数 600、層の規約、README 対応、設定ドキュメントの byte 一致。
 
 **動く CLI**: `doctor` / `validate` / `schema` / `version` / `status` /
-`stage md-run` / `run --dry-run` / **`run --mode ppi`**。
-`run --mode small-molecule` は頭部が未実装で `not_implemented` を返す。
+`stage md-run` / `run`（`--mode ppi` と `--mode small-molecule`、`--dry-run`）。
+未実装: `inspect` / `analyze` / `rank` / `report` / `gc` / `cancel`。
+
+### 検証系（`docs/validation.md` に詳細）
+
+| 系 | 結果 |
+|---|---|
+| トリプシン + ベンザミジン | **Asp189 の塩橋（`Cationic`/`PosIonizable`）が core**、占有率 0.998 / CI 下限 0.995 / 3-3 run |
+| barnase–barstar | core 8 件が**既知のホットスポット**（Lys27/Arg59/Arg83/Tyr103 ↔ Asp35/Asp39） |
+| MDM2–p53 | **Phe19（rank 2）と Trp23（rank 1）が core**、Trp23→Leu54 の `Donor` も core。**Leu26 は外した**（0.19） |
+| グリコフォリン A（膜） | 1 位 ILE76↔ILE76、2 位 ILE76↔LEU75、5 位 ILE91↔ILE91（**既知の二量体界面**） |
+| 結晶パッキング風（陰性対照） | **core 0 件**、最大占有率 0.163 |
+| kagiana 連携 | `kagiana_query.csv` が `validate` と `pharm3d` をそのまま通った |
+
+### GHCR への公開が止まっている理由
+
+`gh` のトークンのスコープが `gist, read:org, repo, workflow` で、
+**`write:packages` が無い**ためイメージを push できない。
+
+- 公開するのは **private パッケージ**として（`docs/LICENSING.md`。cuPotential の
+  バイナリは NVIDIA 独自で再配布できないので public にはしない）
+- CI の `image` ジョブは**ビルドだけ**を検査する（`WITH_CUPOTENTIAL=0`）
+- タグ昇格のゲートはこの箱での `doctor --require-cuda`（手動）
+
+**必要なのは `write:packages` を含むトークン**である。
 
 ## M0 の結果
 
@@ -327,16 +350,17 @@ PPI での `parent_indices`。これは M4 で実軌道を解析に流して確�
 `n_pocket_states_observed` / `ligand_res_rel_burial` / `secondary_structure` /
 `protein_sidechain_rmsf`。
 
-## 次にやること（M4 の残り: 低分子経路の頭部）
+## 次にやること
 
-1. **低分子の頭部**: Vina 1.2.7 バインディング。**受容体＋ボックスでグループ化して
-   マップを再利用**し、**2.0 Å RMSD クラスタリング**で上位 N を選ぶ
-   （スコア上位 N をそのまま流すと MD 予算の大半が同じポーズの再計算になる）。
-2. `runner/pipeline.py` の `head_poses` に低分子の分岐を足す（PPI と同じ形で
-   `PoseSpec` を返せば、尾部はそのまま動く）。
-3. 部分失敗が exit 5 で**成功時と同一形の JSON** になることを実際に確かめる
-   （経路は書いたが、失敗する行を含む run をまだ流していない）。
-4. M4.5 膜、M5 検証と公開。
+1. **既定の 20 ns で通す。** 検証系はすべて 2 ns × 3 レプリカで、
+   `occupancy_ci95_lo` が空（`n_eff < 10`）で `core` に上がれない行が多い。
+   MDM2–p53 の Leu26 を外したのも同じ理由の可能性がある。
+2. **GHCR へ push**（`write:packages` を含むトークンが要る）。
+3. `frame_verdict` の閾値。barnase–barstar の fit RMSD が 0.62 / 0.97 / 1.036 Å で
+   **閾値 1.0 Å に重なっている**。剛直な複合体を複数測るまで動かさない。
+4. 未実装のサブコマンド（`report` は `exports/` が揃っているので薄く書ける）。
+5. 低分子の陰性対照（同じサイトにデコイリガンド）、CDK2、HIV-1 プロテアーゼ、
+   Bcl-xL–Bak。
 
 ## 開けている項目
 
