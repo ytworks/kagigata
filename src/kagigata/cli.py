@@ -33,8 +33,11 @@ from .errors import (
     emit_error,
     exit_code_for,
 )
+from .files import atomic_write_json
+from .gpu import resolve_pool
 from .inputs import validate_file
 from .inputs.rows import Mode
+from .runner import RunDir, build_plan
 
 #: `click.Context` に持たせる共通設定の入れ物のキー。
 _SETTINGS = "kagigata_settings"
@@ -192,6 +195,146 @@ def validate(
     jsonio.emit(jsonio.ok(report.to_payload()), fmt=settings.fmt)
     if not report.ok:
         raise SystemExit(ExitCode.USAGE)
+
+
+# --------------------------------------------------------------------------
+# run
+# --------------------------------------------------------------------------
+@cli.command()
+@click.option(
+    "--mode",
+    type=click.Choice(["small-molecule", "ppi"]),
+    required=True,
+    help="入力の種類。必須。",
+)
+@click.option("--input", "input_path", required=True, help="入力 CSV。")
+@click.option("--output", "output_dir", required=True, help="run ディレクトリ。")
+@click.option("--config", "config_path", default=None, help="設定 YAML。省くと既定値。")
+@click.option(
+    "--gpu-ids",
+    default=None,
+    help="使う GPU（例 6,7）。**既定値は無い。** `kagigata doctor` が空きを一覧する。",
+)
+@click.option("--jobs-per-gpu", type=int, default=None, help="1枚に載せる MD ジョブ数。")
+@click.option("--mps/--no-mps", default=None, help="NVIDIA MPS を使うか。")
+@click.option(
+    "--allow-busy-gpus",
+    is_flag=True,
+    help="他ジョブが載った GPU を意図して共有する。使ったことはマニフェストに残る。",
+)
+@click.option("--ns", type=float, default=None, help="1 run の MD の長さ（ns）。")
+@click.option("--replicas", type=int, default=None, help="1 ポーズあたりのレプリカ数。")
+@click.option("--n-poses", "top_n", type=int, default=None, help="MD に回すポーズ数。")
+@click.option("--seed", type=int, default=None, help="乱数の種。")
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="計画だけを出す。**着手前にコストを知るための口。** plan.json 以外は書かない。",
+)
+@click.pass_context
+def run(
+    ctx: click.Context,
+    mode: str,
+    input_path: str,
+    output_dir: str,
+    config_path: str | None,
+    gpu_ids: str | None,
+    jobs_per_gpu: int | None,
+    mps: bool | None,
+    allow_busy_gpus: bool,
+    ns: float | None,
+    replicas: int | None,
+    top_n: int | None,
+    seed: int | None,
+    dry_run: bool,
+) -> None:
+    """ワークフローを走らせる。
+
+    `--dry-run` は全ジョブ（ポーズ × レプリカ）、GPU の割り当て、所要ディスク、
+    そして実時間の見積りを出す。2 GPU の既定では低分子 1 行が約 13 時間、10 行で
+    約 5 日になるので、**踏み込む前に数字を見ること。**
+    """
+    settings = _settings(ctx)
+    config = load_config(
+        config_path, _run_overrides(gpu_ids, jobs_per_gpu, mps, ns, replicas, top_n, seed)
+    )
+    typed_mode = cast("Mode", mode)
+
+    report = validate_file(input_path, typed_mode, config, check_disk=not dry_run)
+    if not report.ok:
+        jsonio.emit(jsonio.ok(report.to_payload()), fmt=settings.fmt)
+        raise SystemExit(ExitCode.USAGE)
+
+    pool = resolve_pool(
+        config.resources.gpu_ids,
+        min_free_vram_gb=config.resources.min_free_vram_gb,
+        max_foreign_utilization_pct=config.resources.max_foreign_utilization_pct,
+        allow_busy=allow_busy_gpus or config.resources.allow_busy_gpus,
+    )
+    plan = build_plan(report.rows, config, typed_mode, [gpu.uuid for gpu in pool])
+
+    directory = RunDir.create(output_dir)
+    with directory:
+        directory.check_compatible(typed_mode, input_path)
+        if dry_run:
+            # **plan.json とロック以外は書かない。** 着手前の見積りが run の状態を
+            # 作ってしまってはいけないので、骨組み（inputs/ rows/）もマニフェストも
+            # 作らない。ロックは同時実行の排除に要るので例外。
+            atomic_write_json(directory.plan_path, plan.to_payload())
+            jsonio.emit(
+                jsonio.ok(
+                    {"dry_run": True, "plan_path": str(directory.plan_path), **plan.to_payload()}
+                ),
+                fmt=settings.fmt,
+            )
+            return
+
+        raise UsageError(
+            ErrorCode.NOT_IMPLEMENTED,
+            "計算ステージ（ドッキング・MD・解析）はまだ実装されていない",
+            "いまは `--dry-run` で計画と見積りを出せる。進行は PROGRESS.md を見ること",
+            details={"implemented": ["validate", "run --dry-run", "doctor", "schema"]},
+        )
+
+
+def _run_overrides(
+    gpu_ids: str | None,
+    jobs_per_gpu: int | None,
+    mps: bool | None,
+    ns: float | None,
+    replicas: int | None,
+    top_n: int | None,
+    seed: int | None,
+) -> dict[str, Any]:
+    """CLI のフラグを設定の上書きに変える。設定ファイルより強い。"""
+    resources: dict[str, Any] = {}
+    if gpu_ids is not None:
+        resources["gpu_ids"] = gpu_ids
+    if jobs_per_gpu is not None:
+        resources["jobs_per_gpu"] = jobs_per_gpu
+    if mps is not None:
+        resources["mps"] = mps
+
+    md: dict[str, Any] = {}
+    if ns is not None:
+        md["ns"] = ns
+    if replicas is not None:
+        md["replicas"] = replicas
+
+    docking: dict[str, Any] = {}
+    if top_n is not None:
+        docking["top_n"] = top_n
+
+    overrides: dict[str, Any] = {}
+    if resources:
+        overrides["resources"] = resources
+    if md:
+        overrides["md"] = md
+    if docking:
+        overrides["docking"] = docking
+    if seed is not None:
+        overrides["seed"] = seed
+    return overrides
 
 
 # --------------------------------------------------------------------------

@@ -4,18 +4,21 @@
 
 ## 現在の状態
 
-**M0（環境・イメージ・doctor）が通った。** 製品コードの本体（入力検証以降）は未着手。
+**M0 と M1 が通った。** 計算ステージ（ドッキング・MD・解析）は未着手。
+`kagigata run` は `--dry-run` だけが動き、それ以外は `not_implemented` で拒否する。
 
-計画: `docs/plans/2026-11-29-pharmacophore-workflow.md`
+Draft PR: https://github.com/ytworks/kagigata/pull/1（ブランチ `m0-environment-cli-doctor`）
 
 | マイルストーン | 状態 |
 |---|---|
 | M0 環境・イメージ・doctor | **済**（下記「M0 の結果」） |
-| M1 CLI 契約・入力検証・run ディレクトリ | 未着手 |
+| M1 CLI 契約・入力検証・run ディレクトリ | **済**（下記「M1 の結果」） |
 | M2 共通尾部をフィクスチャ上で完成（MD 無し） | 未着手（ゲート2件は先に決着済み） |
 | M3 GPU プール・MD スーパーバイザ | 未着手 |
 | M4 両ユースケース端から端まで | 未着手 |
 | M5 検証と公開 | 未着手 |
+
+テスト: `tests/unit` 209 件（CPU のみ、MD 無し）＋ `tests/gpu` 5 件（実機で通過）。
 
 ## M0 の結果
 
@@ -69,14 +72,64 @@ ankyra が既に `PARTIAL=3` / `ENVIRONMENT=4` を使っている。同じ番号
 番号を振り直さず 5 以降に追加した（`RESOURCE=5`, `CONFLICT=6`, `EMPTY=7`, `INTERRUPTED=130`）。
 理由は `src/kagigata/errors.py` の docstring にも書いてある。
 
-## 次にやること（M1）
+## M1 の結果
 
-1. `config/schema.py`: pydantic 設定モデル（config は `extra="forbid"`、結果は `extra="allow"`）
-2. `io/schema.py`: `frames.parquet` と出力 CSV のスキーマ。**他の全モジュールがこれを対象に書かれる**ので先に決める
-3. `inputs/`: 低分子 CSV（`ID,PDB,SMILES,X,Y,Z,DX,DY,DZ`）と PPI CSV（`ID,PDB,LIGAND_CHAINS`）の
-   パースと検証。全不正行を1パスで行番号付き構造化エラーにし、**何も書かない**
-4. `runner/rundir.py` + `manifest.py`: run ディレクトリ、ロック、`made_from` フィンガープリント
-5. `--dry-run`: ジョブ計画と実時間・ディスク見積りを `plan.json` に出す
+できたもの:
+
+- `io/schema.py`: 出力 CSV の **94 列**（うち core 25）を唯一の定義として凍結。
+  `schema output-csv` はここから生成し、テストが両者の一致を検査する。
+- `config/schema.py`: 設定モデル（`extra="forbid"`）と既定値の根拠。`schema config` が
+  pydantic から生成して根拠を運ぶ。`config/load.py` が pydantic のエラーを構造化エラーに翻訳。
+- `inputs/`: 両モードの CSV を1パスで検証。`report` / `checks` / `checks_smallmol` /
+  `checks_ppi` / `validate` に分かれる（行数ゲートに引っかかって分割した）。
+- `runner/`: `dag.py`（ステージ定義と依存ブロック）、`manifest.py`（再開判定）、
+  `rundir.py`（ロック）、`plan.py`（`--dry-run` の見積り）。
+- CLI に `validate` と `run --dry-run` を繋いだ。
+- `tests/data/make_fixtures.py` が小さな PDB 4 つを決定的に生成（コミット済み、CI では走らせない）。
+
+### 判明したこと
+
+**1. 実時間の見積りが計画の分析と一致した。** 低分子 10 行・2 GPU・既定（top_n=5,
+replicas=3, 20 ns）で **150 ジョブ・75 波・約 5.3 日**。PPI 1 行なら約 2.5 時間。
+`--dry-run` がこれを印字し、効く対策（top_n を 3 に下げると約 3.2 日、など）も添える。
+
+**2. テストが本番コードの実バグを 1 件捕まえた。** run ディレクトリのロックファイルを
+`"w"` で開いていたため、**flock を取る前にファイルを切り捨て**、先行プロセスが書いた
+pid が消えて「誰が持っているか」を言えなくなっていた。`"a+"` で開き、ロックを取った
+あとで中身を入れ替えるように直した。
+
+**3. 行数ゲートが自分のモジュールを捕まえた**（`inputs/validate.py` が 857 行）。
+CLAUDE.md の方針どおり無効化せず 5 モジュールに分割した。ゲートが機能している。
+
+**4. 使用中の GPU の拒否が実機で確認できた。** `--gpu-ids 0,1` を要求すると、
+実際に走っている cuFEP のプロセス（`nvidia-cuda-mps-server` ほか）の PID を名指しして
+終了コード 5 で拒否する。
+
+### 設計判断として固定したもの
+
+- **`resources` と `retention` はどのステージの依存にも入らない。** 使う GPU を変えても
+  結果は無効にならない。同じ計算を別のカードで走らせただけで全部やり直すのは馬鹿げている。
+- **再開は `made_from` の内容比較**で、違いは `md.ns: 20.0 -> 50.0` の形で名指しする。
+  無効化は**下流だけ**なので、MD を保ったまま順位付けだけ変えられる。
+- **`--dry-run` は plan.json とロック以外を書かない。** 着手前の見積りが run の状態を
+  作ってしまってはいけないので、`RunDir.create()` と `prepare()` を分けた。
+- ジョブごとの種は `--seed` から決定的に導出し、全て記録する。
+
+## 次にやること（M2: 共通尾部をフィクスチャ上で完成。MD 無し）
+
+未証明の設計は全部ここにある。順序は依存順で、最初の2つが荷重を担う。
+
+1. `frame/`（**中核・最大のリスク**）: PBC 修正、プール剛直コアの決定、フレームごとの
+   局所重ね合わせ、`frame_verdict`。**§12 の 0.1 Å 往復テストを最初に書くテストにする**
+   — 目で検証できない唯一の要所。
+2. `pharm/`: `mapping.py`（相互作用 → 点・方向・ファーマコフォア種）と
+   `features.py`（対称性畳み込みを含むフィーチャ同一性）。規約は
+   `test_prolif_conventions.py` で既に固定済みなので、それに従って書く。
+3. `stats/`: 移動ブロックブートストラップ、`n_eff` ゲート、フリッカーフィルタ付き
+   Kaplan–Meier、サブサイトの分割。**MD 不要で完全にテストできる。**
+4. `stages/rank.py` と `exports/`: ティア分け、CSV、PyMOL スクリプト、kagiana クエリ。
+5. MD 済みフィクスチャ（部分集合トポロジ＋数フレームの XTC）を人間が GPU で一度だけ
+   作ってコミットする。
 
 ## 開けている項目
 

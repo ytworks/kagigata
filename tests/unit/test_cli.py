@@ -319,3 +319,91 @@ def test_input_schema_matches_the_parser(capsys: pytest.CaptureFixture[str]) -> 
     required, optional = COLUMNS_BY_MODE["small-molecule"]
     assert schema["required_columns"] == list(required)
     assert schema["optional_columns"] == list(optional)
+
+
+# --------------------------------------------------------------------------
+# run
+#
+# GPU を要する経路は tests/gpu に置く。ここでは **GPU に触る前に落ちる経路**だけを
+# 見るので、GPU の無いマシンでも判定が変わらない（ハウスルールのテスト方針4）。
+# --------------------------------------------------------------------------
+def test_run_requires_an_explicit_gpu_pool(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """**既定値を置かないという判断。** もっともらしい既定は別ジョブに衝突する。
+
+    GPU を1枚も列挙せずに拒否するので、NVML には触らない。
+    """
+    code, out, err = run(
+        capsys,
+        "run",
+        "--mode",
+        "small-molecule",
+        "--input",
+        str(_good_input(tmp_path)),
+        "--output",
+        str(tmp_path / "out"),
+        "--dry-run",
+    )
+    assert code == ExitCode.USAGE
+    assert out == ""
+    error = json.loads(err.strip())
+    assert error["code"] == "missing_argument"
+    assert "doctor" in error["hint"], "空きの調べ方を示すこと"
+
+
+def test_run_refuses_a_bad_input_before_touching_the_gpu(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """入力が駄目なら、GPU を掴む前に落ちる。"""
+    receptor = DATA / "receptor.pdb"
+    bad = _write_input(
+        tmp_path / "in.csv",
+        f"ID,PDB,SMILES,X,Y,Z,DX,DY,DZ\nbad/id,{receptor},CCO,1,8,0,20,24,20\n",
+    )
+    code, out, _ = run(
+        capsys,
+        "run",
+        "--mode",
+        "small-molecule",
+        "--input",
+        str(bad),
+        "--output",
+        str(tmp_path / "out"),
+        "--gpu-ids",
+        "6,7",
+        "--dry-run",
+    )
+    assert code == ExitCode.USAGE
+    assert single_json(out)["valid"] is False
+    assert not (tmp_path / "out").exists(), "入力が駄目なら run ディレクトリも作らない"
+
+
+def test_run_requires_mode_and_output(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    code, _, _ = run(capsys, "run", "--input", str(_good_input(tmp_path)))
+    assert code == ExitCode.USAGE
+
+
+def test_run_rejects_an_impossible_gpu_setting(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """jobs_per_gpu > 1 には MPS が要る。設定の読み込みで落ちるので GPU に触らない。"""
+    code, out, err = run(
+        capsys,
+        "run",
+        "--mode",
+        "small-molecule",
+        "--input",
+        str(_good_input(tmp_path)),
+        "--output",
+        str(tmp_path / "out"),
+        "--gpu-ids",
+        "6,7",
+        "--jobs-per-gpu",
+        "2",
+        "--no-mps",
+        "--dry-run",
+    )
+    assert code == ExitCode.USAGE
+    assert out == ""
+    assert json.loads(err.strip())["code"] == "invalid_config_file"
