@@ -4,21 +4,27 @@
 
 ## 現在の状態
 
-**M0 と M1 が通った。** 計算ステージ（ドッキング・MD・解析）は未着手。
-`kagigata run` は `--dry-run` だけが動き、それ以外は `not_implemented` で拒否する。
+**M0〜M3 が通った。実 GPU で MD が端から端まで流れる。** 残るのは M4（頭部:
+ドッキングと PPI の鎖分割、`kagigata run` の全ステージ接続）、M4.4（最初の実走
+ゲート）、M4.5（膜）、M5（検証と公開）。
 
 Draft PR: https://github.com/ytworks/kagigata/pull/1（ブランチ `m0-environment-cli-doctor`）
 
 | マイルストーン | 状態 |
 |---|---|
-| M0 環境・イメージ・doctor | **済**（下記「M0 の結果」） |
-| M1 CLI 契約・入力検証・run ディレクトリ | **済**（下記「M1 の結果」） |
-| M2 共通尾部をフィクスチャ上で完成（MD 無し） | 未着手（ゲート2件は先に決着済み） |
-| M3 GPU プール・MD スーパーバイザ | 未着手 |
+| M0 環境・イメージ・doctor | **済**。公式イメージがビルドされ、中で `doctor --require-cuda` が exit 0 |
+| M1 CLI 契約・入力検証・run ディレクトリ | **済** |
+| M2 共通尾部をフィクスチャ上で完成（MD 無し） | **済**（`test_tail_integration.py`） |
+| M3 GPU プール・MD スーパーバイザ・cuPotential | **済**（下記「M3 の結果」）。MPS 有りの実測だけ未了 |
 | M4 両ユースケース端から端まで | 未着手 |
+| M4.4 最初の実走ゲート | 部分的に前倒しで済んだ（下記） |
+| M4.5 膜オプション | 未着手（設定のみ） |
 | M5 検証と公開 | 未着手 |
 
-テスト: `tests/unit` 209 件（CPU のみ、MD 無し）＋ `tests/gpu` 5 件（実機で通過）。
+テスト: `tests/unit` 417 件（CPU のみ）＋ `tests/gpu` 5 件。
+
+**動く CLI**: `doctor` / `validate` / `schema` / `version` / `status` /
+`stage md-run` / `run --dry-run`。`run` の本体（全ステージ接続）は M4。
 
 ## M0 の結果
 
@@ -177,40 +183,106 @@ CLAUDE.md の方針どおり無効化せず 5 モジュールに分割した。�
   作ってしまってはいけないので、`RunDir.create()` と `prepare()` を分けた。
 - ジョブごとの種は `--seed` から決定的に導出し、全て記録する。
 
-## 次にやること（M2: 共通尾部をフィクスチャ上で完成。MD 無し）
+## M3 の結果
 
-未証明の設計は全部ここにある。順序は依存順で、最初の2つが荷重を担う。
+スーパーバイザ → `stage md-run` を公式イメージの中で実 GPU に流した
+（`spikes/m3_supervisor_e2e.py`）。**合成では出ないバグが 6 件出た**ので、
+実走を 1 回やる価値はここにあった。
 
-1. `frame/`（**中核・最大のリスク**）: PBC 修正、プール剛直コアの決定、フレームごとの
-   局所重ね合わせ、`frame_verdict`。**§12 の 0.1 Å 往復テストを最初に書くテストにする**
-   — 目で検証できない唯一の要所。
-2. `pharm/`: `mapping.py`（相互作用 → 点・方向・ファーマコフォア種）と
-   `features.py`（対称性畳み込みを含むフィーチャ同一性）。規約は
-   `test_prolif_conventions.py` で既に固定済みなので、それに従って書く。
-3. `stats/`: 移動ブロックブートストラップ、`n_eff` ゲート、フリッカーフィルタ付き
-   Kaplan–Meier、サブサイトの分割。**MD 不要で完全にテストできる。**
-4. `stages/rank.py` と `exports/`: ティア分け、CSV、PyMOL スクリプト、kagiana クエリ。
-5. **フィクスチャは合成する。実 MD は開発が全部終わってから一度流す**（オーナー判断）。
-   妥協ではなく、尾部の単体テストには実 MD より適切 — 真値を仕込めるので、
-   「占有率 50%」を検査対象のコードで測らずに検査できる（実 MD では循環する）。
-   化学だけ本物にする（PDBFixer で水素、RDKit で配位子）。フレームは解析的に合成。
+### 実測（GPU 6,7、インスリン A+B 溶媒化 約 12,000 原子、cuPotential）
 
-   合成で覆えないのは (a) 実溶媒化系の PBC、(b) MDAnalysis の結合認識、
-   (c) 実タンパク質での ProLIF、(d) PPI での `parent_indices` の参照系。
-   (d) は複数残基の合成リガンドで M2 中に確かめられる。(a)-(c) のために
-   **M4 の後に「最初の実走」ゲート（M4.4）**を置き、そこで初めて実軌道を流す。
+**バックエンドのエネルギー一致**（M3 の完了条件）: 同一の系で
+cuPotential −90,465.2 / stock −90,456.5 kJ/mol、**相対差 9.6e-5**。
+同じ系を両方で流せるのは、保存する系が stock の力だけを持つようにしたため。
+
+**jobs_per_gpu**（仮定せず測った）:
+
+    本番 1.0 ns × 4 ジョブ   =1 → 93.2 秒 / 本番 3708 ns/day
+                            =2 → 142.5 秒 / 本番 2425 ns/day   0.65 倍（35% の損失）
+    本番 0.05 ns × 8 ジョブ  =1 → 167.1 秒 / 172 jobs/h
+                            =2 → 135.3 秒 / 213 jobs/h        1.23 倍
+
+**本番が支配する長さでは 35% の損失。** 計画の予測（利得はほぼゼロ、時に負）が
+正しい。短い run の 1.23 倍は起動と平衡化の GPU 空き時間が埋まるだけで、
+20 ns には外挿できない。既定 `jobs_per_gpu: 1` の根拠はこれ。
+
+**中断と再開**:
+
+    SIGINT → md_stopping → md_terminating → 両ジョブが 0.6 秒で exit 130
+             state=interrupted, completed_ns=0.22/0.26（= 22/26 フレーム × 10 ps）
+    再開   → 0.22 ns から 28 フレーム足して 0.50 ns（算術が一致）
+             新しい番号付きセグメント traj.001.xtc（追記しない）、平衡化を飛ばす
+    再々   → 同設定なら飛ばす / ns を変えると走らせる
+
+**会計の恒等式**（これが「静かに誤った軌道」を塞ぐ）:
+殺された run が残した 128 フレームを破棄し、再開後は
+`ディスク上のフレーム数 × 保存間隔 == completed_ns` が厳密に成立する。
+
+### 実走で見つかったバグ（全て修正済み、退行テスト付き）
+
+1. **導出した種が OpenMM の範囲を超える。** `seed_for` は符号なし 32 ビットを
+   返すが `setRandomNumberSeed` は符号付き。4 レプリカのうち 3 本が落ち、
+   残り 1 本は偶然 2^31 未満。**run ごとに落ちる本数が変わる。**
+2. **他ジョブ検出が自分のジョブを拒否する。** `jobs_per_gpu=2` の 2 本目が
+   1 本目を他ジョブとして `GPU_BUSY` で拒否した。
+3. **中断が子に届いていない。** 投入を止めるだけで SIGTERM を送っておらず、
+   SIGINT の 42 秒後にジョブが完走した。20 ns なら Ctrl-C が 20 分待ち。
+4. **cuPotential の力が直列化できない。** `NvMonteCarloBarostat` に
+   `XmlSerializer` の proxy が無い。**保存する系は stock の力だけ**にし、
+   バックエンド固有の変換は MD の直前に移した。
+5. **走行中のハートビートが無い。** `updated_at` が起動時刻で止まるので、
+   20 ns の run は 600 秒後に「見捨てられた」と判定され**二重に投入される**
+   （同じディレクトリに 2 プロセスが書く）。
+6. **`kill -9` が会計外のフレームを残す。** `completed_ns=0` のまま 128 フレーム
+   入りの軌道が残り、解析が二重に数える。
+
+**孤児についての訂正。** 「親を kill -9 すると子が孤児として GPU を掴み続ける」と
+一度観察したが**誤りだった**。スパイクはコンテナ内で PID 1 で走っており、
+**PID 1 は同一名前空間からの SIGKILL を無視する**。親は死んでいなかった。
+やり直すと PID 1 の終了でコンテナが丸ごと落ちるので、documented な配置では
+孤児は残らない。安全網として `PR_SET_PDEATHSIG`（SIGTERM）は入れた。
+
+### M4.4（最初の実走ゲート）のうち前倒しで済んだもの
+
+計画では M4 の後に置いていたが、M3 の実走で次が確かめられた:
+
+- 実溶媒化系での PBC 処理と OpenMM → XTC 書き出し（部分集合 470/12,000 原子）
+- cuPotential の要求（PME・ewald 5e-4 厳密・箱 ≥ 3×カットオフ・mixed 精度）が
+  実系で満たされること
+- 平衡化の段階的拘束解除が実系で通ること
+
+**残るのは解析側**: 実軌道に対する MDAnalysis の結合認識と ProLIF の挙動、
+PPI での `parent_indices`。これは M4 で実軌道を解析に流して確かめる。
+
+## 次にやること（M4: 両ユースケース端から端まで）
+
+1. **PPI の頭部**: `prep_complex` → `split_chains` → `single_pose`。
+   `LIGAND_CHAINS` から `LigandSpec(kind="chain")` を作り、系を組んで
+   `prep/store.save_built` で置く（スパイクが手でやっていることを本線にする）。
+2. **低分子の頭部**: Vina 1.2.7 バインディング。**受容体＋ボックスでグループ化して
+   マップを再利用**し、**2.0 Å RMSD クラスタリング**で上位 N を選ぶ
+   （スコア上位 N をそのまま流すと MD 予算の大半が同じポーズの再計算になる）。
+3. **`runner/runner.py`**: DAG を接続して `kagigata run` の本体を動かす。
+   マニフェストの `made_from` で再開を判定し、不一致なら下流だけ無効化する。
+4. **実軌道を解析に流す**（M4.4 の残り）。ここで初めて MDAnalysis の結合認識と
+   実タンパク質での ProLIF が実物に当たる。
+5. 部分失敗が exit 5 で**成功時と同一形の JSON** になることを確かめる。
 
 ## 開けている項目
 
-- `docs/protocol.md`・`docs/configuration.md`・`docs/LICENSING.md`・`README.ja.md` が未作成。
-  `docs/configuration.md` は設定モデルと同時に作る（既定値ブロックの byte 一致テスト付き）。
-- Docker イメージは未ビルド。`docker/Dockerfile` は書いたが、この箱で build を通していない。
-- CI は未実行（`.github/workflows/` は書いた）。
-- `conda-lock` は入れていない。ロックは `micromamba env export --explicit` で作った
-  （329 パッケージ）。`micromamba create --file` で読める形式で、依存を増やさずに
-  再現性が取れる。**cuPotential はチャネル外なのでロックに入れず、Dockerfile 側で
-  版と SHA256 を固定して取る。**
-- cuPotential の `Backend` Protocol（cuFEP の `backends/` を取り込む）は未実装。
-  設定（`md.backend`）と `doctor` の検査と見積りは入っている。
+- **MPS 有りの実測が未了。** 測るには MPS デーモンを立てる必要があり、それは
+  マシン全体の共有状態で、隣で動いているオーナーの cuFEP 本番ジョブに触る行為
+  なので確認待ち。時分割の 0.65 倍は実測済みで、既定（`jobs_per_gpu: 1`）の
+  根拠はそちらで足りている。
+- `docs/protocol.md`・`docs/configuration.md`・`docs/LICENSING.md` が未作成
+  （`README.md` / `README.ja.md` はある）。`docs/configuration.md` は既定値ブロックの
+  byte 一致テスト付きで作る。
+- CI は未実行（`.github/workflows/` は書いた）。GHCR への push も未了（private のまま）。
 - 膜の構築（cuFEP の `prep/membrane.py` と `prep/orient.py` を取り込む）は未実装。
-  設定（`membrane` ブロック）は入っている。
+  設定（`membrane` ブロック）とバロスタットの選択は入っている。
+- `kagigata` の未実装サブコマンド: `inspect` / `analyze` / `rank` / `report` /
+  `gc` / `cancel`。`report` は M2 の `exports/` が揃っているので薄く書ける。
+- ロックは `micromamba env export --explicit` で作っている（337 パッケージ）。
+  `conda-lock` は入れていない。**cuPotential はチャネル外なのでロックに入れず、
+  Dockerfile が `@EXPLICIT` で solver を通さずに入れる**（この組み合わせは
+  solver では解けない。`docker/environment.yml` に理由）。
