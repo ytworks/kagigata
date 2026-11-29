@@ -290,6 +290,59 @@ scripts/in_docker.sh --gpus 6,7 kagigata --format json \
 | インスリン（PPI） | 中央 1.02 Å / 最大 2.97 Å |
 | トリプシン（低分子） | 中央 0.9 Å 程度 |
 
+## kagiana との連携（出力が実際に消費できること）
+
+`kagigata` が出す `kagiana_query.csv` を、対になるツール
+[kagiana](https://github.com/ytworks/kagiana)（鍵穴）にそのまま食わせた。
+
+```bash
+# kagigata の出力をそのまま渡す
+cp runs/trypsin/rows/tryp1/exports/kagiana_query.csv data/pharmacophore.csv
+
+docker run --rm -v "$PWD:/work" kagiana:gpu validate \
+  --library /work/data/library.csv --fdef /work/data/features.fdef \
+  --pharmacophore /work/data/pharmacophore.csv --json
+# → "every feature type is defined"
+
+docker run --rm -v "$PWD:/work" kagiana:gpu pharm3d \
+  --library /work/data/library.csv --pharmacophore /work/data/pharmacophore.csv \
+  --fdef /work/data/features.fdef --out /work/results/pharm3d.csv
+# → pharm3d: 10 molecules, 1 passed, 0 timed out, 1 unparsable in 1.4s
+```
+
+渡したクエリ（トリプシンの run の上位 4 点）:
+
+```csv
+feature_type,X,Y,Z
+Donor,-2.897,14.523,14.141
+Hydrophobe,-2.426,16.023,16.360
+Donor,-3.308,18.279,16.150
+Donor,-2.106,12.554,15.087
+```
+
+結果: 10 分子のうち **1 分子が全 4 点を満たした**（LIB-010 カテコールアミン、
+50 ポーズ）。特徴を持たない分子は `no_feature`、壊れた SMILES は `parse_error` と
+個別に報告された。**形式は合っており、変換も手直しも要らない。**
+
+ライブラリは kagiana のテスト用 10 分子なのでヒットに生物学的な意味は無い。
+ここで確かめたのは**形式の相互運用**である。
+
+### fdef の語彙について注意がある
+
+`feature_type` は**利用者が渡す fdef が定義する family 名**でなければならない
+（kagiana は綴り違いを「ヒット 0 件」ではなく入力エラーにする）。実測:
+
+- kagigata が出すのは RDKit の `BaseFeatures.fdef` の family 名
+  （`Donor` / `Acceptor` / `Aromatic` / `Hydrophobe` / `PosIonizable` /
+  `NegIonizable` / `ZnBinder`）
+- 上の確認では **RDKit の `BaseFeatures.fdef` をそのまま渡した**ので通った
+- kagiana のテスト用 fdef（`tests/data/test.fdef`）は `Hydrophobe` を定義して
+  いないので、そちらを渡すと `Hydrophobe` の点が入力エラーになる
+
+つまり**両ツールが同じ fdef を使うことが前提**である。kagigata 側で語彙を
+RDKit の既定に合わせているのはそのためで、`output.kagiana_top_k` が既定 4 なのは
+kagiana が**全点一致**を要求するためである（点を増やすとヒットが出なくなる）。
+
 ## スループット（実測）
 
 2 GPU、約 12,000 原子（インスリン溶媒化）、cuPotential:
@@ -337,7 +390,7 @@ stock −90,456.5 kJ/mol、**相対差 9.6×10⁻⁵**。
   剛直な複合体を複数測るまでは動かさない。
 - 低分子の陰性対照（同じサイトにデコイリガンド）は未実施。
 - CDK2、HIV-1 プロテアーゼ、Bcl-xL–Bak は未実施。
-- `kagiana pharm3d` で `kagiana_query.csv` が実際に読めることは未確認。
+
 
 また、上記はすべて **2 ns × 3 レプリカ**で、既定の 20 ns では流していない。
 `occupancy_ci95_lo` が空（`n_eff < 10`）で `core` に上がれない行が多いのは、
