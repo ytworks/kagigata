@@ -18,7 +18,7 @@ from kagigata.inputs.rows import Box, PpiRow, SmallMoleculeRow
 from kagigata.runner import Manifest, RunDir, StageState, build_plan, stages_for
 from kagigata.runner.dag import STAGES, TAIL_STAGE_NAMES, downstream_of
 from kagigata.runner.manifest import settings_differences, settings_for
-from kagigata.runner.plan import seed_for
+from kagigata.runner.plan import MAX_SEED, seed_for
 
 
 def smallmol(row_id: str = "L1", **kwargs: object) -> SmallMoleculeRow:
@@ -446,6 +446,47 @@ def test_seeds_differ_per_job() -> None:
 
 def test_seeds_depend_on_the_run_seed() -> None:
     assert seed_for(1, "L1", 0, 0) != seed_for(2, "L1", 0, 0)
+
+
+def test_seeds_fit_in_openmm_signed_32_bit_range() -> None:
+    """**OpenMM の `setRandomNumberSeed` は符号付き 32 ビットを取る。**
+
+    退行テスト。符号なし 32 ビットをそのまま返していたので、値が 2^31 を超えた
+    ジョブだけが `OverflowError` で落ちた。実 GPU で 4 レプリカを流したら 3 本が
+    落ち（残り 1 本は偶然 2^31 未満）、**run ごとに落ちる本数が変わる**ため
+    原因が見えにくかった。
+
+    0 を除くのは、OpenMM が種 0 を「毎回ランダムに選べ」の意味に使うため。
+    0 を渡すと、そのジョブだけ静かに再現しなくなる。
+    """
+    seeds = [
+        seed_for(run_seed, row, pose, replica)
+        for run_seed in (0, 1, 42, 1234, 2**31, 2**63 - 1)
+        for row in ("L1", "ppi1", "row-with-dashes", "日本語の行 ID")
+        for pose in range(4)
+        for replica in range(4)
+    ]
+    assert len(seeds) == 6 * 4 * 4 * 4
+    assert all(1 <= value <= MAX_SEED for value in seeds), [
+        value for value in seeds if not (1 <= value <= MAX_SEED)
+    ]
+    # 修正前に実際に溢れた組み合わせ（spikes/out の run より）。
+    assert 1 <= seed_for(1234, "ppi1", 0, 0) <= MAX_SEED
+
+
+def test_derived_seeds_are_accepted_by_openmm() -> None:
+    """**OpenMM に実際に渡して確かめる。** 範囲の自作チェックでは、
+    上流の型が変わったときに気付けない。GPU は要らない。"""
+    openmm = pytest.importorskip("openmm")
+    from openmm import unit
+
+    integrator = openmm.LangevinMiddleIntegrator(
+        300 * unit.kelvin, 1.0 / unit.picosecond, 0.004 * unit.picoseconds
+    )
+    for replica in range(8):
+        value = seed_for(1234, "ppi1", 0, replica)
+        integrator.setRandomNumberSeed(value)
+        assert integrator.getRandomNumberSeed() == value
 
 
 def test_plan_records_every_seed() -> None:

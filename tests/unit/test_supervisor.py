@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -317,3 +318,110 @@ def test_busy_gpu_refuses_at_dispatch(tmp_path: Path) -> None:
     with pytest.raises(ResourceRefused):
         check_pool_is_free([busy], machine=machine)
     assert runner.config.resources.allow_busy_gpus is False
+
+
+# --------------------------------------------------------------------------
+# 中断 — 走っているジョブに実際にシグナルが届くこと
+# --------------------------------------------------------------------------
+def test_interrupt_actually_signals_running_jobs(tmp_path: Path) -> None:
+    """**退行テスト。** 中断要求は投入を止めるだけで、走っているジョブに
+    SIGTERM を送っていなかった。
+
+    実 GPU で確かめたら、SIGINT の 42 秒後にジョブが**完走**していた
+    （`md_stopping` は出るのに `md_done`）。20 ns の run だと Ctrl-C が
+    20 分待ちになり、「中断してチェックポイントする」という約束が守られない。
+
+    偽のジョブは SIGTERM を捕まえて 130 で終わる（実物と同じ作法）。
+    """
+    pool = [gpu("0")]
+    config = Config(resources={"gpu_ids": "0", "allow_busy_gpus": True})  # type: ignore[arg-type]
+    # SIGTERM を受けたら 130 で終わる。来なければ長く寝続ける。
+    child = (
+        "import signal,sys,time;"
+        "signal.signal(signal.SIGTERM, lambda *a: sys.exit(130));"
+        "sys.stderr.write('ready\\n');sys.stderr.flush();"
+        "time.sleep(60)"
+    )
+    supervisor_under_test = Supervisor(
+        config,
+        pool,
+        run_dir=tmp_path,
+        executable=[sys.executable, "-c", child, "--"],
+    )
+    job = MDJob(
+        row_id="row1",
+        pose=0,
+        replica=0,
+        target_ns=1.0,
+        seed=1,
+        job_dir=tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0",
+    )
+
+    # 別スレッドから中断を要求する（シグナルハンドラを経由せずに同じ状態にする）。
+    import threading
+
+    def request_stop() -> None:
+        time.sleep(1.0)
+        supervisor_under_test._on_signal(int(signal.SIGINT), None)
+
+    threading.Thread(target=request_stop, daemon=True).start()
+
+    started = time.monotonic()
+    summary = supervisor_under_test.run([job], made_from={})
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 20.0, f"中断に {elapsed:.1f} 秒かかった（子が走り続けている）"
+    assert summary["stopped"] is True
+    assert summary["n_interrupted"] == 1, summary
+    assert job.read_state()["state"] == str(JobState.INTERRUPTED)
+
+
+def test_a_job_that_ignores_sigterm_is_killed_after_the_grace_period(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """猶予を過ぎたら**プロセスグループごと** SIGKILL すること。
+
+    これが無いと、SIGTERM を無視するジョブで run が終わらない。
+    猶予は実物の 120 秒ではテストにならないので短くする。
+    """
+    import kagigata.runner.supervisor as module
+
+    monkeypatch.setattr(module, "STOP_GRACE_SECONDS", 2)
+    pool = [gpu("0")]
+    config = Config(resources={"gpu_ids": "0", "allow_busy_gpus": True})  # type: ignore[arg-type]
+    child = (
+        "import signal,sys,time;"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+        "sys.stderr.write('ready\\n');sys.stderr.flush();"
+        "time.sleep(120)"
+    )
+    supervisor_under_test = Supervisor(
+        config, pool, run_dir=tmp_path, executable=[sys.executable, "-c", child, "--"]
+    )
+    job = MDJob(
+        row_id="row1",
+        pose=0,
+        replica=0,
+        target_ns=1.0,
+        seed=1,
+        job_dir=tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0",
+    )
+
+    import threading
+
+    threading.Thread(
+        target=lambda: (
+            time.sleep(0.5),
+            supervisor_under_test._on_signal(int(signal.SIGINT), None),
+        ),
+        daemon=True,
+    ).start()
+
+    started = time.monotonic()
+    summary = supervisor_under_test.run([job], made_from={})
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 30.0, f"SIGKILL まで {elapsed:.1f} 秒かかった"
+    assert summary["stopped"] is True
+    # SIGKILL されたジョブは中断扱い（チェックポイントは書けていない）。
+    assert summary["n_interrupted"] + summary["n_failed"] == 1, summary

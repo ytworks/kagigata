@@ -52,9 +52,23 @@ CUPOTENTIAL_SPEEDUP = 2.94
 #: `build_systems` が実際の原子数を知ったら、そちらで置き換えられる。
 DEFAULT_SYSTEM_ATOMS = 50_000
 
-#: 複数ジョブが1枚の GPU を共有したときの合計の伸び。MPS 有りで約 1.5 倍。
-#: MPS 無しではタイムスライスで合計がほぼ増えないので 1.0。
+#: 複数ジョブが1枚の GPU を共有したときの合計の伸び（MPS 有りの仮定値）。
+#: **MPS 有りの値は未実測である**（下記）。
 MPS_AGGREGATE_FACTOR = 1.5
+
+#: 1枚に 2 ジョブ載せたときの合計の伸び、**MPS 無し（タイムスライス）の実測値**。
+#:
+#: 2 GPU・11,994 原子・cuPotential で測った（`spikes/m3_supervisor_e2e.py`）:
+#:
+#:     本番 1.0 ns × 4 ジョブ   jobs_per_gpu=1 → 93.2 秒 / 本番 3708 ns/day
+#:                             jobs_per_gpu=2 → 142.5 秒 / 本番 2425 ns/day  = 0.65 倍
+#:     本番 0.05 ns × 8 ジョブ  jobs_per_gpu=1 → 167.1 秒 / 172 jobs/h
+#:                             jobs_per_gpu=2 → 135.3 秒 / 213 jobs/h       = 1.23 倍
+#:
+#: **本番が支配する長さでは 35% の損失**で、計画の予測どおり。短い run で 1.23 倍
+#: 出たのは起動と平衡化の GPU 空き時間が埋まるからで、20 ns の本番には外挿できない。
+#: この測定が既定 `jobs_per_gpu: 1` の根拠である。
+TIME_SLICED_AGGREGATE_FACTOR = 0.65
 
 #: 1 run の軌道のディスク見積り（GB）。約 1,400 原子 × 2,000 フレーム ≈ 17 MB に
 #: チェックポイントとログの余裕を見た値。
@@ -153,17 +167,28 @@ class RunPlan:
         }
 
 
+#: 導出した種の上限。**OpenMM の `setRandomNumberSeed` は符号付き 32 ビットを取る。**
+#: 符号なし 32 ビットのまま渡すと、値が 2^31 を超えたジョブだけが
+#: `OverflowError: argument 2 of type 'int'` で落ちる。実測で 4 レプリカのうち
+#: 3 本が落ちた（残り 1 本は偶然 2^31 未満だった）。**半分のジョブが落ちる種類の
+#: バグで、しかも run ごとに落ちる本数が変わる**ので、原因が見えにくい。
+MAX_SEED = 2**31 - 1
+
+
 def seed_for(seed: int, row_id: str, pose: int, replica: int, stage: str = "md") -> int:
     """ジョブごとの種を1つの `--seed` から決定的に導出する。
 
     **導出した種は全てマニフェストに記録する**（種無しの RNG をどこにも置かない）。
     同じ `--seed` なら同じ種になるので、run を再現できる。
+
+    返す値は `1..MAX_SEED`。0 を避けるのは、**OpenMM が種 0 を「毎回ランダムに選べ」
+    の意味に使う**ため。0 を渡すと、そのジョブだけ静かに再現しなくなる。
     """
     text = f"{seed}|{row_id}|{pose}|{replica}|{stage}"
     # hash() はプロセスごとに変わるので使えない。安定した値が要る。
 
     digest = hashlib.sha256(text.encode("utf-8")).digest()
-    return int.from_bytes(digest[:4], "big")
+    return int.from_bytes(digest[:4], "big") % MAX_SEED + 1
 
 
 def build_plan(
@@ -194,11 +219,15 @@ def build_plan(
     n_gpus = max(1, len(uuids))
     slots = n_gpus * config.resources.jobs_per_gpu
 
-    # 1枚を複数ジョブで共有すると、1ジョブの速度は落ちる。合計の伸びは MPS 有りで
-    # 約 1.5 倍、無しではほぼ無い（タイムスライス）。
-    aggregate = MPS_AGGREGATE_FACTOR if config.resources.mps else 1.0
+    # 1枚を複数ジョブで共有すると、1ジョブの速度は落ちる。合計は、MPS 無しでは
+    # **実測で 0.65 倍（損失）**、MPS 有りでは約 1.5 倍（仮定値、未実測）。
+    # 設定が `jobs_per_gpu > 1` を `mps: true` と一緒でなければ拒むので、
+    # 実際に 0.65 の側に落ちるのは「MPS を要求したがデーモンが居ない」場合である。
+    # それは見積りからは分からないので、ここでは設定の宣言を信じる。
     if config.resources.jobs_per_gpu == 1:
         aggregate = 1.0
+    else:
+        aggregate = MPS_AGGREGATE_FACTOR if config.resources.mps else TIME_SLICED_AGGREGATE_FACTOR
     ns_per_day = ns_per_day_for(DEFAULT_SYSTEM_ATOMS, config.md.backend)
     ns_per_hour = ns_per_day / 24.0 * n_gpus * aggregate
 
@@ -263,6 +292,7 @@ __all__ = [
     "GB_PER_RUN",
     "MEASURED_NS_PER_DAY",
     "MPS_AGGREGATE_FACTOR",
+    "TIME_SLICED_AGGREGATE_FACTOR",
     "MDJobPlan",
     "RunPlan",
     "build_plan",

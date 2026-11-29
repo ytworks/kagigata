@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -418,24 +419,34 @@ def check_pool_is_free(
     machine: list[MachineGpu] | None = None,
     min_free_vram_gb: float = DEFAULT_MIN_FREE_VRAM_GB,
     max_foreign_utilization_pct: float = DEFAULT_MAX_FOREIGN_UTILIZATION_PCT,
+    own_pids: Iterable[int] = (),
 ) -> None:
     """プールの各 GPU に他ジョブが載っていないことを確かめる。
 
     **起動時だけでなく各ジョブの投入前にも呼ぶ。** 他ジョブは run の途中で現れる。
+
+    `own_pids` は**自分が起こした MD ジョブの PID**。これを渡さないと、
+    `jobs_per_gpu > 1` のときに**自分の 1 本目を「他のプロセス」として拒否する**
+    （実測で踏んだ。2 本目の投入が `GPU_BUSY` で落ちた）。
+
+    使用率の検査も、載っているのが自分のジョブだけなら飛ばす。使用率は GPU 単位の
+    値なので、自分の仕事で 90% になっているのを「他ジョブが居る」と読めない。
 
     拒否するときは GPU の UUID と相手の PID を名指しする。「GPU が使用中です」だけ
     では、利用者も AI エージェントも次に何をすればよいか決められない。
     """
     rows = query_machine_gpus() if machine is None else list(machine)
     by_uuid = {gpu.uuid: gpu for gpu in rows}
-    own_pid = os.getpid()
+    mine = {os.getpid(), *(int(pid) for pid in own_pids)}
 
     for entry in pool:
         gpu = by_uuid.get(entry.uuid)
         if gpu is None:
             continue  # 調べられないなら止めない。CUDA が後で文句を言う。
-        foreign = [p for p in gpu.processes if p.pid != own_pid]
-        busy = gpu.utilization_pct > max_foreign_utilization_pct
+        foreign = [p for p in gpu.processes if p.pid not in mine]
+        # 自分のジョブだけが載っているなら、使用率は自分が作ったもの。
+        occupied_by_others = bool(foreign) or not gpu.processes
+        busy = occupied_by_others and gpu.utilization_pct > max_foreign_utilization_pct
         starved = gpu.free_vram_gb < min_free_vram_gb
         if not (foreign or busy or starved):
             continue

@@ -283,3 +283,85 @@ def test_free_gpus_ignores_this_process(machine: list[MachineGpu]) -> None:
         processes=(GpuProcess(pid=os.getpid(), used_memory_mb=100, name="kagigata"),),
     )
     assert [g.index for g in free_gpus([mine])] == [0]
+
+
+# --------------------------------------------------------------------------
+# check_pool_is_free — 自分のジョブを他ジョブと数えないこと
+# --------------------------------------------------------------------------
+def test_pool_check_ignores_our_own_md_jobs() -> None:
+    """**退行テスト。** `jobs_per_gpu > 1` のとき、2 本目の投入前の検査が
+    1 本目（自分が起こしたジョブ）を「他のプロセス」として拒否していた。
+
+    実 GPU で `--jobs-per-gpu 2` を測ろうとしたら `GPU_BUSY` で落ちて見つかった。
+    使用率の検査も同時に外れていないと直らない（使用率は GPU 単位の値なので、
+    自分の仕事で 90% になっているのを他ジョブと読めない）。
+    """
+    from kagigata.gpu import PooledGpu, check_pool_is_free
+
+    our_job_pid = 31337
+    gpu = MachineGpu(
+        index=0,
+        uuid="GPU-ours",
+        name="x",
+        utilization_pct=93.0,  # 自分の 1 本目が回している
+        memory_total_mb=97_887,
+        memory_free_mb=90_000,
+        compute_capability=(12, 0),
+        processes=(GpuProcess(pid=our_job_pid, used_memory_mb=698, name="kagigata"),),
+    )
+    pool = [
+        PooledGpu(
+            config_id="0",
+            cuda_index=0,
+            uuid="GPU-ours",
+            free_vram_gb=90.0,
+            utilization_pct=93.0,
+        )
+    ]
+
+    # 自分の PID を渡せば通る。
+    check_pool_is_free(pool, machine=[gpu], own_pids=[our_job_pid])
+
+    # 渡さなければ拒否される（これが修正前の挙動）。
+    with pytest.raises(ResourceRefused) as caught:
+        check_pool_is_free(pool, machine=[gpu])
+    assert str(our_job_pid) in str(caught.value)
+
+
+def test_pool_check_still_refuses_a_foreign_job_on_a_shared_gpu() -> None:
+    """自分の PID を渡しても、**他人のジョブは拒否し続ける**こと。
+
+    上の修正でガードが緩んでいないことの確認。これが緩むと cuFEP の GPU に
+    載ってしまう。
+    """
+    from kagigata.gpu import PooledGpu, check_pool_is_free
+
+    our_job_pid = 31337
+    gpu = MachineGpu(
+        index=0,
+        uuid="GPU-shared",
+        name="x",
+        utilization_pct=93.0,
+        memory_total_mb=97_887,
+        memory_free_mb=90_000,
+        compute_capability=(12, 0),
+        processes=(
+            GpuProcess(pid=our_job_pid, used_memory_mb=698, name="kagigata"),
+            GpuProcess(pid=FOREIGN_PID, used_memory_mb=558, name="cufep/bin/python3.12"),
+        ),
+    )
+    pool = [
+        PooledGpu(
+            config_id="0",
+            cuda_index=0,
+            uuid="GPU-shared",
+            free_vram_gb=90.0,
+            utilization_pct=93.0,
+        )
+    ]
+
+    with pytest.raises(ResourceRefused) as caught:
+        check_pool_is_free(pool, machine=[gpu], own_pids=[our_job_pid])
+    message = str(caught.value)
+    assert str(FOREIGN_PID) in message, "相手の PID を名指ししていない"
+    assert caught.value.hint

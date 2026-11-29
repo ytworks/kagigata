@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config.schema import Config
-from ..engines.backend import REQUIRED_EWALD_TOLERANCE, Backend
+from ..engines.backend import REQUIRED_EWALD_TOLERANCE, Backend, StockOpenMM
 from ..errors import ErrorCode, KagigataError
 
 
@@ -155,17 +155,28 @@ def build_system(
         if isinstance(force, mm.NonbondedForce):
             force.setEwaldErrorTolerance(REQUIRED_EWALD_TOLERANCE)
 
+    # **バロスタットは stock のものを入れる。バックエンド固有の変換はここでしない。**
+    # 系はディスクを経由して MD の子プロセスに渡る（`prep/store.py`）が、
+    # cuPotential の力は `XmlSerializer` に proxy が無く**直列化できない**
+    # （実測: `There is no serialization proxy registered for type
+    # 'NvMonteCarloBarostat'`）。したがって保存するものは stock でなければならない。
+    # 変換は MD を始める直前に `backend.prepare_system` がかける（`stages/md.py`）。
+    # 副産物として、同じ系を両バックエンドで流せる。
+    stock = StockOpenMM()
     barostat = (
-        backend.make_membrane_barostat(
+        stock.make_membrane_barostat(
             1.0 * unit.bar, config.md.temperature_k * unit.kelvin, 25, config.seed
         )
         if config.membrane.enabled
-        else backend.make_isotropic_barostat(
+        else stock.make_isotropic_barostat(
             1.0 * unit.bar, config.md.temperature_k * unit.kelvin, 25, config.seed
         )
     )
     system.addForce(barostat)
-    system = backend.prepare_system(system)
+    # バックエンドが受け取れる系かは**ここで**確かめる（組み立て直後に落ちるほうが、
+    # GPU を掴んでから落ちるより親切）。系そのものは変換しない。
+    if hasattr(backend, "check_system"):
+        backend.check_system(system)
 
     return BuiltSystem(
         system=system,

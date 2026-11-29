@@ -204,7 +204,17 @@ class CuPotential:
             )
 
     def prepare_system(self, system: Any) -> Any:
-        """stock の NonbondedForce を nv のものに差し替える。"""
+        """stock の力を nv のものに差し替える。
+
+        **ここが唯一のバックエンド固有の変換点である。** 系の組み立て
+        （`prep/system.py`）は stock の力だけを作り、この変換は MD を始める直前に
+        かける。理由は、**nv の力は `XmlSerializer` に proxy が無く直列化できない**
+        こと（実測: 保存した系を読み直す経路で
+        `There is no serialization proxy registered for type 'NvMonteCarloBarostat'`）。
+        系はディスクを経由して子プロセスに渡るので、保存するものは stock でなければ
+        ならない。副産物として、**同じ系を両バックエンドで流せる**（エネルギーの
+        一致検査がやりやすい）。
+        """
         import openmm as mm
 
         plugin = self._plugin()
@@ -221,6 +231,8 @@ class CuPotential:
         system.removeForce(index)
         system.addForce(converted)
 
+        self._swap_barostat(system)
+
         if self.use_plugin_integrator:
             # プラグインの積分器は重心運動を自分で除くので、stock の
             # CMMotionRemover は外す（残すと二重に効く）。
@@ -228,6 +240,35 @@ class CuPotential:
                 if isinstance(system.getForce(position), mm.CMMotionRemover):
                     system.removeForce(position)
         return system
+
+    def _swap_barostat(self, system: Any) -> None:
+        """stock のバロスタットを nv のものに差し替える。
+
+        設定（圧力・温度・頻度・種）は**元のバロスタットから読む**。設定を再度
+        渡す経路を作ると、系の組み立てと MD で値がずれ得る。
+        """
+        import openmm as mm
+
+        for position in reversed(range(system.getNumForces())):
+            force = system.getForce(position)
+            if isinstance(force, mm.MonteCarloMembraneBarostat):
+                replacement = self.make_membrane_barostat(
+                    force.getDefaultPressure(),
+                    force.getDefaultTemperature(),
+                    force.getFrequency(),
+                    force.getRandomNumberSeed(),
+                )
+            elif isinstance(force, mm.MonteCarloBarostat):
+                replacement = self.make_isotropic_barostat(
+                    force.getDefaultPressure(),
+                    force.getDefaultTemperature(),
+                    force.getFrequency(),
+                    force.getRandomNumberSeed(),
+                )
+            else:
+                continue
+            system.removeForce(position)
+            system.addForce(replacement)
 
     def make_integrator(self, temperature: Any, friction: Any, timestep: Any, seed: int = 0) -> Any:
         if not self.use_plugin_integrator:

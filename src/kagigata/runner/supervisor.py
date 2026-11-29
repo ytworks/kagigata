@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -186,6 +187,12 @@ class Supervisor:
         self.executable = executable or [sys.executable, "-m", "kagigata.cli"]
         self._stopping = False
         self._second_signal = False
+        #: 中断を要求された時刻（`time.monotonic`）。猶予の起点。
+        self._stop_requested_at: float | None = None
+        #: 子に SIGTERM を送ったか。1 回だけ送る。
+        self._signalled_children = False
+        #: 猶予後に SIGKILL したか。1 回だけ送る。
+        self._killed_children = False
 
     # -- 実行 --------------------------------------------------------------
     def run(self, jobs: list[MDJob], made_from: dict[str, Any]) -> dict[str, Any]:
@@ -213,14 +220,29 @@ class Supervisor:
                     if slot is None:
                         break
                     job = queue.pop(0)
-                    self._check_resources(job, slot)
+                    # 走っている自分のジョブの PID を渡す。渡さないと
+                    # `jobs_per_gpu > 1` で自分の 1 本目を他ジョブとして拒否する。
+                    self._check_resources(
+                        job, slot, own_pids=[entry.process.pid for entry in running]
+                    )
                     running.append(self._launch(job, slot, made_from))
+
+                if self._stopping and not self._signalled_children and running:
+                    # **走っているジョブに SIGTERM を送る。** 投入を止めるだけでは
+                    # 足りない。20 ns の run だと Ctrl-C が 20 分待ちになり、
+                    # 「中断してチェックポイントする」という約束が守られない。
+                    self._terminate_children(running)
 
                 if not running:
                     if self._stopping:
                         interrupted.extend(job.job_id for job in queue)
                         break
                     continue
+
+                if self._stopping and self._grace_expired():
+                    # 猶予を過ぎた分は**プロセスグループごと** SIGKILL する。
+                    # グループで落とすのは孤児を残さないため。
+                    self._kill_children(running)
 
                 finished = self._reap(running)
                 for entry, code in finished:
@@ -347,10 +369,13 @@ class Supervisor:
         return JobState.FAILED
 
     # -- 資源の見張り ------------------------------------------------------
-    def _check_resources(self, job: MDJob, slot: Slot) -> None:
+    def _check_resources(self, job: MDJob, slot: Slot, own_pids: Iterable[int] = ()) -> None:
         """**各ジョブの投入前に**確かめる。run の開始時だけでは足りない。
 
         他ジョブは run の途中で現れ、ディスクは途中で尽きる（4 ユーザと共有）。
+
+        `own_pids` は走っている自分のジョブの PID。渡さないと `jobs_per_gpu > 1` で
+        **自分の 1 本目を他ジョブとして拒否する**（実測で踏んだ）。
         """
         free = free_disk_gb(self.run_dir)
         if free < self.config.retention.min_free_gb:
@@ -365,6 +390,7 @@ class Supervisor:
                 [slot.gpu],
                 min_free_vram_gb=self.config.resources.min_free_vram_gb,
                 max_foreign_utilization_pct=self.config.resources.max_foreign_utilization_pct,
+                own_pids=own_pids,
             )
 
     # -- 中断 --------------------------------------------------------------
@@ -392,7 +418,57 @@ class Supervisor:
             jsonio.progress("md_stop_again", note="停止処理中。ジョブの書き込みを待つ")
             return
         self._stopping = True
+        self._stop_requested_at = time.monotonic()
         jsonio.progress("md_stopping", grace_seconds=STOP_GRACE_SECONDS)
+
+    def _terminate_children(self, running: list[Running]) -> None:
+        """走っているジョブに SIGTERM を送る（**プロセスグループごと**）。
+
+        子は `start_new_session=True` で起きているので自分のグループを持つ。
+        グループに送るのは、子がさらに起こしたプロセスを残さないため。
+
+        子側は SIGTERM を `SystemExit` に変え、チェックポイントを書いて
+        exit 130 で終わる（`runner/md_job.py`）。
+        """
+        self._signalled_children = True
+        for entry in running:
+            self._signal_group(entry, signal.SIGTERM)
+        jsonio.progress(
+            "md_terminating",
+            jobs=[entry.job.job_id for entry in running],
+            grace_seconds=STOP_GRACE_SECONDS,
+        )
+
+    def _grace_expired(self) -> bool:
+        if self._stop_requested_at is None:
+            return False
+        return (time.monotonic() - self._stop_requested_at) > STOP_GRACE_SECONDS
+
+    def _kill_children(self, running: list[Running]) -> None:
+        """猶予を過ぎたジョブをプロセスグループごと SIGKILL する。"""
+        if self._killed_children:
+            return
+        self._killed_children = True
+        for entry in running:
+            self._signal_group(entry, signal.SIGKILL)
+        jsonio.progress(
+            "md_killed",
+            jobs=[entry.job.job_id for entry in running],
+            note=f"{STOP_GRACE_SECONDS} 秒の猶予を過ぎたのでプロセスグループを落とした",
+        )
+
+    @staticmethod
+    def _signal_group(entry: Running, number: int) -> None:
+        """子のプロセスグループにシグナルを送る。
+
+        グループが取れなければ（既に死んでいる等）プロセス単体に送る。
+        どちらも失敗してよい — 相手が既に居ないだけなので、`_reap` が拾う。
+        """
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(os.getpgid(entry.process.pid), number)
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            entry.process.send_signal(number)
 
 
 __all__ = [

@@ -186,6 +186,10 @@ def test_interrupted_run_records_only_the_frames_it_wrote(
 
     monkeypatch.setattr(app.Simulation, "step", interrupting_step)
 
+    # **バックエンドを明示する。** 真空（NoCutoff）の小さな系なので、既定の
+    # cuPotential の要求（PME）には当たらない。ここで見たいのは中断の会計。
+    from kagigata.engines.backend import StockOpenMM
+
     output = md_module.run_md(
         job_dir,
         built,
@@ -194,6 +198,7 @@ def test_interrupted_run_records_only_the_frames_it_wrote(
         seed=7,
         ligand_indices=np.arange(10),
         resume_from_ns=0.00004,
+        backend=StockOpenMM(),
     )
 
     assert output.interrupted is True, "中断を中断として報告していない"

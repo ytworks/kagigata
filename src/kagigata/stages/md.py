@@ -137,13 +137,19 @@ def run_md(
         else resolve_backend(config.md.backend, precision="mixed")
     )
 
+    # **バックエンド固有の変換はここでかける。** 保存された系は stock の力だけを
+    # 持つ（cuPotential の力は XmlSerializer に proxy が無く直列化できないため。
+    # `prep/system.py` と `engines/backend.py` に経緯）。おかげで同じ系を
+    # どちらのバックエンドでも流せる。
+    system = engine.prepare_system(built.system)
+
     integrator = engine.make_integrator(
         config.md.temperature_k * unit.kelvin,
         1.0 / unit.picosecond,
         config.md.timestep_fs * unit.femtoseconds,
         seed=seed,
     )
-    simulation = app.Simulation(built.topology, built.system, integrator)
+    simulation = app.Simulation(built.topology, system, integrator)
 
     checkpoint = job_dir / "state.xml.gz"
     started = time.perf_counter()
