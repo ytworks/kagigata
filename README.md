@@ -163,13 +163,20 @@ What has actually been run, as opposed to written:
 
 Two findings are worth repeating because they would not show up in an import check:
 
-**CUDA must be installed as a complete component set.** Pinning `cuda-version=13.4` alone
-installed NVRTC 13.4 without `cuda-cudart` or `libnvjitlink`, and context creation failed with
-`CUDA_ERROR_UNSUPPORTED_PTX_VERSION` while `import openmm` succeeded. The first diagnosis — that
-the driver was too old for 13.4 — was wrong: with cudart, nvrtc, nvjitlink and cufft all at 13.4,
-both stock OpenMM and cuPotential run on this driver. The lesson is that pinning the version
-metapackage does not pin the components. This is why `doctor` builds a real context and integrates
-ten steps instead of checking imports.
+**A health check that does not run at production scale is not a health check.** We diagnosed the
+same symptom three times: `import openmm` succeeds, but creating a context fails with
+`CUDA_ERROR_UNSUPPORTED_PTX_VERSION`. `doctor` built a real context and integrated ten steps from
+the start — but **that system was 64 atoms in a 4 nm box, which is too small.** OpenMM does not
+compile its neighbour-list kernels for small boxes and atom counts, so NVRTC is barely exercised
+(measured: the same 64 atoms in an 8 nm box *does* fail). Because the probe passed, we judged the
+environment healthy and **committed a wrong CUDA pin twice.** The probe now runs at production
+scale (3,000 atoms, 8 nm box) and has been confirmed to fail on the configuration it missed.
+
+The resolution is that **the CUDA components are deliberately pinned to different versions**:
+`cuda-nvrtc` at 13.2 to match the driver, with `libcufft` 12.4 and `libnvjitlink` 13.4 as
+cuPotential requires. Aligning them either way breaks one side — all-13.2 cannot install
+cuPotential, all-13.4 breaks stock OpenMM. The history is in `docker/environment.yml`; the
+breakdown that settled it is in `src/kagigata/_cuda_probe.py`.
 
 **cuPotential is 2.9× faster than stock OpenMM here**, measured on a 49k-atom system: 3300 versus
 1139 ns/day, with potential energies agreeing to 0.01%. It is the default MD backend, with stock

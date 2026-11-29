@@ -40,10 +40,15 @@ RUN apt-get update -qq \
  && rm -rf /var/lib/apt/lists/*
 
 # **コミットしたロックからのみ作る。** environment.yml から解き直すと solve の時期で
-# 版が動く。ここは実際に痛い目を見た箇所で、CUDA 13.4 の構成要素（cudart / nvrtc /
-# nvjitlink / cufft）が揃っていないと OpenMM のコンテキスト作成が
-# CUDA_ERROR_UNSUPPORTED_PTX_VERSION で落ちる。libnvjitlink が 13.5 に上がると
-# cuPotential の要求（<13.5）も満たさなくなる。再現性はロックで担保する。
+# 版が動く。ここは実際に痛い目を見た箇所で、**CUDA の構成要素が版ごとに別の要求を
+# 持つ**（docker/environment.yml に経緯）。要点だけ繰り返すと:
+#
+#   cuda-nvrtc 13.2 … ドライバ（CUDA 13.2 まで）に合わせる。13.4 だと OpenMM の
+#                     kernel の PTX が載らず CUDA_ERROR_UNSUPPORTED_PTX_VERSION。
+#   libcufft 12.4 / libnvjitlink 13.4 … cuPotential の要求。欠けると
+#                     CUFFT_NVJITLINK_FAILURE。
+#
+# 版が違う構成要素を**意図的に混ぜている**ので、ロックから外れると静かに壊れる。
 COPY docker/conda-linux-64.lock /tmp/conda-linux-64.lock
 RUN micromamba create -y -p /opt/env -f /tmp/conda-linux-64.lock \
  && micromamba clean -afy
@@ -61,8 +66,19 @@ RUN mkdir -p /licenses \
       curl -fsSL -o ${ch}.tar.gz ${base}/releases/download/v${CUPOTENTIAL_VERSION}/${ch}.tar.gz; \
       echo "${CUPOTENTIAL_CHANNEL_SHA256}  ${ch}.tar.gz" | sha256sum -c -; \
       tar -xzf ${ch}.tar.gz; \
-      micromamba install -y -p /opt/env -c /tmp/${ch} -c conda-forge \
+      # **--no-deps で入れる。** プラグイン 0.3.5 は cuda-nvrtc >=13.4,<13.5 を
+      # 宣言するが、この箱のドライバでは 13.4 の NVRTC が使える PTX を吐けない
+      # （上の注記）。依存を解かせると nvrtc が 13.4 に上がり、cuPotential は
+      # 動くのに **stock OpenMM が落ちる**。プラグインが実際に要るのは
+      # libcufft 12.4 と libnvjitlink 13.4 で、どちらもロックが入れている。
+      micromamba install -y -p /opt/env --no-deps -c /tmp/${ch} \
           "nv-openmm-plugin=${CUPOTENTIAL_VERSION}"; \
+      # 上の --no-deps が効いていること（= nvrtc が 13.4 に戻っていないこと）を
+      # ビルド時に検査する。黙って戻ると実行時まで分からない。
+      test -n "$(ls -d /opt/env/lib/libnvrtc.so.13.2.* 2>/dev/null)" \
+        || { echo "cuda-nvrtc が 13.2 でない。--no-deps が効いていない"; exit 1; }; \
+      test -n "$(ls -d /opt/env/lib/libcufft.so.12.4.* 2>/dev/null)" \
+        || { echo "libcufft 12.4 が無い。cuPotential が CUFFT で落ちる"; exit 1; }; \
       for f in LICENSE NOTICE THIRD-PARTY.txt; do \
         curl -fsSL -o /licenses/cuPotential-${f} \
           ${base}/raw/v${CUPOTENTIAL_VERSION}/${f} || true; \

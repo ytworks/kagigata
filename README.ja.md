@@ -157,13 +157,19 @@ scripts/lint.sh
 
 import 検査では現れない種類の発見が2件あり、繰り返す価値がある。
 
-**CUDA は構成要素ごと揃えて入れること。** `cuda-version=13.4` だけを固定すると
-`cuda-cudart` と `libnvjitlink` が入らず、`import openmm` は成功するのにコンテキスト作成が
-`CUDA_ERROR_UNSUPPORTED_PTX_VERSION` で落ちる。最初は「ドライバが 13.4 に対して古い」と
-診断したが、それは誤りだった。cudart・nvrtc・nvjitlink・cufft を 13.4 で揃えれば、**この
-ドライバのままで stock OpenMM も cuPotential も動く。** 教訓は「version メタパッケージだけを
-固定しても構成要素は揃わない」こと。`doctor` が import の確認ではなく実際にコンテキストを
-作って 10 ステップ積分するのは、このためである。
+**健全性の検査は、本番と同じ規模でやらなければ検査になっていない。** `import openmm` は
+成功するのにコンテキスト作成が `CUDA_ERROR_UNSUPPORTED_PTX_VERSION` で落ちる、という
+問題を三度診断した。`doctor` は最初から「実際にコンテキストを作って 10 ステップ積分する」
+設計だったが、**その系が 64 原子・箱 4 nm で小さすぎた。** OpenMM は箱と原子数が小さいと
+近傍リストの kernel を作らず、NVRTC をほとんど通らない（実測: 同じ 64 原子でも箱を 8 nm に
+すると落ちる）。探針が通ったので環境は健全だと判断し、**誤った CUDA の pin を 2 回
+コミットした。** 探針を実 MD と同じ規模（3,000 原子・箱 8 nm）に直し、見逃した構成で
+実際に落ちることを確認してある。
+
+結論として、**CUDA の構成要素は版を分けて入れる**: `cuda-nvrtc` はドライバに合わせて 13.2、
+`libcufft` 12.4 と `libnvjitlink` 13.4 は cuPotential の要求。どちらかに揃えると片方が
+壊れる（全て 13.2 で cuPotential が入らず、全て 13.4 で stock OpenMM が落ちる）。
+経緯は `docker/environment.yml` に、切り分けの表は `src/kagigata/_cuda_probe.py` にある。
 
 **cuPotential はこの箱で stock OpenMM の 2.9 倍だった。** 49k 原子系で 3300 対 1139 ns/day、
 ポテンシャルエネルギーは 0.01% 以内で一致。MD の既定バックエンドにしており、プラグインが
