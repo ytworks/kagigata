@@ -179,7 +179,7 @@ What has actually been run, as opposed to written:
 
 | Area | Status |
 |---|---|
-| CLI contract (stdout purity, exit codes, `schema`) | 74 unit tests pass |
+| CLI contract (stdout purity, exit codes, `schema`) | **verified.** 482 tests in `tests/unit` pass on CPU alone in 33 s |
 | GPU pool resolution, `CUDA_VISIBLE_DEVICES` semantics | tested against synthetic machines |
 | OpenMM on CUDA (sm_120, driver 595.99.02) | **verified: 10 steps integrated, finite energy** |
 | cuPotential backend | **verified: 2.9× faster than stock, energies agree to 0.01%** |

@@ -69,7 +69,7 @@ Draft PR: https://github.com/ytworks/kagigata/pull/1（ブランチ `m0-environm
 | M4.5 膜オプション | **済**（グリコフォリン A で通し） |
 | M5 検証と配布 | **済**。検証 5 系。配布は `docker/` のビルド定義（イメージは置かない） |
 
-テスト: `tests/unit` 466 件（CPU のみ）＋ `tests/gpu` 5 件。
+テスト: `tests/unit` 482 件（CPU のみ、**33 秒**）＋ `tests/gpu` 5 件。
 ゲート: ruff、行数 600、層の規約、README 対応、設定ドキュメントの byte 一致。
 
 **動く CLI**: `doctor` / `validate` / `schema` / `version` / `status` /
@@ -482,13 +482,10 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
    `core` に上がれない行が多い。MDM2–p53 の Leu26 を外したのも同じ理由の可能性がある。
    100 ns 1 本なら `n_eff` は増えるが、`reproducibility_basis` が `time_blocks` に
    なるので、**ティアの意味が変わったうえでの比較**になることに注意。
-2. **全スイートが遅い**（479 件）。`test_md_job.py` の末尾付近（CPU で実 MD を
-   走らせるテスト）で 9 分以上止まる。CI の `unit` ジョブがこれを回すので、
-   所要時間そのものが直すべき対象。
-3. `frame_verdict` の閾値。barnase–barstar の fit RMSD が 0.62 / 0.97 / 1.036 Å で
+2. `frame_verdict` の閾値。barnase–barstar の fit RMSD が 0.62 / 0.97 / 1.036 Å で
    **閾値 1.0 Å に重なっている**。剛直な複合体を複数測るまで動かさない。
-4. 未実装のサブコマンド（`report` は `exports/` が揃っているので薄く書ける）。
-5. 低分子の陰性対照（同じサイトにデコイリガンド）、CDK2、HIV-1 プロテアーゼ、
+3. 未実装のサブコマンド（`report` は `exports/` が揃っているので薄く書ける）。
+4. 低分子の陰性対照（同じサイトにデコイリガンド）、CDK2、HIV-1 プロテアーゼ、
    Bcl-xL–Bak。
 
 ## 開けている項目
