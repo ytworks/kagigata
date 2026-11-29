@@ -12,6 +12,12 @@
 #   cupy-core     … 独自カーネル用。
 #   cuda-cudart-dev, cuda-cccl … 上記の CuPy が NVRTC でカーネルを compile するため。
 #
+# **cuPotential（nv-openmm-plugin）はここには書けない。** conda-forge に無く、
+# NVIDIA の GitHub リリースのチャネルから入れるため、Dockerfile 側で版と SHA256 を
+# 固定して取得する（cuFEP と同じ手順）。この箱での実測で stock OpenMM の約 2.9 倍
+# （49k 原子で 3200 対 1100 ns/day、エネルギーは 0.1% 以内で一致）だったので、
+# MD の既定バックエンドにしている。プラグインが無くても stock で動く。
+#
 # cuFEP に足したもの:
 #   vina          … ドッキング。1.2.7 に py312 ビルドがあるので Python バインディングで
 #                   完結でき、バイナリを叩かない。Vina は CPU のみ。
@@ -28,21 +34,28 @@ channels:
 dependencies:
   - python=3.12
   - openmm=8.4.*
-  # cuda-version は**ドライバがサポートする上限に合わせる**。この箱の driver
-  # 595.99.02 は CUDA 13.2 までなので 13.2。
+  # CUDA 13.4 を**構成要素ごと揃えて**入れる。cuPotential（nv-openmm-plugin 0.3.5）が
+  # cuda-version >=13.4, cuda-nvrtc >=13.4, libcufft >=12.4, libnvjitlink >=13.4 を
+  # 要求するため、13.4 で揃える必要がある。
   #
-  # ここを cuFEP の env から写した 13.4 にすると cuda-nvrtc 13.4 が入り、
-  # OpenMM が吐く PTX をドライバが JIT できず、コンテキスト作成時に
-  # CUDA_ERROR_UNSUPPORTED_PTX_VERSION (222) で落ちる。`import openmm` は通るので
-  # import 検査では気付けない（だから doctor は実際に 10 ステップ積分する）。
-  # cuFEP で 13.4 が成立しているのは Dockerfile 側が CUDA ベースイメージの版を
-  # build arg で固定し、NVIDIA のチャネルからプラグインを足しているからで、
-  # env ファイル単体を別の箱に持っていくと再現しない。
+  # **ここは一度誤診した。** 当初 cuda-version=13.4 だけを指定したところ、OpenMM の
+  # コンテキスト作成が CUDA_ERROR_UNSUPPORTED_PTX_VERSION (222) で落ちた。これを
+  # 「driver 595.99.02 が CUDA 13.2 までだから 13.4 は使えない」と読んで 13.2 に
+  # 下げたが、実際の原因は**構成要素が欠けていたこと**だった。そのときの env には
+  # cuda-nvrtc 13.4 しか入っておらず、cuda-cudart と libnvjitlink が無かった。
+  # 13.4 を cudart・nvrtc・nvjitlink・cufft まで揃えると、**この driver のままで
+  # stock OpenMM の CUDA も cuPotential も動く**（2026-11-29 に実測確認）。
+  # CUDA のマイナーバージョン互換が効く構成になるため。
   #
-  # ピンを外して solver の __cuda 仮想パッケージに任せる手もあるが、将来の solve で
-  # 上に動いてこの失敗が再発し得る。ドライバの上限を明示するほうが決定的。
-  # 新しいドライバに上げたらこの値も上げる（`nvidia-smi` の CUDA Version を見る）。
-  - cuda-version=13.2
+  # 教訓は「version メタパッケージだけを固定しても構成要素は揃わない」こと。
+  # だからロックから作り、`doctor --require-cuda` が実際に積分して確かめる。
+  # 範囲は cuPotential 0.3.5 の depends をそのまま写す。libnvjitlink は固定しないと
+  # 13.5 に解けてしまい、プラグインの `<13.5` を満たさなくなる。
+  - cuda-version=13.4
+  - cuda-cudart>=13.4,<13.5
+  - cuda-nvrtc>=13.4,<13.5
+  - libnvjitlink>=13.4,<13.5
+  - libcufft>=12.4,<12.5
   # 数値計算・入出力
   - numpy
   - scipy

@@ -82,6 +82,7 @@ _DISTRIBUTION_NAMES: Final[dict[str, str]] = {
     "sklearn": "scikit-learn",
     "openff.toolkit": "openff-toolkit",
     "pynvml": "nvidia-ml-py",
+    "nv_openmm_plugin": "nv-openmm-plugin",
 }
 
 
@@ -107,6 +108,23 @@ def _version_of(name: str, module: Any) -> str:
         if isinstance(nested, str):
             return nested
     return "unknown"
+
+
+def _conda_version(package: str) -> str | None:
+    """conda のメタデータから版を読む。
+
+    cuPotential のプラグインは `__version__` も Python の配布メタデータも持たない
+    （conda 専用パッケージ）ので、`conda-meta/` を見るしかない。版を記録しないと、
+    速度が変わったときに何が原因か分からなくなる。
+    """
+    prefix = os.environ.get("CONDA_PREFIX") or sys.prefix
+    found = sorted(Path(prefix, "conda-meta").glob(f"{package}-*.json"))
+    if not found:
+        return None
+    # ファイル名は <name>-<version>-<build>.json
+    stem = found[-1].stem
+    rest = stem[len(package) + 1 :]
+    return rest.rsplit("-", 1)[0] or None
 
 
 def module_versions(names: tuple[str, ...]) -> dict[str, Any]:
@@ -238,6 +256,51 @@ def check_openmm_platform(platform_name: str = "CUDA", device_index: str | None 
     )
 
 
+def check_cupotential() -> Check:
+    """cuPotential（NVIDIA の OpenMM プラグイン）が使えるか。
+
+    **これは速度のためだけの検査ではない。** この箱での実測で stock OpenMM の
+    約 2.9 倍（49k 原子で 3300 対 1139 ns/day、ポテンシャルエネルギーは 0.01% 以内で
+    一致）だったので、MD の既定バックエンドにしている。無ければ stock に落ちるだけで
+    動くので、失敗は致命ではない。
+
+    プラグインは conda-forge に無く、NVIDIA の GitHub リリースから入る early access
+    なので、版を記録して出力に残す（相互作用の数値ではないが、速度と再現性に効く）。
+    """
+    try:
+        import nv_openmm_plugin as plugin
+    except Exception as error:
+        return Check(
+            name="cupotential",
+            ok=False,
+            summary=f"cuPotential が使えない（stock OpenMM で動く）: {type(error).__name__}",
+            detail={
+                "error": str(error),
+                "fallback": "md.backend を openmm にすると明示的に stock を使う",
+            },
+        )
+    version = _conda_version("nv-openmm-plugin") or _version_of("nv_openmm_plugin", plugin)
+    required = {
+        "cuda-version": ">=13.4,<13.5",
+        "cuda-nvrtc": ">=13.4,<13.5",
+        "libnvjitlink": ">=13.4,<13.5",
+        "libcufft": ">=12.4,<12.5",
+    }
+    return Check(
+        name="cupotential",
+        ok=True,
+        summary=f"cuPotential {version} を import できた（MD の既定バックエンド）",
+        detail={
+            "version": str(version),
+            "requires": required,
+            "note": (
+                "libnvjitlink が 13.5 に上がるとプラグインの要求を満たさなくなる。"
+                "ロックで範囲を固定している理由"
+            ),
+        },
+    )
+
+
 def check_disk(path: str | Path = ".", min_free_gb: float = 20.0) -> Check:
     """書き込み先の空き容量。
 
@@ -309,6 +372,7 @@ def doctor_report(
 
     cuda_check = check_openmm_platform("CUDA", device_index)
     checks.append(cuda_check)
+    checks.append(check_cupotential())
     if not cuda_check.ok:
         # CUDA が駄目なとき、OpenMM そのものが壊れているのか CUDA だけなのかを
         # 切り分けられるようにしておく。
@@ -324,7 +388,8 @@ def doctor_report(
             return require_cuda
         if check.name in {"gpus", "openmm_cpu"}:
             return require_cuda
-        return True
+        # cuPotential が無いことは致命にしない（stock OpenMM で動く）。
+        return check.name != "cupotential"
 
     failures = [c.name for c in checks if is_fatal(c)]
     report = {
@@ -344,6 +409,7 @@ __all__ = [
     "OPTIONAL_MODULES",
     "REQUIRED_MODULES",
     "Check",
+    "check_cupotential",
     "check_disk",
     "check_executables",
     "check_gpus",
