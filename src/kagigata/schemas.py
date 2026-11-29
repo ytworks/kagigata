@@ -196,12 +196,24 @@ def _doctor_schema() -> dict[str, Any]:
     }
 
 
+def _output_csv_schema(_root: click.Group | None) -> dict[str, Any]:
+    """出力 CSV の列。`io.schema` が唯一の定義で、ここはそれを受け流すだけ。
+
+    単体テストが `schema output-csv` の列リストと `io.schema.COLUMN_NAMES` の一致を
+    検査するので、**自己記述が嘘をつけない**。
+    """
+    from .io.schema import output_csv_schema
+
+    return output_csv_schema()
+
+
 #: 名前 → スキーマを作る関数。`available()` はこれの鍵を返す。
 #: `root` を取るのは CLI 木だけなので、シグネチャを揃えて受け流す。
 _BUILDERS: dict[str, Callable[[click.Group | None], dict[str, Any]]] = {
     "cli": _cli_schema,
     "errors": lambda _root: _errors_schema(),
     "doctor": lambda _root: _doctor_schema(),
+    "output-csv": _output_csv_schema,
 }
 
 
