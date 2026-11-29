@@ -266,3 +266,69 @@ def test_provenance_records_how_it_was_measured(tmp_path: Path, analysed: Any) -
     assert loaded["software_versions"].get("prolif"), "ProLIF の版を記録していない"
     assert loaded["gpu_uuids"] == ["GPU-abc"], "GPU は UUID で記録する"
     assert loaded["frame_diagnostics"]["rep0"]["verdict"]
+
+
+# --------------------------------------------------------------------------
+# run 等重みの前提: 観測されなかった run を数に入れる
+# --------------------------------------------------------------------------
+def test_absent_runs_are_counted_in_occupancy_and_reproducibility() -> None:
+    """**退行テスト。観測されなかった run を母数に入れること。**
+
+    束は観測があった run にだけ項目を持つので、埋めないと母数が「見えた run の
+    数」になる。実測で、陰性対照の 1 位が **占有率 0.870・再現性 1.0** と
+    報告された — 3 レプリカのうち **1 本でしか見えていない**のに「完全に再現」で
+    ある。run 等重みなら占有率は約 0.29、再現性は 0.33 が正しい。
+
+    `reproducibility` は `S_rep`（重み 0.25）に入るので、埋めないと 1 本だけの
+    まぐれがスコアで満点をもらう。
+    """
+    import numpy as np
+
+    from kagigata.analysis.rank import pooled_occupancy, reproducibility
+    from kagigata.stages.analyze import _fill_absent_runs
+
+    class _Group:
+        def __init__(self) -> None:
+            # 3 本のうち 1 本だけで、その中では 9/10 フレーム成立している。
+            self.series_by_run = {"r0": np.array([True] * 9 + [False])}
+
+    group = _Group()
+    frames = {"r0": 10, "r1": 10, "r2": 10}
+
+    # 埋める前（修正前の挙動）。
+    before_occupancy, _ = pooled_occupancy(group.series_by_run)
+    before = reproducibility(group.series_by_run)
+    assert before_occupancy == pytest.approx(0.9)
+    assert before["reproducibility"] == pytest.approx(1.0)
+    assert before["n_runs_qc_pass"] == 1
+
+    _fill_absent_runs([group], frames)
+
+    after_occupancy, _ = pooled_occupancy(group.series_by_run)
+    after = reproducibility(group.series_by_run)
+    assert after_occupancy == pytest.approx(0.3), (
+        f"占有率が {after_occupancy:.3f}。3 本の run 等重みなら 0.9/3 = 0.3"
+    )
+    assert after["reproducibility"] == pytest.approx(1 / 3)
+    assert after["n_runs_observed"] == 1
+    assert after["n_runs_qc_pass"] == 3, "母数が全 run になっていない"
+    assert after["occupancy_between_run_sd"] > 0, "run 間のばらつきが 0 のままである"
+
+
+def test_a_truncated_run_is_padded_not_dropped() -> None:
+    """途中で切れた run は「足りない分は不成立」として数に入れること。
+
+    落とすと母数が減り、占有率が過大評価に戻る。
+    """
+    import numpy as np
+
+    from kagigata.stages.analyze import _fill_absent_runs
+
+    class _Group:
+        def __init__(self) -> None:
+            self.series_by_run = {"r0": np.array([True, True])}
+
+    group = _Group()
+    _fill_absent_runs([group], {"r0": 5})
+    assert len(group.series_by_run["r0"]) == 5
+    assert group.series_by_run["r0"].tolist() == [True, True, False, False, False]

@@ -150,6 +150,26 @@ def _with_known_chemistry(template: Any, sdf: Path) -> Any:
     )
 
 
+def _fill_absent_runs(groups: Any, frames_by_run: dict[str, int]) -> None:
+    """観測されなかった run を「全フレーム不成立」で埋める。
+
+    **run 等重みの前提を成り立たせるため**（計画 §4.1）。束は観測があった run に
+    だけ項目を持つので、埋めないと母数が「見えた run の数」になり、占有率も
+    再現性も過大評価になる。
+    """
+    for group in groups:
+        for run_id, n_frames in frames_by_run.items():
+            if run_id not in group.series_by_run:
+                group.series_by_run[run_id] = np.zeros(n_frames, dtype=bool)
+        for run_id, n_frames in frames_by_run.items():
+            series = group.series_by_run[run_id]
+            if len(series) < n_frames:
+                # セグメントが途中で切れた run。足りない分は不成立とする。
+                padded = np.zeros(n_frames, dtype=bool)
+                padded[: len(series)] = series
+                group.series_by_run[run_id] = padded
+
+
 def _lipid_indices(universe: Any) -> np.ndarray:
     """脂質の原子番号。剛直コアから外す。"""
     from ..prep.membrane import is_lipid
@@ -437,6 +457,7 @@ def analyze(
     )
 
     merged: dict[tuple[str, int, str, str], GroupedObservations] = {}
+    frames_by_run: dict[str, int] = {}
     diagnostics: dict[str, Any] = {}
     versions: dict[str, str] = {}
     parameters: dict[str, Any] = {}
@@ -447,6 +468,7 @@ def analyze(
             run, config, reference_positions=reference, core=shared_core
         )
         diagnostics[run.run_id] = run_diagnostics
+        frames_by_run[run.run_id] = fingerprint.n_frames
         versions = fingerprint.versions
         parameters = fingerprint.parameters
         n_frames += fingerprint.n_frames
@@ -462,6 +484,16 @@ def analyze(
             existing.distances.extend(group.distances)
             existing.angles.extend(group.angles)
             existing.n_strict += group.n_strict
+
+    # **観測されなかった run を 0 で埋める。** これをしないと、
+    # `series_by_run` に「見えた run だけ」が入り:
+    #
+    #   - `occupancy` が見えた run の中だけの平均になる（**過大評価**）
+    #   - `reproducibility` が 1/1 = 1.0 になる（3 レプリカ中 1 本でも「完全に再現」）
+    #
+    # 実測で、陰性対照の 1 位が占有率 0.870・再現性 1.0 と報告された。実際は
+    # 3 本のうち 1 本でしか見えておらず、run 等重みなら約 0.29 である。
+    _fill_absent_runs(merged.values(), frames_by_run)
 
     worst = max(
         (str(value.get("verdict", "GREEN")) for value in diagnostics.values()),

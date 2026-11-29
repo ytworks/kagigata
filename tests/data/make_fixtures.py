@@ -135,6 +135,36 @@ def write_pdb(path: Path, lines: list[str], header: list[str] | None = None) -> 
     print(f"書いた: {path.name}（{n_atoms} 原子）")
 
 
+#: 結晶パッキング風と見なす界面の大きさ（重原子ペア数）。
+#: 生物学的な界面はもっと大きい（インスリン A+B は 275 ペア）。
+PACKING_PAIRS = (8, 40)
+
+#: 最接近がこれより近いと、ぶつかっている（接触ではなく衝突）。
+PACKING_MIN_CLOSEST_A = 3.0
+
+
+def _small_interface(
+    left: list[str], right: list[str]
+) -> tuple[int, float, list[str], int, float] | None:
+    """`right` をずらして、**小さいが実在する**界面を作る配置を探す。"""
+    coordinates = heavy_atoms(left)
+    extent = coordinates.max(axis=0) - coordinates.min(axis=0)
+    best: tuple[int, float, list[str], int, float] | None = None
+    for axis in range(3):
+        for gap in np.arange(extent[axis] - 2.0, extent[axis] + 8.0, 0.25):
+            shift = np.zeros(3)
+            shift[axis] = gap
+            moved = translated(right, shift)
+            pairs, closest = interface_pairs(left, moved)
+            if not (PACKING_PAIRS[0] <= pairs <= PACKING_PAIRS[1]):
+                continue
+            if closest < PACKING_MIN_CLOSEST_A:
+                continue
+            if best is None or pairs < best[0]:
+                best = (pairs, closest, moved, axis, float(gap))
+    return best
+
+
 def main() -> None:
     here = Path(__file__).parent
     cache = here / "_raw"
@@ -182,6 +212,28 @@ def main() -> None:
         header=["REMARK   kagigata fixture: 1AFO chains A+B, model 1 (glycophorin A TM dimer)"],
     )
 
+    # **陰性対照: 結晶パッキング風の接触。** クランビンの 2 コピーを、界面が
+    # 小さくなるように触れさせる。実在の二量体ではないので、MD で持続しないはず。
+    # `complex_apart.pdb`（40 Å 離した）では「接触 0 件」が自明すぎるので、
+    # **触れているが生物学的でない**接触が要る。
+    duplicate = [
+        line[:21] + "B" + line[22:] if line.startswith(("ATOM", "TER")) else line
+        for line in receptor
+    ]
+    packing = _small_interface(receptor, duplicate)
+    if packing is None:
+        raise RuntimeError("結晶パッキング風の配置が見つからない")
+    pairs, closest, moved, axis, gap = packing
+    print(f"  結晶パッキング風: 軸 {axis} に {gap:.2f} Å、ペア {pairs} 件、最接近 {closest:.2f} Å")
+    write_pdb(
+        here / "crystal_contact.pdb",
+        [*receptor, *moved],
+        header=[
+            "REMARK   kagigata fixture: 1CRN chain A duplicated as a crystal-packing-like contact",
+            "REMARK   NOT a biological dimer. Negative control: no core tier expected.",
+        ],
+    )
+
     centre = coordinates_of(receptor).mean(axis=0)
     zinc = (
         f"HETATM 9999 ZN    ZN A 900    "
@@ -203,6 +255,10 @@ def main() -> None:
                     "complex_touching.pdb": "RCSB 4INS chains A+B (insulin)",
                     "complex_apart.pdb": "RCSB 4INS chains A+B, chain B translated 40 A",
                     "with_metal.pdb": "RCSB 1CRN chain A + one synthetic Zn",
+                    "crystal_contact.pdb": (
+                        "RCSB 1CRN chain A duplicated into a small, "
+                        "crystal-packing-like contact (negative control)"
+                    ),
                     "membrane_dimer.pdb": (
                         "RCSB 1AFO chains A+B, model 1 (glycophorin A TM dimer)"
                     ),

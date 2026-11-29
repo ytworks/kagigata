@@ -4,6 +4,7 @@
   "sources": {
     "complex_apart.pdb": "RCSB 4INS chains A+B, chain B translated 40 A",
     "complex_touching.pdb": "RCSB 4INS chains A+B (insulin)",
+    "crystal_contact.pdb": "RCSB 1CRN chain A duplicated into a small, crystal-packing-like contact (negative control)",
     "membrane_dimer.pdb": "RCSB 1AFO chains A+B, model 1 (glycophorin A TM dimer)",
     "receptor.pdb": "RCSB 1CRN chain A (crambin, 46 residues)",
     "with_metal.pdb": "RCSB 1CRN chain A + one synthetic Zn"

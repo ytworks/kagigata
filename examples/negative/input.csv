@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS,MD_NS,REPLICAS,NOTES
+neg1,tests/data/crystal_contact.pdb,B,A,2.0,3,陰性対照。クランビン 2 コピーの結晶パッキング風の接触（重原子ペア 10 件）。実在の二量体ではないので core ティアが出てはいけない
