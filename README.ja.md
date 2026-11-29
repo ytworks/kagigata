@@ -33,6 +33,35 @@ CLI は人間よりもプログラムが使うことを前提にしている。�
 **タンパク質間相互作用（PPI）。** CSV で複合体 PDB と、どの鎖をリガンドとして見るかを渡す
 （`ID,PDB,LIGAND_CHAINS`）。ポーズは1つなので MD から始まる。MD 以降は低分子経路と共通。
 
+## 1本流す
+
+**CSV の1行がリガンド1個。** 普通はこれだけで、複数行はバッチ用。
+
+```csv
+ID,PDB,SMILES,X,Y,Z,DX,DY,DZ
+tryp1,receptor.pdb,NC(=[NH2+])c1ccccc1,-1.76,14.46,16.92,20,20,20
+```
+
+```bash
+# 着手前にコストを見る。書くのは plan.json だけ
+scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
+  --input examples/trypsin/input.csv --output runs/tryp --gpu-ids 0,1 --dry-run
+
+# 流す。既定は上位4ポーズ × 各1レプリカ × 100 ns（2 GPU で約1.5時間）
+scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
+  --input examples/trypsin/input.csv --output runs/tryp --gpu-ids 0,1
+
+kagigata status --output runs/tryp     # 副作用なし。進捗と ETA
+```
+
+`runs/tryp/exports/` に `pharmacophores.csv`（相互作用1件＝1行）、`pharmacophores.pml`、
+`kagiana_query.csv` が出る。**座標は入力 PDB の座標系**なので、`.pml` を入力 PDB に
+重ねれば10秒で目視確認できる。
+
+**SMILES は pH 7.4 のプロトン化形で渡すこと。** 上の例の `[NH2+]` を中性形にすると、
+Asp189 との塩橋が塩橋ではなく H 結合として出る（プロトン化状態は結果ではなく仮定である。
+`docs/protocol.md`）。
+
 ## 出力
 
 重要な相互作用1件につき1行。ティア順、次にスコア順:

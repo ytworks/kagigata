@@ -34,6 +34,35 @@ interactions it sees.
 (`ID,PDB,LIGAND_CHAINS`). There is one pose, so the pipeline starts at MD. Everything from MD
 onward is shared with the small-molecule path.
 
+## Running one
+
+**One CSV row is one ligand.** That is the usual case; extra rows are for batches.
+
+```csv
+ID,PDB,SMILES,X,Y,Z,DX,DY,DZ
+tryp1,receptor.pdb,NC(=[NH2+])c1ccccc1,-1.76,14.46,16.92,20,20,20
+```
+
+```bash
+# See the cost before committing to it. Writes only plan.json
+scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
+  --input examples/trypsin/input.csv --output runs/tryp --gpu-ids 0,1 --dry-run
+
+# Run it. Defaults: top 4 poses x 1 replica each x 100 ns (about 1.5 h on 2 GPUs)
+scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
+  --input examples/trypsin/input.csv --output runs/tryp --gpu-ids 0,1
+
+kagigata status --output runs/tryp     # side-effect free; progress and ETA
+```
+
+`runs/tryp/exports/` gets `pharmacophores.csv` (one row per interaction),
+`pharmacophores.pml` and `kagiana_query.csv`. **Coordinates are in the input PDB's frame**, so
+loading the `.pml` over the input PDB confirms them visually in ten seconds.
+
+**Give SMILES in its pH 7.4 protonation state.** Make the `[NH2+]` above neutral and the Asp189
+salt bridge is reported as a hydrogen bond instead (protonation is an assumption, not a result —
+see `docs/protocol.md`).
+
 ## Output
 
 One row per important interaction, ordered by tier and then score:

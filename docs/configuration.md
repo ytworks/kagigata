@@ -33,7 +33,7 @@ docking:
   pose_rmsd_cluster_a: 2.0
   scoring: vina
   threads_per_worker: 4
-  top_n: 1
+  top_n: 4
   workers: 16
 frame:
   backbone_only: true
@@ -44,6 +44,7 @@ frame:
   verdict_green_a: 1.0
 md:
   backend: cupotential
+  equilibration_ns: 1.1
   hmr_solute_only: true
   independent_equilibration: true
   keep_cutoff_a: 10.0
@@ -114,7 +115,7 @@ seed: 0
 
 | 項目 | 既定 | 根拠 |
 |---|---|---|
-| `top_n` | 1 | MD に回すポーズ数。**2.0 Å RMSD クラスタの代表**から採る。既定 1 はオーナーの判断で、予算をポーズ数ではなく 1 本の長さに寄せたもの。**失うもの**: 最上位ポーズが外れていたときに救いが無い。2 以上にすれば別々の結合仮説を検証する挙動に戻る |
+| `top_n` | 4 | MD に回すポーズ数（上位 N）。**2.0 Å RMSD クラスタの代表**から採る（スコア上位をそのまま採ると近接重複で MD 予算の大半が同じポーズの再計算になる）。既定 4 はオーナーの判断。**この 4 本は別々の結合仮説であって、同じ仮説のレプリカではない** — 解析は `binding_mode_id` ごとに分け、異なるポーズをプールしない（混ぜるとどの軌道でも真でないキメラのファーマコフォアが出る）。したがってポーズを増やしても `reproducibility` は独立レプリカの意味にならない |
 | `pose_rmsd_cluster_a` | 2.0 | スコア上位 N をそのまま流すと MD 予算の大半が同じポーズの再計算に消える。これが `reproducibility` を意味のある指標にする条件 |
 | `threads_per_worker` | 4 | **`Vina(cpu=0)` は「全コアを使う」。** 既定のまま 16 ワーカーを立てると 128 コアに約 2,000 スレッドを張ってスラッシングする |
 | `max_box_volume_a3` | 64000 | マップは RAM に載り体積に比例する。ワーカーを OOM させる前に `INVALID_BOX` で落とす |
@@ -125,7 +126,8 @@ seed: 0
 |---|---|---|
 | `backend` | cupotential | **実測で stock の約 2.4 倍**（実タンパク質系）。無い環境では stock に落ちる。**膜系では使えない**（下記） |
 | `ns` | 100.0 | 1 run の長さ。20 ns では**ループ・側鎖の再配置を分解できない**。実測スループット（cuPotential、49k 原子で 3300 ns/day）なら 1 GPU で約 45 分 |
-| `replicas` | 1 | 既定 1 はオーナーの判断。**独立レプリカが無いと `reproducibility` が独立な軌道間の一致ではなくなる**ので、`analysis.reproducibility_blocks` が時間ブロックで代用し、出力の `reproducibility_basis` 列に `time_blocks` と出る。`sigma_between_run` はブロック間の散らばりになり**真の run 間σを過小評価する**。1 行のジョブが 1 個になるので**複数 GPU は行をまたいでしか効かない**。2 以上にすれば全部本来の意味に戻る |
+| `replicas` | 1 | **1 ポーズあたりの**レプリカ数。既定 1 はオーナーの判断で、予算をレプリカ数ではなく 1 本の長さに寄せたもの。`top_n` で増えるのはポーズなので、ここが 1 だと**どの結合仮説も軌道が 1 本**になる。**`reproducibility` が独立な軌道間の一致ではなくなる**ので `analysis.reproducibility_blocks` が時間ブロックで代用し、`reproducibility_basis` 列に `time_blocks` と出る。`sigma_between_run` は**計算できない（空のまま）**。2 以上にすれば全部本来の意味に戻る |
+| `equilibration_ns` | 1.1 | 平衡化の合計。`stages/md.py` の `EQUILIBRATION_STAGES`（拘束 10 → 2 → 0 kcal/mol/Å² を 0.1 / 0.4 / 0.6 ns）に比例配分される。既定はその段の合計そのもので、**設定を足す前と同じ挙動**（単体テストで縛っている）。膜があるときは代わりに `membrane.equilibration_ns` を使う。**設定にした理由**: 以前は固定値で抜け道が膜の経路だけだった。4 fs 刻みで 275,000 ステップ相当なので、短い本番だけ試したいテストが平衡化の全額を払っていた（実測で 1 件が単体スイートの 97% を占めた） |
 | `independent_equilibration` | true | **共有平衡化から分岐させてはいけない。** 分岐させると再現性指標が同語反復に膨れる |
 | `save_interval_ps` | 10.0 | 占有率の精度は独立サンプル数で決まるので 20 ps でも足りるが、**寿命とイベント数の分解能は保存間隔が床になる**。部分集合化で 10 ps でも 1 run 約 30 MB |
 | `keep_cutoff_a` | 10.0 | 保存するのはリガンド＋ポケット 10 Å 以内の残基**全体**。ProLIF は 6 Å しか要らないが、広いカットオフでの再解析のための余白 |

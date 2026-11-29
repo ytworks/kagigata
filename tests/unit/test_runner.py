@@ -149,16 +149,21 @@ def test_changing_a_setting_reports_which_one() -> None:
 
     mtime 駆動だと、設定ファイルに触っただけで全部やり直すか何も起きないかになる。
     欲しいのは「md.ns を 20 から 50 に変えました」という対処可能なメッセージ。
+
+    **既定値を書き写さない。** 以前は `"md.ns: 20.0 -> 50.0"` と直書きしていて、
+    既定を 100 ns に変えたときに落ちた。検査したいのは「変わった設定を名指しするか」
+    であって既定値が何かではないので、前の値は `before` から取る。
     """
     before = Config()
     manifest = Manifest(mode="ppi", input_path="in.csv", config=before.dump())
     manifest.begin("md", before)
     manifest.finish("md")
 
-    after = Config(md={"ns": 50.0})  # type: ignore[arg-type]
+    changed_to = before.md.ns + 30.0
+    after = Config(md={"ns": changed_to})  # type: ignore[arg-type]
     skip, differences = manifest.can_skip("md", after)
     assert not skip
-    assert differences == ["md.ns: 20.0 -> 50.0"]
+    assert differences == [f"md.ns: {before.md.ns} -> {changed_to}"]
 
 
 def test_changing_an_unrelated_setting_does_not_invalidate() -> None:
@@ -298,9 +303,12 @@ def test_resolved_config_is_written_in_full(tmp_path: Path) -> None:
     import yaml
 
     directory = RunDir.create(tmp_path / "out")
-    directory.write_resolved_config(Config())
+    config = Config()
+    directory.write_resolved_config(config)
     loaded = yaml.safe_load(directory.config_path.read_text(encoding="utf-8"))
-    assert loaded["md"]["ns"] == 20.0
+    # **既定値を書き写さない。** 検査したいのは「省略せず全部書くか」であって、
+    # `md.ns` が何かではない（直書きしていたので既定を 100 ns にしたとき落ちた）。
+    assert loaded["md"]["ns"] == config.md.ns
     assert "qc" in loaded and "retention" in loaded
 
 
@@ -308,16 +316,32 @@ def test_resolved_config_is_written_in_full(tmp_path: Path) -> None:
 # 計画と見積り
 # --------------------------------------------------------------------------
 def test_job_count_is_rows_times_poses_times_replicas() -> None:
-    plan = build_plan(
-        [smallmol(f"L{i}") for i in range(10)], Config(), "small-molecule", ["GPU-a", "GPU-b"]
+    """**掛け算そのものを検査する。**
+
+    既定に頼ると（いまは 4 ポーズ・1 レプリカ）レプリカ側の掛け算が 1 倍のままで、
+    **掛け算が壊れても通ってしまう**。だから入力をここで固定する。
+    """
+    rows, poses, replicas = 10, 4, 3
+    config = Config(
+        docking={"top_n": poses},  # type: ignore[arg-type]
+        md={"replicas": replicas},  # type: ignore[arg-type]
     )
-    assert len(plan.jobs) == 10 * 5 * 3
+    plan = build_plan(
+        [smallmol(f"L{i}") for i in range(rows)], config, "small-molecule", ["GPU-a", "GPU-b"]
+    )
+    assert len(plan.jobs) == rows * poses * replicas
 
 
 def test_ppi_has_one_pose() -> None:
-    """ポーズは1つしか無いので、ジョブ数はレプリカ数だけ。"""
-    plan = build_plan([ppi()], Config(), "ppi", ["GPU-a", "GPU-b"])
-    assert len(plan.jobs) == 3
+    """**PPI はポーズが 1 つだけ。** ジョブ数はレプリカ数に等しい。
+
+    レプリカ数は固定する（既定は 1 なので、既定のままだと「ポーズが 1 つ」と
+    「レプリカが 1 本」を区別できず、ポーズを増やす退行を捕まえられない）。
+    """
+    replicas = 3
+    config = Config(md={"replicas": replicas})  # type: ignore[arg-type]
+    plan = build_plan([ppi()], config, "ppi", ["GPU-a", "GPU-b"])
+    assert len(plan.jobs) == replicas
     assert {job.pose for job in plan.jobs} == {0}
 
 
@@ -335,12 +359,19 @@ def test_per_row_overrides_are_honoured() -> None:
 def test_the_estimate_warns_when_the_run_is_long() -> None:
     """**着手前にコストを知るための口。** 数字だけでなく、何を下げれば効くかも出す。
 
-    cuPotential（既定）では 10 行でも約 12 時間に収まるので、ここは stock の
-    バックエンドで 1 日を超える規模を作って助言の経路を見る。
+    **規模はここで固定する。既定に依存させない。**
+
+    実際に踏んだ: 既定が 5 ポーズ × 3 レプリカ × 20 ns から 1 ポーズ × 1 レプリカ ×
+    100 ns になった時点で、10 行の見積りが 11 時間に落ちて閾値 24 時間を下回り、
+    **助言の経路を一切通らないまま通過する**状態になった（その後ポーズが 4 本に
+    戻って再び超えたが、それは偶然である）。閾値を跨ぐ規模はここで作る。
     """
     plan = build_plan(
         [smallmol(f"L{i}") for i in range(10)],
-        Config(md={"backend": "openmm"}),  # type: ignore[arg-type]
+        Config(
+            md={"backend": "openmm", "replicas": 3},  # type: ignore[arg-type]
+            docking={"top_n": 5},  # type: ignore[arg-type]
+        ),
         "small-molecule",
         ["GPU-a", "GPU-b"],
     )
@@ -359,6 +390,45 @@ def test_the_estimate_records_its_assumptions() -> None:
     assert payload["backend"] == "cupotential"
     assert payload["ns_per_day_per_gpu"] > 0
     assert payload["assumed_system_atoms"] > 0
+
+
+def test_the_disk_estimate_scales_with_the_run_length() -> None:
+    """**退行テスト。** ディスク見積りが `md.ns` に比例すること。
+
+    以前は 1 run 0.025 GB の**定数**で、20 ns・2,000 フレームを前提にしていた。
+    既定が 100 ns になった時点で実測と 2.2 倍ずれた（見積り 25 MB 対 実測約 54 MB）。
+
+    **小さく出るのが危ない向きである。** ディスクは「上限超過なら拒否する」側の
+    数字なので、過小だと受け付けたバッチが書いている最中にディスクを使い切り、
+    半端な成果物が残る（計画 §7 の最悪の失敗モード）。
+    """
+    short = build_plan([smallmol(md_ns=20.0)], Config(), "small-molecule", ["GPU-a"]).disk_gb
+    long = build_plan([smallmol(md_ns=100.0)], Config(), "small-molecule", ["GPU-a"]).disk_gb
+    ratio = long / short
+    assert ratio > 3.0, (
+        f"5 倍長い run の見積りが {ratio:.2f} 倍しかない。定数に戻っていないか"
+        "（軌道以外の固定費があるので厳密に 5 倍にはならない）"
+    )
+
+
+def test_the_disk_estimate_matches_what_runs_actually_wrote() -> None:
+    """**実測に錨を打つ。** XTC は 1 原子 1 フレームあたり約 3.9 バイト。
+
+    実走した 2 系から測った値:
+
+        トリプシン  744 KiB /（200 フレーム × 985 原子） = 3.87 B
+        MDM2–p53    967 KiB /（200 フレーム × 1285 原子） = 3.86 B
+
+    既定 1 行（4 ポーズ × 1 レプリカ × 100 ns、10 ps 保存）なら、1,400 原子の
+    部分集合で 4 × 約 54 MB ≈ 0.21 GB。見積りはそれ以上（拒否ゲートなので
+    過小にしない）かつ 2 倍以内（過大だと使えるバッチを断る）であること。
+    """
+    plan = build_plan([smallmol()], Config(), "small-molecule", ["GPU-a"])
+    measured_gb = 0.21
+    estimate = plan.disk_gb
+    assert measured_gb <= estimate <= measured_gb * 2, (
+        f"見積り {estimate:.3f} GB が実測由来の {measured_gb} GB から外れている"
+    )
 
 
 def test_cupotential_is_faster_than_stock_in_the_estimate() -> None:

@@ -119,6 +119,23 @@ def test_hmr_is_solute_only() -> None:
     assert Config().md.hmr_solute_only is True
 
 
+def test_the_equilibration_default_equals_the_stage_schedule() -> None:
+    """**既定が段の合計と一致すること。**
+
+    `md.equilibration_ns` は後から設定にしたもので、既定 1.1 は
+    `EQUILIBRATION_STAGES`（0.1 + 0.4 + 0.6）の合計そのもの。つまり
+    **設定を足す前と同じ挙動**という約束である。段の表だけを変えて既定を
+    置き忘れると、拘束の抜き方は変わったのに合計は変わらない（またはその逆）
+    という静かなずれになるので、ここで縛る。
+    """
+    from kagigata.stages.md import EQUILIBRATION_STAGES
+
+    schedule = sum(length for _force, length in EQUILIBRATION_STAGES)
+    assert Config().md.equilibration_ns == pytest.approx(schedule), (
+        f"既定 {Config().md.equilibration_ns} が段の合計 {schedule} と違う"
+    )
+
+
 def test_flicker_filter_is_on() -> None:
     """フィルタ無しのイベント計数はカットオフのちらつきを測る（10-100 倍に膨らむ）。"""
     assert Config().analysis.flicker_frames >= 1
