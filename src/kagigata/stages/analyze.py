@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from .. import jsonio
 from ..analysis.fingerprint import FingerprintResult, Observation, run_fingerprint
 from ..analysis.rank import GroupedObservations, RankedInteraction, rank_groups
 from ..config.schema import Config
@@ -26,6 +27,7 @@ from ..frame import RigidCore, rigid_core_from_reference, superpose
 from ..frame.diagnostics import summarise
 from ..pharm.mapping import DirectionKind, PointRule, mapping_for, residue_group
 from ..pharm.points import mean_direction, orient_towards, point_from_atoms, ring_normal
+from ..prep.membrane import is_lipid
 
 
 @dataclass
@@ -86,16 +88,32 @@ def build_rigid_core(
     reference = (
         input_frame.reference_positions() if input_frame is not None else atoms.positions.copy()
     )
+    # **脂質を剛直コアに入れてはいけない**（計画 §6.6）。脂質は動くので、
+    # 重ね合わせの土台にすると座標系が揺れてポケットの座標がずれる。
+    # 配位子と同じ扱い（候補から外す）にする。
+    excluded = np.concatenate(
+        [np.asarray(ligand_indices, dtype=int), _lipid_indices(universe)]
+    ).astype(int)
     return rigid_core_from_reference(
         reference,
         atom_names=[str(name) for name in atoms.names],
         chain_ids=[_chain_of(atom) for atom in atoms],
         residue_numbers=[int(resid) for resid in atoms.resids],
         elements=[_element_of(atom) for atom in atoms],
-        ligand_indices=np.asarray(ligand_indices, dtype=int),
+        ligand_indices=excluded,
         anchor_positions=anchor_positions,
         cutoff_a=config.frame.rigid_core_cutoff_a,
         backbone_only=config.frame.backbone_only,
+    )
+
+
+def _lipid_indices(universe: Any) -> np.ndarray:
+    """脂質の原子番号。剛直コアから外す。"""
+    from ..prep.membrane import is_lipid
+
+    return np.array(
+        [int(atom.index) for atom in universe.atoms if is_lipid(str(atom.resname))],
+        dtype=int,
     )
 
 
@@ -191,11 +209,19 @@ def _group_observations(
     is_hydrogen = np.array([_element_of(atom).upper() == "H" for atom in universe.atoms])
     groups: dict[tuple[str, int, str, str], GroupedObservations] = {}
 
+    excluded_lipids = 0
     for observation in fingerprint.observations:
         try:
             mapping = mapping_for(observation.interaction)
         except KeyError:
             continue  # 採用していない相互作用（理由は mapping.EXCLUDED が持つ）
+
+        # **脂質との接触を出力から除く**（`membrane.exclude_lipid_interactions`、
+        # 既定 true）。脂質はリガンドの周りに大量にあり、設計の制約にならない
+        # 接触で順位付けが埋まる（計画 §6.6）。
+        if config.membrane.exclude_lipid_interactions and is_lipid(observation.protein_resname):
+            excluded_lipids += 1
+            continue
 
         coordinates = restored.get(observation.frame)
         if coordinates is None:
@@ -243,6 +269,15 @@ def _group_observations(
         if observation.strict:
             group.n_strict += 1
 
+    if excluded_lipids:
+        jsonio.progress(
+            "lipid_contacts_excluded",
+            n_observations=excluded_lipids,
+            note=(
+                "脂質との接触は設計の制約にならないので出力から除いた"
+                "（membrane.exclude_lipid_interactions）"
+            ),
+        )
     return list(groups.values())
 
 

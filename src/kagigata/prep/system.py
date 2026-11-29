@@ -96,9 +96,20 @@ def build_system(
     """
     from openmm import app, unit
 
-    forcefields = ["amber14-all.xml", "amber14/tip3p.xml"]
+    # **膜のときは束ねた力場を使わない。** `amber14-all.xml` は
+    # `amber14/lipid17.xml` を内包するので、`amber19/lipid21.xml` を足すと
+    # 残基テンプレートが重複して
+    # `ValueError: Residue template DLPC with the same override level 0 already exists`
+    # になる（実測）。タンパク質力場（ff14SB）を明示して脂質だけを選ぶ。
+    # タンパク質側は水系と同じ ff14SB のままで、変わるのは脂質の出所だけ。
     if config.membrane.enabled:
-        forcefields.append(config.membrane.lipid_forcefield)
+        forcefields = [
+            "amber14/protein.ff14SB.xml",
+            "amber14/tip3p.xml",
+            config.membrane.lipid_forcefield,
+        ]
+    else:
+        forcefields = ["amber14-all.xml", "amber14/tip3p.xml"]
     forcefield = app.ForceField(*forcefields)
 
     ligand_note = "なし"
@@ -106,8 +117,17 @@ def build_system(
         forcefield.registerTemplateGenerator(_ligand_generator(config, ligand_molecule).generator)
         ligand_note = config.prep.ligand_forcefield
 
-    modeller = app.Modeller(topology, positions)
     solvation: dict[str, Any] = {}
+
+    if config.membrane.enabled:
+        # **配向を先にする。** `addMembrane` は膜法線が z であることを前提にする。
+        # PDB の座標系は任意なので、推定するか既に配向済みの構造を受け取る。
+        from .membrane import oriented_positions
+
+        positions, orientation = oriented_positions(topology, positions, config)
+        solvation["orientation"] = orientation
+
+    modeller = app.Modeller(topology, positions)
 
     if config.membrane.enabled:
         # **膜は箱を直方体にする。** 立方体のパディングは使えない。
@@ -117,10 +137,13 @@ def build_system(
             minimumPadding=config.membrane.padding_nm * unit.nanometer,
             ionicStrength=config.md.salt_molar * unit.molar,
         )
-        solvation = {
+        solvation |= {
             "mode": "membrane",
             "lipid": config.membrane.lipid,
             "padding_nm": config.membrane.padding_nm,
+            "equilibration_ns": config.membrane.equilibration_ns,
+            "exclude_lipid_interactions": config.membrane.exclude_lipid_interactions,
+            "forcefields": list(forcefields),
             "note": (
                 "膜の平衡化は水系より長く要る（脂質の再配列が遅い）。等方バロスタットは使えない"
             ),
@@ -177,6 +200,12 @@ def build_system(
     # GPU を掴んでから落ちるより親切）。系そのものは変換しない。
     if hasattr(backend, "check_system"):
         backend.check_system(system)
+
+    if config.membrane.enabled:
+        from .membrane import membrane_quality
+
+        thickness = (solvation.get("orientation") or {}).get("thickness_nm")
+        solvation["quality"] = membrane_quality(modeller.topology, modeller.positions, thickness)
 
     return BuiltSystem(
         system=system,

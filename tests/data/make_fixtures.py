@@ -18,6 +18,8 @@
 
 - `1CRN` クランビン（46 残基、単一鎖）。小さく高分解能。
 - `4INS` インスリン（鎖 A 21 残基 + 鎖 B 30 残基）。**小さく本物の2鎖界面**を持つ。
+- `1AFO` グリコフォリン A の膜貫通二量体（鎖 A/B 各 40 残基）。**本物の膜貫通
+  ヘリックス**で、膜の配向の検査に要る。NMR 構造なので最初のモデルだけを取る。
 
 いずれも RCSB PDB から取得。元ファイルはコミットせず**派生物だけをコミットする**ので、
 テストはネットワークを要らない。
@@ -49,13 +51,32 @@ def fetch(pdb_id: str, cache: Path) -> Path:
     return path
 
 
-def select(source: Path, chains: tuple[str, ...]) -> list[str]:
-    """指定した鎖の ATOM 行を取り出す。水と補因子は落とす。
+def first_model(source: Path) -> list[str]:
+    """NMR 構造の最初のモデルだけの行を返す（`ENDMDL` まで）。
 
-    落とすのは、フィクスチャを小さく保ち、検査の意図を絞るため。
+    **`select` の前に呼ぶ。** `select` は ATOM 行だけを残すので `ENDMDL` が
+    落ちてしまい、全モデルが連結される（実測で 1AFO が 26,440 原子・2.1 MB に
+    なった。本来は 1,290 原子）。
+    `ENDMDL` が無ければ全部返す（X 線構造）。
     """
     kept: list[str] = []
     for line in source.read_text(encoding="utf-8").splitlines():
+        if line.startswith("ENDMDL"):
+            kept.append(line)
+            break
+        kept.append(line)
+    return kept
+
+
+def select(source: Path | list[str], chains: tuple[str, ...]) -> list[str]:
+    """指定した鎖の ATOM 行を取り出す。水と補因子は落とす。
+
+    落とすのは、フィクスチャを小さく保ち、検査の意図を絞るため。
+    `source` は PDB のパスでも、既に読んだ行のリストでもよい。
+    """
+    lines = source.read_text(encoding="utf-8").splitlines() if isinstance(source, Path) else source
+    kept: list[str] = []
+    for line in lines:
         if (line.startswith("ATOM") and line[21] in chains) or (
             line.startswith("TER") and len(line) > 21 and line[21] in chains
         ):
@@ -120,6 +141,7 @@ def main() -> None:
 
     crambin = fetch("1CRN", cache)
     insulin = fetch("4INS", cache)
+    glycophorin = fetch("1AFO", cache)
 
     receptor = select(crambin, ("A",))
     write_pdb(
@@ -151,6 +173,15 @@ def main() -> None:
         header=["REMARK   kagigata fixture: 4INS chains A+B, B translated 40 A"],
     )
 
+    # 膜貫通ヘリックス二量体。**NMR なので最初のモデルだけ**を取る
+    # （全モデルを混ぜると同じ原子が何度も現れて SASA の計算が壊れる）。
+    membrane_lines = select(first_model(glycophorin), ("A", "B"))
+    write_pdb(
+        here / "membrane_dimer.pdb",
+        membrane_lines,
+        header=["REMARK   kagigata fixture: 1AFO chains A+B, model 1 (glycophorin A TM dimer)"],
+    )
+
     centre = coordinates_of(receptor).mean(axis=0)
     zinc = (
         f"HETATM 9999 ZN    ZN A 900    "
@@ -172,6 +203,9 @@ def main() -> None:
                     "complex_touching.pdb": "RCSB 4INS chains A+B (insulin)",
                     "complex_apart.pdb": "RCSB 4INS chains A+B, chain B translated 40 A",
                     "with_metal.pdb": "RCSB 1CRN chain A + one synthetic Zn",
+                    "membrane_dimer.pdb": (
+                        "RCSB 1AFO chains A+B, model 1 (glycophorin A TM dimer)"
+                    ),
                 },
                 "why_real_structures": (
                     "手書きの PDB は MDAnalysis の結合認識を破綻させ、RDKit の "

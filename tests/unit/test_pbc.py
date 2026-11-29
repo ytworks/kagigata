@@ -1,0 +1,175 @@
+"""周期境界の後始末。**これが無いと界面のある系が「相互作用 0」になる。**
+
+実測で踏んだ（グリコフォリン A の膜貫通二量体、鎖 A と B は共有結合で繋がって
+いない）:
+
+    トポロジ（第 1 フレーム）  A-B 最接近 2.18 Å、4.5 Å 以内に 993 ペア
+    軌道のフレーム             A-B 最接近 61.05 Å、4.5 Å 以内に 0 ペア
+    系の広がり 76×78×120 Å が箱 60×63×88 Å を超えていた
+
+ProLIF は箱を知らないので、相互作用を 1 つも見つけなかった。界面のある系が
+「何も無い」と報告された。
+
+**インスリンで露見しなかった理由。** あちらは A 鎖と B 鎖がジスルフィドで繋がった
+1 分子なので、畳まれるときも一緒に動いた。つまり「たまたま通っていた」のであって、
+正しかったわけではない。共有結合で繋がっていない PPI では必ず踏む。
+
+ここは合成データで厳密に検査できる（真値を自分で置けるので）。GPU も MD も要らない。
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from kagigata.frame.pbc import fix_frame, image_near, make_whole, molecule_indices
+
+#: 立方体の箱（nm）。
+BOX = np.diag([6.0, 6.0, 6.0])
+
+
+def test_molecules_are_found_from_bonds() -> None:
+    """結合でつながった原子のまとまりを取れること。"""
+    openmm_app = pytest.importorskip("openmm.app")
+
+    topology = openmm_app.Topology()
+    chain = topology.addChain("A")
+    carbon = openmm_app.Element.getBySymbol("C")
+
+    # 3 原子が繋がった分子と、2 原子が繋がった分子と、孤立した 1 原子。
+    first = topology.addResidue("AAA", chain)
+    atoms = [topology.addAtom("C", carbon, first) for _ in range(3)]
+    topology.addBond(atoms[0], atoms[1])
+    topology.addBond(atoms[1], atoms[2])
+
+    second = topology.addResidue("BBB", chain)
+    pair = [topology.addAtom("C", carbon, second) for _ in range(2)]
+    topology.addBond(pair[0], pair[1])
+
+    third = topology.addResidue("CCC", chain)
+    topology.addAtom("C", carbon, third)
+
+    molecules = molecule_indices(topology)
+    sizes = sorted(len(group) for group in molecules)
+    assert sizes == [1, 2, 3], f"分子の分かれ方が違う: {sizes}"
+
+
+def test_a_molecule_split_across_the_box_is_made_whole() -> None:
+    """箱の面で切れた分子を連結すること。
+
+    2 原子を 0.2 nm 離して置き、片方だけ箱 1 つぶん動かす。連結すれば元の
+    0.2 nm に戻るはず。
+    """
+    positions = np.array([[0.1, 3.0, 3.0], [5.9, 3.0, 3.0]])
+    molecules = [np.array([0, 1])]
+    whole = make_whole(positions, BOX, molecules)
+    distance = float(np.linalg.norm(whole[0] - whole[1]))
+    assert distance == pytest.approx(0.2), f"連結後の距離が {distance:.3f} nm"
+
+
+def test_make_whole_follows_a_long_chain() -> None:
+    """**基準を累積的に更新すること。**
+
+    直鎖状に長い分子（脂質など）では、最初の原子からの距離が半箱を超える。
+    最初の原子だけを基準にすると、遠い端が折り返されてしまう。
+    """
+    # 0.2 nm 刻みで 40 原子＝ 7.8 nm の鎖。箱（6 nm）より長い。
+    positions = np.array([[0.2 * i, 3.0, 3.0] for i in range(40)])
+    # 箱に畳む（本来 OpenMM がやること）。
+    wrapped = positions % 6.0
+    whole = make_whole(wrapped, BOX, [np.arange(40)])
+    steps = np.linalg.norm(np.diff(whole, axis=0), axis=1)
+    assert np.allclose(steps, 0.2, atol=1e-6), (
+        f"連結後の結合長が揃っていない（最大 {steps.max():.3f} nm）。"
+        "基準を更新せずに最初の原子だけを見ていないか"
+    )
+
+
+def test_the_ligand_is_imaged_next_to_the_receptor() -> None:
+    """**これが本体。** 別のイメージに置かれたリガンドを受容体の隣へ戻す。"""
+    receptor = np.array([[1.0, 1.0, 1.0], [1.2, 1.0, 1.0]])
+    # 受容体の 0.3 nm 隣にあるべきリガンドが、箱 1 つぶん離れて置かれている。
+    ligand = np.array([[1.5 + 6.0, 1.0, 1.0], [1.7 + 6.0, 1.0, 1.0]])
+    positions = np.vstack([receptor, ligand])
+
+    before = np.linalg.norm(positions[2:][:, None, :] - positions[:2][None, :, :], axis=-1).min()
+    assert before > 5.0, "この検査の前提（離れている）が崩れている"
+
+    fixed = image_near(positions, BOX, np.array([2, 3]), receptor.mean(axis=0))
+    after = np.linalg.norm(fixed[2:][:, None, :] - fixed[:2][None, :, :], axis=-1).min()
+    assert after == pytest.approx(0.3, abs=1e-6), f"戻した後の距離が {after:.3f} nm"
+
+
+def test_a_multi_chain_ligand_keeps_its_internal_geometry() -> None:
+    """**リガンドが複数の鎖でも、鎖の間の相対位置を壊さないこと。**
+
+    分子ごとに動かすと、PPI のリガンド（複数鎖）がばらける。渡された原子群を
+    まとめて 1 つの剛体として動かす。
+    """
+    receptor = np.array([[1.0, 1.0, 1.0]])
+    # 2 本の鎖からなるリガンド。鎖の間は 0.5 nm。
+    ligand = np.array([[1.5 + 6.0, 1.0, 1.0], [2.0 + 6.0, 1.0, 1.0]])
+    positions = np.vstack([receptor, ligand])
+    inside = np.linalg.norm(ligand[0] - ligand[1])
+
+    fixed = image_near(positions, BOX, np.array([1, 2]), receptor.mean(axis=0))
+    assert float(np.linalg.norm(fixed[1] - fixed[2])) == pytest.approx(inside)
+
+
+def test_fix_frame_recovers_a_split_interface() -> None:
+    """**実測した症状を合成で再現し、直ることを確かめる。**
+
+    繋がっていない 2 本の鎖が別のイメージに畳まれた状態から、接触が戻ること。
+    """
+    # 鎖 A（3 原子、x = 2.0/2.2/2.4）と鎖 B（同じ形を x に 0.25 ずらしたもの、
+    # x = 2.25/2.45/2.65）。**最近接の原子対は 2.4 と 2.45 なので 0.05 nm** で、
+    # 鎖全体のずれ（0.25 nm）とは別の量である。
+    chain_a = np.array([[2.0, 3.0, 3.0], [2.2, 3.0, 3.0], [2.4, 3.0, 3.0]])
+    chain_b = chain_a + np.array([0.25, 0.0, 0.0])
+    expected_closest = 0.05
+    # B だけを箱 1 つぶんずらす（OpenMM が別のイメージに畳んだ状態）。
+    positions = np.vstack([chain_a, chain_b + np.array([6.0, 0.0, 0.0])])
+    molecules = [np.array([0, 1, 2]), np.array([3, 4, 5])]
+
+    broken = np.linalg.norm(positions[3:][:, None, :] - positions[:3][None, :, :], axis=-1).min()
+    assert broken > 5.0, f"壊れた状態の最接近が {broken:.2f} nm（前提が崩れている）"
+
+    fixed = fix_frame(positions, BOX, molecules, np.array([3, 4, 5]), np.array([0, 1, 2]))
+    recovered = np.linalg.norm(fixed[3:][:, None, :] - fixed[:3][None, :, :], axis=-1).min()
+    assert recovered == pytest.approx(expected_closest, abs=1e-6), (
+        f"直した後の最接近が {recovered:.3f} nm（{expected_closest} nm が期待）"
+    )
+
+
+def test_fix_frame_is_a_no_op_when_nothing_is_split() -> None:
+    """既に正しく置かれているフレームを動かさないこと（偽の修正をしない）。"""
+    chain_a = np.array([[3.0, 3.0, 3.0], [3.2, 3.0, 3.0]])
+    chain_b = np.array([[3.45, 3.0, 3.0], [3.65, 3.0, 3.0]])
+    positions = np.vstack([chain_a, chain_b])
+    fixed = fix_frame(
+        positions, BOX, [np.array([0, 1]), np.array([2, 3])], np.array([2, 3]), np.array([0, 1])
+    )
+    np.testing.assert_allclose(fixed, positions, atol=1e-9)
+
+
+def test_fix_frame_without_a_ligand_only_makes_molecules_whole() -> None:
+    """リガンドが無いときは連結だけすること（基準が無いので移せない）。"""
+    positions = np.array([[0.1, 3.0, 3.0], [5.9, 3.0, 3.0]])
+    fixed = fix_frame(positions, BOX, [np.array([0, 1])], np.array([], dtype=int), np.array([0, 1]))
+    assert float(np.linalg.norm(fixed[0] - fixed[1])) == pytest.approx(0.2)
+
+
+def test_box_matrix_reads_openmm_vectors() -> None:
+    """OpenMM の箱ベクトルを行列にできること。"""
+    openmm = pytest.importorskip("openmm")
+    from openmm import unit
+
+    from kagigata.frame.pbc import box_matrix
+
+    vectors = (
+        openmm.Vec3(6.0, 0, 0) * unit.nanometer,
+        openmm.Vec3(0, 6.5, 0) * unit.nanometer,
+        openmm.Vec3(0, 0, 8.0) * unit.nanometer,
+    )
+    matrix = box_matrix(unit.Quantity(list(vectors)))
+    np.testing.assert_allclose(np.diag(matrix), [6.0, 6.5, 8.0])

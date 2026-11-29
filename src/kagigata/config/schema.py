@@ -540,6 +540,16 @@ class Config(BaseModel):
                 "MPS 無しでは並行 CUDA コンテキストがタイムスライスしてスループットが"
                 "上がらない。MPS はマシン全体のグローバル状態なので、意図して有効にすること"
             )
+        if self.membrane.enabled and self.md.backend == "cupotential":
+            raise ValueError(
+                "membrane.enabled=true と md.backend=cupotential は組み合わせられない。"
+                "md.backend: openmm にすること。"
+                "実測で cuPotential 0.3.5 が膜系（35,208 原子、POPC 108 残基）の"
+                "平衡化の最初の段で CUDA_ERROR_LAUNCH_FAILED (719) を出して落ちた"
+                "（プラグイン自身のカーネルが死んだと報告する）。同じ系が stock OpenMM では"
+                "完走する。ここで拒否するのは、35,000 原子の系を組んで GPU を掴んでから"
+                "落ちるより先に言うため。プラグインが直れば外せる"
+            )
         if self.docking.top_n > self.docking.n_poses:
             raise ValueError(
                 f"docking.top_n ({self.docking.top_n}) が docking.n_poses "

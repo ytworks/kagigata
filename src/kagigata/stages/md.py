@@ -34,6 +34,7 @@ from ..config.schema import Config
 from ..engines.backend import Backend, resolve_backend
 from ..errors import KagigataError
 from ..files import atomic_write_json
+from ..frame.pbc import box_matrix, fix_frame, molecule_indices
 
 #: 平衡化の段。(拘束力 kcal/mol/Å², 長さ ns)。拘束を段階的に抜く。
 EQUILIBRATION_STAGES: tuple[tuple[float, float], ...] = (
@@ -164,6 +165,72 @@ def discard_unaccounted_segments(
     return removed
 
 
+class _PbcCorrectedXTCReporter:
+    """部分集合を XTC に書く。**書く直前に PBC の後始末をする。**
+
+    `mdtraj.reporters.XTCReporter` をそのまま使わないのは、座標に手を入れる口が
+    無いため。OpenMM のレポータ契約（`describeNextReport` / `report`）は小さいので、
+    自分で実装して間に `frame/pbc.fix_frame` を挟む。
+
+    **なぜ必要か**（実測）: OpenMM は分子ごとに箱へ畳むので、共有結合で繋がって
+    いない 2 本の鎖は別のイメージに置かれ得る。グリコフォリン A の膜貫通二量体で
+    A-B の最接近が 2.18 Å（トポロジ）から 61.05 Å（軌道）になり、ProLIF が
+    相互作用を 1 つも見つけなかった。インスリンはジスルフィドで 1 分子なので
+    たまたま通っていた。
+    """
+
+    def __init__(
+        self,
+        path: str,
+        interval: int,
+        *,
+        subset: np.ndarray,
+        topology: Any,
+        ligand_indices: np.ndarray,
+    ) -> None:
+        import mdtraj
+
+        self._interval = int(interval)
+        self._subset = np.asarray(subset, dtype=int)
+        self._ligand = np.asarray(ligand_indices, dtype=int)
+        # 受容体 = 部分集合のうちリガンドでないもの。重心の基準にする。
+        self._receptor = np.array(
+            [index for index in self._subset if index not in set(self._ligand.tolist())],
+            dtype=int,
+        )
+        self._molecules = molecule_indices(topology)
+        self._writer = mdtraj.formats.XTCTrajectoryFile(path, "w")
+        self._closed = False
+
+    def describeNextReport(self, simulation: Any) -> tuple[Any, ...]:
+        """次の報告までのステップ数と、何が要るか。
+
+        **`enforcePeriodicBox=False` を頼む。** 畳まれた座標を受け取ると、
+        分子が箱の面で切れているかどうかが分からなくなる。自分で畳み直す。
+        """
+        steps = self._interval - simulation.currentStep % self._interval
+        return (steps, True, False, False, False, False)
+
+    def report(self, simulation: Any, state: Any) -> None:
+        from openmm import unit
+
+        positions = np.asarray(
+            state.getPositions(asNumpy=True).value_in_unit(unit.nanometer), dtype=float
+        )
+        box = box_matrix(state.getPeriodicBoxVectors())
+        fixed = fix_frame(positions, box, self._molecules, self._ligand, self._receptor)
+        self._writer.write(
+            fixed[self._subset].astype(np.float32),
+            time=simulation.context.getState().getTime().value_in_unit(unit.picosecond),
+            box=box.astype(np.float32),
+        )
+
+    def close(self) -> None:
+        if not self._closed:
+            self._writer.close()
+            self._closed = True
+
+
 def run_md(
     job_dir: Path,
     built: Any,
@@ -177,7 +244,6 @@ def run_md(
     on_frame: Callable[[int, float], None] | None = None,
 ) -> MDOutput:
     """1 run を走らせる。`resume_from_ns` から続ける。"""
-    import mdtraj
     from openmm import app, unit
 
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -229,8 +295,16 @@ def run_md(
     steps_per_frame = max(1, round(config.md.save_interval_ps * 1000.0 / config.md.timestep_fs))
     n_frames = round(remaining_ns * 1e6 / (config.md.save_interval_ps * 1000.0))
 
-    reporter = mdtraj.reporters.XTCReporter(
-        str(segment), steps_per_frame, atomSubset=subset.tolist()
+    # **PBC の後始末を書き出し時に挟む。** これが無いと、共有結合で繋がっていない
+    # 2 本の鎖が別の周期イメージに畳まれ、**界面のある系が「相互作用 0」になる**
+    # （実測: グリコフォリン A の二量体で A-B 最接近が 2.18 Å → 61.05 Å）。
+    # ProLIF は箱を知らないので、ここで直すしかない（`frame/pbc.py`）。
+    reporter = _PbcCorrectedXTCReporter(
+        str(segment),
+        steps_per_frame,
+        subset=subset,
+        topology=built.topology,
+        ligand_indices=np.asarray(ligand_indices, dtype=int),
     )
     simulation.reporters.append(reporter)
 
