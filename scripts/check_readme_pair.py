@@ -110,8 +110,7 @@ def main() -> int:
         in_japanese = count_lines(japanese, prefix)
         if in_english != in_japanese:
             problems.append(
-                f"{label}の数が違う: README.md が {in_english}、"
-                f"README.ja.md が {in_japanese}"
+                f"{label}の数が違う: README.md が {in_english}、README.ja.md が {in_japanese}"
             )
 
     english_fences, japanese_fences = fences(english), fences(japanese)
@@ -121,13 +120,13 @@ def main() -> int:
             f"README.ja.md が {len(japanese_fences)}"
         )
     else:
-        for index, (left, right) in enumerate(zip(english_fences, japanese_fences)):
+        # strict=True: 上で個数が等しいことを確かめた分岐なので、違ったら不整合。
+        for index, (left, right) in enumerate(zip(english_fences, japanese_fences, strict=True)):
             language_en, body_en = left
             language_ja, body_ja = right
             if language_en != language_ja:
                 problems.append(
-                    f"コードブロック {index + 1} の言語が違う: "
-                    f"`{language_en}` と `{language_ja}`"
+                    f"コードブロック {index + 1} の言語が違う: `{language_en}` と `{language_ja}`"
                 )
             elif language_en not in TRANSLATABLE_FENCES and strip_comments(
                 body_en
@@ -144,8 +143,7 @@ def main() -> int:
         return 1
 
     print(
-        f"README の対応 OK（見出し {len(english_headings)}、"
-        f"コードブロック {len(english_fences)}）"
+        f"README の対応 OK（見出し {len(english_headings)}、コードブロック {len(english_fences)}）"
     )
     return 0
 

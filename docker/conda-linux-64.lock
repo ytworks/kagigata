@@ -171,6 +171,7 @@ https://conda.anaconda.org/conda-forge/linux-64/cuda-nvrtc-13.2.86-hecca717_0.co
 https://conda.anaconda.org/conda-forge/linux-64/libntlm-1.8-hebe6cf0_3.conda#60c7515d8ceb35a7bbf3d058d1207396
 https://conda.anaconda.org/conda-forge/linux-64/cyrus-sasl-2.1.28-hac629b4_1.conda#af491aae930edc096b58466c51c4126c
 https://conda.anaconda.org/conda-forge/noarch/dill-0.4.1-pyhcf101f3_0.conda#080a808fce955026bf82107d955d32da
+https://conda.anaconda.org/conda-forge/noarch/editables-0.6-pyhcf101f3_0.conda#86b177231eecb011fe00e2117dbc3348
 https://conda.anaconda.org/conda-forge/linux-64/eigen-abi-3.4.0.100-h3bcb7cf_2.conda#aca8e2d59adae20b4715ab372b8d9b9f
 https://conda.anaconda.org/conda-forge/noarch/exceptiongroup-1.3.2-pyh5ded981_0.conda#0af4199bba4905751d25634be9caf7bc
 https://conda.anaconda.org/conda-forge/noarch/filelock-4.3.2-pyh5ded981_0.conda#151095d31d20a90c151956a070af1b4f
@@ -194,6 +195,11 @@ https://conda.anaconda.org/conda-forge/noarch/mrcfile-1.5.4-pyhd8ed1ab_0.conda#f
 https://conda.anaconda.org/conda-forge/noarch/griddataformats-1.2.0-pyhd8ed1ab_0.conda#a45eb4f68807937d07852cb3ddbb3d52
 https://conda.anaconda.org/conda-forge/linux-64/gsd-5.0.1-h7c397b8_1.conda#6a8cb4467d0326083ed4d25f3dd42cad
 https://conda.anaconda.org/conda-forge/linux-64/h5py-3.16.0-nompi_py312h7082e50_105.conda#c9170f7de1da203ccfad21cfb82f68dd
+https://conda.anaconda.org/conda-forge/noarch/pathspec-1.1.1-pyhd8ed1ab_0.conda#11adc78451c998c0fd162584abfa3559
+https://conda.anaconda.org/conda-forge/noarch/pluggy-1.7.0-pyh5ded981_0.conda#50c6bcd41b7ceaaeeea8852e3198663e
+https://conda.anaconda.org/conda-forge/noarch/tomlkit-0.15.2-pyh5ded981_0.conda#eadfe340211fea481536d602af9ace99
+https://conda.anaconda.org/conda-forge/noarch/trove-classifiers-2026.9.21.13-pyh5ded981_0.conda#ca71e34cacec0f00b1c7c312fbc884b7
+https://conda.anaconda.org/conda-forge/noarch/hatchling-1.33.0-pyh5ded981_0.conda#a1d32b260d637aeb2c237a47ee732944
 https://conda.anaconda.org/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda#ee73be987f9de9ea5c2fdaeefa7b6491
 https://conda.anaconda.org/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda#3a99defa674883e167603f141728de7e
 https://conda.anaconda.org/conda-forge/noarch/importlib_resources-7.1.0-pyhd8ed1ab_0.conda#0ba6225c279baf7ea9473a62ea0ec9ae
@@ -303,7 +309,6 @@ https://conda.anaconda.org/conda-forge/noarch/openff-packmol-0.1-pyhc364b38_2.co
 https://conda.anaconda.org/conda-forge/linux-64/optree-0.20.0-py312ha5105d2_3.conda#67449ceb0a52467614250874c09bccf6
 https://conda.anaconda.org/conda-forge/noarch/pybind11-global-3.1.0-pyh648e204_0.conda#534548c7e6102ae9a408957380937b52
 https://conda.anaconda.org/conda-forge/noarch/pybind11-3.1.0-pyh293190f_0.conda#5aa0ad32112cbfc1cf0f2b3c600be4a5
-https://conda.anaconda.org/conda-forge/noarch/pathspec-1.1.1-pyhd8ed1ab_0.conda#11adc78451c998c0fd162584abfa3559
 https://conda.anaconda.org/conda-forge/noarch/tomli-2.5.0-pyh5ded981_0.conda#36d6a162326c52d6339c8b606f43932d
 https://conda.anaconda.org/conda-forge/noarch/scikit-build-core-1.1.2-pyhcb39dcd_0.conda#4e5881f78c5631e21ad0baaac00af3b3
 https://conda.anaconda.org/conda-forge/noarch/sympy-1.14.0-pyh2585a3b_106.conda#32d866e43b25275f61566b9391ccb7b5
@@ -321,7 +326,6 @@ https://conda.anaconda.org/conda-forge/noarch/tinydb-4.9.0-pyhd8ed1ab_0.conda#9a
 https://conda.anaconda.org/conda-forge/noarch/validators-0.36.0-pyh5ded981_0.conda#4ee295ad5e50406e6a473b9d05a88291
 https://conda.anaconda.org/conda-forge/noarch/openmmforcefields-0.15.1-pyhcf101f3_1.conda#f9bafcf0a23cde6cd05efceb104f86a1
 https://conda.anaconda.org/conda-forge/noarch/pdbfixer-1.12-pyhd8ed1ab_1.conda#ae0b5e880fd6f5815fe7d2075200c33b
-https://conda.anaconda.org/conda-forge/noarch/pluggy-1.7.0-pyh5ded981_0.conda#50c6bcd41b7ceaaeeea8852e3198663e
 https://conda.anaconda.org/conda-forge/linux-64/psutil-7.2.2-py312h1b36aeb_4.conda#5fc947a843d3a76b158e5cca4dbce5b4
 https://conda.anaconda.org/conda-forge/noarch/prolif-2.2.3-pyhd8ed1ab_0.conda#6de81a40b7941fa937dd8ca7fe6aa434
 https://conda.anaconda.org/conda-forge/linux-64/pyarrow-core-26.0.1-py312hc1c460d_0_cpu.conda#072b6020f11d5a54e3101fac1d590776

@@ -59,6 +59,9 @@ class MDOutput:
     seconds: float
     backend: str
     note: str = ""
+    #: 中断されたか。**予定のフレーム数まで行かずに止まった**ことを意味する。
+    #: 呼び出し側はこれを見てジョブの状態を `interrupted` にし、exit 130 を返す。
+    interrupted: bool = False
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -67,6 +70,7 @@ class MDOutput:
             "checkpoint": str(self.checkpoint),
             "completed_ns": round(self.completed_ns, 4),
             "n_frames": self.n_frames,
+            "interrupted": self.interrupted,
             "seconds": round(self.seconds, 2),
             "backend": self.backend,
             "note": self.note,
@@ -124,7 +128,6 @@ def run_md(
 ) -> MDOutput:
     """1 run を走らせる。`resume_from_ns` から続ける。"""
     import mdtraj
-    import openmm as mm
     from openmm import app, unit
 
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -171,9 +174,20 @@ def run_md(
     )
     simulation.reporters.append(reporter)
 
+    # **実際に書けたフレーム数を数える。** 中断されたとき、予定の `n_frames` を
+    # 記録してはいけない。記録と軌道が食い違うと、再開が既に書いた区間をもう一度
+    # 書き、解析は `traj.*.xtc` を全部読むので**フレームを二重に数える**。
+    # 静かに誤った軌道になる、という計画のリスク 5 がまさにこれ。
+    frames_written = 0
+    interrupted = False
     try:
         for _frame in range(n_frames):
             simulation.step(steps_per_frame)
+            frames_written += 1
+    except (KeyboardInterrupt, SystemExit):
+        # ここで飲むのは、下でチェックポイントと実績を書くため。
+        # 呼び出し側は `MDOutput.interrupted` を見て状態を決める。
+        interrupted = True
     finally:
         reporter.close()
         simulation.reporters.clear()
@@ -181,19 +195,20 @@ def run_md(
     # **チェックポイントを置いてから `completed_ns` を記録する。** 順序を逆にすると、
     # 再開が「終わっていない計算を終わったこと」にしてしまう。
     simulation.saveState(str(checkpoint))
-    completed = resume_from_ns + n_frames * config.md.save_interval_ps / 1000.0
+    completed = resume_from_ns + frames_written * config.md.save_interval_ps / 1000.0
     atomic_write_json(
         job_dir / "md_result.json",
         {
             "completed_ns": completed,
-            "n_frames": n_frames,
+            "n_frames": frames_written,
+            "n_frames_planned": n_frames,
+            "interrupted": interrupted,
             "backend": engine.name,
             "backend_reason": reason,
             "subset_atoms": len(subset),
             "steps_per_frame": steps_per_frame,
         },
     )
-    _ = mm  # import の意図を明示（型のため）
 
     return MDOutput(
         job_dir=job_dir,
@@ -201,10 +216,11 @@ def run_md(
         subset_topology=subset_topology,
         checkpoint=checkpoint,
         completed_ns=completed,
-        n_frames=n_frames,
+        n_frames=frames_written,
         seconds=time.perf_counter() - started,
         backend=engine.name,
         note=reason,
+        interrupted=interrupted,
     )
 
 

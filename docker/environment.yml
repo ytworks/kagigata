@@ -103,3 +103,8 @@ dependencies:
   - pytest
   - ruff
   - pip
+  # pyproject.toml のビルドバックエンド。Dockerfile は `pip install
+  # --no-build-isolation` で入れるので、**これがロックに無いとビルドが落ちる**
+  # （pip が隔離環境を作らない代わりに、バックエンドが既に居ることを要求する）。
+  # 隔離を切るのは、ビルド中に PyPI を引かせないため（再現性はロックで担保する）。
+  - hatchling>=1.27
