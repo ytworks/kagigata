@@ -160,6 +160,65 @@ run ごとの fit RMSD:
 **run ごとの判定が `provenance.json` の `frame_diagnostics` に入っていて、
 「2/3 が GREEN」が読める**ことを確かめておくことである（確かめた）。
 
+## 陽性対照 4: MDM2–p53（**設計判断の根拠**）
+
+```bash
+scripts/in_docker.sh --gpus 6,7 kagigata --format json \
+  run --mode ppi --input examples/mdm2/input.csv \
+  --output runs/mdm2 --gpu-ids 0,1
+```
+
+1YCR の鎖 A（MDM2）と B（p53 の転写活性化ペプチド、残基 17–29）。界面 253 ペア。
+2 ns × 3 レプリカ。
+
+計画 §14 が**期待される正解を名指ししている**唯一の系である:
+「Phe19・Trp23・Leu26 が MDM2 の溝に入る `Hydrophobe`／`Aromatic` サブサイトと、
+Trp23 NH → Leu54 主鎖カルボニルの `Donor`」。
+
+### 結果（2/3 のサブサイトと、名指しされた H 結合を回収した）
+
+| 期待 | 結果 |
+|---|---|
+| Phe19 の疎水サブサイト | **rank 2、core、占有率 0.99**（core 5 行） |
+| Trp23 の疎水サブサイト | **rank 1、core、占有率 0.99**（core 2 行） |
+| **Trp23 → Leu54 主鎖の `Donor`** | **rank 3、core、`HBDonor`/`Donor`、占有率 0.97** |
+| Leu26 の疎水サブサイト | **rank 13、marginal、占有率 0.19**（3/3 run で見えているが弱い） |
+
+core 10 件の内訳:
+
+    1 Hydrophobic  LEU57.A ↔ TRP23.B   0.99      6 Hydrophobic LYS51.A ↔ GLU28.B  0.88
+    2 Hydrophobic  ILE61.A ↔ PHE19.B   0.99      7 HBAcceptor  TYR100.A ↔ ASN29.B 0.70
+    3 HBDonor      LEU54.A ↔ TRP23.B   0.97      8 HBAcceptor  THR26.A ↔ ASN29.B  0.80
+    4 Hydrophobic  TYR67.A ↔ PHE19.B   0.99      9 HBDonor     GLN72.A ↔ PHE19.B  0.67
+    5 Hydrophobic  MET62.A ↔ PHE19.B   0.96     10 Hydrophobic GLN72.A ↔ PHE19.B  0.66
+
+Leu57 / Ile61 / Tyr67 / Met62 は MDM2 の疎水溝を作る残基で、Leu54 は名指しされた
+H 結合の相手である。**Leu26 は外した** — 0.19 は弱く、`marginal` に留まる。
+3 本すべてで見えてはいるので検出の失敗ではなく、2 ns では持続性が足りていない。
+3 つのサブサイトのうち MDM2 で最も浅いのが Leu26 のものだが、**それは説明であって
+言い訳にはしない。回収できていない。**
+
+### 「相互作用種の事前重みを既定で入れない」の根拠が実測で得られた
+
+計画 §4.3 は、cuFEP の `INTERACTION_WEIGHTS` を流用すると「MDM2–p53 の正解を
+自分で埋めてしまう」と書いていた。**それを数字で確かめた。**
+
+cuFEP の表（`src/cufep/alchemy/interaction_anchors.py`）はこうなっている:
+
+    Anionic 0.9, Cationic 0.9, CationPi 0.7, PiCation 0.7,
+    HBDonor 0.6, HBAcceptor 0.6, XBDonor 0.4, XBAcceptor 0.4,
+    EdgeToFace 0.1, FaceToFace 0.1
+    （**`Hydrophobic` の項目が無い** = 重み 0）
+
+一方この系の core 10 件のうち **6 件が `Hydrophobic`** で、**rank 1（Trp23）と
+rank 2（Phe19）がどちらもそれ**である。つまりあの表を流用すると、
+
+- 正解の疎水サブサイトが**重み 0 で消える**
+- 代わりに H 結合（0.6）が上位に来る
+
+計画の懸念は推測ではなく、この系で現実に起きることだった。既定を全種 1.0 に
+している判断はこれで裏づけられた。
+
 ## 陰性対照: 結晶パッキング風の接触
 
 ```bash
@@ -263,20 +322,22 @@ stock −90,456.5 kJ/mol、**相対差 9.6×10⁻⁵**。
 
 | 系 | 計画の節 | 状態 |
 |---|---|---|
-| MDM2–p53（Phe19/Trp23/Leu26 の疎水・芳香サブサイト） | §14 | **未実施** |
 | Bcl-xL–Bak BH3 | §14 | 未実施 |
 | CDK2 + ATP 競合阻害剤、HIV-1 プロテアーゼ + ダルナビル | §14 | 未実施 |
 | 陰性対照（デコイリガンド: 同じサイトに別の分子） | §14 | 未実施（結晶パッキングの 2 鎖は**実施済み**） |
 | kagiana `pharm3d` で `kagiana_query.csv` が実際に読めること | §17 の 11 | **未実施** |
 | 既定の 20 ns × 3 レプリカでの通し（上記は 2 ns） | — | 未実施 |
 
-**まだ弱いところ。** 陽性対照 3 件と陰性対照 1 件を流した。残る大きな穴は
-**計画が「正解」を名指ししている MDM2–p53** で、これは「相互作用種の事前重みを
-既定で入れない」という設計判断の根拠そのもの（Phe19/Trp23/Leu26 は疎水・芳香）
-なので、流す価値が高い。
+**まだ弱いところ。**
 
-**`frame_verdict` の閾値は実測で境界に重なっている**（barnase–barstar の節）。
-剛直な複合体を複数測るまでは動かさない。
+- **すべて 2 ns × 3 レプリカで、既定の 20 ns では流していない。**
+  `occupancy_ci95_lo` が空（`n_eff < 10`）で `core` に上がれない行が多いのは
+  主にこの長さのためで、MDM2–p53 の Leu26 を外したのも同じ理由の可能性がある。
+- **`frame_verdict` の閾値が実測で境界に重なっている**（barnase–barstar の節）。
+  剛直な複合体を複数測るまでは動かさない。
+- 低分子の陰性対照（同じサイトにデコイリガンド）は未実施。
+- CDK2、HIV-1 プロテアーゼ、Bcl-xL–Bak は未実施。
+- `kagiana pharm3d` で `kagiana_query.csv` が実際に読めることは未確認。
 
 また、上記はすべて **2 ns × 3 レプリカ**で、既定の 20 ns では流していない。
 `occupancy_ci95_lo` が空（`n_eff < 10`）で `core` に上がれない行が多いのは、
