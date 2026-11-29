@@ -100,6 +100,66 @@ ProLIF は箱を知らないので、**界面のある系が「相互作用 0」
 正しかったわけではない。直したらインスリンも改善した（CSV 30 → 33 行、
 core 2 → 6、入力 PDB からの最大距離 4.87 → 2.97 Å）。
 
+## 陽性対照 3: barnase–barstar（frame 層の対照）
+
+```bash
+scripts/in_docker.sh --gpus 6,7 kagigata --format json \
+  run --mode ppi --input examples/barnase/input.csv \
+  --output runs/barnase --gpu-ids 0,1
+```
+
+1BRS の鎖 A（barnase）と D（barstar）。界面 328 重原子ペア、最接近 2.50 Å。
+**剛直で非常に強い複合体**（Kd ~10⁻¹⁴ M）なので、計画 §14 はこれを frame 層の
+陽性対照に指定している。2 ns × 3 レプリカ。
+
+### 界面は完全に正しい
+
+core ティア 8 件が、**barnase–barstar の既知のホットスポットそのもの**:
+
+    rank  type          barnase      barstar      occupancy  CI 下限
+       1  Hydrophobic   TYR103.A  ↔  ASP39.D        1.00     0.995
+       2  Hydrophobic   PHE56.A   ↔  ASP35.D        0.98     0.972
+       3  HBAcceptor    LYS27.A   ↔  ASP39.D        0.99     0.978
+       5  Hydrophobic   ARG59.A   ↔  LEU34.D        1.00     0.995
+       6  HBAcceptor    ARG59.A   ↔  ASP35.D        0.99     0.982
+       7  HBAcceptor    ARG83.A   ↔  GLY43.D        0.98     0.968
+
+Lys27 / Arg59 / Arg83 / Tyr103（barnase）対 Asp35 / Asp39（barstar）は、この系の
+ホットスポットとして教科書に載っているものである。`Anionic` と `PiCation` も
+検出された（形式電荷を付けるようにした効果）。
+
+### `frame_verdict` は GREEN ではなく AMBER だった — その読み方
+
+run ごとの fit RMSD:
+
+    rep_0  平均 1.0361 Å  最大 1.325 Å  → AMBER
+    rep_1  平均 0.9743 Å  最大 1.2026 Å → GREEN
+    rep_2  平均 0.6197 Å  最大 0.8378 Å → GREEN
+
+**2 本が GREEN、1 本が 1.036 Å で閾値（1.0 Å）をわずかに超えた。** 出力の
+`frame_verdict` は最悪の run を採るので AMBER になる。
+
+計画は「ここが GREEN で出なければ frame 機構が壊れている」と書いていた。
+**その基準を文字どおり適用すると「壊れている」になるが、独立な証拠は機構が
+働いていることを示す**:
+
+| 確かめたこと | 結果 |
+|---|---|
+| 出力点が入力 PDB の構造上にあるか | 中央 **1.19 Å** / 最大 4.00 Å（壊れていれば数十 Å ずれる） |
+| core の点が界面にあるか | **8/8 が鎖 A・鎖 D の両方から 5 Å 以内** |
+| 位置のばらつき | r68 中央 **0.53 Å**、`sigma_within_run` 0.44 Å、`sigma_between_run` **0.22 Å** |
+| 検出された残基 | 既知のホットスポット（上記） |
+
+したがって **AMBER の原因は復元の失敗ではなく、300 K での主鎖の熱運動**である。
+剛直な界面でも主鎖の揺らぎは 0.5〜1.0 Å RMSD 程度あり、計画が先に決めた
+1.0 Å という境界はそこに重なっている。
+
+**閾値は変えない。** 1 系の測定で境界を動かすのは根拠が弱い。変えるとしたら、
+剛直な複合体を複数（Bcl-xL–Bak、HIV-1 プロテアーゼの二量体など）測って、
+「剛直な界面の fit RMSD の分布」を得てからにする。いまできるのは、
+**run ごとの判定が `provenance.json` の `frame_diagnostics` に入っていて、
+「2/3 が GREEN」が読める**ことを確かめておくことである（確かめた）。
+
 ## 陰性対照: 結晶パッキング風の接触
 
 ```bash
@@ -203,7 +263,6 @@ stock −90,456.5 kJ/mol、**相対差 9.6×10⁻⁵**。
 
 | 系 | 計画の節 | 状態 |
 |---|---|---|
-| barnase–barstar（frame 層の陽性対照。`frame_verdict` が GREEN であるべき） | §14 | **未実施** |
 | MDM2–p53（Phe19/Trp23/Leu26 の疎水・芳香サブサイト） | §14 | **未実施** |
 | Bcl-xL–Bak BH3 | §14 | 未実施 |
 | CDK2 + ATP 競合阻害剤、HIV-1 プロテアーゼ + ダルナビル | §14 | 未実施 |
@@ -211,10 +270,13 @@ stock −90,456.5 kJ/mol、**相対差 9.6×10⁻⁵**。
 | kagiana `pharm3d` で `kagiana_query.csv` が実際に読めること | §17 の 11 | **未実施** |
 | 既定の 20 ns × 3 レプリカでの通し（上記は 2 ns） | — | 未実施 |
 
-**まだ弱いところ。** 陽性対照 2 件と陰性対照 1 件を流したが、**frame 層の陽性対照
-（barnase–barstar で `frame_verdict` が GREEN）と、計画が「正解」を名指ししている
-MDM2–p53 が未実施**である。後者は「相互作用種の事前重みを既定で入れない」という
-設計判断の根拠そのものなので、流す価値が高い。
+**まだ弱いところ。** 陽性対照 3 件と陰性対照 1 件を流した。残る大きな穴は
+**計画が「正解」を名指ししている MDM2–p53** で、これは「相互作用種の事前重みを
+既定で入れない」という設計判断の根拠そのもの（Phe19/Trp23/Leu26 は疎水・芳香）
+なので、流す価値が高い。
+
+**`frame_verdict` の閾値は実測で境界に重なっている**（barnase–barstar の節）。
+剛直な複合体を複数測るまでは動かさない。
 
 また、上記はすべて **2 ns × 3 レプリカ**で、既定の 20 ns では流していない。
 `occupancy_ci95_lo` が空（`n_eff < 10`）で `core` に上がれない行が多いのは、
