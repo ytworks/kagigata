@@ -1,0 +1,74 @@
+HEADER    
+TITLE     MDANALYSIS FRAME 0: Created by PDBWriter
+REMARK     1 CREATED WITH OPENMM 8.4, 2026-11-29
+CRYST1    1.000    1.000    1.000  90.00  90.00  90.00 P 1           1
+REMARK     285 UNITARY VALUES FOR THE UNIT CELL AUTOMATICALLY SET
+REMARK     285 BY MDANALYSIS PDBWRITER BECAUSE UNIT CELL INFORMATION
+REMARK     285 WAS MISSING.
+REMARK     285 PROTEIN DATA BANK CONVENTIONS REQUIRE THAT
+REMARK     285 CRYST1 RECORD IS INCLUDED, BUT THE VALUES ON
+REMARK     285 THIS RECORD ARE MEANINGLESS.
+ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00      A    N  
+ATOM      2  H   ALA A   1      -0.683   0.473  -0.862  1.00  0.00      A    H  
+ATOM      3  H2  ALA A   1      -0.435   0.352   1.062  1.00  0.00      A    H  
+ATOM      4  H3  ALA A   1      -0.402  -1.133   0.005  1.00  0.00      A    H  
+ATOM      5  CA  ALA A   1       1.458   0.000   0.000  1.00  0.00      A    C  
+ATOM      6  HA  ALA A   1       1.961  -0.432   0.994  1.00  0.00      A    H  
+ATOM      7  C   ALA A   1       2.009   1.420   0.000  1.00  0.00      A    C  
+ATOM      8  O   ALA A   1       1.251   2.390   0.000  1.00  0.00      A    O  
+ATOM      9  CB  ALA A   1       1.990  -0.773  -1.199  1.00  0.00      A    C  
+ATOM     10  HB1 ALA A   1       1.401  -0.826  -2.242  1.00  0.00      A    H  
+ATOM     11  HB2 ALA A   1       3.145  -0.585  -1.458  1.00  0.00      A    H  
+ATOM     12  HB3 ALA A   1       2.041  -1.934  -0.898  1.00  0.00      A    H  
+ATOM     13  N   ALA A   2       0.000   3.300   0.000  1.00  0.00      A    N  
+ATOM     14  H   ALA A   2      -1.169   3.390   0.173  1.00  0.00      A    H  
+ATOM     15  CA  ALA A   2       1.458   3.300   0.000  1.00  0.00      A    C  
+ATOM     16  HA  ALA A   2       1.736   3.433   1.174  1.00  0.00      A    H  
+ATOM     17  C   ALA A   2       2.009   4.720   0.000  1.00  0.00      A    C  
+ATOM     18  O   ALA A   2       1.251   5.690   0.000  1.00  0.00      A    O  
+ATOM     19  CB  ALA A   2       1.990   2.527  -1.199  1.00  0.00      A    C  
+ATOM     20  HB1 ALA A   2       3.125   2.944  -1.199  1.00  0.00      A    H  
+ATOM     21  HB2 ALA A   2       1.243   2.921  -2.064  1.00  0.00      A    H  
+ATOM     22  HB3 ALA A   2       2.357   1.696  -1.998  1.00  0.00      A    H  
+ATOM     23  N   ALA A   3       0.000   6.600   0.000  1.00  0.00      A    N  
+ATOM     24  H   ALA A   3      -1.177   6.602   0.133  1.00  0.00      A    H  
+ATOM     25  CA  ALA A   3       1.458   6.600   0.000  1.00  0.00      A    C  
+ATOM     26  HA  ALA A   3       1.748   6.733   1.171  1.00  0.00      A    H  
+ATOM     27  C   ALA A   3       2.009   8.020   0.000  1.00  0.00      A    C  
+ATOM     28  O   ALA A   3       1.251   8.990   0.000  1.00  0.00      A    O  
+ATOM     29  CB  ALA A   3       1.990   5.827  -1.199  1.00  0.00      A    C  
+ATOM     30  HB1 ALA A   3       1.375   6.416  -2.058  1.00  0.00      A    H  
+ATOM     31  HB2 ALA A   3       2.185   5.022  -2.079  1.00  0.00      A    H  
+ATOM     32  HB3 ALA A   3       3.157   6.142  -1.190  1.00  0.00      A    H  
+ATOM     33  N   ALA A   4       0.000   9.900   0.000  1.00  0.00      A    N  
+ATOM     34  H   ALA A   4      -1.176   9.915   0.146  1.00  0.00      A    H  
+ATOM     35  CA  ALA A   4       1.458   9.900   0.000  1.00  0.00      A    C  
+ATOM     36  HA  ALA A   4       1.762  10.031   1.167  1.00  0.00      A    H  
+ATOM     37  C   ALA A   4       2.009  11.320   0.000  1.00  0.00      A    C  
+ATOM     38  O   ALA A   4       1.251  12.290   0.000  1.00  0.00      A    O  
+ATOM     39  CB  ALA A   4       1.990   9.127  -1.199  1.00  0.00      A    C  
+ATOM     40  HB1 ALA A   4       3.162   8.824  -1.220  1.00  0.00      A    H  
+ATOM     41  HB2 ALA A   4       1.193   8.673  -1.986  1.00  0.00      A    H  
+ATOM     42  HB3 ALA A   4       2.254   9.920  -2.075  1.00  0.00      A    H  
+ATOM     43  N   ALA A   5       0.000  13.200   0.000  1.00  0.00      A    N  
+ATOM     44  H   ALA A   5      -1.176  13.252   0.135  1.00  0.00      A    H  
+ATOM     45  CA  ALA A   5       1.458  13.200   0.000  1.00  0.00      A    C  
+ATOM     46  HA  ALA A   5       1.763  13.333   1.167  1.00  0.00      A    H  
+ATOM     47  C   ALA A   5       2.009  14.620   0.000  1.00  0.00      A    C  
+ATOM     48  O   ALA A   5       1.251  15.590   0.000  1.00  0.00      A    O  
+ATOM     49  CB  ALA A   5       1.990  12.427  -1.199  1.00  0.00      A    C  
+ATOM     50  HB1 ALA A   5       1.181  11.937  -1.952  1.00  0.00      A    H  
+ATOM     51  HB2 ALA A   5       2.243  13.169  -2.122  1.00  0.00      A    H  
+ATOM     52  HB3 ALA A   5       3.179  12.209  -1.144  1.00  0.00      A    H  
+ATOM     53  N   ALA A   6       0.000  16.500   0.000  1.00  0.00      A    N  
+ATOM     54  H   ALA A   6      -1.147  16.793   0.041  1.00  0.00      A    H  
+ATOM     55  CA  ALA A   6       1.458  16.500   0.000  1.00  0.00      A    C  
+ATOM     56  HA  ALA A   6       1.575  16.684   1.195  1.00  0.00      A    H  
+ATOM     57  C   ALA A   6       2.009  17.920   0.000  1.00  0.00      A    C  
+ATOM     58  O   ALA A   6       1.251  18.890   0.000  1.00  0.00      A    O  
+ATOM     59  CB  ALA A   6       1.990  15.727  -1.199  1.00  0.00      A    C  
+ATOM     60  HB1 ALA A   6       1.243  15.227  -2.004  1.00  0.00      A    H  
+ATOM     61  HB2 ALA A   6       3.159  15.464  -1.345  1.00  0.00      A    H  
+ATOM     62  HB3 ALA A   6       2.096  16.665  -1.961  1.00  0.00      A    H  
+ATOM     63  OXT ALA A   6       3.246  17.664   0.002  1.00  0.00      A    O  
+END
