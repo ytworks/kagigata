@@ -239,6 +239,58 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+#: 入力列の意味。列名だけでは何を書くか決められないものに説明を付ける。
+#: ここに無い列は名前で自明なもの（ID, PDB, NOTES）。
+_INPUT_COLUMN_NOTES: Final[dict[str, str]] = {
+    "SMILES": "配位子の SMILES。列名は ankyra と同一（大文字固定）",
+    "X": "ドッキングボックス中心の x（Å、入力 PDB の座標系）",
+    "Y": "同 y",
+    "Z": "同 z",
+    "DX": "ボックスの辺長 x（Å）。**既定値で補完しない** — 黙って補完すると利用者が気付かない",
+    "DY": "同 y",
+    "DZ": "同 z",
+    "CHAIN": "受容体として使う鎖。省略すると全鎖",
+    "REF_LIGAND": "結晶リガンドの残基名。ポケット定義と RMSD の基準に使える",
+    "COFACTOR": "保持する補因子・金属の残基名（カンマ区切り）",
+    "N_POSES": "この行だけ MD に回すポーズ数を変える",
+    "MD_NS": "この行だけ MD の長さを変える（ns）",
+    "REPLICAS": "この行だけレプリカ数を変える",
+    "LIGAND_CHAINS": "**リガンドとして見る**鎖（例 B、複数なら B,C）",
+    "RECEPTOR_CHAINS": "受容体側の鎖。省略すると LIGAND_CHAINS 以外の全ポリマー鎖",
+    "LIGAND_RESID_RANGE": "リガンド側をペプチド断片に限る場合の残基範囲（例 19-26）",
+}
+
+
+def _input_schema(mode: str) -> dict[str, Any]:
+    """入力 CSV の列。`io.schema` と同じ方針で、定義から生成する。"""
+    from .inputs.rows import COLUMNS_BY_MODE
+
+    required, optional = COLUMNS_BY_MODE[mode]
+
+    def describe(names: tuple[str, ...], is_required: bool) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": name,
+                "required": is_required,
+                "description": _INPUT_COLUMN_NOTES.get(name, ""),
+            }
+            for name in names
+        ]
+
+    return {
+        "title": f"kagigata input CSV ({mode})",
+        "mode": mode,
+        "note": (
+            "セルは文字列として読む（識別子 00123 が 123 にならないように）。"
+            "列名は ankyra の綴りに合わせてあり、ボックスファイルとライブラリ CSV を"
+            "2つのプロダクト間で無変換に行き来させられる"
+        ),
+        "required_columns": list(required),
+        "optional_columns": list(optional),
+        "columns": describe(required, True) + describe(optional, False),
+    }
+
+
 #: 名前 → スキーマを作る関数。`available()` はこれの鍵を返す。
 #: `root` を取るのは CLI 木だけなので、シグネチャを揃えて受け流す。
 _BUILDERS: dict[str, Callable[[click.Group | None], dict[str, Any]]] = {
@@ -246,6 +298,8 @@ _BUILDERS: dict[str, Callable[[click.Group | None], dict[str, Any]]] = {
     "config": _config_schema,
     "errors": lambda _root: _errors_schema(),
     "doctor": lambda _root: _doctor_schema(),
+    "input-smallmol": lambda _root: _input_schema("small-molecule"),
+    "input-ppi": lambda _root: _input_schema("ppi"),
     "output-csv": _output_csv_schema,
 }
 

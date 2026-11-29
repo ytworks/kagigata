@@ -1,0 +1,445 @@
+"""入力検証。
+
+守っているのは3つで、どれも「5 日の計算に踏み込む前に止める」ためにある。
+
+1. **全ての問題を1パスでまとめて返す。** 最初の誤りで止めると、利用者は直して
+   走らせ直すのを何度も繰り返す。AI エージェントには特に高くつく。
+2. **何も書かない。** 拒否で終わったときディレクトリが無傷であること。
+3. **走らせてからでは高くつく誤りを捕まえる。** ボックスが溶媒に浮いている、
+   PPI の鎖が接触していない。前者はドッキング1回分、後者は MD 1 本分を無駄にする。
+"""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+
+import pytest
+
+from kagigata.config.schema import Config
+from kagigata.inputs import validate_file
+from kagigata.inputs.checks_ppi import MIN_INTERFACE_CONTACTS
+
+DATA = Path(__file__).parent.parent / "data"
+RECEPTOR = DATA / "receptor.pdb"
+TOUCHING = DATA / "complex_touching.pdb"
+APART = DATA / "complex_apart.pdb"
+WITH_METAL = DATA / "with_metal.pdb"
+
+#: receptor.pdb のタンパク質を確実に覆うボックス。
+GOOD_BOX = {"X": "1.0", "Y": "8.0", "Z": "0.0", "DX": "20", "DY": "24", "DZ": "20"}
+
+
+def write_csv(path: Path, rows: list[dict[str, str]], header: list[str] | None = None) -> Path:
+    names = header or list(rows[0])
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=names)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    return path
+
+
+def smallmol_row(**overrides: str) -> dict[str, str]:
+    row = {"ID": "L1", "PDB": str(RECEPTOR), "SMILES": "CCO", **GOOD_BOX}
+    row.update(overrides)
+    return row
+
+
+def ppi_row(**overrides: str) -> dict[str, str]:
+    row = {"ID": "P1", "PDB": str(TOUCHING), "LIGAND_CHAINS": "B"}
+    row.update(overrides)
+    return row
+
+
+def codes(report: object) -> list[str]:
+    return [issue.code for issue in report.issues]  # type: ignore[attr-defined]
+
+
+# --------------------------------------------------------------------------
+# 正常系
+# --------------------------------------------------------------------------
+def test_valid_small_molecule_passes(tmp_path: Path) -> None:
+    report = validate_file(write_csv(tmp_path / "in.csv", [smallmol_row()]), "small-molecule")
+    assert report.ok, [i.to_payload() for i in report.issues]
+    assert len(report.rows) == 1
+    row = report.rows[0]
+    assert row.row_id == "L1"
+    assert row.box.size == (20.0, 24.0, 20.0)  # type: ignore[union-attr]
+
+
+def test_valid_ppi_passes(tmp_path: Path) -> None:
+    report = validate_file(write_csv(tmp_path / "in.csv", [ppi_row()]), "ppi")
+    assert report.ok, [i.to_payload() for i in report.issues]
+    row = report.rows[0]
+    assert row.ligand_chains == ("B",)  # type: ignore[union-attr]
+    # 受容体側は「リガンド以外の全ポリマー鎖」が既定。
+    assert row.receptor_chains == ("A",)  # type: ignore[union-attr]
+
+
+def test_text_cells_are_not_coerced(tmp_path: Path) -> None:
+    """識別子 `00123` が `123` になって返ってこないこと（ankyra の規約）。"""
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(ID="00123")]), "small-molecule"
+    )
+    assert report.ok
+    assert report.rows[0].row_id == "00123"
+
+
+def test_per_row_overrides_are_read(tmp_path: Path) -> None:
+    report = validate_file(
+        write_csv(
+            tmp_path / "in.csv",
+            [smallmol_row(MD_NS="50", REPLICAS="5", N_POSES="3")],
+        ),
+        "small-molecule",
+    )
+    assert report.ok
+    row = report.rows[0]
+    assert (row.md_ns, row.replicas, row.n_poses) == (50.0, 5, 3)  # type: ignore[union-attr]
+
+
+# --------------------------------------------------------------------------
+# **全部まとめて返すこと** — このファイルで最も大事なテスト
+# --------------------------------------------------------------------------
+def test_every_bad_row_is_reported_in_one_pass(tmp_path: Path) -> None:
+    """4 行それぞれ別の誤りを仕込み、**1回の呼び出しで全部返ること**を見る。
+
+    最初の誤りで止める実装なら、ここで 1 件しか返らない。
+    """
+    rows = [
+        smallmol_row(ID="", NOTES="ID が空"),
+        smallmol_row(ID="bad/id", NOTES="ID に使えない文字"),
+        smallmol_row(ID="L3", SMILES="C(((", NOTES="SMILES が壊れている"),
+        smallmol_row(ID="L4", DX="-4", NOTES="ボックスの辺長が負"),
+    ]
+    report = validate_file(write_csv(tmp_path / "in.csv", rows), "small-molecule")
+
+    assert not report.ok
+    assert report.n_rows == 4
+    assert report.rows == [], "誤りのある行は1つも通さない"
+
+    reported_rows = {issue.row for issue in report.errors}
+    assert reported_rows == {2, 3, 4, 5}, (
+        f"4 行すべてが報告されるべきだが {sorted(reported_rows)} しか出ていない"
+    )
+    assert "input_row_invalid" in codes(report)
+    assert "invalid_smiles" in codes(report)
+    assert "invalid_box" in codes(report)
+
+
+def test_every_issue_carries_a_locus_and_a_hint(tmp_path: Path) -> None:
+    """行番号と列名と対処法。これが無いと AI エージェントは直せない。"""
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(DX="-4")]), "small-molecule"
+    )
+    assert not report.ok
+    for issue in report.errors:
+        payload = issue.to_payload()
+        assert payload["hint"], f"{issue.code} に対処法が無い"
+        assert "locus" in payload, f"{issue.code} に locus が無い"
+        assert payload["locus"]["row"] >= 1
+
+
+def test_validation_writes_nothing(tmp_path: Path) -> None:
+    """**計算に入る前の門。** 拒否で終わったときディレクトリが無傷であること。"""
+    work = tmp_path / "work"
+    work.mkdir()
+    csv_path = write_csv(work / "in.csv", [smallmol_row(ID="bad/id")])
+    before = sorted(p.name for p in work.iterdir())
+
+    report = validate_file(csv_path, "small-molecule")
+    assert not report.ok
+    assert sorted(p.name for p in work.iterdir()) == before
+
+
+# --------------------------------------------------------------------------
+# ヘッダとモード
+# --------------------------------------------------------------------------
+def test_missing_required_column(tmp_path: Path) -> None:
+    row = smallmol_row()
+    del row["SMILES"]
+    report = validate_file(write_csv(tmp_path / "in.csv", [row]), "small-molecule")
+    assert not report.ok
+    assert "invalid_input_csv" in codes(report)
+    assert any("SMILES" in issue.message for issue in report.errors)
+
+
+def test_mode_mismatch_is_named(tmp_path: Path) -> None:
+    """`--mode` を必須にしている代わり、明らかな不整合は名指しで言う。
+
+    ヘッダからの自動判定をしないのは、惜しい間違いに対して不可解なエラーを出すから。
+    """
+    report = validate_file(write_csv(tmp_path / "in.csv", [ppi_row()]), "small-molecule")
+    assert not report.ok
+    assert "mode_mismatch" in codes(report)
+    mismatch = next(i for i in report.errors if i.code == "mode_mismatch")
+    assert "LIGAND_CHAINS" in mismatch.message
+    assert "--mode ppi" in mismatch.hint
+
+
+def test_unknown_column_is_a_warning_not_silence(tmp_path: Path) -> None:
+    """黙って無視すると、設定したつもりの値が効かないまま計算が走る。"""
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(TYPO_COLUMN="x")]), "small-molecule"
+    )
+    assert report.ok, "未知の列だけなら通る"
+    assert any(i.severity == "warning" and "TYPO_COLUMN" in i.message for i in report.issues)
+
+
+def test_strict_turns_warnings_into_failure(tmp_path: Path) -> None:
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(TYPO_COLUMN="x")]),
+        "small-molecule",
+        strict=True,
+    )
+    assert not report.ok
+
+
+def test_header_errors_suppress_row_checks(tmp_path: Path) -> None:
+    """ヘッダが壊れているなら行の検査は意味を持たない。
+
+    全行が同じ誤りを出して本当の問題が埋もれるので、そこで止める。
+    """
+    row = smallmol_row()
+    del row["SMILES"]
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [row, {**row, "ID": "L2"}]), "small-molecule"
+    )
+    assert len([i for i in report.errors if i.row == 1]) >= 1
+    assert not [i for i in report.errors if i.row and i.row > 1]
+
+
+def test_missing_file(tmp_path: Path) -> None:
+    report = validate_file(tmp_path / "nope.csv", "small-molecule")
+    assert not report.ok
+    assert "input_not_found" in codes(report)
+
+
+def test_empty_file_has_no_data_rows(tmp_path: Path) -> None:
+    path = tmp_path / "in.csv"
+    path.write_text("ID,PDB,SMILES,X,Y,Z,DX,DY,DZ\n", encoding="utf-8")
+    report = validate_file(path, "small-molecule")
+    assert not report.ok
+    assert any("データ行" in i.message for i in report.errors)
+
+
+# --------------------------------------------------------------------------
+# ID
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("bad", ["bad/id", "../escape", "with space", "", "ドット.じゃない"])
+def test_unsafe_ids_are_refused(tmp_path: Path, bad: str) -> None:
+    """ID は run ディレクトリの名前になる。`../` を書かれて外に書き出さないための防御。"""
+    report = validate_file(write_csv(tmp_path / "in.csv", [smallmol_row(ID=bad)]), "small-molecule")
+    assert not report.ok
+
+
+def test_duplicate_ids_are_refused(tmp_path: Path) -> None:
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(), smallmol_row()]), "small-molecule"
+    )
+    assert not report.ok
+    duplicate = next(i for i in report.errors if "重複" in i.message)
+    assert duplicate.row == 3, "2件目の行番号を指すこと"
+    assert "2 行目" in duplicate.message, "1件目の行番号も伝えること"
+
+
+# --------------------------------------------------------------------------
+# ボックス
+# --------------------------------------------------------------------------
+def test_box_size_is_never_defaulted(tmp_path: Path) -> None:
+    """**ankyra の教訓。** Uni-Dock2 が黙って 30³ を使い、利用者が気付かない。"""
+    report = validate_file(write_csv(tmp_path / "in.csv", [smallmol_row(DX="")]), "small-molecule")
+    assert not report.ok
+    issue = next(i for i in report.errors if i.column == "DX")
+    assert "既定値で補完しない" in issue.hint
+
+
+def test_box_floating_in_solvent_is_refused(tmp_path: Path) -> None:
+    """**走らせてから気付くとドッキング1回分を無駄にする典型的な誤り。**"""
+    report = validate_file(
+        write_csv(
+            tmp_path / "in.csv",
+            [smallmol_row(X="500", Y="500", Z="500")],
+        ),
+        "small-molecule",
+    )
+    assert not report.ok
+    issue = next(i for i in report.errors if "浮いている" in i.message)
+    assert issue.column == "X"
+    assert "REF_LIGAND" in issue.hint
+
+
+def test_box_too_large_is_refused(tmp_path: Path) -> None:
+    """Vina のマップは RAM に載り体積に比例する。ワーカーを OOM させる前に落とす。"""
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(DX="100", DY="100", DZ="100")]),
+        "small-molecule",
+    )
+    assert not report.ok
+    assert any("体積" in i.message for i in report.errors)
+
+
+def test_box_volume_limit_is_configurable(tmp_path: Path) -> None:
+    config = Config(docking={"max_box_volume_a3": 1_000_000.0})  # type: ignore[arg-type]
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(DX="100", DY="100", DZ="100")]),
+        "small-molecule",
+        config,
+    )
+    # 体積は通るが、ボックスが大きすぎてタンパク質を覆う原子数は足りているので警告なし
+    assert not [i for i in report.errors if "体積" in i.message]
+
+
+def test_box_barely_touching_protein_warns(tmp_path: Path) -> None:
+    """原子は入っているが数が足りない場合。拒否はせず警告する。
+
+    receptor.pdb は y が -0.8 から 18.9 まで伸びているので、端に小さなボックスを
+    置くと 6 原子だけ入る（実測）。拒否する 0 原子と、通る 20 原子以上の間。
+    """
+    report = validate_file(
+        write_csv(
+            tmp_path / "in.csv",
+            [smallmol_row(X="1.0", Y="17.0", Z="0.0", DX="4", DY="4", DZ="4")],
+        ),
+        "small-molecule",
+    )
+    assert report.ok, "原子が入っているなら拒否はしない"
+    assert any(i.severity == "warning" and "しかない" in i.message for i in report.issues)
+
+
+def test_non_numeric_box_value(tmp_path: Path) -> None:
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(X="ここ")]), "small-molecule"
+    )
+    assert not report.ok
+    assert any(i.column == "X" and "数値でない" in i.message for i in report.errors)
+
+
+# --------------------------------------------------------------------------
+# SMILES
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("bad", ["C(((", "nonsense[", ""])
+def test_bad_smiles_is_refused(tmp_path: Path, bad: str) -> None:
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(SMILES=bad)]), "small-molecule"
+    )
+    assert not report.ok
+    assert "invalid_smiles" in codes(report)
+
+
+def test_very_flexible_ligand_warns(tmp_path: Path) -> None:
+    """20 ns では配座を探索しきれないことを伝える。拒否はしない。"""
+    flexible = "CCCCCCCCCCCCCCCCCCCC"
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(SMILES=flexible)]), "small-molecule"
+    )
+    assert report.ok
+    assert any("回転可能結合" in i.message for i in report.warnings)
+
+
+# --------------------------------------------------------------------------
+# PDB と鎖
+# --------------------------------------------------------------------------
+def test_missing_pdb_is_refused(tmp_path: Path) -> None:
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(PDB="/nope/x.pdb")]), "small-molecule"
+    )
+    assert not report.ok
+    assert "input_not_found" in codes(report)
+
+
+def test_unparseable_pdb_is_refused(tmp_path: Path) -> None:
+    broken = tmp_path / "broken.pdb"
+    broken.write_text("これは PDB ではない\n", encoding="utf-8")
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(PDB=str(broken))]), "small-molecule"
+    )
+    assert not report.ok
+
+
+def test_chain_not_in_pdb_is_refused(tmp_path: Path) -> None:
+    report = validate_file(write_csv(tmp_path / "in.csv", [ppi_row(LIGAND_CHAINS="Z")]), "ppi")
+    assert not report.ok
+    issue = next(i for i in report.errors if i.code == "invalid_chains")
+    assert "Z" in issue.message
+    assert "あるのは" in issue.message, "実在する鎖を示して直し方が分かるようにする"
+
+
+def test_metal_warns(tmp_path: Path) -> None:
+    """金属は通常の非結合パラメータでは流れ出し、目的の相互作用の幾何を壊す。"""
+    report = validate_file(
+        write_csv(
+            tmp_path / "in.csv",
+            [smallmol_row(PDB=str(WITH_METAL))],
+        ),
+        "small-molecule",
+    )
+    assert report.ok
+    assert any("金属" in i.message for i in report.warnings)
+
+
+# --------------------------------------------------------------------------
+# PPI の界面
+# --------------------------------------------------------------------------
+def test_chains_that_do_not_touch_are_refused(tmp_path: Path) -> None:
+    """**MD を流し終えてから『相互作用ゼロ』として気付くより、入口で落とす。**"""
+    report = validate_file(write_csv(tmp_path / "in.csv", [ppi_row(PDB=str(APART))]), "ppi")
+    assert not report.ok
+    issue = next(i for i in report.errors if i.code == "no_interface")
+    assert "界面を作っていない" in issue.message
+    assert str(MIN_INTERFACE_CONTACTS) in issue.message
+
+
+def test_same_chain_on_both_sides_is_refused(tmp_path: Path) -> None:
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [ppi_row(LIGAND_CHAINS="A,B", RECEPTOR_CHAINS="B")]),
+        "ppi",
+    )
+    assert not report.ok
+    assert any("両側にある" in i.message for i in report.errors)
+
+
+def test_ligand_taking_all_chains_is_refused(tmp_path: Path) -> None:
+    report = validate_file(write_csv(tmp_path / "in.csv", [ppi_row(LIGAND_CHAINS="A,B")]), "ppi")
+    assert not report.ok
+    assert any("受容体側の鎖が無い" in i.message for i in report.errors)
+
+
+def test_ligand_resid_range_is_parsed(tmp_path: Path) -> None:
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [ppi_row(LIGAND_RESID_RANGE="2-5")]), "ppi"
+    )
+    assert report.ok
+    assert report.rows[0].ligand_resid_range == (2, 5)  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("bad", ["5-2", "abc", "3"])
+def test_bad_ligand_resid_range(tmp_path: Path, bad: str) -> None:
+    report = validate_file(write_csv(tmp_path / "in.csv", [ppi_row(LIGAND_RESID_RANGE=bad)]), "ppi")
+    assert any(i.column == "LIGAND_RESID_RANGE" for i in report.errors)
+
+
+# --------------------------------------------------------------------------
+# 報告の形
+# --------------------------------------------------------------------------
+def test_report_payload_is_machine_readable(tmp_path: Path) -> None:
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [smallmol_row(), smallmol_row(ID="bad/id")]),
+        "small-molecule",
+    )
+    payload = report.to_payload()
+    assert payload["mode"] == "small-molecule"
+    assert payload["n_rows"] == 2
+    assert payload["valid"] is False
+    assert payload["n_errors"] >= 1
+    assert isinstance(payload["issues"], list)
+    assert payload["ids"] == ["L1"], "通った行の ID だけが並ぶ"
+
+
+def test_hint_cannot_be_empty() -> None:
+    """対処法を書けない指摘を作れないようにしてある。"""
+    from kagigata.inputs.report import Issue
+
+    with pytest.raises(ValueError, match="hint は必須"):
+        Issue("some_code", "何か", "")

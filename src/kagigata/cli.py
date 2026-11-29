@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import os
 import sys
+from typing import Any, cast
 
 import click
 
 from . import PROGRAM_NAME, SCHEMA_VERSION, __version__, jsonio
 from . import schemas as schema_module
+from .config.load import load_config
 from .envcheck import doctor_report
 from .errors import (
     ErrorCode,
@@ -31,6 +33,8 @@ from .errors import (
     emit_error,
     exit_code_for,
 )
+from .inputs import validate_file
+from .inputs.rows import Mode
 
 #: `click.Context` に持たせる共通設定の入れ物のキー。
 _SETTINGS = "kagigata_settings"
@@ -138,6 +142,56 @@ def doctor(
     jsonio.emit(jsonio.ok(report), fmt=settings.fmt)
     if not ok:
         raise SystemExit(ExitCode.ENVIRONMENT)
+
+
+# --------------------------------------------------------------------------
+# validate
+# --------------------------------------------------------------------------
+@cli.command()
+@click.option(
+    "--mode",
+    type=click.Choice(["small-molecule", "ppi"]),
+    required=True,
+    help="入力の種類。必須。ヘッダからの自動判定はしない（惜しい間違いに不可解なエラーを出すため）。",
+)
+@click.option("--input", "input_path", required=True, help="入力 CSV。")
+@click.option("--config", "config_path", default=None, help="設定 YAML。省くと既定値。")
+@click.option(
+    "--gpu-ids", default=None, help="使う GPU（例 6,7）。検証では使わないが設定の整合を見る。"
+)
+@click.option("--check-disk", is_flag=True, help="見積りディスク量が空きに収まるかも見る。")
+@click.option("--strict", is_flag=True, help="警告も失敗として扱う。")
+@click.pass_context
+def validate(
+    ctx: click.Context,
+    mode: str,
+    input_path: str,
+    config_path: str | None,
+    gpu_ids: str | None,
+    check_disk: bool,
+    strict: bool,
+) -> None:
+    """入力 CSV を検査する。**計算は一切せず、何も書かない。**
+
+    全ての問題を1パスでまとめて報告する。最初の誤りで止めると、直して走らせ直すのを
+    何度も繰り返させることになる。問題があれば終了コード 2 で終わる。
+    """
+    settings = _settings(ctx)
+    overrides: dict[str, Any] = {}
+    if gpu_ids:
+        overrides["resources"] = {"gpu_ids": gpu_ids}
+    config = load_config(config_path, overrides)
+
+    report = validate_file(
+        input_path,
+        cast("Mode", mode),
+        config,
+        strict=strict,
+        check_disk=check_disk,
+    )
+    jsonio.emit(jsonio.ok(report.to_payload()), fmt=settings.fmt)
+    if not report.ok:
+        raise SystemExit(ExitCode.USAGE)
 
 
 # --------------------------------------------------------------------------

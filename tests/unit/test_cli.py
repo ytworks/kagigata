@@ -11,6 +11,7 @@ AI エージェントが頼りにするのは次の4つで、ここで全部固�
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -168,3 +169,153 @@ def test_doctor_report_matches_its_schema_shape(capsys: pytest.CaptureFixture[st
     report = single_json(doctor_out)
     missing = [key for key in required if key not in report]
     assert not missing, f"schema doctor が約束した鍵が報告に無い: {missing}"
+
+
+# --------------------------------------------------------------------------
+# validate
+# --------------------------------------------------------------------------
+DATA = Path(__file__).parent.parent / "data"
+
+
+def _write_input(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def _good_input(tmp_path: Path) -> Path:
+    receptor = DATA / "receptor.pdb"
+    return _write_input(
+        tmp_path / "in.csv",
+        f"ID,PDB,SMILES,X,Y,Z,DX,DY,DZ\nL1,{receptor},CCO,1.0,8.0,0.0,20,24,20\n",
+    )
+
+
+def test_validate_passes_a_good_input(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    code, out, _ = run(
+        capsys, "validate", "--mode", "small-molecule", "--input", str(_good_input(tmp_path))
+    )
+    assert code == ExitCode.OK
+    payload = single_json(out)
+    assert payload["valid"] is True
+    assert payload["ids"] == ["L1"]
+
+
+def test_validate_reports_every_problem_and_exits_two(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """**入力エラーは exit 2。** 計算は一切していないことを意味する。"""
+    receptor = DATA / "receptor.pdb"
+    path = _write_input(
+        tmp_path / "in.csv",
+        "ID,PDB,SMILES,X,Y,Z,DX,DY,DZ\n"
+        f",{receptor},CCO,1,8,0,20,24,20\n"
+        f"bad/id,{receptor},CCO,1,8,0,20,24,20\n"
+        f"L3,{receptor},C(((,1,8,0,20,24,20\n",
+    )
+    code, out, _ = run(capsys, "validate", "--mode", "small-molecule", "--input", str(path))
+    assert code == ExitCode.USAGE
+    payload = single_json(out)
+    assert payload["valid"] is False
+    assert payload["n_errors"] == 3, "3 行すべてが1回の呼び出しで報告される"
+    # 報告は標準出力に出る。エラーで終わっても何が駄目かを読めないと次の手が打てない。
+    assert {issue["locus"]["row"] for issue in payload["issues"]} == {2, 3, 4}
+
+
+def test_validate_requires_mode(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    """ヘッダからの自動判定はしない。惜しい間違いに不可解なエラーを出すため。"""
+    code, out, err = run(capsys, "validate", "--input", str(_good_input(tmp_path)))
+    assert code == ExitCode.USAGE
+    assert out == ""
+    assert json.loads(err.strip())["code"] == "invalid_argument"
+
+
+def test_validate_rejects_an_unknown_config_key(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """綴りを間違えた鍵を黙って無視すると、設定したつもりの値が効かない。"""
+    config = tmp_path / "c.yaml"
+    config.write_text("md:\n  nss: 50\n", encoding="utf-8")
+    code, out, err = run(
+        capsys,
+        "validate",
+        "--mode",
+        "small-molecule",
+        "--input",
+        str(_good_input(tmp_path)),
+        "--config",
+        str(config),
+    )
+    assert code == ExitCode.USAGE
+    assert out == ""
+    error = json.loads(err.strip())
+    assert error["code"] == "invalid_config_file"
+    assert error["locus"]["key"].endswith("nss")
+    assert "schema config" in error["hint"]
+
+
+def test_validate_accepts_a_config_file(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    config = tmp_path / "c.yaml"
+    config.write_text("md:\n  ns: 50\n  replicas: 5\n", encoding="utf-8")
+    code, _, _ = run(
+        capsys,
+        "validate",
+        "--mode",
+        "small-molecule",
+        "--input",
+        str(_good_input(tmp_path)),
+        "--config",
+        str(config),
+    )
+    assert code == ExitCode.OK
+
+
+def test_validate_reports_broken_yaml(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    config = tmp_path / "c.yaml"
+    config.write_text("md:\n  ns: [unclosed\n", encoding="utf-8")
+    code, out, err = run(
+        capsys,
+        "validate",
+        "--mode",
+        "small-molecule",
+        "--input",
+        str(_good_input(tmp_path)),
+        "--config",
+        str(config),
+    )
+    assert code == ExitCode.USAGE
+    assert out == ""
+    assert json.loads(err.strip())["code"] == "invalid_config_file"
+
+
+# --------------------------------------------------------------------------
+# 入力スキーマ
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("input-smallmol", "SMILES"),
+        ("input-ppi", "LIGAND_CHAINS"),
+    ],
+)
+def test_input_schemas_list_their_required_columns(
+    capsys: pytest.CaptureFixture[str], name: str, expected: str
+) -> None:
+    code, out, _ = run(capsys, "schema", name)
+    assert code == ExitCode.OK
+    schema = single_json(out)["schema"]
+    assert expected in schema["required_columns"]
+    # 列名だけでは何を書くか決められないものに説明が付いていること
+    described = {c["name"]: c["description"] for c in schema["columns"]}
+    assert described[expected]
+
+
+def test_input_schema_matches_the_parser(capsys: pytest.CaptureFixture[str]) -> None:
+    """自己記述とパーサが同じ定義から出ていること。"""
+    from kagigata.inputs.rows import COLUMNS_BY_MODE
+
+    code, out, _ = run(capsys, "schema", "input-smallmol")
+    assert code == ExitCode.OK
+    schema = single_json(out)["schema"]
+    required, optional = COLUMNS_BY_MODE["small-molecule"]
+    assert schema["required_columns"] == list(required)
+    assert schema["optional_columns"] == list(optional)
