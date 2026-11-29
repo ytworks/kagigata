@@ -50,6 +50,12 @@ ARGS=(
     # ホストとコンテナの run が GPU ロックを共有できるようにする
     -v "$STATE_DIR:/state"
     -w /work
+    # **作業ツリーをイメージに焼かれたコピーより先に置く。**
+    # これが無いと `import kagigata` が /opt/env/lib/.../site-packages を拾い、
+    # イメージのビルド後に編集したコードが**黙って無検査になる**（実測で踏んだ:
+    # 01:28 に書いた charges.py に対して 00:32 ビルドのコピーがテストされていた）。
+    # イメージが持つのは科学スタックの版であって、製品コードではない。
+    -e PYTHONPATH=/work/src
 )
 
 if [[ -n "$GPUS" ]]; then
