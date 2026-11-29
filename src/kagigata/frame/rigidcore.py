@@ -78,13 +78,22 @@ def rigid_core_from_reference(
     elements: list[str],
     pocket_centre: np.ndarray | None = None,
     ligand_indices: np.ndarray | None = None,
+    anchor_positions: np.ndarray | None = None,
     cutoff_a: float = 8.0,
     backbone_only: bool = True,
 ) -> RigidCore:
     """参照構造から剛直コアを決める。
 
-    ポケットは `ligand_indices`（リガンド原子）か `pocket_centre`（ボックス中心など）で
-    与える。どちらも無ければ全原子を候補にする（小さな系のテスト用）。
+    ポケットの位置は 3 通りで与えられる。優先順は次のとおり:
+
+    1. `anchor_positions` — リガンドの座標を**別に**渡す。低分子モードで要る。
+       低分子は SMILES 由来なので入力 PDB に無く、`positions` 側では NaN になる。
+       ドッキングのポーズは入力 PDB の座標系にあるので、それをここに渡す。
+    2. `ligand_indices` の座標 — PPI モードはリガンドが入力 PDB の鎖なのでこれで足りる。
+       NaN（水素など）は落とす。
+    3. `pocket_centre` — ボックス中心など。
+
+    どれも無ければ全原子を候補にする（小さな系のテスト用）。
 
     引数を MDAnalysis の Universe ではなく素の配列で取っているのは、**この関数を
     MDAnalysis 無しで単体テストできるようにする**ため。中核のロジックが外部ライブラリの
@@ -92,6 +101,11 @@ def rigid_core_from_reference(
     """
     positions = np.asarray(positions, dtype=float)
     n_atoms = len(positions)
+    # **座標が無い原子は候補から外す。** `positions` が入力 PDB 由来のとき、
+    # 水素や PDBFixer が補った原子は NaN で来る（`frame/inputframe.py`）。
+    # それらは参照座標を持たないので重ね合わせの土台にできない。NaN を混ぜると
+    # Kabsch が静かに NaN の回転を返し、全座標が壊れる。
+    has_position = np.isfinite(positions).all(axis=1)
     for name, values in (
         ("atom_names", atom_names),
         ("chain_ids", chain_ids),
@@ -101,7 +115,7 @@ def rigid_core_from_reference(
         if len(values) != n_atoms:
             raise ValueError(f"{name} の長さ {len(values)} が原子数 {n_atoms} と合わない")
 
-    candidate = np.ones(n_atoms, dtype=bool)
+    candidate = has_position.copy()
 
     # 水素を外す。位置の決まりが悪く、重ね合わせの土台にならない。
     candidate &= np.array([element.strip().upper() != "H" for element in elements])
@@ -116,26 +130,43 @@ def rigid_core_from_reference(
 
     # ポケット近傍に限る。
     anchor: np.ndarray | None = None
-    if ligand_indices is not None and len(ligand_indices) > 0:
-        anchor = positions[np.asarray(ligand_indices, dtype=int)]
+    anchored_on = "all_atoms"
+    if anchor_positions is not None and len(anchor_positions) > 0:
+        anchor = np.asarray(anchor_positions, dtype=float).reshape(-1, 3)
+        anchored_on = "anchor_positions"
+    elif ligand_indices is not None and len(ligand_indices) > 0:
+        candidate_anchor = positions[np.asarray(ligand_indices, dtype=int)]
+        # **NaN を落とす。** 1 つでも混ざると距離が全部 NaN になり、候補が空になる。
+        candidate_anchor = candidate_anchor[np.isfinite(candidate_anchor).all(axis=1)]
+        if len(candidate_anchor) > 0:
+            anchor = candidate_anchor
+            anchored_on = "ligand"
     elif pocket_centre is not None:
         anchor = np.asarray(pocket_centre, dtype=float).reshape(1, 3)
+        anchored_on = "pocket_centre"
+    if anchor is None and pocket_centre is not None:
+        anchor = np.asarray(pocket_centre, dtype=float).reshape(1, 3)
+        anchored_on = "pocket_centre"
 
     if anchor is not None:
+        # NaN の座標は距離が NaN になり、比較が常に偽になる（= 候補から落ちる）。
+        # それが欲しい挙動なので、ここでは何もしない。
         distances = np.linalg.norm(positions[:, None, :] - anchor[None, :, :], axis=-1)
-        candidate &= distances.min(axis=1) <= cutoff_a
+        with np.errstate(invalid="ignore"):
+            candidate &= distances.min(axis=1) <= cutoff_a
 
     indices = np.flatnonzero(candidate)
     if len(indices) < MIN_CORE_ATOMS and backbone_only:
         # 主鎖だけで足りないなら重原子全体に緩める。小さな系やペプチドで起きる。
         # 緩めたことは記録する（側鎖が入るとフィットの意味が少し変わる）。
-        relaxed = np.ones(n_atoms, dtype=bool)
+        relaxed = has_position.copy()
         relaxed &= np.array([element.strip().upper() != "H" for element in elements])
         if ligand_indices is not None and len(ligand_indices) > 0:
             relaxed[np.asarray(ligand_indices, dtype=int)] = False
         if anchor is not None:
             distances = np.linalg.norm(positions[:, None, :] - anchor[None, :, :], axis=-1)
-            relaxed &= distances.min(axis=1) <= cutoff_a
+            with np.errstate(invalid="ignore"):
+                relaxed &= distances.min(axis=1) <= cutoff_a
         if int(relaxed.sum()) >= MIN_CORE_ATOMS:
             indices = np.flatnonzero(relaxed)
             backbone_only = False
@@ -153,11 +184,8 @@ def rigid_core_from_reference(
             "backbone_only": backbone_only,
             "n_atoms": len(indices),
             "n_residues": len(residues),
-            "anchored_on": (
-                "ligand"
-                if ligand_indices is not None and len(ligand_indices) > 0
-                else ("pocket_centre" if pocket_centre is not None else "all_atoms")
-            ),
+            "anchored_on": anchored_on,
+            "n_atoms_with_reference_coordinates": int(has_position.sum()),
         },
     )
 

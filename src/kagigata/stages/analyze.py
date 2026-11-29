@@ -43,6 +43,14 @@ class TrajectoryInput:
     protein_chains: tuple[str, ...]
     #: リガンドがタンパク質鎖か（PPI）。
     ligand_is_protein: bool = False
+    #: **入力 PDB との原子対応**（`frame/inputframe.py`）。出力座標を入力 PDB の
+    #: 座標系に戻すために要る。`None` だと参照はトポロジの座標になり、
+    #: **`coord_frame` 列が嘘になる**（`addSolvent` が溶質を箱中心へ移しているため）。
+    #: 合成フィクスチャのテストでは、トポロジ自身が入力なので `None` でよい。
+    input_frame: Any | None = None
+    #: ポケットのアンカー座標（入力 PDB の座標系）。低分子モードで要る
+    #: （低分子は SMILES 由来なので入力 PDB に無い）。
+    anchor_positions: np.ndarray | None = None
 
 
 @dataclass
@@ -56,20 +64,36 @@ class AnalyzeResult:
     n_frames: int = 0
 
 
-def build_rigid_core(universe: Any, ligand_indices: np.ndarray, config: Config) -> RigidCore:
-    """参照構造（軌道の最初のフレーム）から剛直コアを決める。
+def build_rigid_core(
+    universe: Any,
+    ligand_indices: np.ndarray,
+    config: Config,
+    *,
+    input_frame: Any | None = None,
+    anchor_positions: np.ndarray | None = None,
+) -> RigidCore:
+    """剛直コアを決める。**参照座標は入力 PDB から取る。**
+
+    `input_frame` を渡すと、参照座標は入力 PDB のものになる（対応の無い原子は NaN で、
+    候補から外れる）。渡さないとトポロジの座標が参照になるが、**それは MD の箱の
+    座標系**なので、本番の経路では必ず渡す。渡さない経路を残しているのは、
+    トポロジ自身が入力である合成フィクスチャのテスト用。
 
     **一度だけ決めて固定する。** フレームごとに選び直すと選択自体が揺れて、
     座標系が静かに動く。
     """
     atoms = universe.atoms
+    reference = (
+        input_frame.reference_positions() if input_frame is not None else atoms.positions.copy()
+    )
     return rigid_core_from_reference(
-        atoms.positions.copy(),
+        reference,
         atom_names=[str(name) for name in atoms.names],
         chain_ids=[_chain_of(atom) for atom in atoms],
         residue_numbers=[int(resid) for resid in atoms.resids],
         elements=[_element_of(atom) for atom in atoms],
         ligand_indices=np.asarray(ligand_indices, dtype=int),
+        anchor_positions=anchor_positions,
         cutoff_a=config.frame.rigid_core_cutoff_a,
         backbone_only=config.frame.backbone_only,
     )
@@ -115,12 +139,22 @@ def analyze_trajectory(
     reference = (
         reference_positions
         if reference_positions is not None
-        else mda.Universe(str(inputs.topology)).atoms.positions.copy()
+        else (
+            inputs.input_frame.reference_positions()
+            if inputs.input_frame is not None
+            else mda.Universe(str(inputs.topology)).atoms.positions.copy()
+        )
     )
     rigid = (
         core
         if core is not None
-        else build_rigid_core(universe, ligand_template.parent_indices, config)
+        else build_rigid_core(
+            universe,
+            ligand_template.parent_indices,
+            config,
+            input_frame=inputs.input_frame,
+            anchor_positions=inputs.anchor_positions,
+        )
     )
 
     # **重ね合わせてから点を拾う。** 順序を逆にすると出力座標が MD の箱の座標系に
@@ -316,12 +350,19 @@ def analyze(
     from ..analysis.molecules import load_templates
 
     reference_universe = mda.Universe(str(runs[0].topology))
-    reference = reference_universe.atoms.positions.copy()
+    # **参照は入力 PDB。** トポロジの座標は MD の箱の座標系なので参照にならない。
+    reference = (
+        runs[0].input_frame.reference_positions()
+        if runs[0].input_frame is not None
+        else reference_universe.atoms.positions.copy()
+    )
     first_templates = load_templates(runs[0].topology)
     shared_core = build_rigid_core(
         reference_universe,
         first_templates.group(runs[0].ligand_chains).parent_indices,
         config,
+        input_frame=runs[0].input_frame,
+        anchor_positions=runs[0].anchor_positions,
     )
 
     merged: dict[tuple[str, int, str, str], GroupedObservations] = {}
