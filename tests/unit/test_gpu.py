@@ -34,9 +34,18 @@ def _gpu(
     index: int,
     *,
     busy: bool = False,
-    free_mb: int = 97_000,
+    free_mb: int | None = None,
     util: float = 0.0,
 ) -> MachineGpu:
+    """1 枚の GPU。
+
+    `free_mb` の既定は**使用中かどうかで変える**。実機の空き GPU は
+    `memory.used` に 0 MiB を報告する（実測）。空きでも数百 MiB 使われている
+    フィクスチャにすると、「プロセスは見えないのにメモリが使われている」
+    （= 別コンテナのジョブ）の検査が効いているかを確かめられない。
+    """
+    if free_mb is None:
+        free_mb = 97_887 - 558 if busy else 97_887
     return MachineGpu(
         index=index,
         # 実機の UUID は先頭から違う。先頭が共通だと接頭辞が一意に決まらず、
@@ -365,3 +374,203 @@ def test_pool_check_still_refuses_a_foreign_job_on_a_shared_gpu() -> None:
     message = str(caught.value)
     assert str(FOREIGN_PID) in message, "相手の PID を名指ししていない"
     assert caught.value.hint
+
+
+def test_pool_check_ignores_our_own_mps_server() -> None:
+    """**退行テスト。** MPS 有りのとき、自分の MPS サーバを他ジョブと数えないこと。
+
+    MPS を使うと**クライアントの仕事がサーバのプロセスに付け替えられる**ので、
+    `nvidia-smi` には `nvidia-cuda-mps-server` だけが見える。実測で MPS 有りの
+    測定が `GPU_BUSY: pid 1805 (nvidia-cuda-mps-server, 52 MiB)` で落ちた。
+    """
+    from kagigata.gpu import PooledGpu, check_pool_is_free
+
+    gpu = MachineGpu(
+        index=0,
+        uuid="GPU-mps",
+        name="x",
+        utilization_pct=93.0,
+        memory_total_mb=97_887,
+        memory_free_mb=90_000,
+        compute_capability=(12, 0),
+        processes=(GpuProcess(pid=1805, used_memory_mb=52, name="nvidia-cuda-mps-server"),),
+    )
+    pool = [
+        PooledGpu(
+            config_id="0",
+            cuda_index=0,
+            uuid="GPU-mps",
+            free_vram_gb=90.0,
+            utilization_pct=93.0,
+        )
+    ]
+
+    check_pool_is_free(pool, machine=[gpu], mps_enabled=True)
+
+    # MPS を使わない設定では、見知らぬサーバは他ジョブとして拒否する。
+    with pytest.raises(ResourceRefused):
+        check_pool_is_free(pool, machine=[gpu], mps_enabled=False)
+
+
+def test_a_loaded_mps_server_still_trips_the_vram_gate() -> None:
+    """**ガードを緩めすぎないこと。**
+
+    MPS サーバが大きなメモリを抱えているなら、他テナントのクライアントが
+    その口を使っているということ。プロセス名で免除しても、空き VRAM の検査で
+    捕まえる。
+    """
+    from kagigata.gpu import PooledGpu, check_pool_is_free
+
+    gpu = MachineGpu(
+        index=0,
+        uuid="GPU-mps-busy",
+        name="x",
+        utilization_pct=99.0,
+        memory_total_mb=97_887,
+        memory_free_mb=2_000,  # 他テナントのクライアントが抱えている
+        compute_capability=(12, 0),
+        processes=(GpuProcess(pid=1805, used_memory_mb=90_000, name="nvidia-cuda-mps-server"),),
+    )
+    pool = [
+        PooledGpu(
+            config_id="0",
+            cuda_index=0,
+            uuid="GPU-mps-busy",
+            free_vram_gb=2.0,
+            utilization_pct=99.0,
+        )
+    ]
+    with pytest.raises(ResourceRefused, match="空き VRAM"):
+        check_pool_is_free(pool, machine=[gpu], mps_enabled=True)
+
+
+def test_resolve_pool_passes_the_mps_flag_through() -> None:
+    """**配線を守る。** `resolve_pool` 側でも MPS サーバを免除すること。
+
+    上の検査は `check_pool_is_free` を直接見ている。`resolve_pool` にも同じ検査が
+    あり、そちらに渡し忘れていたので MPS 有りの 2 本目の測定が `GPU_BUSY` で
+    落ちた（1 本目は MPS サーバが起動する前だったので通っていた）。
+    """
+    gpu = MachineGpu(
+        index=0,
+        uuid="GPU-0000abcd-056f-5a18-64af-0dcb2d4b5aa1",
+        name="x",
+        utilization_pct=93.0,
+        memory_total_mb=97_887,
+        memory_free_mb=90_000,
+        compute_capability=(12, 0),
+        processes=(GpuProcess(pid=1805, used_memory_mb=52, name="nvidia-cuda-mps-server"),),
+    )
+    environ = {"CUDA_VISIBLE_DEVICES": gpu.uuid}
+
+    pool = resolve_pool("0", machine=[gpu], environ=environ, mps_enabled=True)
+    assert [item.uuid for item in pool] == [gpu.uuid]
+
+    with pytest.raises(ResourceRefused):
+        resolve_pool("0", machine=[gpu], environ=environ, mps_enabled=False)
+
+
+def test_a_stuck_utilization_counter_does_not_block_an_idle_gpu() -> None:
+    """**退行テスト。** プロセスが 0 で使用率だけ 100% の GPU を使えること。
+
+    実測で踏んだ: cuPotential が Xid 43 で落ちたあと、GPU 6,7 は
+    **プロセス 0・メモリ 0 MiB・使用率 100%** を返し続けた。計算は正しくできる
+    （`doctor --require-cuda` が期待値を返した）のに、使用率を「使用中」と読んで
+    いたので、空いている GPU で何も走らせられなかった。
+
+    計画は「コンテキストの合間に 0% に見える」罠を書いていたが、
+    **張り付く**罠は書いていなかった。
+    """
+    from kagigata.gpu import PooledGpu, check_pool_is_free
+
+    stuck = MachineGpu(
+        index=6,
+        uuid="GPU-stuck",
+        name="x",
+        utilization_pct=100.0,  # Xid のあと張り付いた
+        memory_total_mb=97_887,
+        memory_free_mb=97_887,  # 誰も使っていない
+        compute_capability=(12, 0),
+        processes=(),
+    )
+    pool = [
+        PooledGpu(
+            config_id="6",
+            cuda_index=0,
+            uuid="GPU-stuck",
+            free_vram_gb=95.6,
+            utilization_pct=100.0,
+        )
+    ]
+    check_pool_is_free(pool, machine=[stuck])
+    assert [gpu.index for gpu in free_gpus([stuck])] == [6]
+
+
+def test_an_invisible_job_is_caught_by_the_free_vram_gate() -> None:
+    """**ガードを緩めすぎないこと。**
+
+    使用率を空き判定に使わないので、名前空間をまたいで見えないジョブを捕まえる
+    のは**空き VRAM** の役目になる。他テナントが本当に仕事をしていれば、
+    ここが下限を割る。
+
+    「プロセスが見えないのにメモリが少し使われている」を拒否にするのは**駄目**で、
+    実測でコンテナ内からは常にそう見えた（ホストからは 0 MiB の GPU が、
+    コンテナ内からは 636 MiB 使用・プロセス 0）。それで拒否すると何も走らない。
+    nvidia-smi で見えないものは GPU ごとのロックファイルが捕まえる。
+    """
+    from kagigata.gpu import PooledGpu, check_pool_is_free
+
+    hidden = MachineGpu(
+        index=6,
+        uuid="GPU-hidden",
+        name="x",
+        utilization_pct=0.0,  # 合間で 0% に見えている
+        memory_total_mb=97_887,
+        memory_free_mb=5_000,  # 誰かが本気で使っている
+        compute_capability=(12, 0),
+        processes=(),
+    )
+    pool = [
+        PooledGpu(
+            config_id="6",
+            cuda_index=0,
+            uuid="GPU-hidden",
+            free_vram_gb=4.9,
+            utilization_pct=0.0,
+        )
+    ]
+    with pytest.raises(ResourceRefused, match="空き VRAM"):
+        check_pool_is_free(pool, machine=[hidden])
+    assert free_gpus([hidden]) == []
+
+
+def test_a_little_unattributed_memory_does_not_block() -> None:
+    """**コンテナ内では「プロセス 0・メモリ少し」が普通である。**
+
+    これを拒否にしていた実装を直したときの退行テスト。実測で、ホストから
+    0 MiB・0% に見える GPU が、コンテナ内からは 636 MiB 使用・プロセス 0 に
+    見えた（`nvidia-smi` が他の PID 名前空間を見られないため）。
+    """
+    from kagigata.gpu import PooledGpu, check_pool_is_free
+
+    in_container = MachineGpu(
+        index=6,
+        uuid="GPU-container-view",
+        name="x",
+        utilization_pct=0.0,
+        memory_total_mb=97_887,
+        memory_free_mb=97_887 - 636,
+        compute_capability=(12, 0),
+        processes=(),
+    )
+    pool = [
+        PooledGpu(
+            config_id="6",
+            cuda_index=0,
+            uuid="GPU-container-view",
+            free_vram_gb=95.0,
+            utilization_pct=0.0,
+        )
+    ]
+    check_pool_is_free(pool, machine=[in_container])
+    assert [gpu.index for gpu in free_gpus([in_container])] == [6]

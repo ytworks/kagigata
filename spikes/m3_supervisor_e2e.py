@@ -247,6 +247,7 @@ def main() -> int:
         config.resources.gpu_ids,
         min_free_vram_gb=config.resources.min_free_vram_gb,
         max_foreign_utilization_pct=config.resources.max_foreign_utilization_pct,
+        mps_enabled=config.resources.mps,
     )
     print(f"プール: {[gpu.uuid for gpu in pool]}", file=sys.stderr)
 

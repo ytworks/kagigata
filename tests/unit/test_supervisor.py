@@ -483,3 +483,67 @@ def test_a_killed_supervisor_does_not_leave_orphans(tmp_path: Path) -> None:
     finally:
         with contextlib.suppress(Exception):
             parent.kill()
+
+
+def test_requesting_mps_without_a_daemon_is_refused(tmp_path: Path) -> None:
+    """**MPS を要求してデーモンが居なければ止めること。**
+
+    届かないと CUDA は黙って時分割に落ちる。実測ではそれが遅いだけでなく
+    壊れた: 本番が支配する長さでスループットが 0.67 倍になり、
+    **cuPotential が Xid 43（`CUDA_ERROR_LAUNCH_FAILED`）で 4 ジョブ同時に
+    落ちた**。黙って遅くなるだけなら警告で済むが、壊れるなら止めるべき。
+    """
+    pool = [gpu("0")]
+    config = Config(  # type: ignore[call-arg]
+        resources={"gpu_ids": "0", "jobs_per_gpu": 2, "mps": True, "allow_busy_gpus": True}
+    )
+    supervisor_under_test = Supervisor(
+        config,
+        pool,
+        run_dir=tmp_path,
+        executable=[sys.executable, "-c", "import sys;sys.exit(0)", "--"],
+    )
+    job = MDJob(
+        row_id="row1",
+        pose=0,
+        replica=0,
+        target_ns=1.0,
+        seed=1,
+        job_dir=tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0",
+    )
+    with pytest.raises(ResourceRefused) as caught:
+        supervisor_under_test.run([job], made_from={})
+    assert "MPS" in str(caught.value)
+    assert "nvidia-cuda-mps-control" in caught.value.hint
+
+
+def test_mps_with_a_reachable_daemon_proceeds(tmp_path: Path) -> None:
+    """デーモンが居れば止めないこと（偽の拒否を出さない）。"""
+    pipe = tmp_path / "mps"
+    pipe.mkdir()
+    (pipe / "control").write_text("")  # デーモンが作るソケットに見立てる
+
+    pool = [gpu("0")]
+    config = Config(  # type: ignore[call-arg]
+        resources={"gpu_ids": "0", "jobs_per_gpu": 2, "mps": True, "allow_busy_gpus": True}
+    )
+    supervisor_under_test = Supervisor(
+        config,
+        pool,
+        run_dir=tmp_path,
+        executable=[sys.executable, "-c", "import sys;sys.exit(0)", "--"],
+    )
+    os.environ["CUDA_MPS_PIPE_DIRECTORY"] = str(pipe)
+    try:
+        job = MDJob(
+            row_id="row1",
+            pose=0,
+            replica=0,
+            target_ns=1.0,
+            seed=1,
+            job_dir=tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0",
+        )
+        summary = supervisor_under_test.run([job], made_from={})
+        assert summary["n_done"] == 1, summary
+    finally:
+        os.environ.pop("CUDA_MPS_PIPE_DIRECTORY", None)

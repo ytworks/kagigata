@@ -37,7 +37,7 @@ from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, ResourceRefused
 from ..files import atomic_write_json, free_disk_gb, read_json
-from ..gpu import PooledGpu, check_pool_is_free
+from ..gpu import PooledGpu, check_pool_is_free, mps_daemon_reachable
 
 #: 中断時に子プロセスへ猶予を与える秒数。チェックポイントを書く時間。
 STOP_GRACE_SECONDS = 120
@@ -215,6 +215,8 @@ class Supervisor:
         self._signalled_children = False
         #: 猶予後に SIGKILL したか。1 回だけ送る。
         self._killed_children = False
+        #: MPS の到達性を確かめたか。1 回だけ確かめる。
+        self._mps_checked = False
 
     # -- 実行 --------------------------------------------------------------
     def run(self, jobs: list[MDJob], made_from: dict[str, Any]) -> dict[str, Any]:
@@ -320,6 +322,7 @@ class Supervisor:
         environment["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if self.config.resources.mps:
             environment.setdefault("CUDA_MPS_PIPE_DIRECTORY", str(self.run_dir / ".mps"))
+            self._check_mps_once(environment["CUDA_MPS_PIPE_DIRECTORY"])
 
         command = [
             *self.executable,
@@ -397,6 +400,42 @@ class Supervisor:
         return JobState.FAILED
 
     # -- 資源の見張り ------------------------------------------------------
+    def _check_mps_once(self, pipe_directory: str) -> None:
+        """MPS を要求しているのに**デーモンに届かない**なら拒否する。
+
+        **届かないと CUDA は黙って時分割に落ちる。** 設定が
+        `jobs_per_gpu > 1` に `mps=true` を要求しているのは、時分割では利得が
+        出ないからだが、実測ではそれ以上に悪い:
+
+        - 本番が支配する長さでスループットが **0.67 倍**（損失）
+        - **cuPotential が Xid 43 で落ちた**（4 ジョブ同時に
+          `CUDA_ERROR_LAUNCH_FAILED`。ハードは健全で、アプリ起因）
+
+        黙って遅くなるだけなら警告で済むが、**壊れるなら止めるべき**である。
+        """
+        if self._mps_checked:
+            return
+        self._mps_checked = True
+        if os.environ.get("KAGIGATA_SKIP_MPS_CHECK") == "1":
+            # **測定用の抜け道。** `spikes/m3_mps_measure.sh` が「止めなければ
+            # どうなるか」を測るために使う。製品の経路では設定しない。
+            jsonio.progress("mps_check_skipped", note="KAGIGATA_SKIP_MPS_CHECK=1")
+            return
+        reachable, detail = mps_daemon_reachable(pipe_directory)
+        if reachable:
+            jsonio.progress("mps_ready", detail=detail)
+            return
+        raise ResourceRefused(
+            ErrorCode.GPU_BUSY,
+            f"resources.mps=true なのに MPS デーモンに届かない: {detail}",
+            "デーモンを起動すること（`CUDA_MPS_PIPE_DIRECTORY="
+            f"{pipe_directory} nvidia-cuda-mps-control -d`）。"
+            "あるいは resources.jobs_per_gpu を 1 に戻すこと。"
+            "届かないまま走らせると時分割になり、実測でスループットが 0.67 倍に"
+            "落ちたうえ cuPotential が Xid 43 で落ちた",
+            details={"pipe_directory": pipe_directory},
+        )
+
     def _check_resources(self, job: MDJob, slot: Slot, own_pids: Iterable[int] = ()) -> None:
         """**各ジョブの投入前に**確かめる。run の開始時だけでは足りない。
 
@@ -419,6 +458,7 @@ class Supervisor:
                 min_free_vram_gb=self.config.resources.min_free_vram_gb,
                 max_foreign_utilization_pct=self.config.resources.max_foreign_utilization_pct,
                 own_pids=own_pids,
+                mps_enabled=self.config.resources.mps,
             )
 
     # -- 中断 --------------------------------------------------------------

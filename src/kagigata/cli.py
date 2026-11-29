@@ -274,6 +274,7 @@ def run(
         min_free_vram_gb=config.resources.min_free_vram_gb,
         max_foreign_utilization_pct=config.resources.max_foreign_utilization_pct,
         allow_busy=allow_busy_gpus or config.resources.allow_busy_gpus,
+        mps_enabled=config.resources.mps,
     )
     plan = build_plan(report.rows, config, typed_mode, [gpu.uuid for gpu in pool])
 

@@ -23,9 +23,14 @@ import contextlib
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final
 
 from .errors import EnvironmentNotReady, ErrorCode, ResourceRefused, UsageError
+
+#: MPS のサーバプロセスの名前。MPS 有りのとき、クライアントの仕事はこのプロセスに
+#: 付け替えられるので、自分の MPS サーバを「他ジョブ」と数えないために要る。
+MPS_SERVER_NAME: Final = "nvidia-cuda-mps-server"
 
 #: 他ジョブが載っているとみなす使用率の既定閾値（%）。
 DEFAULT_MAX_FOREIGN_UTILIZATION_PCT: Final = 20.0
@@ -316,6 +321,7 @@ def resolve_pool(
     min_free_vram_gb: float = DEFAULT_MIN_FREE_VRAM_GB,
     max_foreign_utilization_pct: float = DEFAULT_MAX_FOREIGN_UTILIZATION_PCT,
     allow_busy: bool = False,
+    mps_enabled: bool = False,
 ) -> list[PooledGpu]:
     """GPU プールを解決する。既定値は無い。
 
@@ -381,6 +387,7 @@ def resolve_pool(
             machine=rows if machine is not None else list(by_uuid.values()),
             min_free_vram_gb=min_free_vram_gb,
             max_foreign_utilization_pct=max_foreign_utilization_pct,
+            mps_enabled=mps_enabled,
         )
     return pool
 
@@ -420,6 +427,7 @@ def check_pool_is_free(
     min_free_vram_gb: float = DEFAULT_MIN_FREE_VRAM_GB,
     max_foreign_utilization_pct: float = DEFAULT_MAX_FOREIGN_UTILIZATION_PCT,
     own_pids: Iterable[int] = (),
+    mps_enabled: bool = False,
 ) -> None:
     """プールの各 GPU に他ジョブが載っていないことを確かめる。
 
@@ -428,6 +436,13 @@ def check_pool_is_free(
     `own_pids` は**自分が起こした MD ジョブの PID**。これを渡さないと、
     `jobs_per_gpu > 1` のときに**自分の 1 本目を「他のプロセス」として拒否する**
     （実測で踏んだ。2 本目の投入が `GPU_BUSY` で落ちた）。
+
+    `mps_enabled` のときは `nvidia-cuda-mps-server` を他ジョブと数えない。
+    MPS を使うと**クライアントの仕事がサーバのプロセスに付け替えられる**ので、
+    自分の MPS サーバが「他のプロセスが使用中」として出てくる（実測で踏んだ。
+    MPS 有りの測定が `GPU_BUSY` で落ちた）。**ただし空き VRAM の検査は外さない** —
+    サーバが大きなメモリを抱えているなら、それは他テナントのクライアントが
+    その口を使っているということなので、そちらで捕まえる。
 
     使用率の検査も、載っているのが自分のジョブだけなら飛ばす。使用率は GPU 単位の
     値なので、自分の仕事で 90% になっているのを「他ジョブが居る」と読めない。
@@ -443,10 +458,38 @@ def check_pool_is_free(
         gpu = by_uuid.get(entry.uuid)
         if gpu is None:
             continue  # 調べられないなら止めない。CUDA が後で文句を言う。
-        foreign = [p for p in gpu.processes if p.pid not in mine]
+        foreign = [
+            process
+            for process in gpu.processes
+            if process.pid not in mine and not (mps_enabled and _is_mps_server(process.name))
+        ]
+        # **使用率で「空き」を判定しない。** 実測で 2 通りの外し方を踏んだ:
+        #
+        #   - コンテキストの合間に瞬間的に 0% に見える（計画が書いていた罠。
+        #     だから GPU ごとのロックファイルがある）
+        #   - **Xid 43 のあと 100% に張り付く。** プロセスが 0 で、計算は正しく
+        #     できるのに、使用率だけが 100% を返し続けた。これを「使用中」と
+        #     読むと、空いている GPU で何も走らせられなくなる
+        #
+        # **「プロセスが見えないのにメモリが使われている」も使えない。**
+        # 一度それで拒否する実装にしたが、**コンテナの中では `nvidia-smi` が
+        # 他の PID 名前空間のプロセスを見られない**ので、これは日常的に起きる
+        # （実測: ホストからは 0 MiB・0% の GPU が、コンテナ内からは
+        # 636 MiB 使用・プロセス 0 に見えた）。これを拒否にすると、空いている
+        # GPU で何も走らせられない。
+        #
+        # 残る信号は 2 つだけで、どちらも意味がある:
+        #
+        #   - **見えている他ジョブのプロセス**（ホストからは確実に見える）
+        #   - **空き VRAM**（名前空間に関係なく NVML が報告する。他テナントが
+        #     本当に仕事をしていれば、ここが下限を割る）
+        #
+        # nvidia-smi では見えないもの（コンテキストの合間の別の kagigata run）は
+        # **GPU ごとのロックファイル**が捕まえる。計画がガードを 2 重にしている
+        # 理由がこれで、片方だけでは足りない。
+        #
         # 自分のジョブだけが載っているなら、使用率は自分が作ったもの。
-        occupied_by_others = bool(foreign) or not gpu.processes
-        busy = occupied_by_others and gpu.utilization_pct > max_foreign_utilization_pct
+        busy = bool(foreign) and gpu.utilization_pct > max_foreign_utilization_pct
         starved = gpu.free_vram_gb < min_free_vram_gb
         if not (foreign or busy or starved):
             continue
@@ -470,22 +513,59 @@ def check_pool_is_free(
         )
 
 
+def mps_daemon_reachable(pipe_directory: str | Path | None = None) -> tuple[bool, str]:
+    """MPS のデーモンに届くかを確かめる。(届くか, 説明) を返す。
+
+    **要求しただけでは MPS にならない。** `CUDA_MPS_PIPE_DIRECTORY` にデーモンが
+    居なければ、CUDA は黙って通常の時分割に落ちる。そして時分割は実測で:
+
+    - 本番が支配する長さで**スループットが 0.67 倍**（損失）
+    - **cuPotential が Xid 43 で落ちた**（4 ジョブ同時に
+      `CUDA_ERROR_LAUNCH_FAILED`。ハードは健全で、アプリ起因のチャネル障害）
+
+    つまり「MPS を要求したのに実は時分割」は、遅いだけでなく壊れる。
+    設定の宣言を信じるのではなく、**実際に届くかを見る**。
+    """
+    directory = Path(
+        pipe_directory
+        if pipe_directory is not None
+        else os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "/tmp/nvidia-mps")
+    )
+    control = directory / "control"
+    if not control.exists():
+        return False, f"{control} が無い（MPS デーモンが居ない）"
+    return True, f"{control} にデーモンが居る"
+
+
+def _is_mps_server(name: str) -> bool:
+    """MPS のサーバプロセスか。名前はパス付きで来ることがある。"""
+    return MPS_SERVER_NAME in str(name).rsplit("/", 1)[-1]
+
+
 def free_gpus(
     machine: list[MachineGpu] | None = None,
     *,
     min_free_vram_gb: float = DEFAULT_MIN_FREE_VRAM_GB,
     max_foreign_utilization_pct: float = DEFAULT_MAX_FOREIGN_UTILIZATION_PCT,
 ) -> list[MachineGpu]:
-    """他ジョブが載っていない GPU。`doctor` が「これを使え」と示すために使う。"""
+    """他ジョブが載っていない GPU。`doctor` が「これを使え」と示すために使う。
+
+    判定は `check_pool_is_free` と同じ理屈にする。**使用率だけで「使用中」と
+    言わない** — Xid 43 のあと、プロセスが 0 で計算もできるのに使用率が 100% に
+    張り付いた実例がある（それを使用中と読むと、空いている GPU を一覧から
+    落としてしまう）。見えるプロセスが無いときはメモリで判定する。
+    """
     rows = query_machine_gpus() if machine is None else list(machine)
     own_pid = os.getpid()
-    return [
-        gpu
-        for gpu in rows
-        if not [p for p in gpu.processes if p.pid != own_pid]
-        and gpu.utilization_pct <= max_foreign_utilization_pct
-        and gpu.free_vram_gb >= min_free_vram_gb
-    ]
+    free: list[MachineGpu] = []
+    for gpu in rows:
+        foreign = [process for process in gpu.processes if process.pid != own_pid]
+        if foreign:
+            continue
+        if gpu.free_vram_gb < min_free_vram_gb:
+            continue
+        free.append(gpu)
+    return free
 
 
 __all__ = [
@@ -497,6 +577,7 @@ __all__ = [
     "VisibleGpu",
     "check_pool_is_free",
     "free_gpus",
+    "mps_daemon_reachable",
     "parse_gpu_ids",
     "query_machine_gpus",
     "resolve_pool",
