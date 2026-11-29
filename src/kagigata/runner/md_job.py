@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import signal
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +84,36 @@ def system_dir_for(run_dir: RunDir, row_id: str, pose: int) -> Path:
     return run_dir.row_dir(row_id) / "md" / f"pose_{pose}" / SYSTEM_DIRNAME
 
 
+#: ハートビートを書く間隔（秒）。`HEARTBEAT_STALE_SECONDS`（600）より十分短く、
+#: かつ `job.json` を叩きすぎない値。20 ns の run で約 120 回。
+HEARTBEAT_INTERVAL_SECONDS = 30.0
+
+
+def _heartbeat_writer(job: MDJob) -> Callable[[int, float], None]:
+    """走行中に `job.json` を更新する関数を作る。
+
+    **`completed_ns` は書かない。** あれは「ここから再開してよい」地点であり、
+    チェックポイントが置かれた後でなければ進めてはいけない（進めると、再開が
+    終わっていない計算を終わったことにする）。ここが書くのは進捗の報告専用の
+    `progress_ns` と、生存の印になる `updated_at` だけ。
+
+    **生存の印が無いと何が起きるか。** `needs_running` は `running` のまま
+    ハートビートが 600 秒古いジョブを「見捨てられた」とみなして再投入する。
+    走行中の 20 ns のジョブがそう判定されると、**同じディレクトリに 2 つの
+    プロセスが軌道を書く**。静かに壊れる種類の失敗で、孤児プロセスより重い。
+    """
+    last = [time.monotonic()]
+
+    def write(frames: int, progress_ns: float) -> None:
+        now = time.monotonic()
+        if now - last[0] < HEARTBEAT_INTERVAL_SECONDS:
+            return
+        last[0] = now
+        job.write_state(progress_ns=round(progress_ns, 4), n_frames_so_far=frames)
+
+    return write
+
+
 def _install_sigterm_handler() -> None:
     """SIGTERM を `SystemExit` に変える。
 
@@ -132,6 +163,7 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
 
     _install_sigterm_handler()
     started = time.perf_counter()
+    heartbeat = _heartbeat_writer(job)
     try:
         output = run_md(
             job.job_dir,
@@ -141,6 +173,7 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
             seed=seed,
             ligand_indices=ligand_indices,
             resume_from_ns=resume_from_ns,
+            on_frame=heartbeat,
         )
     except BaseException as error:
         # **失敗も状態として書く。** 書かずに落ちると、スーパーバイザは

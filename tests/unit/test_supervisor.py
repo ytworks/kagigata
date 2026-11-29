@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import sys
@@ -425,3 +426,60 @@ def test_a_job_that_ignores_sigterm_is_killed_after_the_grace_period(
     assert summary["stopped"] is True
     # SIGKILL されたジョブは中断扱い（チェックポイントは書けていない）。
     assert summary["n_interrupted"] + summary["n_failed"] == 1, summary
+
+
+def test_a_killed_supervisor_does_not_leave_orphans(tmp_path: Path) -> None:
+    """**退行テスト。** スーパーバイザを `kill -9` したとき、子が孤児として
+    走り続けないこと。
+
+    実 GPU で確かめたら、親を `kill -9` した 8 秒後も 2 本の子が走り続け、
+    GPU を 698 MiB ずつ掴んだままだった。`start_new_session=True` は
+    「中断時にグループごと落とせる」と同時に「親が死んでも生き残る」を意味する。
+    `PR_SET_PDEATHSIG` で、親が死んだ子に SIGTERM が届くようにした。
+
+    ここではスーパーバイザ役を別プロセスに演じさせ、それを `kill -9` する。
+    """
+    import subprocess as sp
+    import textwrap
+
+    marker = tmp_path / "child_was_alive.txt"
+    # 親役: 子を 1 つ起こして寝る。子役: SIGTERM を受けたら印を消して終わる。
+    child_code = (
+        "import signal,sys,time,pathlib;"
+        f"p=pathlib.Path({str(marker)!r});"
+        "p.write_text('alive');"
+        "signal.signal(signal.SIGTERM, lambda *a: (p.unlink(missing_ok=True), sys.exit(130)));"
+        "time.sleep(120)"
+    )
+    parent_code = textwrap.dedent(f"""
+        import subprocess, sys, time
+        sys.path.insert(0, {str(Path(__file__).resolve().parents[2] / "src")!r})
+        from kagigata.runner.supervisor import _die_with_parent
+        subprocess.Popen(
+            [sys.executable, "-c", {child_code!r}],
+            start_new_session=True,
+            preexec_fn=_die_with_parent,
+        )
+        time.sleep(120)
+    """)
+    parent = sp.Popen([sys.executable, "-c", parent_code])
+    try:
+        for _ in range(100):  # 子が印を書くのを待つ
+            if marker.exists():
+                break
+            time.sleep(0.1)
+        assert marker.exists(), "子が起きていない（テストの前提が崩れている）"
+
+        parent.kill()  # kill -9
+        parent.wait(timeout=10)
+
+        for _ in range(100):  # 子が SIGTERM を受けて片付けるのを待つ
+            if not marker.exists():
+                break
+            time.sleep(0.1)
+        assert not marker.exists(), (
+            "親を kill -9 したのに子が走り続けている（孤児。GPU を掴んだままになる）"
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            parent.kill()

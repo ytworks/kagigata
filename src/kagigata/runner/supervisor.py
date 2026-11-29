@@ -46,6 +46,28 @@ STOP_GRACE_SECONDS = 120
 HEARTBEAT_STALE_SECONDS = 600
 
 
+#: `prctl(PR_SET_PDEATHSIG)` の番号（Linux）。
+_PR_SET_PDEATHSIG = 1
+
+
+def _die_with_parent() -> None:
+    """子に「親が死んだら SIGTERM」を設定する（fork 後・exec 前に走る）。
+
+    Linux 固有。`subprocess` はこれを露出しないので `prctl` を直接呼ぶ。
+    失敗しても黙って続ける — **これは安全網であって、正常な終了経路ではない**
+    （正常な中断は `_terminate_children` が送る SIGTERM）。設定できない環境では
+    `kill -9` のとき孤児が残るだけで、再開の判定はハートビートで効く。
+    """
+    import ctypes
+    import ctypes.util
+
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+    except Exception:  # pragma: no cover - 環境依存。失敗しても続ける
+        pass
+
+
 class JobState(StrEnum):
     """ジョブの状態。`job.json` が唯一の真実。"""
 
@@ -319,9 +341,15 @@ class Supervisor:
             stdout=log,
             stderr=subprocess.STDOUT,
             env=environment,
-            # **プロセスグループを分ける。** 中断時にグループごと止められ、
-            # 孤児を残さない。
+            # **プロセスグループを分ける。** 中断時にグループごと止められる。
             start_new_session=True,
+            # **親が死んだら SIGTERM を受け取る。** `start_new_session` は
+            # 「親が死んでも生き残る」も意味するので、これだけだと
+            # `kill -9` でスーパーバイザを落としたとき子が**孤児として走り続け、
+            # GPU を掴んだままになる**（実測で 698 MiB × 2 が残った）。
+            # SIGTERM にしておくと、子は中断の作法どおりチェックポイントを書いて
+            # exit 130 で終わるので、再開が `completed_ns` から続けられる。
+            preexec_fn=_die_with_parent,
         )
         job.write_state(state=str(JobState.RUNNING), pid=process.pid)
         jsonio.progress(

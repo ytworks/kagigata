@@ -392,6 +392,28 @@ def stage_md_run(ctx: click.Context, output_dir: str, job_id: str, config_path: 
 
 
 # --------------------------------------------------------------------------
+# status（副作用のないポーリング面）
+# --------------------------------------------------------------------------
+@cli.command(name="status")
+@click.option("--output", "output_dir", required=True, help="run ディレクトリ。")
+@click.pass_context
+def status_command(ctx: click.Context, output_dir: str) -> None:
+    """run の現状を返す。**何も書かない。ロックも取らない。**
+
+    走っている run に並べて何度でも呼べる。返すのはステージ別の進捗、ジョブごとの
+    状態・`completed_ns`・試行回数・**ログの場所**、GPU（UUID）、ディスクの空き、
+    そして ETA（仮定した値も併記するので検算できる）。
+
+    `running` と書いてあるのに pid が消えているジョブには印が付く。`kill -9` された
+    ジョブはそう見えるので、「走っている」と誤解しないための区別である。
+    """
+    from .runner.status import status_report
+
+    settings = _settings(ctx)
+    jsonio.emit(jsonio.ok(status_report(output_dir)), fmt=settings.fmt)
+
+
+# --------------------------------------------------------------------------
 # schema
 # --------------------------------------------------------------------------
 @cli.command(name="schema")

@@ -215,3 +215,144 @@ def test_interrupted_run_records_only_the_frames_it_wrote(
     assert recorded["n_frames_planned"] > 2
     expected_ns = 0.00004 + 2 * config.md.save_interval_ps / 1000.0
     assert recorded["completed_ns"] == pytest.approx(expected_ns)
+
+
+# --------------------------------------------------------------------------
+# 4. 会計に入っていないセグメントを捨てる（**退行テスト**）
+# --------------------------------------------------------------------------
+def test_segments_not_counted_in_completed_ns_are_discarded(tmp_path: Path) -> None:
+    """**`kill -9` された試行の残りを消すこと。**
+
+    実測で踏んだ: スーパーバイザを殺したジョブは `completed_ns=0` のまま
+    128 フレーム入りの `traj.000.xtc` を残した。チェックポイントが無いので
+    再開は 0 からやり直して `traj.001.xtc` を書く。解析は `traj.*.xtc` を全部
+    読むので、同じ時間帯のフレームが 2 回入る。目に見えない壊れ方。
+    """
+    import mdtraj
+    import numpy as np
+
+    from kagigata.stages.md import discard_unaccounted_segments
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    save_interval_ps = 10.0
+
+    def write_segment(name: str, n_frames: int) -> Path:
+        path = job_dir / name
+        coordinates = np.zeros((n_frames, 3, 3), dtype=np.float32)
+        with mdtraj.formats.XTCTrajectoryFile(str(path), "w") as handle:
+            handle.write(coordinates)
+        return path
+
+    first = write_segment("traj.000.xtc", 5)  # 0.05 ns ぶん
+    second = write_segment("traj.001.xtc", 3)  # 会計に入っていない
+    third = write_segment("traj.002.xtc", 2)  # 同上
+
+    # completed_ns = 0.05 → 最初のセグメントだけが会計に入っている。
+    removed = discard_unaccounted_segments(job_dir, 0.05, save_interval_ps)
+
+    assert first.exists(), "会計に入っているセグメントを消した"
+    assert not second.exists()
+    assert not third.exists()
+    assert {path.name for path in removed} == {"traj.001.xtc", "traj.002.xtc"}
+
+
+def test_nothing_is_discarded_when_everything_is_accounted(tmp_path: Path) -> None:
+    """全部が会計に入っているなら何も消さないこと（正常な再開を壊さない）。"""
+    import mdtraj
+    import numpy as np
+
+    from kagigata.stages.md import discard_unaccounted_segments
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    for index, n_frames in enumerate((5, 3)):
+        with mdtraj.formats.XTCTrajectoryFile(str(job_dir / f"traj.{index:03d}.xtc"), "w") as h:
+            h.write(np.zeros((n_frames, 3, 3), dtype=np.float32))
+
+    # 8 フレーム × 10 ps = 0.08 ns
+    removed = discard_unaccounted_segments(job_dir, 0.08, 10.0)
+    assert removed == []
+    assert len(list(job_dir.glob("traj.*.xtc"))) == 2
+
+
+def test_a_truncated_segment_is_discarded(tmp_path: Path) -> None:
+    """読めない（切り詰められた）セグメントは捨てること。
+
+    中断で切り詰められた XTC を信用すると、フレーム数が合わなくなる。
+    """
+    from kagigata.stages.md import discard_unaccounted_segments, frames_in
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    broken = job_dir / "traj.000.xtc"
+    broken.write_bytes(b"\x00\x01\x02not an xtc")
+
+    assert frames_in(broken) == 0
+    removed = discard_unaccounted_segments(job_dir, 0.0, 10.0)
+    assert removed == [broken]
+    assert not broken.exists()
+
+
+def test_run_md_discards_unaccounted_segments_before_writing(tmp_path: Path) -> None:
+    """**配線を守る。** `run_md` が実際に会計外セグメントを消すこと。
+
+    上の 3 件はヘルパを直接見ているので、`run_md` が呼ばなくなっても通る。
+    ここは `run_md` 経由で確かめる。
+    """
+    import mdtraj
+    import numpy as np
+    from openmm import app, unit
+
+    from kagigata.engines.backend import StockOpenMM
+    from kagigata.prep.system import BuiltSystem
+    from kagigata.stages import md as md_module
+    from kagigata.stages.md import frames_in
+
+    system, topology, positions = _vacuum_system()
+    built = BuiltSystem(
+        system=system, topology=topology, positions=positions, n_atoms=system.getNumParticles()
+    )
+    config = Config.model_validate(
+        {"md": {"save_interval_ps": 0.04, "timestep_fs": 4.0, "ns": 0.0002}}
+    )
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+
+    # 殺された試行の残り: completed_ns に入っていないフレーム。
+    stale = job_dir / "traj.000.xtc"
+    with mdtraj.formats.XTCTrajectoryFile(str(stale), "w") as handle:
+        handle.write(np.zeros((7, 3, 3), dtype=np.float32))
+
+    integrator = openmm.LangevinMiddleIntegrator(
+        300 * unit.kelvin, 1.0 / unit.picosecond, 4.0 * unit.femtoseconds
+    )
+    seed_simulation = app.Simulation(
+        topology, system, integrator, openmm.Platform.getPlatformByName("CPU")
+    )
+    seed_simulation.context.setPositions(positions)
+    seed_simulation.saveState(str(job_dir / "state.xml.gz"))
+    del seed_simulation
+
+    output = md_module.run_md(
+        job_dir,
+        built,
+        config,
+        target_ns=0.00012,
+        seed=7,
+        ligand_indices=np.arange(10),
+        # **0 から再開する**（チェックポイントはあるが進捗は会計されていない）。
+        resume_from_ns=0.0,
+        backend=StockOpenMM(),
+    )
+
+    # **消したあと新しいセグメントが同じ名前になる**（0 本から数え直すので
+    # `traj.000.xtc`）。したがって名前の有無では見ない。見るのはフレーム数で、
+    # これが二重計上そのものの検査になる。
+    assert [path.name for path in output.segments] == ["traj.000.xtc"]
+    assert output.n_frames == 3
+    total = sum(frames_in(path) for path in output.segments)
+    assert total == 3, (
+        f"ディスク上のフレームが {total} 個ある。会計外の 7 個が残っていると "
+        f"解析がそれも読んで二重に数える"
+    )

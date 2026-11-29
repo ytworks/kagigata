@@ -22,6 +22,7 @@ XTC への追記は脆く、静かに誤った軌道を作る。
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -115,6 +116,54 @@ def next_segment(job_dir: Path) -> tuple[Path, int]:
     return job_dir / f"traj.{number:03d}.xtc", number
 
 
+def frames_in(segment: Path) -> int:
+    """セグメントのフレーム数。読めないものは 0 とする（捨てる対象になる）。"""
+    import mdtraj
+
+    try:
+        with mdtraj.open(str(segment)) as handle:
+            return len(handle)
+    except (OSError, ValueError, IndexError):
+        # 切り詰められた XTC はここに来る。中身が信用できないので捨てる。
+        return 0
+
+
+def discard_unaccounted_segments(
+    job_dir: Path, resume_from_ns: float, save_interval_ps: float
+) -> list[Path]:
+    """`completed_ns` に数えられていないセグメントを消す。消したものを返す。
+
+    **これが無いと、`kill -9` された run がフレームを二重に数えさせる。**
+    実測で踏んだ: スーパーバイザを殺したジョブは `completed_ns=0` のまま
+    128 フレーム入りの `traj.000.xtc` を残した。チェックポイントが無いので
+    再開は 0 からやり直し、`traj.001.xtc` を書く。解析は `traj.*.xtc` を全部
+    読むので、同じ時間帯のフレームが 2 回入る。**目に見えない壊れ方。**
+
+    `completed_ns` はチェックポイントを置いた後でしか進まないので、
+    「会計に入っているフレーム数」は常にセグメントの境界に一致する。したがって
+    各セグメントは丸ごと会計に入っているか、丸ごと入っていないかのどちらか。
+    """
+    per_frame_ns = save_interval_ps / 1000.0
+    accounted = round(resume_from_ns / per_frame_ns) if per_frame_ns > 0 else 0
+    removed: list[Path] = []
+    seen = 0
+    for segment in sorted(job_dir.glob("traj.*.xtc")):
+        if seen >= accounted:
+            segment.unlink(missing_ok=True)
+            removed.append(segment)
+            continue
+        seen += frames_in(segment)
+    if removed:
+        jsonio.progress(
+            "md_discard_segments",
+            removed=[path.name for path in removed],
+            accounted_frames=accounted,
+            note="completed_ns に数えられていないセグメント（中断されたまま"
+            "チェックポイントを書けなかった試行の残り）を消した",
+        )
+    return removed
+
+
 def run_md(
     job_dir: Path,
     built: Any,
@@ -125,6 +174,7 @@ def run_md(
     ligand_indices: np.ndarray,
     resume_from_ns: float = 0.0,
     backend: Backend | None = None,
+    on_frame: Callable[[int, float], None] | None = None,
 ) -> MDOutput:
     """1 run を走らせる。`resume_from_ns` から続ける。"""
     import mdtraj
@@ -170,6 +220,10 @@ def run_md(
     if not subset_topology.exists():
         _write_subset_topology(subset_topology, simulation, subset)
 
+    # **会計に入っていないセグメントを先に消す。** `kill -9` された試行が残した
+    # フレームは `completed_ns` に入っていないので、残すと解析が二重に数える。
+    discard_unaccounted_segments(job_dir, resume_from_ns, config.md.save_interval_ps)
+
     segment, _number = next_segment(job_dir)
     remaining_ns = max(0.0, target_ns - resume_from_ns)
     steps_per_frame = max(1, round(config.md.save_interval_ps * 1000.0 / config.md.timestep_fs))
@@ -190,6 +244,15 @@ def run_md(
         for _frame in range(n_frames):
             simulation.step(steps_per_frame)
             frames_written += 1
+            if on_frame is not None:
+                # **走行中の進捗を外に出す。** これが無いと `job.json` の
+                # `updated_at` が起動時刻で止まり、長い run が
+                # 「見捨てられたジョブ」と判定されて**二重に投入される**
+                # （同じディレクトリに 2 プロセスが書く）。
+                on_frame(
+                    frames_written,
+                    resume_from_ns + frames_written * config.md.save_interval_ps / 1000.0,
+                )
     except (KeyboardInterrupt, SystemExit):
         # ここで飲むのは、下でチェックポイントと実績を書くため。
         # 呼び出し側は `MDOutput.interrupted` を見て状態を決める。
