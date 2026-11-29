@@ -1,0 +1,369 @@
+"""リガンド側ファーマコフォアの同定と幾何。
+
+守るのは3つ。
+
+1. **対応表の規約。** 取り違えると出力の化学的な意味が反転する。
+2. **対称等価原子の畳み込み。** 畳まないと1つのファーマコフォアが占有率半分の
+   2 行に割れ、どちらも報告ティアを下回って消える。
+3. **方向の平均。** 芳香環の法線は単純なベクトル平均をすると打ち消し合う。
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from kagigata.io.schema import INTERACTION_TYPES, PHARMACOPHORE_TYPES
+from kagigata.pharm.mapping import (
+    EXCLUDED,
+    MAPPINGS,
+    DirectionKind,
+    PointRule,
+    mapping_for,
+    residue_group,
+)
+from kagigata.pharm.points import (
+    mean_direction,
+    orient_towards,
+    point_from_atoms,
+    position_statistics,
+    ring_normal,
+)
+
+Chem = pytest.importorskip("rdkit.Chem", reason="科学スタックのある環境でのみ回す")
+
+
+def mol(smiles: str):
+    return Chem.AddHs(Chem.MolFromSmiles(smiles))
+
+
+def atoms_of(molecule, element: str) -> list[int]:
+    return [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == element]
+
+
+# --------------------------------------------------------------------------
+# 対応表
+# --------------------------------------------------------------------------
+def test_donor_and_acceptor_are_from_the_ligands_point_of_view() -> None:
+    """**実測で確認した規約**（test_prolif_conventions.py）。
+
+    取り違えると `Donor` と書くべきところに `Acceptor` が出る。
+    """
+    assert mapping_for("HBDonor").pharmacophore_type == "Donor"
+    assert mapping_for("HBAcceptor").pharmacophore_type == "Acceptor"
+    assert mapping_for("HBDonor").role == "ligand_donates"
+
+
+def test_donor_point_is_the_heavy_atom() -> None:
+    """`HBDonor` は (重原子, 水素) の2原子を返すので、重心を取ると水素側へずれる。"""
+    assert mapping_for("HBDonor").point_rule is PointRule.HEAVY_ATOM
+
+
+def test_aromatic_point_is_the_ring_centroid() -> None:
+    for name in ("PiStacking", "FaceToFace", "EdgeToFace", "PiCation"):
+        assert mapping_for(name).point_rule is PointRule.RING_CENTROID
+        assert mapping_for(name).pharmacophore_type == "Aromatic"
+
+
+def test_charged_groups_use_the_group_centroid() -> None:
+    """**片方の酸素を使ってはいけない。** どちらが返るかはフレームごとに変わる。"""
+    for name in ("Cationic", "Anionic", "CationPi"):
+        assert mapping_for(name).point_rule is PointRule.GROUP_CENTROID
+
+
+def test_hydrophobic_uses_the_whole_feature() -> None:
+    """接触した1原子だけだと、同じ基の別の原子が接触したフレームで点が飛ぶ。"""
+    assert mapping_for("Hydrophobic").point_rule is PointRule.FEATURE_CENTROID
+
+
+def test_ring_directions_are_axial() -> None:
+    """環の法線は符号に意味が無い軸。平均の取り方が違う。"""
+    for name in ("PiStacking", "FaceToFace", "EdgeToFace", "PiCation"):
+        assert mapping_for(name).direction is DirectionKind.AXIAL
+
+
+def test_hbond_directions_are_polar() -> None:
+    assert mapping_for("HBDonor").direction is DirectionKind.POLAR
+    assert mapping_for("HBAcceptor").direction is DirectionKind.POLAR
+
+
+def test_every_mapped_type_is_an_rdkit_feature_family() -> None:
+    """**kagiana が読める語彙であること。** 独自の名前を混ぜると渡らなくなる。"""
+    for mapping in MAPPINGS:
+        assert mapping.pharmacophore_type in PHARMACOPHORE_TYPES, mapping.interaction
+
+
+def test_every_mapping_appears_in_the_output_vocabulary() -> None:
+    """出力スキーマと対応表がずれていないこと。"""
+    mapped = {mapping.interaction for mapping in MAPPINGS}
+    assert mapped == set(INTERACTION_TYPES), (
+        f"対応表と出力スキーマがずれている: 表のみ {mapped - set(INTERACTION_TYPES)}, "
+        f"スキーマのみ {set(INTERACTION_TYPES) - mapped}"
+    )
+
+
+def test_excluded_interactions_are_refused_with_a_reason() -> None:
+    """黙って落とすのではなく理由を持つ。"""
+    assert "VdWContact" in EXCLUDED
+    with pytest.raises(KeyError, match="採用していない"):
+        mapping_for("VdWContact")
+
+
+def test_an_unknown_interaction_says_what_to_do() -> None:
+    """ProLIF が新しい相互作用を追加したときに、黙って落とさない。"""
+    with pytest.raises(KeyError, match="MAPPINGS に足す"):
+        mapping_for("SomeNewInteraction")
+
+
+def test_stacking_subtypes_are_kept_apart() -> None:
+    """FaceToFace と EdgeToFace は環の置き方が違うので潰さない。"""
+    assert mapping_for("FaceToFace").subtype == "FaceToFace"
+    assert mapping_for("EdgeToFace").subtype == "EdgeToFace"
+
+
+def test_residue_groups_cover_the_standard_amino_acids() -> None:
+    """PPI でどの残基を模倣すべきかが分かるようにする。"""
+    for resname, (group, family) in (
+        ("ARG", ("guanidinium", "PosIonizable")),
+        ("ASP", ("carboxylate", "NegIonizable")),
+        ("TRP", ("indole", "Aromatic")),
+        ("LEU", ("isobutyl", "Hydrophobe")),
+    ):
+        assert residue_group(resname) == (group, family)
+
+
+def test_unknown_residue_does_not_guess() -> None:
+    """非標準残基に種を推測で付けると、出力の意味が静かに狂う。"""
+    group, family = residue_group("XYZ")
+    assert group == ""
+    assert family == "Hydrophobe"
+
+
+# --------------------------------------------------------------------------
+# **対称等価原子の畳み込み** — 畳まないと行が割れて消える
+# --------------------------------------------------------------------------
+def test_carboxylate_oxygens_fold() -> None:
+    """**看板の例。** グラフ対称だけでは畳めない（`=O` と `[O-]` は非等価）。
+
+    畳まないと、フレームごとにどちらが H 結合に参加したかで別フィーチャになり、
+    1 つのファーマコフォアが占有率半分の 2 行に割れる。
+    """
+    from kagigata.pharm.symmetry import fold, key_for
+
+    molecule = mol("CC(=O)[O-]")
+    oxygens = atoms_of(molecule, "O")
+    assert len(oxygens) == 2
+    assert key_for(molecule, [oxygens[0]]) == key_for(molecule, [oxygens[1]])
+    assert set(fold(molecule, [oxygens[0]])) == set(oxygens)
+
+
+def test_graph_symmetry_alone_would_not_fold_the_carboxylate() -> None:
+    """**なぜ共鳴の表が要るのかの裏取り。**
+
+    RDKit の canonical rank は 2 つの酸素に違う順位を付ける。これだけに頼ると
+    畳めない（実際に最初の実装がそうなっていた）。
+    """
+    molecule = mol("CC(=O)[O-]")
+    oxygens = atoms_of(molecule, "O")
+    ranks = list(Chem.CanonicalRankAtoms(molecule, breakTies=False))
+    assert ranks[oxygens[0]] != ranks[oxygens[1]], (
+        "グラフ対称で畳めてしまうなら、共鳴の表は不要になる"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "smiles", "element", "expected_atoms"),
+    [
+        ("ニトロ", "c1ccccc1[N+](=O)[O-]", "O", 2),
+        ("スルホナート", "CS(=O)(=O)[O-]", "O", 3),
+        ("グアニジニウム", "CCCNC(=[NH2+])N", "N", 3),
+        ("リン酸", "COP(=O)([O-])[O-]", "O", 3),
+    ],
+)
+def test_resonance_groups_fold(name: str, smiles: str, element: str, expected_atoms: int) -> None:
+    from kagigata.pharm.symmetry import equivalence_classes
+
+    molecule = mol(smiles)
+    indices = atoms_of(molecule, element)
+    classes = equivalence_classes(molecule)
+    groups: dict[int, list[int]] = {}
+    for index in indices:
+        groups.setdefault(classes[index], []).append(index)
+    largest = max(len(members) for members in groups.values())
+    assert largest >= expected_atoms, f"{name}: {expected_atoms} 原子が畳まれていない"
+
+
+def test_phenyl_ring_folds_equivalent_positions() -> None:
+    """グラフ対称の側。ortho 同士・meta 同士は畳まれ、位置の違いは保たれる。"""
+    from kagigata.pharm.symmetry import equivalence_classes
+
+    molecule = mol("Cc1ccccc1")
+    carbons = atoms_of(molecule, "C")
+    classes = equivalence_classes(molecule)
+    distinct = {classes[index] for index in carbons}
+    # メチル・ipso・ortho・meta・para の 5 種
+    assert len(distinct) == 5
+
+
+def test_methyl_hydrogens_fold() -> None:
+    from kagigata.pharm.symmetry import equivalence_classes
+
+    molecule = mol("CC")
+    hydrogens = atoms_of(molecule, "H")
+    classes = equivalence_classes(molecule)
+    assert len({classes[index] for index in hydrogens}) == 1
+
+
+def test_different_features_keep_different_keys() -> None:
+    """**畳みすぎてもいけない。** 別の基が同じキーになると、別物が平均される。"""
+    from kagigata.pharm.symmetry import key_for
+
+    molecule = mol("OCCN")
+    oxygen = atoms_of(molecule, "O")[0]
+    nitrogen = atoms_of(molecule, "N")[0]
+    assert key_for(molecule, [oxygen]) != key_for(molecule, [nitrogen])
+
+
+def test_keys_are_stable_across_calls() -> None:
+    from kagigata.pharm.symmetry import key_for
+
+    molecule = mol("CC(=O)[O-]")
+    oxygen = atoms_of(molecule, "O")[0]
+    assert key_for(molecule, [oxygen]) == key_for(molecule, [oxygen])
+
+
+def test_bad_smarts_in_the_table_is_caught() -> None:
+    """表の綴り間違いを黙って通さない。"""
+    from kagigata.pharm import symmetry
+
+    original = symmetry.RESONANCE_GROUPS
+    symmetry.RESONANCE_GROUPS = (("this is not smarts((", (0, 1)),)  # type: ignore[assignment]
+    try:
+        with pytest.raises(ValueError, match="SMARTS"):
+            symmetry.equivalence_classes(mol("CC"))
+    finally:
+        symmetry.RESONANCE_GROUPS = original  # type: ignore[assignment]
+
+
+# --------------------------------------------------------------------------
+# 点の取り方
+# --------------------------------------------------------------------------
+def test_heavy_atom_rule_ignores_the_hydrogen() -> None:
+    """**重心を取ると水素側へ 0.5 Å ずれる。** 実測で確認した差。"""
+    positions = np.array([[0.0, 0, 0], [1.0, 0, 0]])  # N, H
+    point = point_from_atoms(positions, [0, 1], PointRule.HEAVY_ATOM, is_hydrogen=[False, True])
+    assert np.allclose(point, [0, 0, 0])
+    assert not np.allclose(point, positions.mean(axis=0))
+
+
+def test_heavy_atom_rule_needs_the_flags() -> None:
+    with pytest.raises(ValueError, match="is_hydrogen"):
+        point_from_atoms(np.zeros((2, 3)), [0, 1], PointRule.HEAVY_ATOM)
+
+
+def test_hydrogen_only_interaction_is_refused() -> None:
+    """水素だけの相互作用はあり得ない。黙って水素の位置を返さない。"""
+    with pytest.raises(ValueError, match="重原子が1つも無い"):
+        point_from_atoms(np.zeros((2, 3)), [0, 1], PointRule.HEAVY_ATOM, is_hydrogen=[True, True])
+
+
+def test_group_centroid_averages_the_atoms() -> None:
+    positions = np.array([[0.0, 0, 0], [2.0, 0, 0]])
+    point = point_from_atoms(positions, [0, 1], PointRule.GROUP_CENTROID)
+    assert np.allclose(point, [1.0, 0, 0])
+
+
+def test_feature_centroid_uses_the_whole_feature() -> None:
+    """接触したのは1原子でも、点は基全体の重心にする。"""
+    positions = np.array([[0.0, 0, 0], [2.0, 0, 0], [4.0, 0, 0]])
+    point = point_from_atoms(positions, [0], PointRule.FEATURE_CENTROID, feature_indices=[0, 1, 2])
+    assert np.allclose(point, [2.0, 0, 0])
+
+
+def test_no_atoms_is_refused() -> None:
+    with pytest.raises(ValueError, match="原子が1つも"):
+        point_from_atoms(np.zeros((2, 3)), [], PointRule.GROUP_CENTROID)
+
+
+# --------------------------------------------------------------------------
+# 環の法線と方向の平均
+# --------------------------------------------------------------------------
+def test_ring_normal_of_a_planar_ring() -> None:
+    """xy 平面の環なら法線は z 軸。"""
+    angles = np.linspace(0, 2 * np.pi, 6, endpoint=False)
+    ring = np.stack([np.cos(angles), np.sin(angles), np.zeros(6)], axis=1)
+    normal = ring_normal(ring, range(6))
+    assert abs(abs(float(normal[2])) - 1.0) < 1e-9
+
+
+def test_ring_normal_needs_three_points() -> None:
+    with pytest.raises(ValueError, match="3 点以上"):
+        ring_normal(np.zeros((2, 3)), [0, 1])
+
+
+def test_axial_mean_survives_flipping() -> None:
+    """**これが軸と極の違い。** 単純なベクトル平均は裏返る環で打ち消し合う。"""
+    vectors = np.array([[0.0, 0, 1.0]] * 10 + [[0.0, 0, -1.0]] * 10)
+
+    axis, cone = mean_direction(vectors, DirectionKind.AXIAL)
+    assert axis is not None
+    assert abs(abs(float(axis[2])) - 1.0) < 1e-9, "軸が出ていない"
+    assert cone == pytest.approx(0.0, abs=1e-6), "全部同じ軸なのでばらつきは 0"
+
+    # 極として扱うと打ち消し合って方向を主張できない
+    polar, _ = mean_direction(vectors, DirectionKind.POLAR)
+    assert polar is None
+
+
+def test_polar_mean_averages_directions() -> None:
+    vectors = np.array([[1.0, 0, 0], [1.0, 0, 0], [0.0, 1.0, 0]])
+    axis, cone = mean_direction(vectors, DirectionKind.POLAR)
+    assert axis is not None
+    assert float(axis[0]) > float(axis[1]) > 0.0
+    assert cone is not None and cone > 0.0
+
+
+def test_direction_none_returns_nothing() -> None:
+    vectors = np.array([[1.0, 0, 0]])
+    assert mean_direction(vectors, DirectionKind.NONE) == (None, None)
+
+
+def test_scattered_axes_report_a_wide_cone() -> None:
+    """ばらついた軸は「向きが決まらない」と伝わること。"""
+    rng = np.random.default_rng(0)
+    vectors = rng.normal(size=(200, 3))
+    _axis, cone = mean_direction(vectors, DirectionKind.AXIAL)
+    assert cone is not None and cone > 30.0
+
+
+def test_orient_towards_flips_the_axis() -> None:
+    """符号を相手の方向に揃える。揃えないと ± が混ざって平均が壊れる。"""
+    origin = np.array([0.0, 0, 0])
+    target = np.array([0.0, 0, 5.0])
+    assert np.allclose(orient_towards(np.array([0.0, 0, 1.0]), target, origin), [0, 0, 1])
+    assert np.allclose(orient_towards(np.array([0.0, 0, -1.0]), target, origin), [0, 0, 1])
+
+
+# --------------------------------------------------------------------------
+# 位置の統計
+# --------------------------------------------------------------------------
+def test_position_statistics_of_a_tight_cloud() -> None:
+    rng = np.random.default_rng(1)
+    points = rng.normal(scale=0.2, size=(500, 3))
+    stats = position_statistics(points)
+    assert abs(stats["x"]) < 0.1
+    assert stats["rmsf"] == pytest.approx(0.2 * np.sqrt(3), rel=0.2)
+    assert stats["r68"] <= stats["r90"]
+
+
+def test_anisotropy_detects_an_elongated_cloud() -> None:
+    """H 結合の点群は結合の向きに伸びる。等方を仮定した半径だけでは形が伝わらない。"""
+    rng = np.random.default_rng(2)
+    isotropic = position_statistics(rng.normal(scale=0.3, size=(500, 3)))
+    elongated = position_statistics(rng.normal(scale=[2.0, 0.1, 0.1], size=(500, 3)))
+    assert elongated["anisotropy"] > isotropic["anisotropy"]
+
+
+def test_position_statistics_refuses_a_bad_shape() -> None:
+    with pytest.raises(ValueError, match=r"\(n, 3\)"):
+        position_statistics(np.zeros((5, 2)))
