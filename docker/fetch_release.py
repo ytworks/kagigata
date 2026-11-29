@@ -77,8 +77,7 @@ def main() -> int:
     if arguments.sha256 and actual != arguments.sha256:
         arguments.out.unlink(missing_ok=True)
         print(
-            f"SHA256 が合わない: {arguments.url}\n"
-            f"  期待 {arguments.sha256}\n  実際 {actual}",
+            f"SHA256 が合わない: {arguments.url}\n  期待 {arguments.sha256}\n  実際 {actual}",
             file=sys.stderr,
         )
         return 1
