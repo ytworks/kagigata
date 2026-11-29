@@ -41,12 +41,19 @@ class GroupedObservations:
     series_by_run: dict[str, np.ndarray] = field(default_factory=dict)
     #: 参照座標系に戻した点。
     points: list[np.ndarray] = field(default_factory=list)
+    #: run ごとの点。**`sigma_between_run` を出すために分けて持つ。**
+    #: run 内のばらつきだけを位置の不確かさとして報告すると 2–3 倍過小評価する
+    #: （計画 §1.3）。混ぜてしまうと分離できないので、ここで分けておく。
+    points_by_run: dict[str, list[np.ndarray]] = field(default_factory=dict)
     #: 方向ベクトル（定義できる種のみ）。
     directions: list[np.ndarray] = field(default_factory=list)
     distances: list[float] = field(default_factory=list)
     angles: list[float] = field(default_factory=list)
     #: strict でも成立したフレーム数。
     n_strict: int = 0
+    #: タンパク質側で関与した原子名。`backbone_mediated` の判定に使う
+    #: （主鎖が媒介する H 結合は側鎖の改変では消せないので、設計上の意味が違う）。
+    protein_atom_names: set[str] = field(default_factory=set)
     #: 補助情報（PPI のリガンド側残基など）。
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -131,6 +138,63 @@ def geometric_quality(group: GroupedObservations, n_present: int) -> float:
     if n_present <= 0:
         return 0.0
     return float(min(1.0, group.n_strict / n_present))
+
+
+def position_spread(
+    points_by_run: dict[str, list[np.ndarray]], all_points: np.ndarray
+) -> dict[str, Any]:
+    """位置のばらつきを **run 内と run 間に分けて**出す。
+
+    **分けるのが要点である。** run 内のばらつきだけを位置の不確かさとして報告すると
+    2–3 倍過小評価する（計画 §1.3）。設計で同じ点に見えても、別の軌道では
+    数 Å 違う場所に座ることがある。
+
+    - `sigma_within_run`: 各 run の中での中心からの RMS を、run 間で平均したもの
+    - `sigma_between_run`: run ごとの中心が互いにどれだけ散っているか
+
+    併せて共分散の主軸（`cov_axis1_*`）と非等方性も出す。H 結合の点群は結合の
+    向きに伸びるので、等方な半径だけでは形が伝わらない。
+    """
+    out: dict[str, Any] = {}
+    per_run_centres: list[np.ndarray] = []
+    within: list[float] = []
+    for run_points in points_by_run.values():
+        array = np.asarray(run_points, dtype=float)
+        if array.ndim != 2 or len(array) == 0:
+            continue
+        centre = array.mean(axis=0)
+        per_run_centres.append(centre)
+        if len(array) > 1:
+            within.append(float(np.sqrt(np.mean(np.sum((array - centre) ** 2, axis=1)))))
+
+    if within:
+        out["sigma_within_run"] = round(float(np.mean(within)), 4)
+    if len(per_run_centres) > 1:
+        centres = np.asarray(per_run_centres, dtype=float)
+        grand = centres.mean(axis=0)
+        out["sigma_between_run"] = round(
+            float(np.sqrt(np.mean(np.sum((centres - grand) ** 2, axis=1)))), 4
+        )
+    elif per_run_centres:
+        # **1 run では run 間のばらつきを測れない。** 0 と書くと「ばらつきが無い」に
+        # 読めるので、空のままにする（偽の精度を出さない）。
+        out["sigma_between_run"] = ""
+
+    array = np.asarray(all_points, dtype=float)
+    if array.ndim == 2 and len(array) >= 3:
+        centred = array - array.mean(axis=0)
+        covariance = (centred.T @ centred) / len(centred)
+        values, vectors = np.linalg.eigh(covariance)
+        axis = vectors[:, -1]
+        total = float(values.sum())
+        largest = float(values[-1])
+        out["anisotropy"] = (
+            round(1.0 - (total - largest) / (2.0 * largest), 4) if largest > 1e-12 else 0.0
+        )
+        out["cov_axis1_x"] = round(float(axis[0]), 4)
+        out["cov_axis1_y"] = round(float(axis[1]), 4)
+        out["cov_axis1_z"] = round(float(axis[2]), 4)
+    return out
 
 
 def score_of(metrics: dict[str, Any], config: Config) -> tuple[float, dict[str, float]]:
@@ -258,6 +322,7 @@ def rank_groups(
         }
         if cluster.subsites:
             metrics["rmsf"] = cluster.subsites[0].spread_a
+        metrics.update(position_spread(group.points_by_run, points))
 
         score, components = score_of(metrics, config)
         metrics.update(components)
@@ -332,6 +397,7 @@ __all__ = [
     "convergence",
     "geometric_quality",
     "pooled_occupancy",
+    "position_spread",
     "rank_groups",
     "reproducibility",
     "score_of",
