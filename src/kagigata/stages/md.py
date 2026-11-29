@@ -376,11 +376,7 @@ def _equilibrate(simulation: Any, built: Any, config: Config, seed: int) -> None
     from openmm import unit
 
     simulation.context.setVelocitiesToTemperature(config.md.temperature_k * unit.kelvin, seed)
-    total = (
-        config.membrane.equilibration_ns
-        if built.has_membrane
-        else sum(length for _force, length in EQUILIBRATION_STAGES)
-    )
+    total = config.membrane.equilibration_ns if built.has_membrane else config.md.equilibration_ns
     scale = total / sum(length for _force, length in EQUILIBRATION_STAGES)
 
     for force, length in EQUILIBRATION_STAGES:

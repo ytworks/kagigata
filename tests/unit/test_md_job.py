@@ -158,7 +158,18 @@ def test_interrupted_run_records_only_the_frames_it_wrote(
     )
     # 1 フレームあたりのステップ数を小さくして速く回す。
     config = Config.model_validate(
-        {"md": {"save_interval_ps": 0.04, "timestep_fs": 4.0, "ns": 0.0002}}
+        {
+            "md": {
+                "save_interval_ps": 0.04,
+                "timestep_fs": 4.0,
+                "ns": 0.0002,
+                # **平衡化も縮める。** 既定の 1.1 ns は 4 fs 刻みで 275,000 ステップ。
+                # 本番 30 ステップのこの検査が平衡化の全額を払うと、単体スイートの
+                # ほぼ全部をこの 1 件が占める（実測: 1,119 秒のうち 1,089 秒 = 97%）。
+                # 検査したいのはセグメントの会計であって平衡化の長さではない。
+                "equilibration_ns": 0.0004,
+            }
+        }
     )
     job_dir = tmp_path / "job"
     job_dir.mkdir()
@@ -314,7 +325,18 @@ def test_run_md_discards_unaccounted_segments_before_writing(tmp_path: Path) -> 
         system=system, topology=topology, positions=positions, n_atoms=system.getNumParticles()
     )
     config = Config.model_validate(
-        {"md": {"save_interval_ps": 0.04, "timestep_fs": 4.0, "ns": 0.0002}}
+        {
+            "md": {
+                "save_interval_ps": 0.04,
+                "timestep_fs": 4.0,
+                "ns": 0.0002,
+                # **平衡化も縮める。** 既定の 1.1 ns は 4 fs 刻みで 275,000 ステップ。
+                # 本番 30 ステップのこの検査が平衡化の全額を払うと、単体スイートの
+                # ほぼ全部をこの 1 件が占める（実測: 1,119 秒のうち 1,089 秒 = 97%）。
+                # 検査したいのはセグメントの会計であって平衡化の長さではない。
+                "equilibration_ns": 0.0004,
+            }
+        }
     )
     job_dir = tmp_path / "job"
     job_dir.mkdir()
