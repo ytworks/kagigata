@@ -333,14 +333,63 @@ def test_per_row_overrides_are_honoured() -> None:
 
 
 def test_the_estimate_warns_when_the_run_is_long() -> None:
-    """**着手前にコストを知るための口。** 数字だけでなく、何を下げれば効くかも出す。"""
+    """**着手前にコストを知るための口。** 数字だけでなく、何を下げれば効くかも出す。
+
+    cuPotential（既定）では 10 行でも約 12 時間に収まるので、ここは stock の
+    バックエンドで 1 日を超える規模を作って助言の経路を見る。
+    """
     plan = build_plan(
-        [smallmol(f"L{i}") for i in range(10)], Config(), "small-molecule", ["GPU-a", "GPU-b"]
+        [smallmol(f"L{i}") for i in range(10)],
+        Config(md={"backend": "openmm"}),  # type: ignore[arg-type]
+        "small-molecule",
+        ["GPU-a", "GPU-b"],
     )
     assert plan.hours > 24
     assert plan.advice, "長い計画には対策を添える"
     assert any("top_n" in line for line in plan.advice)
     assert any("jobs_per_gpu" in line for line in plan.advice)
+
+
+def test_the_estimate_records_its_assumptions() -> None:
+    """**仮定を見えるようにしておく。** どのバックエンドで、どの原子数を仮定したか。
+
+    実測値に基づく数字でも、仮定が隠れていると利用者が検算できない。
+    """
+    payload = build_plan([smallmol()], Config(), "small-molecule", ["GPU-a"]).to_payload()
+    assert payload["backend"] == "cupotential"
+    assert payload["ns_per_day_per_gpu"] > 0
+    assert payload["assumed_system_atoms"] > 0
+
+
+def test_cupotential_is_faster_than_stock_in_the_estimate() -> None:
+    """実測で約 2.9 倍だったので、見積りもそう振る舞うこと。"""
+    rows = [smallmol(f"L{i}") for i in range(4)]
+    stock = build_plan(
+        rows,
+        Config(md={"backend": "openmm"}),
+        "small-molecule",
+        ["GPU-a"],  # type: ignore[arg-type]
+    )
+    cupo = build_plan(
+        rows,
+        Config(md={"backend": "cupotential"}),
+        "small-molecule",
+        ["GPU-a"],  # type: ignore[arg-type]
+    )
+    assert cupo.hours < stock.hours
+    assert stock.hours / cupo.hours == pytest.approx(2.94, rel=0.05)
+
+
+def test_throughput_falls_with_system_size() -> None:
+    """実測の傾き（大きい系ほど遅い）が保たれていること。"""
+    from kagigata.runner.plan import ns_per_day_for
+
+    for backend in ("openmm", "cupotential"):
+        small = ns_per_day_for(25_000, backend)
+        large = ns_per_day_for(100_000, backend)
+        assert small > large
+        # 25k と 100k で約 2.3 倍の差（実測 1599 対 707）
+        assert small / large == pytest.approx(2.26, rel=0.1)
 
 
 def test_a_short_run_gets_no_advice() -> None:

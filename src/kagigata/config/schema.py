@@ -196,9 +196,67 @@ class Prep(_Block):
     )
 
 
+class Membrane(_Block):
+    """膜タンパク質のための脂質二重膜。既定は無効。
+
+    設定の形は cuFEP の `MembraneConfig` に倣った（あちらの `prep/membrane.py` と
+    `prep/orient.py` を取り込む前提）。ただし kagigata には alchemical leg が無いので、
+    そのための項目（`complex_leg`, `water`）は落としてある。
+
+    **自動判定しない。** 膜タンパク質かどうかを構造から推測すると、外したときに
+    「なぜか結果が変わる」という最悪の形で間違える。利用者が決める。
+    """
+
+    enabled: bool = Field(
+        default=False,
+        description=(
+            "脂質二重膜を作るか。**既定 false で、自動判定はしない。** 膜タンパク質か"
+            "どうかを推測して外すと、利用者が気付けない形で結果が変わる"
+        ),
+    )
+    orientation: Literal["auto", "input", "slab", "memembed"] = Field(
+        default="auto",
+        description=(
+            "膜面の決め方。auto = 組み込みの手法のうち2つ以上が一致することを要求する、"
+            "input = PDB が既に配向済み（膜法線が z、膜中心が z=0）、"
+            "または手法を名前で1つ指定。**OPM/PDBTM から取った構造なら input が確実**"
+        ),
+    )
+    lipid: str = Field(default="POPC", description="脂質の種類")
+    lipid_forcefield: str = Field(default="amber19/lipid21.xml", description="脂質の力場")
+    padding_nm: float = Field(default=1.5, gt=0, description="膜面内方向のパディング（nm）")
+    equilibration_ns: float = Field(
+        default=10.0,
+        gt=0,
+        description=(
+            "二重膜の平衡化の長さ。**水系の平衡化（1 ns）より長く要る** — 脂質の"
+            "再配列は遅く、短いと膜の面積が落ち着かないまま本番に入る。"
+            "1 ポーズあたり 1 回で済む（レプリカ間で共有できる）"
+        ),
+    )
+    exclude_lipid_interactions: bool = Field(
+        default=True,
+        description=(
+            "脂質との相互作用を出力から除くか。既定 true。脂質はリガンドの周りに"
+            "大量にあり、設計の制約にはならない接触で順位付けが埋まる。"
+            "false にすると `pharmacophore_type` を持たない行として出る"
+        ),
+    )
+
+
 class MD(_Block):
     """MD。既定は 3 レプリカ × 20 ns。"""
 
+    backend: Literal["cupotential", "openmm"] = Field(
+        default="cupotential",
+        description=(
+            "計算バックエンド。**既定は cuPotential**（NVIDIA の OpenMM プラグイン）。"
+            "この箱での実測で stock OpenMM の約 2.9 倍（49k 原子系で 3200 対 1100 "
+            "ns/day）、エネルギーは 0.1% 以内で一致した。プラグインが使えない環境では "
+            "openmm にフォールバックする（`doctor` が両方を検査する）。"
+            "cuPotential は early access なので、版を固定して出力に記録する"
+        ),
+    )
     ns: float = Field(
         default=20.0,
         gt=0,
@@ -466,6 +524,7 @@ class Config(BaseModel):
     docking: Docking = Field(default_factory=Docking)
     prep: Prep = Field(default_factory=Prep)
     md: MD = Field(default_factory=MD)
+    membrane: Membrane = Field(default_factory=Membrane)
     frame: Frame = Field(default_factory=Frame)
     analysis: Analysis = Field(default_factory=Analysis)
     ranking: Ranking = Field(default_factory=Ranking)
@@ -505,6 +564,7 @@ __all__ = [
     "Config",
     "Docking",
     "Frame",
+    "Membrane",
     "Output",
     "Prep",
     "QualityControl",

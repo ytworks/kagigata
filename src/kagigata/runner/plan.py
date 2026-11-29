@@ -19,9 +19,38 @@ from typing import Any
 from ..config.schema import Config
 from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow
 
-#: 1 GPU あたりの MD の進み（ns/day）。50k 原子程度の溶媒化系、4 fs + HMR、混合精度で
-#: RTX PRO 6000 1枚の控えめな見積り。実測で置き換えてよい。
-NS_PER_DAY_PER_GPU = 300.0
+#: **実測値**。RTX PRO 6000 Blackwell 1枚、TIP3P 水箱、PME 1.0 nm、HBonds 拘束、
+#: 4 fs、混合精度、OpenMM 8.4（stock CUDA プラットフォーム）で測った ns/day。
+#: 2026-11-29 に `spikes/bench_md.py` 相当で実測（20,000 ステップ、暖機 200 ステップ後）。
+#:
+#: 最初は 300 ns/day と推測していたが、**実測は 3.7 倍速かった**。推測のままだと
+#: 見積りが桁を外し、利用者（と AI）の判断を誤らせる。
+#:
+#: 系は水箱だが、実際の 50k 原子系は約 5k がタンパク質で約 45k が水なので、
+#: スループットを決めるのは原子数と PME であり、妥当な代理になる。
+#: **cuPotential はこの箱で stock の約 2.9 倍だった**（49k 原子で 3200 対 1100 ns/day、
+#: ポテンシャルエネルギーは 0.1% 以内で一致）。既定のバックエンドにしている理由がこれ。
+MEASURED_NS_PER_DAY: dict[str, dict[int, float]] = {
+    "openmm": {
+        24_486: 1598.6,
+        49_053: 1105.0,
+        98_544: 706.7,
+    },
+    # 49k 原子のみ実測（2 回の測定で 3194.5 / 3247.3）。他の大きさは stock と同じ
+    # 傾きを仮定して比で伸ばす。
+    "cupotential": {
+        24_486: 1598.6 * 2.94,
+        49_053: 3220.0,
+        98_544: 706.7 * 2.94,
+    },
+}
+
+#: stock に対する cuPotential の実測倍率（49k 原子）。
+CUPOTENTIAL_SPEEDUP = 2.94
+
+#: 原子数が分からない段階で仮定する系の大きさ。低分子 + 受容体 + 溶媒の典型。
+#: `build_systems` が実際の原子数を知ったら、そちらで置き換えられる。
+DEFAULT_SYSTEM_ATOMS = 50_000
 
 #: 複数ジョブが1枚の GPU を共有したときの合計の伸び。MPS 有りで約 1.5 倍。
 #: MPS 無しではタイムスライスで合計がほぼ増えないので 1.0。
@@ -33,6 +62,33 @@ GB_PER_RUN = 0.025
 
 #: 平衡化の長さ（ns 相当）。プロダクションに比べて小さいが無視はしない。
 EQUILIBRATION_NS = 1.1
+
+
+def ns_per_day_for(n_atoms: int = DEFAULT_SYSTEM_ATOMS, backend: str = "cupotential") -> float:
+    """その大きさの系で 1 GPU が1日に進む ns。実測点の対数補間。
+
+    stock OpenMM の実測は 24k / 49k / 99k 原子の3点で、この範囲では ns/day がほぼ
+    `n_atoms^-0.59` に乗る。範囲外は端の傾きで外挿する（桁を外さないのが目的で、
+    当てることは目的でない）。
+    """
+    import itertools
+    import math
+
+    table = MEASURED_NS_PER_DAY.get(backend, MEASURED_NS_PER_DAY["openmm"])
+    points = sorted(table.items())
+    if n_atoms <= points[0][0]:
+        lower, upper = points[0], points[1]
+    elif n_atoms >= points[-1][0]:
+        lower, upper = points[-2], points[-1]
+    else:
+        lower, upper = points[0], points[-1]
+        for left, right in itertools.pairwise(points):
+            if left[0] <= n_atoms <= right[0]:
+                lower, upper = left, right
+                break
+
+    slope = (math.log(upper[1]) - math.log(lower[1])) / (math.log(upper[0]) - math.log(lower[0]))
+    return float(math.exp(math.log(lower[1]) + slope * (math.log(n_atoms) - math.log(lower[0]))))
 
 
 @dataclass(frozen=True)
@@ -72,6 +128,10 @@ class RunPlan:
     disk_gb: float = 0.0
     hours: float = 0.0
     waves: int = 0
+    #: 見積りに使ったバックエンドと実測値。**仮定を見えるようにしておく。**
+    backend: str = "cupotential"
+    ns_per_day_per_gpu: float = 0.0
+    assumed_system_atoms: int = DEFAULT_SYSTEM_ATOMS
     advice: list[str] = field(default_factory=list)
 
     def to_payload(self) -> dict[str, Any]:
@@ -84,6 +144,9 @@ class RunPlan:
             "waves": self.waves,
             "estimated_hours": round(self.hours, 1),
             "estimated_disk_gb": round(self.disk_gb, 2),
+            "backend": self.backend,
+            "ns_per_day_per_gpu": self.ns_per_day_per_gpu,
+            "assumed_system_atoms": self.assumed_system_atoms,
             "total_ns": round(sum(job.ns for job in self.jobs), 1),
             "advice": self.advice,
             "jobs": [job.to_payload() for job in self.jobs],
@@ -136,7 +199,8 @@ def build_plan(
     aggregate = MPS_AGGREGATE_FACTOR if config.resources.mps else 1.0
     if config.resources.jobs_per_gpu == 1:
         aggregate = 1.0
-    ns_per_hour = NS_PER_DAY_PER_GPU / 24.0 * n_gpus * aggregate
+    ns_per_day = ns_per_day_for(DEFAULT_SYSTEM_ATOMS, config.md.backend)
+    ns_per_hour = ns_per_day / 24.0 * n_gpus * aggregate
 
     total_ns = sum(job.ns + EQUILIBRATION_NS for job in jobs)
     hours = total_ns / ns_per_hour if ns_per_hour > 0 else 0.0
@@ -151,6 +215,9 @@ def build_plan(
         disk_gb=len(jobs) * GB_PER_RUN,
         hours=hours,
         waves=waves,
+        backend=config.md.backend,
+        ns_per_day_per_gpu=round(ns_per_day, 1),
+        assumed_system_atoms=DEFAULT_SYSTEM_ATOMS,
     )
     plan.advice = _advice(plan, config, mode)
     return plan
@@ -190,12 +257,15 @@ def _advice(plan: RunPlan, config: Config, mode: Mode) -> list[str]:
 
 
 __all__ = [
+    "CUPOTENTIAL_SPEEDUP",
+    "DEFAULT_SYSTEM_ATOMS",
     "EQUILIBRATION_NS",
     "GB_PER_RUN",
+    "MEASURED_NS_PER_DAY",
     "MPS_AGGREGATE_FACTOR",
-    "NS_PER_DAY_PER_GPU",
     "MDJobPlan",
     "RunPlan",
     "build_plan",
+    "ns_per_day_for",
     "seed_for",
 ]
