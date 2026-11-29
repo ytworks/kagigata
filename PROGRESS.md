@@ -4,9 +4,10 @@
 
 ## 現在の状態
 
-**M0〜M3 が通った。実 GPU で MD が端から端まで流れる。** 残るのは M4（頭部:
-ドッキングと PPI の鎖分割、`kagigata run` の全ステージ接続）、M4.4（最初の実走
-ゲート）、M4.5（膜）、M5（検証と公開）。
+**PPI 経路が入力 CSV から出力まで端から端まで通る。** `kagigata run --mode ppi` が
+公式イメージの中で実 GPU から `pharmacophores.csv` / `.pml` / `kagiana_query.csv` /
+`provenance.json` まで出す。残るのは低分子経路の頭部（ドッキング）、膜（M4.5）、
+検証と公開（M5）。
 
 Draft PR: https://github.com/ytworks/kagigata/pull/1（ブランチ `m0-environment-cli-doctor`）
 
@@ -16,15 +17,16 @@ Draft PR: https://github.com/ytworks/kagigata/pull/1（ブランチ `m0-environm
 | M1 CLI 契約・入力検証・run ディレクトリ | **済** |
 | M2 共通尾部をフィクスチャ上で完成（MD 無し） | **済**（`test_tail_integration.py`） |
 | M3 GPU プール・MD スーパーバイザ・cuPotential | **済**（下記「M3 の結果」）。MPS 有りの実測だけ未了 |
-| M4 両ユースケース端から端まで | 未着手 |
-| M4.4 最初の実走ゲート | 部分的に前倒しで済んだ（下記） |
+| M4 両ユースケース端から端まで | **PPI は済**（`run --mode ppi` が通る）。低分子（ドッキング）は未着手 |
+| M4.4 最初の実走ゲート | **済**（実軌道が解析に流れた。下記「M4 の結果」） |
 | M4.5 膜オプション | 未着手（設定のみ） |
 | M5 検証と公開 | 未着手 |
 
-テスト: `tests/unit` 417 件（CPU のみ）＋ `tests/gpu` 5 件。
+テスト: `tests/unit` 425 件（CPU のみ）＋ `tests/gpu` 5 件。
 
 **動く CLI**: `doctor` / `validate` / `schema` / `version` / `status` /
-`stage md-run` / `run --dry-run`。`run` の本体（全ステージ接続）は M4。
+`stage md-run` / `run --dry-run` / **`run --mode ppi`**。
+`run --mode small-molecule` は頭部が未実装で `not_implemented` を返す。
 
 ## M0 の結果
 
@@ -254,19 +256,70 @@ cuPotential −90,465.2 / stock −90,456.5 kJ/mol、**相対差 9.6e-5**。
 **残るのは解析側**: 実軌道に対する MDAnalysis の結合認識と ProLIF の挙動、
 PPI での `parent_indices`。これは M4 で実軌道を解析に流して確かめる。
 
-## 次にやること（M4: 両ユースケース端から端まで）
+## M4 の結果（PPI 経路）
 
-1. **PPI の頭部**: `prep_complex` → `split_chains` → `single_pose`。
-   `LIGAND_CHAINS` から `LigandSpec(kind="chain")` を作り、系を組んで
-   `prep/store.save_built` で置く（スパイクが手でやっていることを本線にする）。
-2. **低分子の頭部**: Vina 1.2.7 バインディング。**受容体＋ボックスでグループ化して
+`kagigata run --mode ppi` を公式イメージの中で実 GPU に流した
+（`examples/insulin/input.csv`: インスリン A+B、鎖 B をリガンドと見る、0.1 ns × 2）。
+**実軌道が初めて解析に流れた**（M4.4 のゲート）。
+
+### 実走で見つけた最重要のバグ: ProLIF の原子帰属
+
+`metadata["indices"]` は**残基ローカル**、`metadata["parent_indices"]` が
+**分子レベル**だった。実装は前者をテンプレートの写像に食わせていたので、
+**分子の先頭残基の原子を指していた**:
+
+    GLN4.B の HBDonor:  indices=(0,1)  parent_indices=(52,53)
+    indices 誤用 → PHE1.B の N,H   ← 別の残基
+    parent_indices  → GLN4.B の N,H  ← 正しい
+
+**最初の残基以外すべてで帰属が壊れていた。** 座標は「構造の中のもっともらしい点」に
+見えるので目では気付けない。
+
+これは計画が M2 のゲート 2 とした項目で、`test_prolif_conventions.py` の注記は
+**事実を正しく記録していた**（「実装は常に `parent_indices` を使う」）のに、
+コードは `indices` を使っていた。**単一残基のリガンドでは両者が一致するので、
+既存のテスト 423 件は 1 つも落ちなかった。** 同じ注記が「PPI では別途確かめる
+必要がある」と書いて未了にしていた検査が、まさにこれを捕まえるものだった。
+
+修正の効果: 座標の無い行 1 → 0、出力点から入力 PDB の最近接原子まで
+中央 1.90 → **0.89 Å**。
+
+**座標が無い行が出たのは `point_from_atoms` の「重原子が無い」ガードが
+バグを知らせたから**である。黙って誤った点を作らない設計が効いた。
+
+### 出力の確認（実データ、30 行 94 列）
+
+    coord_frame=input_pdb   全出力点が入力 PDB の原子から 4.9 Å 以内（中央 0.89 Å）
+    frame_verdict=AMBER     fit 平均 1.51 Å
+    tier: core 7 / supporting 14 / marginal 9
+    1 位: CYS11.A ↔ GLN4.B の HBAcceptor、occupancy 0.95、CI 下限 0.90
+    kagiana_query.csv が 4 点（feature_type,X,Y,Z）
+
+**`sigma_between_run` が `sigma_within_run` より大きい**（例: 0.896 対 0.508 Å）。
+計画の「run 内だけを報告すると 2–3 倍過小評価する」という主張を実データが裏付けた。
+
+`flags` の例: `lifetime_mostly_censored;ambiguous_protonation`。
+0.1 ns では寿命が分解できないことと、CYS が滴定可能であることを、スコアに
+埋めずに列で明示している。ASN21.A（A 鎖の C 末端）には `terminal_residue` が付いた。
+
+### 空のままの列（10/94）
+
+`protein_icode`（挿入コード無し）、`interaction_subtype`（PiStacking 無し）、
+`ligand_feature_env_smiles` と `ligand_atom_names`（低分子用）、`binding_mode_id`
+（ポーズ 1 つ）は**この入力では正しく空**。未実装は `pocket_state_id` /
+`n_pocket_states_observed` / `ligand_res_rel_burial` / `secondary_structure` /
+`protein_sidechain_rmsf`。
+
+## 次にやること（M4 の残り: 低分子経路の頭部）
+
+1. **低分子の頭部**: Vina 1.2.7 バインディング。**受容体＋ボックスでグループ化して
    マップを再利用**し、**2.0 Å RMSD クラスタリング**で上位 N を選ぶ
    （スコア上位 N をそのまま流すと MD 予算の大半が同じポーズの再計算になる）。
-3. **`runner/runner.py`**: DAG を接続して `kagigata run` の本体を動かす。
-   マニフェストの `made_from` で再開を判定し、不一致なら下流だけ無効化する。
-4. **実軌道を解析に流す**（M4.4 の残り）。ここで初めて MDAnalysis の結合認識と
-   実タンパク質での ProLIF が実物に当たる。
-5. 部分失敗が exit 5 で**成功時と同一形の JSON** になることを確かめる。
+2. `runner/pipeline.py` の `head_poses` に低分子の分岐を足す（PPI と同じ形で
+   `PoseSpec` を返せば、尾部はそのまま動く）。
+3. 部分失敗が exit 5 で**成功時と同一形の JSON** になることを実際に確かめる
+   （経路は書いたが、失敗する行を含む run をまだ流していない）。
+4. M4.5 膜、M5 検証と公開。
 
 ## 開けている項目
 
