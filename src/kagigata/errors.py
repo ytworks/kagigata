@@ -120,6 +120,10 @@ class ErrorCode:
     MANIFEST_MISMATCH: Final = "manifest_mismatch"
     RESUME_STATE_MISSING: Final = "resume_state_missing"
 
+    #: まだ実装されていない呼び出し。再試行しても変わらないことを伝えるために、
+    #: 「想定外の失敗」(UNEXPECTED) と分けている。
+    NOT_IMPLEMENTED: Final = "not_implemented"
+
     UNEXPECTED: Final = "unexpected"
 
 
