@@ -1,0 +1,80 @@
+# kagigata の実行環境（pin）。
+#
+# cuFEP の docker/environment.yml から派生させた。あちらの組み合わせは
+# RTX PRO 6000 Blackwell（sm_120）+ driver 595.99 + CUDA 13.3 のこの箱で
+# 実際に動いているので、OpenMM と CUDA の版はそこから動かさない。
+# CUDA 13 / sm_120 上の OpenMM は本来大きな落とし穴（NVRTC が 12.8 より古い
+# ビルドは sm_120 のコードを吐けない）で、それが既に解けている組み合わせを
+# 出発点にすることが M0 の de-risk の本体。
+#
+# cuFEP から落としたもの（kagigata には要らない。約 2 GB の削減）:
+#   pymbar        … 自由エネルギー解析。本プロダクトは MM-GBSA も MBAR も使わない。
+#   cupy-core     … 独自カーネル用。
+#   cuda-cudart-dev, cuda-cccl … 上記の CuPy が NVRTC でカーネルを compile するため。
+#
+# cuFEP に足したもの:
+#   vina          … ドッキング。1.2.7 に py312 ビルドがあるので Python バインディングで
+#                   完結でき、バイナリを叩かない。Vina は CPU のみ。
+#   meeko, gemmi  … 受容体と配位子の PDBQT 化。Vina は PDBQT しか受け取らない。
+#                   meeko 0.8.0 は Requires-Dist を宣言しないのに gemmi を import する
+#                   （ankyra が記録した上流の不備）ので gemmi を明示的に入れる。
+#   pandas, pyarrow … frames.parquet（フレーム単位の生記録）の読み書き。
+#   scikit-learn  … サブサイトの分割（GMM / DBSCAN）とポケット状態の k-medoids。
+#   nvidia-ml-py  … doctor の GPU 検査。nvidia-smi の出力を解析するより堅く、
+#                   UUID と空き VRAM と実行中プロセスを直接取れる。
+name: kagigata
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - openmm=8.4.*
+  # cuda-version は**ドライバがサポートする上限に合わせる**。この箱の driver
+  # 595.99.02 は CUDA 13.2 までなので 13.2。
+  #
+  # ここを cuFEP の env から写した 13.4 にすると cuda-nvrtc 13.4 が入り、
+  # OpenMM が吐く PTX をドライバが JIT できず、コンテキスト作成時に
+  # CUDA_ERROR_UNSUPPORTED_PTX_VERSION (222) で落ちる。`import openmm` は通るので
+  # import 検査では気付けない（だから doctor は実際に 10 ステップ積分する）。
+  # cuFEP で 13.4 が成立しているのは Dockerfile 側が CUDA ベースイメージの版を
+  # build arg で固定し、NVIDIA のチャネルからプラグインを足しているからで、
+  # env ファイル単体を別の箱に持っていくと再現しない。
+  #
+  # ピンを外して solver の __cuda 仮想パッケージに任せる手もあるが、将来の solve で
+  # 上に動いてこの失敗が再発し得る。ドライバの上限を明示するほうが決定的。
+  # 新しいドライバに上げたらこの値も上げる（`nvidia-smi` の CUDA Version を見る）。
+  - cuda-version=13.2
+  # 数値計算・入出力
+  - numpy
+  - scipy
+  - pandas
+  - pyarrow
+  - pyyaml
+  - pydantic>=2
+  - click>=8.1
+  - matplotlib-base
+  - scikit-learn
+  # 系の準備
+  - pdbfixer
+  - mdtraj
+  - rdkit
+  - openff-toolkit>=0.16
+  - openff-nagl
+  - openff-nagl-models
+  - openmmforcefields>=0.14
+  # openff-nagl の電荷付与にだけ要る。CUDA ビルドより約 3 GB 小さく、
+  # 代わりの AM1-BCC（AmberTools 経由）は遅く巨大なので、これが最良の選択。
+  - pytorch-cpu
+  # 相互作用フィンガープリント。ProLIF は MDAnalysis 経由でフレームを読む。
+  # 版は固定する: 相互作用の名前と幾何の基準が版で動き、出力の意味が変わるため。
+  - prolif=2.2.3
+  - mdanalysis=2.11.*
+  # ドッキング
+  - vina=1.2.7
+  - meeko>=0.8
+  - gemmi>=0.6
+  # GPU の検査
+  - nvidia-ml-py
+  # 開発・テスト
+  - pytest
+  - ruff
+  - pip

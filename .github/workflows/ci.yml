@@ -1,0 +1,82 @@
+# cuFEP の2ジョブ構成を踏襲する。
+#
+#   harness … 速い静的検査（ruff、モジュール行数の上限）。約1分。
+#   unit    … CPU のみの単体テスト。GPU は使わない。
+#
+# GitHub ホストランナーに GPU は無いので、`doctor --require-cuda` と `tests/gpu` は
+# ここでは回せない。実際の CUDA 検査はこの箱で手動、またはセルフホストランナーで行う
+# （計画 §11）。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: ruff
+        run: uvx ruff@0.14.2 check src tests scripts
+
+      - name: ruff format の差分
+        run: uvx ruff@0.14.2 format --check src tests scripts
+
+      - name: モジュール行数の上限
+        run: python scripts/check_module_size.py
+
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          # **コミットしたロックから作る。** environment.yml から解き直すと版が動く。
+          # explicit lock なので solve は走らず、ダウンロードだけになる。
+          environment-file: docker/conda-linux-64.lock
+          environment-name: kagigata
+          cache-environment: true
+
+      - name: kagigata を入れる
+        shell: bash -el {0}
+        # --no-deps: 重い科学スタックは conda が入れた。pip に解決させない。
+        run: python -m pip install --no-deps -e .
+
+      - name: 単体テスト
+        shell: bash -el {0}
+        run: python -m pytest -q
+
+      - name: doctor が報告を出せること（CUDA は要求しない）
+        shell: bash -el {0}
+        # GPU の無いランナーなので --require-cuda は付けない。ここで見るのは
+        # 「報告の形が崩れていないこと」と「必須モジュールが揃っていること」。
+        run: |
+          kagigata doctor --min-free-gb 0 --format json > doctor.json
+          python - <<'PY'
+          import json, sys
+          report = json.load(open("doctor.json"))
+          assert report["ok"] is True, report
+          names = {c["name"] for c in report["checks"]}
+          assert {"modules", "gpus", "disk"} <= names, names
+          modules = next(c for c in report["checks"] if c["name"] == "modules")
+          assert modules["ok"], modules["detail"]["missing"]
+          print("doctor の報告は健全")
+          PY
+
+      - name: schema が出せること
+        shell: bash -el {0}
+        run: |
+          kagigata schema --list
+          kagigata schema cli > /dev/null
+          kagigata schema errors > /dev/null
