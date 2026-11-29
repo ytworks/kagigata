@@ -19,6 +19,8 @@ ProLIF と MDAnalysis は CPU のみで動くので、このテストは CI で�
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -208,3 +210,73 @@ def test_vdw_contact_is_not_in_our_interaction_set() -> None:
     assert "VdWContact" in default_set, (
         "ProLIF の既定セットから VdWContact が消えた。除外する必要がなくなったかを確認すること"
     )
+
+
+# --------------------------------------------------------------------------
+# PPI（リガンドが複数残基のタンパク質鎖）
+#
+# M0 で「単一残基では indices と parent_indices が一致して区別が付かない」と
+# 記録した未決事項。**ここで決着させる。**
+# --------------------------------------------------------------------------
+PPI_FIXTURE = Path(__file__).parent.parent / "data" / "complex_touching.pdb"
+
+
+@pytest.mark.skipif(not PPI_FIXTURE.exists(), reason="PPI フィクスチャが無い")
+def test_ppi_parent_indices_differ_from_local_indices() -> None:
+    """**PPI では `indices` と `parent_indices` がずれる。**
+
+    `indices` は残基ペアの部分分子の中での番号、`parent_indices` は元の分子の番号。
+    単一残基のリガンドでは一致してしまうので、この違いは複数残基でしか見えない。
+
+    実測で `local=(0, 5)` に対し `parent=(20, 52)` となり、parent だけが正しい原子
+    （`N` と `H`、ALA5）を指した。**`indices` を使うと、まったく別の原子から座標を
+    読むことになる。**
+
+    ついでに、PPI が低分子と同じ API で動くこと（鎖選択を 2 つ渡すだけ）も確かめる。
+    """
+    mda = pytest.importorskip("MDAnalysis")
+    universe = mda.Universe(str(PPI_FIXTURE))
+    ligand = universe.select_atoms("chainID B")
+    receptor = universe.select_atoms("chainID A")
+    assert len(ligand) > 0 and len(receptor) > 0, "鎖の選択に失敗した"
+    assert len(ligand.residues) > 1, "リガンドが複数残基でなければこの検査は無意味"
+
+    fingerprint = prolif.Fingerprint(["HBDonor", "HBAcceptor", "Hydrophobic"], count=True)
+    fingerprint.run(universe.trajectory, ligand, receptor, progress=False, n_jobs=1)
+
+    found = [data for ifp in fingerprint.ifp.values() for data in ifp.interactions()]
+    assert found, "接触する2鎖なのに相互作用が検出されない"
+
+    mismatches = 0
+    for data in found:
+        local = tuple(int(i) for i in data.metadata["indices"]["ligand"])
+        parent = tuple(int(i) for i in data.metadata["parent_indices"]["ligand"])
+        # parent は元の Universe の原子番号として成立していなければならない
+        assert all(0 <= index < len(universe.atoms) for index in parent)
+        if local != parent:
+            mismatches += 1
+
+    assert mismatches > 0, (
+        "PPI で indices と parent_indices が一致してしまった。この検査の前提"
+        "（複数残基なら部分分子の番号がずれる）が崩れているので、実装が "
+        "parent_indices を使っている根拠を再確認すること"
+    )
+
+
+@pytest.mark.skipif(not PPI_FIXTURE.exists(), reason="PPI フィクスチャが無い")
+def test_ppi_works_with_the_same_api_as_small_molecules() -> None:
+    """PPI も `fp.run(traj, lig_ag, prot_ag)` で動く（鎖選択を 2 つ渡すだけ）。
+
+    別の API が要るなら、経路を分ける設計にしなければならなかった。
+    """
+    mda = pytest.importorskip("MDAnalysis")
+    universe = mda.Universe(str(PPI_FIXTURE))
+    fingerprint = prolif.Fingerprint(["HBDonor", "HBAcceptor"], count=True)
+    fingerprint.run(
+        universe.trajectory,
+        universe.select_atoms("chainID B"),
+        universe.select_atoms("chainID A"),
+        progress=False,
+        n_jobs=1,
+    )
+    assert fingerprint.ifp is not None

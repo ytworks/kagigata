@@ -1,133 +1,146 @@
 #!/usr/bin/env python3
-"""テスト用の小さな PDB を生成する。
-
-出力はコミットする。**CI では走らせない**（生成物が入力で、生成器は再現のための記録）。
-手で書くと PDB の桁揃えを間違えやすいので、ここで決定的に作る。
+"""テスト用の小さな PDB を生成する。出力はコミットする。**CI では走らせない。**
 
     python tests/data/make_fixtures.py
 
+**ペプチドは RDKit に作らせる。** 当初は PDB の ATOM 行を手で組み立てていたが、
+**座標を手で作ったせいで幾何が化学的に妥当でなく**、MDAnalysis の結合認識が
+破綻した（酸素に 5 本の結合が付き `AtomValenceException`）。距離から結合を推測する
+経路を通るものは、幾何が正しくないと使えない。
+
+`Chem.MolFromSequence` で連結を正しく作り、ETKDG で埋め込んで MMFF で緩めると、
+結合長が 0.98〜1.55 Å の妥当な構造になる。ProLIF は MDAnalysis 経由で結合次数を
+見るので、ここが正しくないと何も検出できない。
+
 作るもの:
 
-- `receptor.pdb`        単一鎖 A。低分子モードの受容体。ボックス検査に足る原子数。
-- `complex_touching.pdb` 鎖 A と B が接触している。PPI モードの正常系。
+- `receptor.pdb`         単一鎖 A のペプチド。低分子モードの受容体。
+- `complex_touching.pdb` 鎖 A と B が接触。PPI モードの正常系。
 - `complex_apart.pdb`    鎖 A と B が 40 Å 離れている。「界面が無い」の検査用。
 - `with_metal.pdb`       鎖 A に亜鉛。金属の警告の検査用。
-
-いずれもポリアラニン。gemmi が `is_amino_acid()` を真と返し、2 残基以上で
-`is_polymer` が立つようにしている。
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-#: ALA 1 残基ぶんの主鎖＋側鎖。残基の原点からのずれ（Å）。
-#: 実際の結合長に近い値にしてあるが、幾何の正しさは問わない（構造の検査に使うだけ）。
-ALA_ATOMS: tuple[tuple[str, str, float, float, float], ...] = (
-    ("N", "N", 0.000, 0.000, 0.000),
-    ("CA", "C", 1.458, 0.000, 0.000),
-    ("C", "C", 2.009, 1.420, 0.000),
-    ("O", "O", 1.251, 2.390, 0.000),
-    ("CB", "C", 1.990, -0.773, -1.199),
-)
+import numpy as np
 
-#: 残基を並べる間隔（Å）。
-RESIDUE_SPACING = 3.3
+#: 鎖の配列。ポリアラニンにするのは、主鎖の N-H と C=O で鎖間 H 結合が作れて、
+#: かつ小さいまま保てるから。
+SEQUENCE = "AAAAAA"
 
+#: 接触させるときの鎖間距離（Å）。主鎖同士が H 結合圏に入る距離。
+CONTACT_GAP_A = 4.2
 
-def _atom_line(
-    serial: int,
-    name: str,
-    element: str,
-    resname: str,
-    chain: str,
-    resseq: int,
-    x: float,
-    y: float,
-    z: float,
-) -> str:
-    """PDB の ATOM 行。桁は PDB の仕様どおりに揃える。"""
-    # 原子名は 13-16 桁。1 文字の元素記号は 14 桁目から始めるのが慣例。
-    padded = f" {name:<3}" if len(name) < 4 else name
-    return (
-        f"ATOM  {serial:>5} {padded}{'':1}{resname:>3} {chain:1}{resseq:>4}{'':4}"
-        f"{x:>8.3f}{y:>8.3f}{z:>8.3f}{1.00:>6.2f}{0.00:>6.2f}{'':10}{element:>2}  "
-    )
+#: 離すときの距離（Å）。接触が 0 件になる距離。
+APART_GAP_A = 40.0
 
 
-def _chain(
-    chain: str, n_residues: int, origin: tuple[float, float, float], serial_start: int
-) -> tuple[list[str], int]:
-    """ポリアラニンの鎖を1本作る。"""
-    lines: list[str] = []
-    serial = serial_start
-    for index in range(n_residues):
-        base_x = origin[0]
-        base_y = origin[1] + index * RESIDUE_SPACING
-        base_z = origin[2]
-        for name, element, dx, dy, dz in ALA_ATOMS:
-            lines.append(
-                _atom_line(
-                    serial,
-                    name,
-                    element,
-                    "ALA",
-                    chain,
-                    index + 1,
-                    base_x + dx,
-                    base_y + dy,
-                    base_z + dz,
-                )
-            )
-            serial += 1
-    lines.append(f"TER   {serial:>5}      ALA {chain}{n_residues:>4}")
-    return lines, serial + 1
+def build_chain(sequence: str, chain: str, seed: int) -> object:
+    """配列から水素付きの 3D ペプチドを作る。"""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    molecule = Chem.MolFromSequence(sequence)
+    if molecule is None:
+        raise RuntimeError(f"配列を解釈できない: {sequence}")
+    molecule = Chem.AddHs(molecule, addCoords=True)
+    if AllChem.EmbedMolecule(molecule, randomSeed=seed) != 0:
+        raise RuntimeError("3D 埋め込みに失敗した")
+    AllChem.MMFFOptimizeMolecule(molecule, maxIters=500)
+
+    # **水素に残基情報を継がせる。** `AddHs` は PDB 情報を付けないので、そのまま
+    # 書くと水素が UNL（不明残基）になり、ProLIF が「残基が断片化している」と
+    # 言って止まる。重原子の隣から継ぐ。
+    for atom in molecule.GetAtoms():
+        info = atom.GetPDBResidueInfo()
+        if info is not None:
+            info.SetChainId(chain)
+            continue
+        if atom.GetSymbol() != "H":
+            continue
+        for neighbour in atom.GetNeighbors():
+            parent = neighbour.GetPDBResidueInfo()
+            if parent is None:
+                continue
+            copied = Chem.AtomPDBResidueInfo()
+            copied.SetResidueName(parent.GetResidueName())
+            copied.SetResidueNumber(parent.GetResidueNumber())
+            copied.SetChainId(chain)
+            copied.SetName(f" H{atom.GetIdx() % 100:<2d}")
+            copied.SetIsHeteroAtom(False)
+            atom.SetMonomerInfo(copied)
+            break
+    return molecule
 
 
-def _hetatm(
-    serial: int,
-    name: str,
-    element: str,
-    resname: str,
-    chain: str,
-    resseq: int,
-    x: float,
-    y: float,
-    z: float,
-) -> str:
-    padded = f" {name:<3}" if len(name) < 4 else name
-    return (
-        f"HETATM{serial:>5} {padded}{'':1}{resname:>3} {chain:1}{resseq:>4}{'':4}"
-        f"{x:>8.3f}{y:>8.3f}{z:>8.3f}{1.00:>6.2f}{0.00:>6.2f}{'':10}{element:>2}  "
-    )
+def coordinates(molecule: object) -> np.ndarray:
+    return np.array(molecule.GetConformer().GetPositions())  # type: ignore[attr-defined]
 
 
-def _write(path: Path, lines: list[str]) -> None:
+def translate(molecule: object, shift: np.ndarray) -> None:
+    conformer = molecule.GetConformer()  # type: ignore[attr-defined]
+    for index in range(molecule.GetNumAtoms()):  # type: ignore[attr-defined]
+        position = np.array(conformer.GetAtomPosition(index))
+        conformer.SetAtomPosition(index, (position + shift).tolist())
+
+
+def write_pdb(path: Path, molecules: list[object], extra_lines: list[str] | None = None) -> None:
+    """分子を 1 つの PDB に書く。
+
+    **CONECT を必ず書く。** 書かないと MDAnalysis が距離から結合を推測するしかなく、
+    ProLIF が「残基が断片化している」と言って止まる（ProLIF のエラーメッセージ自身が
+    「明示的な結合を入れよ」と勧めている）。当初 `flavor=2`（CONECT を書かない）に
+    していて、そこで詰まった。
+
+    複数鎖は `CombineMols` で 1 つにしてから書く。自分で原子番号を振り直すと
+    CONECT の参照が壊れるため。
+    """
+    from rdkit import Chem
+
+    combined = molecules[0]
+    for molecule in molecules[1:]:
+        combined = Chem.CombineMols(combined, molecule)  # type: ignore[arg-type]
+
+    block = Chem.MolToPDBBlock(combined, flavor=32)  # type: ignore[arg-type]
+    lines = [line for line in block.splitlines() if not line.startswith("END")]
+    if extra_lines:
+        lines.extend(extra_lines)
     path.write_text("\n".join([*lines, "END", ""]), encoding="utf-8")
-    print(f"書いた: {path} ({len(lines)} 行)")
+    n_atoms = sum(1 for line in lines if line.startswith(("ATOM", "HETATM")))
+    print(f"書いた: {path.name}（{n_atoms} 原子, CONECT あり）")
 
 
 def main() -> None:
     here = Path(__file__).parent
 
-    # 単一鎖の受容体。6 残基 × 5 原子 = 30 原子で、ボックス検査の下限 20 を超える。
-    lines, _ = _chain("A", 6, (0.0, 0.0, 0.0), 1)
-    _write(here / "receptor.pdb", lines)
+    # 単一鎖の受容体
+    chain_a = build_chain(SEQUENCE, "A", seed=0xC0FFEE)
+    write_pdb(here / "receptor.pdb", [chain_a])
 
-    # 接触している2鎖。鎖 B を 4.5 Å 横に置き、重原子接触が十分出るようにする。
-    left, serial = _chain("A", 6, (0.0, 0.0, 0.0), 1)
-    right, _ = _chain("B", 6, (4.5, 0.0, 0.0), serial)
-    _write(here / "complex_touching.pdb", [*left, *right])
+    # 接触する2鎖。主鎖同士が H 結合圏に入るように、x 方向へずらす。
+    left = build_chain(SEQUENCE, "A", seed=0xC0FFEE)
+    right = build_chain(SEQUENCE, "B", seed=0xC0FFEE)
+    span = coordinates(left)[:, 0].max() - coordinates(left)[:, 0].min()
+    translate(right, np.array([span * 0.0 + CONTACT_GAP_A, 0.0, 0.0]))
+    write_pdb(here / "complex_touching.pdb", [left, right])
 
-    # 離れている2鎖。40 Å 離せば接触は 0 件。
-    left, serial = _chain("A", 6, (0.0, 0.0, 0.0), 1)
-    right, _ = _chain("B", 6, (40.0, 0.0, 0.0), serial)
-    _write(here / "complex_apart.pdb", [*left, *right])
+    # 離れた2鎖
+    left = build_chain(SEQUENCE, "A", seed=0xC0FFEE)
+    right = build_chain(SEQUENCE, "B", seed=0xC0FFEE)
+    translate(right, np.array([APART_GAP_A, 0.0, 0.0]))
+    write_pdb(here / "complex_apart.pdb", [left, right])
 
-    # 金属入り。亜鉛を鎖 A の近くに置く。
-    lines, serial = _chain("A", 6, (0.0, 0.0, 0.0), 1)
-    lines.append(_hetatm(serial, "ZN", "ZN", " ZN", "A", 100, 3.0, 5.0, 2.0))
-    _write(here / "with_metal.pdb", lines)
+    # 金属入り。亜鉛を鎖 A の重心近くに置く。
+    chain_a = build_chain(SEQUENCE, "A", seed=0xC0FFEE)
+    centre = coordinates(chain_a).mean(axis=0)
+    zinc = (
+        f"HETATM    1 ZN    ZN A 100    "
+        f"{centre[0]:>8.3f}{centre[1]:>8.3f}{centre[2] + 4.0:>8.3f}"
+        f"  1.00  0.00          ZN  "
+    )
+    write_pdb(here / "with_metal.pdb", [chain_a], extra_lines=[zinc])
 
 
 if __name__ == "__main__":

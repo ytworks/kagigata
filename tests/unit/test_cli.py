@@ -208,9 +208,9 @@ def test_validate_reports_every_problem_and_exits_two(
     path = _write_input(
         tmp_path / "in.csv",
         "ID,PDB,SMILES,X,Y,Z,DX,DY,DZ\n"
-        f",{receptor},CCO,1,8,0,20,24,20\n"
-        f"bad/id,{receptor},CCO,1,8,0,20,24,20\n"
-        f"L3,{receptor},C(((,1,8,0,20,24,20\n",
+        f",{receptor},CCO,0,0,0,20,20,20\n"
+        f"bad/id,{receptor},CCO,0,0,0,20,20,20\n"
+        f"L3,{receptor},C(((,0,0,0,20,20,20\n",
     )
     code, out, _ = run(capsys, "validate", "--mode", "small-molecule", "--input", str(path))
     assert code == ExitCode.USAGE
