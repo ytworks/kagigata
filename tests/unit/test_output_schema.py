@@ -98,6 +98,10 @@ FROZEN: tuple[str, ...] = (
     "tau_int_ns",
     "n_eff",
     "reproducibility",
+    # `runs`（独立レプリカ）か `time_blocks`（1 本を時間で割った代用）か。
+    # 既定が 1 レプリカになったので、再現性の意味が設定で変わる。黙って
+    # 同じ列に入れないために足した（`docs/protocol.md`）。
+    "reproducibility_basis",
     "n_runs_observed",
     "n_runs_qc_pass",
     "occupancy_between_run_sd",

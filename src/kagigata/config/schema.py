@@ -129,11 +129,15 @@ class Docking(_Block):
         default=20, ge=1, description="Vina に保持させるポーズ数。ここから top_n を選ぶ"
     )
     top_n: int = Field(
-        default=5,
+        default=1,
         ge=1,
         description=(
             "MD に回すポーズ数。**1 行あたりの計算時間をほぼ決める値**"
-            "（top_n × replicas ジョブ）。2 GPU では 5 で約 13 時間/行、3 で約 8 時間/行"
+            "（top_n × replicas ジョブ）。既定 1 はオーナーの判断で、予算を"
+            "ポーズ数ではなく**1 本の長さ**（`md.ns` 既定 100）に寄せたもの。"
+            "**失うもの**: ドッキングの最上位ポーズが外れていたときに救いが無い。"
+            "`pose_rmsd_cluster_a` のクラスタリングは残してあるので、2 以上にすれば"
+            "別々の結合仮説を検証する挙動に戻る"
         ),
     )
     pose_rmsd_cluster_a: float = Field(
@@ -258,20 +262,30 @@ class MD(_Block):
         ),
     )
     ns: float = Field(
-        default=20.0,
+        default=100.0,
         gt=0,
         description=(
-            "1 run のプロダクション長。20 ns はポーズの安定性判定と主要接触の占有率には"
-            "足るが、**ループの再配置は分解できない**。出力の CI と収束列でその限界が"
-            "見えるようにしてある"
+            "1 run のプロダクション長。既定 100 ns はオーナーの判断で、予算をレプリカ数"
+            "ではなく 1 本の長さに寄せたもの。20 ns では**ループや側鎖の再配置を分解"
+            "できない**ので、遅い事象を見るにはこちらが要る。実測スループット"
+            "（cuPotential、49k 原子で 3300 ns/day）なら 1 GPU で約 45 分"
         ),
     )
     replicas: int = Field(
-        default=3,
+        default=1,
         ge=1,
         description=(
-            "1 ポーズあたりのレプリカ数。**PPI も既定 3。** 1 本では reproducibility が"
-            "定義できず、run 間のばらつき（誤差の主成分）を推定できない"
+            "1 ポーズあたりのレプリカ数。既定 1 はオーナーの判断。"
+            "**何を失うかを明示する。** 独立レプリカが無いと:\n"
+            "- `reproducibility` が独立な軌道間の一致ではなくなる。"
+            "  `analysis.reproducibility_blocks`（既定 3）で**時間ブロック**に代用し、"
+            "  出力の `reproducibility_basis` 列に `time_blocks` と出る\n"
+            "- `sigma_between_run` がブロック間の散らばりになり、"
+            "  **真の run 間σを過小評価する**（位置の不確かさが楽観的に出る）\n"
+            "- 初期条件依存性が検出できない。1 つの基底に捕まった軌道を"
+            "  「再現性が高い」と報告しうる\n"
+            "- 1 行あたりのジョブが 1 個になるので、**複数 GPU は行をまたいでしか効かない**\n"
+            "2 以上にすれば、どの指標も本来の意味に戻る"
         ),
     )
     independent_equilibration: bool = Field(
@@ -394,6 +408,21 @@ class Analysis(_Block):
         description=(
             "イベントの連結で無視する脱落フレーム数。**フィルタ無しの素朴な計数は"
             "カットオフのちらつきを測っていて、イベント数が 10-100 倍に膨らむ**"
+        ),
+    )
+    reproducibility_blocks: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "**`md.replicas: 1` のときに再現性を測る時間ブロック数。** "
+            "`tier_of` は `n_runs_observed >= 2` を要求するので、代用が無いと"
+            "1 レプリカでは**全ての相互作用が `marginal` になる**（ティアは主たる出力）。"
+            "レプリカが 2 本以上あるときは使われない。"
+            "**保証は独立レプリカより弱い**: 同じ 1 本の軌道から来るので初期条件依存性を"
+            "検出できず、`sigma_between_run` は真の run 間σを過小評価する。検出できるのは"
+            "非定常性（遅いドリフト、終盤の 1 回の遷移）で、長い 1 本で最も危ないのはそこ。"
+            "どちらの軸で測ったかは出力の `reproducibility_basis` 列に出る。"
+            "1 にすると代用しない（1 レプリカなら全部 marginal になる）"
         ),
     )
     subsite_min_fraction: float = Field(

@@ -81,9 +81,25 @@ def test_score_weights_sum_to_one() -> None:
     assert total == pytest.approx(1.0)
 
 
-def test_replicas_default_allows_a_reproducibility_estimate() -> None:
-    """1 本では run 間のばらつき（誤差の主成分）を推定できない。PPI も既定 3。"""
-    assert Config().md.replicas >= 2
+def test_a_single_replica_still_has_a_reproducibility_axis() -> None:
+    """**既定が 1 レプリカになったので、代用の軸が必ず要る。**
+
+    `tier_of` は `core` と `supporting` の両方に `n_runs_observed >= 2` を要求する。
+    1 レプリカでそのまま測ると**全ての相互作用が `marginal` になり、主たる出力である
+    ティアが無意味になる**。`analysis.reproducibility_blocks` が時間ブロックで
+    代用するので、その整合をここで固定する。
+
+    片方だけ変える変更（レプリカを 1 にしてブロックを 1 にする、など）を止めるのが
+    この検査の役目。保証が弱まることは `reproducibility_basis` 列で開示している
+    （`test_replicate_axis.py` に挙動、`docs/protocol.md` に何が測れないか）。
+    """
+    config = Config()
+    if config.md.replicas < 2:
+        assert config.analysis.reproducibility_blocks >= 2, (
+            f"replicas={config.md.replicas} なのに "
+            f"reproducibility_blocks={config.analysis.reproducibility_blocks}。"
+            "この組み合わせでは全ての相互作用が marginal になる"
+        )
 
 
 def test_keep_cutoff_is_wider_than_what_prolif_needs() -> None:

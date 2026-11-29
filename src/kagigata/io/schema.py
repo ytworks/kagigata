@@ -28,10 +28,20 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 #: 解析の版。フレームから指標を作る過程が変わって数値が動いたら上げる。
-ANALYSIS_VERSION: Final = "1"
+#:
+#: 2 — 形式電荷を残基名の表から**化学ベースの規則**に替えた
+#: （`analysis/charges.py`）。核酸骨格・チオラート・リン酸エステル・スルホン酸・
+#: フェノラートに電荷が付くようになったので、**同じ軌道から出る `Anionic` /
+#: `Cationic` の件数が変わる**。実測で 1BNA の 1 本鎖が 0 → −11。
+ANALYSIS_VERSION: Final = "2"
 
 #: 順位付けの版。スコア式・重み・ティアの境界が変わったら上げる。
-RANKING_VERSION: Final = "1"
+#:
+#: 2 — `reproducibility` を測る軸が設定で変わるようになった
+#: （`md.replicas: 1` のとき時間ブロックで代用。`analysis/rank.py` の
+#: `replicate_axis`）。式と重みは同じだが**入力の意味が変わる**ので、
+#: 同じ軌道でも `reproducibility` と `sigma_between_run` と順位が動く。
+RANKING_VERSION: Final = "2"
 
 #: `coord_frame` 列に入る唯一の値。定数を列に持つのはコストがゼロで、
 #: 本プロダクト最大のリスク（座標系の取り違え）が成果物の中で自己文書化されるため。
@@ -381,10 +391,21 @@ _METRICS: Final[tuple[Column, ...]] = (
     ),
     _c("reproducibility", "float", "metrics", "run 間の再現性（0-1）", core=True),
     _c(
+        "reproducibility_basis",
+        "str",
+        "metrics",
+        "再現性を測った軸。`runs` = 独立レプリカ間（本来の意味）。"
+        "`time_blocks` = 1 本の軌道を時間で割ったブロック間（`md.replicas: 1` のとき）。"
+        "**`time_blocks` の保証は弱い**: 同じ軌道から来るので初期条件依存性を検出できず、"
+        "`sigma_between_run` は真の run 間σを過小評価する",
+        core=True,
+    ),
+    _c(
         "n_runs_observed",
         "int",
         "metrics",
-        "この相互作用が観測された run の数（run 内 occupancy >= 0.1）",
+        "この相互作用が観測された run の数（run 内 occupancy >= 0.1）。"
+        "`reproducibility_basis` が `time_blocks` のときは**ブロックの数**",
     ),
     _c(
         "n_runs_qc_pass", "int", "metrics", "品質管理を通った run の数。棄却された run は除外される"

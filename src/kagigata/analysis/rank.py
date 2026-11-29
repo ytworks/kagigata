@@ -94,6 +94,53 @@ def pooled_occupancy(series_by_run: dict[str, np.ndarray]) -> tuple[float, np.nd
     return (float(np.mean(per_run)) if per_run else 0.0), joined
 
 
+def replicate_axis(group: GroupedObservations, n_blocks: int) -> tuple[dict[str, np.ndarray], str]:
+    """**再現性だけ**を測る軸と、その名前を返す。
+
+    **run が 2 本以上あるなら、それが軸である。** 独立な run は独立な初期条件と
+    独立な速度から始まるので、「別の軌道でも同じ接触が立つか」を本当に測れる。
+
+    **run が 1 本のときは、その軌道を時間ブロックに割って代用する。** これは
+    既定（1 ポーズ・1 レプリカ・100 ns）で必要になる経路である。
+    `tier_of` が `n_runs_observed >= 2` を要求するので、代用が無いと
+    **どの相互作用も `core` にも `supporting` にも入れず、全部 `marginal` になる**
+    （ティアは計画 §4.3 の主たる出力なので、それでは出力が無意味になる）。
+
+    **保証は弱い。黙って同じ列に入れてはいけない。** 時間ブロックは
+    同じ初期条件・同じ 1 本の軌道から来るので:
+
+    - 初期条件依存性は検出できない（独立 run なら検出できる）
+    - 1 つの基底に捕まったままの軌道を「再現性が高い」と報告してしまう
+
+    検出できるのは非定常性（遅いドリフト、終盤の 1 回の遷移）で、100 ns 1 本で
+    最も危ないのはそこである。どちらの軸を使ったかは `reproducibility_basis`
+    列に出すので、読む人が取り違えない。
+
+    **`sigma_between_run` にはこの軸を使わない。** 一度ブロックで計算してみたら、
+    合成フィクスチャで **0.0011 Å** が出た。これは「位置が 1/1000 Å の精度で
+    分かっている」と読まれる数字で、**空欄より悪い**。あの列はブロック間の一致では
+    なく run 間のばらつきを意味するので、レプリカが 1 本なら**空のままにする**
+    （`position_spread` は実際の run を受け取る）。1 本では位置の不確かさが推定
+    できない、というのが事実そのものである。
+    """
+    series_by_run = group.series_by_run
+    if len(series_by_run) >= 2 or n_blocks < 2 or not series_by_run:
+        return series_by_run, "runs"
+
+    ((run_id, series),) = series_by_run.items()
+    if len(series) < n_blocks * 2:
+        # ブロックが 2 フレームに満たない。割っても意味が無いので代用しない。
+        return series_by_run, "runs"
+
+    # フレームを等分する。端数は最後のブロックに入れる。
+    edges = [round(index * len(series) / n_blocks) for index in range(n_blocks + 1)]
+    blocked = {
+        f"{run_id}:block{index}": series[edges[index] : edges[index + 1]]
+        for index in range(n_blocks)
+    }
+    return blocked, "time_blocks"
+
+
 def reproducibility(series_by_run: dict[str, np.ndarray], threshold: float = 0.1) -> dict[str, Any]:
     """run 間の再現性。`run 内 occupancy >= threshold` を「観測」とする。"""
     per_run = {
@@ -275,6 +322,9 @@ def rank_groups(
     ranked: list[RankedInteraction] = []
 
     for group in groups:
+        # **再現性の軸を決める。** run が 1 本なら時間ブロックで代用し、
+        # どちらを使ったかを `reproducibility_basis` に出す（`replicate_axis`）。
+        repro_series, basis = replicate_axis(group, config.analysis.reproducibility_blocks)
         occupancy, joined = pooled_occupancy(group.series_by_run)
         ci = occupancy_with_ci(
             joined,
@@ -316,12 +366,17 @@ def rank_groups(
             "sd_angle_deg": _nanstd(group.angles),
             "md_ns_per_run": md_ns_per_run,
             "frame_verdict": frame_verdict,
-            **reproducibility(group.series_by_run),
+            # **再現性だけは軸を差し替える。** 収束列（前半・後半）は run 内の
+            # 時間依存性を見るものなので、こちらは実際の run のまま。
+            **reproducibility(repro_series),
+            "reproducibility_basis": basis,
             **convergence(group.series_by_run),
             **lifetime,
         }
         if cluster.subsites:
             metrics["rmsf"] = cluster.subsites[0].spread_a
+        # **位置のばらつきは実際の run で測る。** ブロックで測ると
+        # `sigma_between_run` に 0.001 Å 級の偽の精度が入る（`replicate_axis`）。
         metrics.update(position_spread(group.points_by_run, points))
 
         score, components = score_of(metrics, config)

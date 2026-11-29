@@ -18,6 +18,7 @@ analysis:
   flicker_frames: 1
   min_n_eff_for_ci: 10.0
   n_jobs: null
+  reproducibility_blocks: 3
   stride: 1
   subsite_min_fraction: 0.2
   subsite_min_separation_a: 2.0
@@ -32,7 +33,7 @@ docking:
   pose_rmsd_cluster_a: 2.0
   scoring: vina
   threads_per_worker: 4
-  top_n: 5
+  top_n: 1
   workers: 16
 frame:
   backbone_only: true
@@ -46,9 +47,9 @@ md:
   hmr_solute_only: true
   independent_equilibration: true
   keep_cutoff_a: 10.0
-  ns: 20.0
+  ns: 100.0
   padding_a: 10.0
-  replicas: 3
+  replicas: 1
   salt_molar: 0.15
   save_interval_ps: 10.0
   temperature_k: 300.0
@@ -113,7 +114,7 @@ seed: 0
 
 | 項目 | 既定 | 根拠 |
 |---|---|---|
-| `top_n` | 5 | MD に回すポーズ数。**2.0 Å RMSD クラスタの代表**から採る |
+| `top_n` | 1 | MD に回すポーズ数。**2.0 Å RMSD クラスタの代表**から採る。既定 1 はオーナーの判断で、予算をポーズ数ではなく 1 本の長さに寄せたもの。**失うもの**: 最上位ポーズが外れていたときに救いが無い。2 以上にすれば別々の結合仮説を検証する挙動に戻る |
 | `pose_rmsd_cluster_a` | 2.0 | スコア上位 N をそのまま流すと MD 予算の大半が同じポーズの再計算に消える。これが `reproducibility` を意味のある指標にする条件 |
 | `threads_per_worker` | 4 | **`Vina(cpu=0)` は「全コアを使う」。** 既定のまま 16 ワーカーを立てると 128 コアに約 2,000 スレッドを張ってスラッシングする |
 | `max_box_volume_a3` | 64000 | マップは RAM に載り体積に比例する。ワーカーを OOM させる前に `INVALID_BOX` で落とす |
@@ -123,8 +124,8 @@ seed: 0
 | 項目 | 既定 | 根拠 |
 |---|---|---|
 | `backend` | cupotential | **実測で stock の約 2.4 倍**（実タンパク質系）。無い環境では stock に落ちる。**膜系では使えない**（下記） |
-| `ns` | 20.0 | 1 run の長さ |
-| `replicas` | 3 | **1 本では再現性が定義できない。** PPI も既定 3 |
+| `ns` | 100.0 | 1 run の長さ。20 ns では**ループ・側鎖の再配置を分解できない**。実測スループット（cuPotential、49k 原子で 3300 ns/day）なら 1 GPU で約 45 分 |
+| `replicas` | 1 | 既定 1 はオーナーの判断。**独立レプリカが無いと `reproducibility` が独立な軌道間の一致ではなくなる**ので、`analysis.reproducibility_blocks` が時間ブロックで代用し、出力の `reproducibility_basis` 列に `time_blocks` と出る。`sigma_between_run` はブロック間の散らばりになり**真の run 間σを過小評価する**。1 行のジョブが 1 個になるので**複数 GPU は行をまたいでしか効かない**。2 以上にすれば全部本来の意味に戻る |
 | `independent_equilibration` | true | **共有平衡化から分岐させてはいけない。** 分岐させると再現性指標が同語反復に膨れる |
 | `save_interval_ps` | 10.0 | 占有率の精度は独立サンプル数で決まるので 20 ps でも足りるが、**寿命とイベント数の分解能は保存間隔が床になる**。部分集合化で 10 ps でも 1 run 約 30 MB |
 | `keep_cutoff_a` | 10.0 | 保存するのはリガンド＋ポケット 10 Å 以内の残基**全体**。ProLIF は 6 Å しか要らないが、広いカットオフでの再解析のための余白 |
@@ -154,6 +155,7 @@ seed: 0
 | `bootstrap_resamples` | 1000 | **移動ブロックブートストラップ。** 素朴な i.i.d. ブートストラップは CI を約 10 倍狭くし、しかもそれが見えない |
 | `min_n_eff_for_ci` | 10.0 | **`n_eff` がこれを下回ると CI を印字しない。** 偽の精度を出さない |
 | `flicker_frames` | 1 | **フリッカーフィルタ。** 硬いカットオフでの無加工のイベント計数は `n_events` を 10〜100 倍に膨らませ、測っているのはカットオフのちらつきになる |
+| `reproducibility_blocks` | 3 | **`md.replicas: 1` のときに再現性を測る時間ブロック数。** `tier_of` は `n_runs_observed >= 2` を要求するので、代用が無いと 1 レプリカでは**全ての相互作用が `marginal` になる**（ティアは主たる出力）。レプリカが 2 本以上あるときは使われない。**保証は弱い**: 非定常性は検出できるが初期条件依存性は検出できず、`sigma_between_run` を過小評価する。どちらの軸で測ったかは `reproducibility_basis` 列に出る。1 にすると代用しない |
 | `subsite_min_separation_a` | 2.0 | **多峰の雲を平均すると、フィーチャが一度も存在しない座標を出す。** そこに基を設計すると衝突する |
 
 ### `frame` — 入力座標系への復元（**本プロダクトの中核**）
