@@ -187,6 +187,13 @@ def _build_pose(
         )
 
     save_built(built, system_dir, ligand_indices=ligand_indices)
+    # **配位子の化学を SDF で残す。** 解析は部分集合トポロジ（PDB）から分子を
+    # 復元するが、**PDB は形式電荷も結合次数も持たない**。`LIG` は残基
+    # テンプレートに無いので距離だけの単結合で組まれ、実測でベンザミジンが
+    # `NC(N)C1CCCCC1`（電荷なし・芳香性なし・二重結合なし）になった。
+    # その状態では `Cationic` / `Aromatic` / `PosIonizable` が原理的に検出されない。
+    # 原子の順序は `_add_ligand` が `posed.GetAtoms()` の順に置くので一致する。
+    _save_ligand_sdf(posed, system_dir)
     frame = build_input_frame(built.topology, row.pdb_path, sha256=frame.input_pdb_sha256)
     frame.save(system_dir)
 
@@ -210,6 +217,25 @@ def _build_pose(
         prep_info,
         docking_provenance,
     )
+
+
+#: 配位子の化学を残すファイル名。解析がこれを読む。
+LIGAND_SDF = "ligand.sdf"
+
+
+def _save_ligand_sdf(posed: Any, system_dir: Path) -> Path:
+    """ポーズの分子を SDF で置く。**水素と電荷と結合次数を保つ。**"""
+    from rdkit import Chem
+
+    path = system_dir / LIGAND_SDF
+    temporary = path.with_suffix(".sdf.tmp")
+    writer = Chem.SDWriter(str(temporary))
+    try:
+        writer.write(posed)
+    finally:
+        writer.close()
+    temporary.replace(path)
+    return path
 
 
 def _receptor_chains(row: SmallMoleculeRow, topology: Any) -> tuple[str, ...]:
@@ -337,6 +363,7 @@ def _openff_molecule(posed: Any) -> Any:
 __all__ = [
     "LIGAND_CHAIN_ID",
     "LIGAND_RESNAME",
+    "LIGAND_SDF",
     "SmallMoleculePrepError",
     "prepare_poses",
 ]

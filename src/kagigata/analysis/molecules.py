@@ -31,6 +31,8 @@ from typing import Any
 
 import numpy as np
 
+from .charges import fix_formal_charges
+
 
 @dataclass
 class ChainTemplate:
@@ -72,6 +74,8 @@ class TopologyTemplates:
     by_chain: dict[str, ChainTemplate] = field(default_factory=dict)
     n_atoms: int = 0
     note: str = ""
+    #: 鎖ごとに付けた形式電荷の集計。provenance に入れる。
+    charges: dict[str, dict[str, int]] = field(default_factory=dict)
 
     def group(self, chains: tuple[str, ...]) -> ChainTemplate:
         """複数の鎖をまとめて 1 つのテンプレートにする（PPI のリガンド側など）。"""
@@ -140,8 +144,14 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
         by_chain_atoms.setdefault(chain, []).append(atom.GetIdx())
 
     templates: dict[str, ChainTemplate] = {}
+    charges: dict[str, dict[str, int]] = {}
     for chain, atom_indices in by_chain_atoms.items():
         molecule = _submol(whole, atom_indices)
+        # **イオン化する側鎖に形式電荷を付ける。** PDB は電荷を持たないので、
+        # RDKit が暗黙の水素を足して中性の酸にしてしまう。そのままでは
+        # ProLIF の `Anionic` / `Cationic` が成立せず、**塩橋が検出されない**
+        # （`analysis/charges.py` に実測の経緯）。
+        charges[chain] = fix_formal_charges(molecule)
         templates[chain] = ChainTemplate(
             chain=chain,
             molecule=molecule,
@@ -154,8 +164,10 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
         n_atoms=whole.GetNumAtoms(),
         note=(
             "RDKit が残基テンプレートから結合次数を入れた"
-            "（MDAnalysis の推測は実在のタンパク質で破綻するため使わない）"
+            "（MDAnalysis の推測は実在のタンパク質で破綻するため使わない）。"
+            "イオン化する側鎖には明示的な水素の数から形式電荷を付けた"
         ),
+        charges=charges,
     )
 
 

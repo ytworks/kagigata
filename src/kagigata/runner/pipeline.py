@@ -139,10 +139,25 @@ def trajectory_inputs(
                 protein_chains=pose.receptor_chains,
                 ligand_is_protein=pose.ligand.is_protein,
                 input_frame=_frame_for_subset(frame, topology),
+                ligand_sdf=_ligand_sdf_for(pose),
             )
         )
     _ = config
     return inputs
+
+
+def _ligand_sdf_for(pose: PoseSpec) -> Path | None:
+    """低分子の化学を持つ SDF（あれば）。
+
+    PPI では `None`（リガンドはタンパク質鎖で、残基テンプレートから正しく
+    復元される）。低分子では**これが無いと電荷と芳香性が失われる**。
+    """
+    from ..stages.prep_smallmol import LIGAND_SDF
+
+    if pose.ligand.is_protein:
+        return None
+    candidate = pose.system_dir / LIGAND_SDF
+    return candidate if candidate.exists() else None
 
 
 def _frame_for_subset(frame: Any, subset_topology: Path) -> Any:

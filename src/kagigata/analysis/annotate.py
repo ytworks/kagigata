@@ -1,0 +1,192 @@
+"""出力の「正直さのための列」を埋める。
+
+**複合スコアだけが残らないようにする**のがここの役目である（計画 §1.3、
+`docs/protocol.md`）。利用者は `score` を因果的に読むので、「この数字をどこまで
+信じてよいか」を列で添える:
+
+- 座標系の品質（`local_frame_rmsd`、`protein_in_rigid_core`）
+- 入力の構造が語っていない場所（`rebuilt_region`）
+- 設計上の意味が変わる区別（`backbone_mediated`）
+- 偽の一過性相互作用の source（`terminal_residue`）
+- 結果ではなく仮定であるもの（`ambiguous_protonation_nearby`）
+- 上記の要約（`flags`）
+
+`stages/analyze.py` から切り出した（1 モジュール 600 行の上限に当たったため）。
+MDAnalysis の原子の読み方（鎖 ID や元素の取り方）は呼び出し側から関数で渡す —
+あれは軌道の読み方の都合で、この層の関心ではない。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from ..frame.rigidcore import RigidCore
+from ..pharm.mapping import DirectionKind, mapping_for
+from ..pharm.points import mean_direction
+from .rank import GroupedObservations
+
+
+def summarise_directions(group: GroupedObservations, kind: DirectionKind) -> dict[str, Any]:
+    """束の方向をまとめる。種類に応じた平均を使う。
+
+    **`axial`（環法線）は単純なベクトル平均をしてはいけない** — 裏返る環が
+    打ち消し合ってゼロになる。配向テンソルの主軸を取る（`pharm/points.py`）。
+    """
+    import numpy as np
+
+    if not group.directions:
+        return {}
+    axis, cone = mean_direction(np.array(group.directions), kind)
+    if axis is None:
+        return {"dir_cone_halfangle_deg": cone}
+    return {
+        "direction_x": round(float(axis[0]), 4),
+        "direction_y": round(float(axis[1]), 4),
+        "direction_z": round(float(axis[2]), 4),
+        "dir_cone_halfangle_deg": cone,
+    }
+
+
+def annotate(
+    ranked: list[Any],
+    core: RigidCore,
+    diagnostics: dict[str, Any],
+    first_run: Any,
+    chain_of: Callable[[Any], str],
+    element_of: Callable[[Any], str],
+) -> None:
+    """束に依らない列を後から埋める。
+
+    **「正直さのための列」がここに入る**（計画 §1.3）。方向・座標系の品質・
+    剛直コアに入っているか・補われた領域かは、どれも「この数字をどこまで信じて
+    よいか」を読者に伝えるためのもので、無いと複合スコアだけが残る。
+    """
+    core_residues = set(core.residues)
+    # フレームごとの fit RMSD は run ごとに出ている。**最悪の run の値を使う。**
+    # 平均にすると、1 本だけ座標系が怪しい run が薄まって見えなくなる。
+    local_frame_rmsd = max(
+        (float(value.get("mean_a") or 0.0) for value in diagnostics.values()), default=0.0
+    )
+    rebuilt = _rebuilt_residues(first_run, chain_of, element_of)
+    terminals, titratable = _residue_context(first_run, chain_of)
+
+    for item in ranked:
+        mapping = mapping_for(item.group.interaction)
+        item.metrics.update(summarise_directions(item.group, mapping.direction))
+        item.metrics["local_frame_rmsd"] = round(local_frame_rmsd, 4)
+        residue = (item.group.protein_chain, item.group.protein_resseq)
+        item.metrics["protein_in_rigid_core"] = residue in core_residues
+        item.metrics["rebuilt_region"] = residue in rebuilt
+        flags: list[str] = []
+        if item.metrics.get("frame_verdict") == "RED":
+            flags.append("frame_unreliable")
+        if residue in rebuilt:
+            flags.append("rebuilt_region")
+        if not item.cluster.localized:
+            flags.append("not_localized")
+        if item.metrics.get("occupancy_ci95_lo") in (None, ""):
+            flags.append("no_ci_low_n_eff")
+        if (
+            item.metrics.get("censored_fraction") not in (None, "")
+            and float(item.metrics.get("censored_fraction") or 0.0) > 0.5
+        ):
+            flags.append("lifetime_mostly_censored")
+        names = sorted(item.group.protein_atom_names)
+        item.metrics["protein_atoms"] = ";".join(names)
+        # **主鎖が媒介しているか。** 主鎖の H 結合は側鎖を変えても消えないので、
+        # 「この相互作用を外せるか」という設計上の問いの答えが変わる。
+        item.metrics["backbone_mediated"] = bool(names) and all(
+            name.upper() in BACKBONE_ATOM_NAMES for name in names
+        )
+        ligand_residue = (
+            str(item.group.extra.get("ligand_chain") or ""),
+            int(item.group.extra.get("ligand_resseq") or 0),
+        )
+        # **末端残基は偽の一過性相互作用を生む**（ペプチド末端がほつれる。計画 §5）。
+        item.metrics["terminal_residue"] = residue in terminals or ligand_residue in terminals
+        # **プロトン化は結果ではなく仮定である**（計画 §6）。His やタウトマーの
+        # 誤りは Donor ↔ Acceptor を反転させるので、近くに滴定可能な残基が
+        # あることは読者に伝える。直せはしないが、見えるようにはできる。
+        item.metrics["ambiguous_protonation_nearby"] = (
+            residue in titratable or ligand_residue in titratable
+        )
+        if item.metrics["terminal_residue"]:
+            flags.append("terminal_residue")
+        if item.metrics["ambiguous_protonation_nearby"]:
+            flags.append("ambiguous_protonation")
+        item.metrics["flags"] = ";".join(flags)
+
+
+#: 主鎖の原子名。`backbone_mediated` の判定に使う。
+BACKBONE_ATOM_NAMES = frozenset({"N", "CA", "C", "O", "OXT"})
+
+#: プロトン化状態が pH と環境で変わり得る残基。**仮定であることを印にする。**
+TITRATABLE_RESNAMES = frozenset({"HIS", "HID", "HIE", "HIP", "ASP", "GLU", "CYS", "LYS", "TYR"})
+
+
+def _residue_context(
+    run: Any,
+    chain_of: Callable[[Any], str],
+) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
+    """(末端残基, 滴定可能な残基) を鎖ごとに拾う。"""
+    try:
+        import MDAnalysis as mda
+
+        universe = mda.Universe(str(run.topology))
+    except Exception:  # pragma: no cover
+        return set(), set()
+
+    by_chain: dict[str, set[int]] = {}
+    titratable: set[tuple[str, int]] = set()
+    for atom in universe.atoms:
+        chain = chain_of(atom)
+        by_chain.setdefault(chain, set()).add(int(atom.resid))
+        if str(atom.resname).strip().upper() in TITRATABLE_RESNAMES:
+            titratable.add((chain, int(atom.resid)))
+
+    terminals: set[tuple[str, int]] = set()
+    for chain, residues in by_chain.items():
+        if not residues:
+            continue
+        # **部分集合のトポロジなので「端」は切り出しの端でもある。** それも
+        # 末端として扱う（どちらも相互作用が不安定になる理由になる）。
+        terminals.add((chain, min(residues)))
+        terminals.add((chain, max(residues)))
+    return terminals, titratable
+
+
+def _rebuilt_residues(
+    run: Any, chain_of: Callable[[Any], str], element_of: Callable[[Any], str]
+) -> set[tuple[str, int]]:
+    """入力 PDB に無い重原子を含む残基。**観測値のように見せない**ための印。
+
+    PDBFixer が補った原子（欠けた側鎖やループ）がここに入る。原子対応が無い
+    ところは入力の構造が語っていない場所なので、その残基に紐づく座標は
+    「測った」とは言えない。
+    """
+    frame = run.input_frame
+    if frame is None:
+        return set()
+    try:
+        import MDAnalysis as mda
+
+        universe = mda.Universe(str(run.topology))
+    except Exception:  # pragma: no cover - トポロジが読めないなら印は付けない
+        return set()
+    rebuilt: set[tuple[str, int]] = set()
+    for atom in universe.atoms:
+        if element_of(atom).upper() == "H":
+            continue
+        if int(atom.index) in frame.atom_map:
+            continue
+        rebuilt.add((chain_of(atom), int(atom.resid)))
+    return rebuilt
+
+
+__all__ = [
+    "BACKBONE_ATOM_NAMES",
+    "TITRATABLE_RESNAMES",
+    "annotate",
+    "summarise_directions",
+]
