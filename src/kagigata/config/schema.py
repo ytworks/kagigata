@@ -1,0 +1,514 @@
+"""設定のモデルと既定値。
+
+**設定モデルは `extra="forbid"`。** 綴りを間違えた鍵は黙って無視されるのではなく
+失敗する。黙って無視されると、設定したつもりの値が効いていないまま 5 日の計算が走る。
+（結果モデルは逆に `extra="allow"`。出力に鍵が増えても消費側が壊れないように。
+ankyra の規約。）
+
+既定値の根拠を `description` に書くのは、`kagigata schema config` がそれを運ぶため。
+AI エージェントにも人間にも、設定の意味を知るのにソースを読ませない。
+
+`docs/configuration.md` はこのモジュールから生成し、単体テストで byte 一致を保つ
+（cuFEP の規約）。まだ未作成。
+"""
+
+from __future__ import annotations
+
+from typing import Any, Final, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+# --------------------------------------------------------------------------
+# ProLIF の相互作用カットオフ
+#
+# 2セット定義する。`presence` がティア分けを駆動し、`strict` が geom_quality を
+# 駆動する。両者の占有率の差が**結果のカットオフ感度**そのもので、それを出すか
+# どうかが「再現可能な解析」と「誰も記録していない閾値に結論が静かに依存した解析」の
+# 分かれ目になる。
+#
+# 値は ProLIF の既定を出発点にし、strict はそれより厳しくしている。
+# **全て明示的に渡す**（既定に委ねない）。既定は版で動く。
+# --------------------------------------------------------------------------
+PRESENCE_CUTOFFS: Final[dict[str, dict[str, Any]]] = {
+    "Hydrophobic": {"distance": 4.5},
+    "HBDonor": {"distance": 3.5, "DHA_angle": (130, 180)},
+    "HBAcceptor": {"distance": 3.5, "DHA_angle": (130, 180)},
+    "Cationic": {"distance": 4.5},
+    "Anionic": {"distance": 4.5},
+    "CationPi": {"distance": 4.5, "angle": (0, 30)},
+    "PiCation": {"distance": 4.5, "angle": (0, 30)},
+    "XBDonor": {"distance": 3.5, "AXD_angle": (130, 180), "XAR_angle": (80, 140)},
+    "XBAcceptor": {"distance": 3.5, "AXD_angle": (130, 180), "XAR_angle": (80, 140)},
+    "MetalDonor": {"distance": 2.8},
+    "MetalAcceptor": {"distance": 2.8},
+}
+
+STRICT_CUTOFFS: Final[dict[str, dict[str, Any]]] = {
+    "Hydrophobic": {"distance": 4.0},
+    "HBDonor": {"distance": 3.2, "DHA_angle": (140, 180)},
+    "HBAcceptor": {"distance": 3.2, "DHA_angle": (140, 180)},
+    "Cationic": {"distance": 4.0},
+    "Anionic": {"distance": 4.0},
+    "CationPi": {"distance": 4.2, "angle": (0, 20)},
+    "PiCation": {"distance": 4.2, "angle": (0, 20)},
+    "XBDonor": {"distance": 3.3, "AXD_angle": (150, 180), "XAR_angle": (80, 140)},
+    "XBAcceptor": {"distance": 3.3, "AXD_angle": (150, 180), "XAR_angle": (80, 140)},
+    "MetalDonor": {"distance": 2.5},
+    "MetalAcceptor": {"distance": 2.5},
+}
+
+
+class _Block(BaseModel):
+    """設定ブロックの共通のしつけ。綴り違いを失敗にする。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class Resources(_Block):
+    """計算資源。GPU プールと2つのワーカープール。"""
+
+    gpu_ids: str | None = Field(
+        default=None,
+        description=(
+            "使う GPU（例 '6,7'）。番号または UUID の接頭辞。**既定値は無く、未指定なら"
+            "拒否する。** もっともらしい '0,1' という既定は、このマシンで実際に走っている"
+            "別ジョブに正面衝突する。`kagigata doctor` が空きを一覧する。"
+            "CUDA_VISIBLE_DEVICES はプールを選ばず、見える範囲を狭めるだけ"
+        ),
+    )
+    jobs_per_gpu: int = Field(
+        default=1,
+        ge=1,
+        le=16,
+        description=(
+            "1枚の GPU に同時に載せる MD ジョブ数。**既定 1。** VRAM は制約ではない"
+            "（50k 原子系は 96 GB のうち 1-2 GB）。真の制約は SM の競合で、MPS 無しでは"
+            "並行 CUDA コンテキストがタイムスライスして各ジョブが約 45-50% の速度になり、"
+            "スループットの利得はほぼ無い。2 以上にするには mps=true が要る"
+        ),
+    )
+    mps: bool = Field(
+        default=False,
+        description=(
+            "NVIDIA MPS を使うか。**既定 false。** MPS デーモンはマシン全体のグローバル"
+            "状態で、このマシンでは既に別ジョブ（cuFEP）が独自の pipe ディレクトリで"
+            "動かしている。クライアントのクラッシュが他テナントに影響し得る"
+        ),
+    )
+    allow_busy_gpus: bool = Field(
+        default=False,
+        description=(
+            "他ジョブが載った GPU を使うか。**既定 false で、使うと拒否される**"
+            "（相手の PID を名指しした構造化エラー）。true にしたことはマニフェストに残る"
+        ),
+    )
+    min_free_vram_gb: float = Field(
+        default=8.0, gt=0, description="1ジョブに要ると見込む空き VRAM。これを下回る GPU は拒否"
+    )
+    max_foreign_utilization_pct: float = Field(
+        default=20.0, ge=0, le=100, description="他ジョブが載っているとみなす使用率の閾値"
+    )
+    numa_pin: bool = Field(
+        default=True,
+        description=(
+            "MD ジョブを自 GPU の NUMA ノードの CPU に固定するか。128 コア / 8 GPU の"
+            "この構成では無料の性能"
+        ),
+    )
+
+
+class Docking(_Block):
+    """ドッキング。AutoDock Vina 1.2.7 の Python バインディングを使う（CPU のみ）。"""
+
+    engine: Literal["vina"] = Field(default="vina", description="ドッキングエンジン")
+    scoring: Literal["vina", "vinardo", "ad4"] = Field(
+        default="vina", description="Vina のスコア関数"
+    )
+    exhaustiveness: int = Field(default=32, ge=1, description="Monte-Carlo の試行回数")
+    n_poses: int = Field(
+        default=20, ge=1, description="Vina に保持させるポーズ数。ここから top_n を選ぶ"
+    )
+    top_n: int = Field(
+        default=5,
+        ge=1,
+        description=(
+            "MD に回すポーズ数。**1 行あたりの計算時間をほぼ決める値**"
+            "（top_n × replicas ジョブ）。2 GPU では 5 で約 13 時間/行、3 で約 8 時間/行"
+        ),
+    )
+    pose_rmsd_cluster_a: float = Field(
+        default=2.0,
+        gt=0,
+        description=(
+            "ポーズのクラスタリング閾値。**スコア上位 N をそのまま使ってはいけない** —"
+            "近接重複が多く、MD 予算の大半が同じポーズの再計算になる。クラスタごとに"
+            "最良を採ることで、N 本の MD が別々の結合仮説を検証する。これが"
+            "reproducibility を意味のある指標にする条件でもある"
+        ),
+    )
+    workers: int = Field(
+        default=16, ge=1, description="ドッキングの CPU ワーカー数。GPU プールとは独立"
+    )
+    threads_per_worker: int = Field(
+        default=4,
+        ge=1,
+        description=(
+            "1ワーカーが使う Vina のスレッド数。**Vina の既定 cpu=0 は『全コアを使う』**"
+            "なので、必ず明示する。既定のまま 8 ワーカー回すと 128 コアに約 1024 "
+            "スレッドを張ってスラッシングする"
+        ),
+    )
+    cpu_budget: int | None = Field(
+        default=None,
+        description=(
+            "workers × threads_per_worker の上限。既定は利用可能コア数の半分"
+            "（共有マシンなので余裕を残す）。超えると設定読み込み時に拒否する"
+        ),
+    )
+    max_box_volume_a3: float = Field(
+        default=64_000.0,
+        gt=0,
+        description=(
+            "ドッキングボックスの体積上限（40³ 相当）。`compute_vina_maps` のマップは"
+            "RAM に載り体積に比例するので、ワーカーを OOM させる前に入力検証で落とす"
+        ),
+    )
+
+
+class Prep(_Block):
+    """受容体・配位子・系の準備。"""
+
+    ph: float = Field(
+        default=7.4,
+        description=(
+            "PDBFixer のプロトン化 pH。**これは結果ではなく仮定である。**"
+            "His の誤りやリガンドのタウトマーの誤りは Donor と Acceptor を反転させ、"
+            "他のあらゆる誤差源を支配する。採用した状態は provenance に記録し、"
+            "滴定可能な結合サイト残基は出力列でフラグする"
+        ),
+    )
+    keep_waters: bool = Field(
+        default=False,
+        description=("結晶水を保持するか。既定 false。true にすると軌道のディスクが約 10 倍になる"),
+    )
+    ligand_forcefield: Literal["openff", "gaff2"] = Field(
+        default="openff", description="配位子の力場。失敗時は gaff2 にフォールバックする"
+    )
+
+
+class MD(_Block):
+    """MD。既定は 3 レプリカ × 20 ns。"""
+
+    ns: float = Field(
+        default=20.0,
+        gt=0,
+        description=(
+            "1 run のプロダクション長。20 ns はポーズの安定性判定と主要接触の占有率には"
+            "足るが、**ループの再配置は分解できない**。出力の CI と収束列でその限界が"
+            "見えるようにしてある"
+        ),
+    )
+    replicas: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "1 ポーズあたりのレプリカ数。**PPI も既定 3。** 1 本では reproducibility が"
+            "定義できず、run 間のばらつき（誤差の主成分）を推定できない"
+        ),
+    )
+    independent_equilibration: bool = Field(
+        default=True,
+        description=(
+            "レプリカごとに独立に平衡化するか。**共有平衡化から分岐させると"
+            "reproducibility が同語反復に膨れる**ので既定 true"
+        ),
+    )
+    temperature_k: float = Field(default=300.0, gt=0, description="温度")
+    timestep_fs: float = Field(
+        default=4.0, gt=0, description="積分の刻み。溶質への HMR 適用を前提にした値"
+    )
+    hmr_solute_only: bool = Field(
+        default=True,
+        description=(
+            "HMR を溶質のみに適用するか。**水に適用してはいけない** — 水の再配向が"
+            "約 1.5 倍遅くなり、水媒介の解析が壊れる"
+        ),
+    )
+    save_interval_ps: float = Field(
+        default=10.0,
+        gt=0,
+        description=(
+            "フレーム保存間隔。統計には 20 ps でも足りるが、**寿命とイベント数の分解能は"
+            "保存間隔が床になる**（100 ps 保存で平均寿命を報告するのは無意味）。"
+            "部分集合化によりディスクが律速でなくなったので細かく取り、統計は n_eff で"
+            "正しく割り引く"
+        ),
+    )
+    padding_a: float = Field(default=10.0, gt=0, description="溶媒箱のパディング")
+    salt_molar: float = Field(default=0.15, ge=0, description="NaCl 濃度")
+    keep_cutoff_a: float = Field(
+        default=10.0,
+        gt=0,
+        description=(
+            "軌道に保存する範囲。リガンドからこの距離以内の残基**全体**を保存し、水は"
+            "保存しない。約 1,400 原子になり全系の約 35 分の 1。ProLIF は 6.0 Å しか"
+            "要らないので 10 Å は広いカットオフでの再解析のための余白"
+        ),
+    )
+
+
+class Frame(_Block):
+    """参照座標系への復元。**本プロダクトの中核で、最大のリスク。**"""
+
+    rigid_core_cutoff_a: float = Field(
+        default=8.0,
+        gt=0,
+        description=(
+            "剛直コアに入れる残基の範囲（リガンドからの距離）。**全タンパク質主鎖で"
+            "フィットするとポケットが 1-1.5 Å 無警告で滑る**ので局所にする"
+        ),
+    )
+    backbone_only: bool = Field(
+        default=True,
+        description=(
+            "剛直コアを主鎖重原子のみにするか。**側鎖を入れてはいけない**"
+            "（ポケットの動きが座標系を回す）。リガンドを入れたら測定そのものが壊れる"
+        ),
+    )
+    pooled_core: bool = Field(
+        default=True,
+        description=(
+            "剛直コアを全 run プールで一度決めるか。**run ごとに決めると"
+            "sigma_between_run が無意味になる**"
+        ),
+    )
+    verdict_green_a: float = Field(
+        default=1.0, gt=0, description="フィット RMSD がこれ未満なら frame_verdict=GREEN"
+    )
+    verdict_amber_a: float = Field(
+        default=2.0, gt=0, description="これ未満なら AMBER、以上なら RED（座標を信用しない）"
+    )
+    pocket_state_min_fraction: float = Field(
+        default=0.20,
+        gt=0,
+        le=1,
+        description=(
+            "ポケット構造状態として別に報告する下限。ポケットが複数状態を取るとき、"
+            "単一の平均点を出すのは誤り"
+        ),
+    )
+
+
+class Analysis(_Block):
+    """ProLIF による相互作用の検出と、点群の統計。"""
+
+    vicinity_cutoff_a: float = Field(
+        default=6.0, gt=0, description="ProLIF が見る近傍の範囲。cuFEP と同じ値"
+    )
+    count_all_combinations: bool = Field(
+        default=True,
+        description=(
+            "ProLIF の count=True。**既定の false は残基ペア×相互作用あたり最初の原子"
+            "組み合わせだけを保持するため、別のリガンド基が同じ相互作用を満たしている"
+            "事実が静かに失われ、ファーマコフォア帰属が壊れる**"
+        ),
+    )
+    stride: int = Field(default=1, ge=1, description="解析時のフレーム間引き。1 は全フレーム")
+    n_jobs: int | None = Field(default=None, description="ProLIF の並列数。既定は自動")
+    water_bridge: bool = Field(
+        default=False,
+        description="水媒介相互作用を検出するか。既定 false（水の保存が要り、ディスクが増える）",
+    )
+    bootstrap_resamples: int = Field(
+        default=1000, ge=100, description="移動ブロックブートストラップのリサンプル回数"
+    )
+    min_n_eff_for_ci: float = Field(
+        default=10.0,
+        gt=0,
+        description=(
+            "信頼区間を出す下限の有効サンプル数。これを下回ったら**CI を空にする**。"
+            "偽の精度を出さないため"
+        ),
+    )
+    flicker_frames: int = Field(
+        default=1,
+        ge=0,
+        description=(
+            "イベントの連結で無視する脱落フレーム数。**フィルタ無しの素朴な計数は"
+            "カットオフのちらつきを測っていて、イベント数が 10-100 倍に膨らむ**"
+        ),
+    )
+    subsite_min_fraction: float = Field(
+        default=0.20, gt=0, le=1, description="サブサイトとして分割する下限の点の割合"
+    )
+    subsite_min_separation_a: float = Field(
+        default=2.0, gt=0, description="サブサイトとして分けるのに要する重心間距離"
+    )
+
+
+class Ranking(_Block):
+    """重要度の順位付け。"""
+
+    w_occupancy: float = Field(default=0.40, ge=0, description="占有率の重み")
+    w_reproducibility: float = Field(default=0.25, ge=0, description="再現性の重み")
+    w_persistence: float = Field(default=0.15, ge=0, description="持続性の重み")
+    w_geometry: float = Field(default=0.10, ge=0, description="幾何品質の重み")
+    w_precision: float = Field(default=0.10, ge=0, description="位置精度の重み")
+    tier_core_ci_lo: float = Field(
+        default=0.5, ge=0, le=1, description="core ティアに要る occupancy_ci95_lo の下限"
+    )
+    tier_supporting_occupancy: float = Field(
+        default=0.2, ge=0, le=1, description="supporting ティアに要る occupancy の下限"
+    )
+    interaction_prior: dict[str, float] = Field(
+        default_factory=dict,
+        description=(
+            "相互作用種ごとの事前重み。**既定は空 = 全種 1.0。** cuFEP の "
+            "INTERACTION_WEIGHTS（stacking 0.1、Hydrophobic は項目すら無い）を流用しては"
+            "いけない。あれは Boresch 拘束のアンカー残基選択用に調整されたもので、"
+            "ファーマコフォア重要度の事前分布ではない。流用すると疎水・芳香ファーマコフォアが"
+            "系統的に沈み、MDM2-p53 の正解（Phe19/Trp23/Leu26）を自分で埋めてしまう"
+        ),
+    )
+    profile: str = Field(default="default", description="この重み組の識別子。出力列に入る")
+
+
+class QualityControl(_Block):
+    """ポーズと界面の品質管理。棄却した run は理由付きで記録し、黙って捨てない。"""
+
+    max_ligand_rmsd_a: float = Field(
+        default=4.0,
+        gt=0,
+        description=(
+            "後半 50% の平均リガンド RMSD の上限。超えた run を棄却する。"
+            "**対称性補正済みの RMSD を使う** — 反転するフェニルが 1.5 Å のドリフトに"
+            "見えて偽の棄却を起こす"
+        ),
+    )
+    box_margin_a: float = Field(
+        default=5.0, gt=0, description="リガンド重心がボックス＋この距離を出たら棄却"
+    )
+    max_zero_contact_fraction: float = Field(
+        default=0.20,
+        gt=0,
+        le=1,
+        description=(
+            "接触ゼロのフレームの許容割合。これを超えたら棄却。放置すると、その run の"
+            "相互作用が『本当に存在しない』として扱われ、**全占有率を静かに引き下げる**"
+        ),
+    )
+
+
+class Output(_Block):
+    """出力と保持。"""
+
+    keep: Literal["all", "analysis", "results"] = Field(
+        default="analysis",
+        description=(
+            "保持レベル。all は全部（約 260 MB/行）、analysis は再開用の全系状態を捨てる、"
+            "results は軌道を捨てて parquet と出力を残す（約 5 MB/行）"
+        ),
+    )
+    kagiana_top_k: int = Field(
+        default=4,
+        ge=1,
+        description=(
+            "kagiana 用クエリに出す点の数。**kagiana は全点一致を要求する**ので、"
+            "多く出すとヒットが出なくなる"
+        ),
+    )
+    pymol_script: bool = Field(
+        default=True,
+        description=(
+            "PyMOL スクリプトを出すか。既定 true。**行数あたりの QC 価値が最も高い**出力で、"
+            "座標系の取り違えを 10 秒で目視判定できる"
+        ),
+    )
+
+
+class Retention(_Block):
+    """ディスクの見張り。4ユーザと共有していて書き込み中に空きが尽き得る。"""
+
+    min_free_gb: float = Field(
+        default=20.0,
+        gt=0,
+        description=(
+            "確保し続ける空き容量。**各 MD ジョブの投入前に検査する**。run の開始時だけでは"
+            "足りない（共有ファイルシステムなので途中で消える）"
+        ),
+    )
+    max_project_gb: float = Field(
+        default=20.0, gt=0, description="1 run ディレクトリの上限。投入時に見積って超えたら拒否"
+    )
+    decimate_after_analysis: bool = Field(
+        default=True,
+        description=(
+            "解析後に軌道を間引くか（10 ps → 100 ps、約 10 分の 1）。統計は全て "
+            "frames.parquet から再計算できる。別の検出スキームで再解析する場合のみ"
+            "元の軌道が要るので、これは意図したトレードオフ"
+        ),
+    )
+
+
+class Config(BaseModel):
+    """kagigata の設定の全体。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    seed: int = Field(
+        default=0,
+        description=(
+            "乱数の種。ジョブごとの種はここから導出し、**導出された全ての種を"
+            "マニフェストに記録する**。種無しの RNG をどこにも置かない"
+        ),
+    )
+    resources: Resources = Field(default_factory=Resources)
+    docking: Docking = Field(default_factory=Docking)
+    prep: Prep = Field(default_factory=Prep)
+    md: MD = Field(default_factory=MD)
+    frame: Frame = Field(default_factory=Frame)
+    analysis: Analysis = Field(default_factory=Analysis)
+    ranking: Ranking = Field(default_factory=Ranking)
+    qc: QualityControl = Field(default_factory=QualityControl)
+    output: Output = Field(default_factory=Output)
+    retention: Retention = Field(default_factory=Retention)
+
+    @model_validator(mode="after")
+    def _check_consistency(self) -> Config:
+        if self.resources.jobs_per_gpu > 1 and not self.resources.mps:
+            raise ValueError(
+                "resources.jobs_per_gpu > 1 には resources.mps=true が要る。"
+                "MPS 無しでは並行 CUDA コンテキストがタイムスライスしてスループットが"
+                "上がらない。MPS はマシン全体のグローバル状態なので、意図して有効にすること"
+            )
+        if self.docking.top_n > self.docking.n_poses:
+            raise ValueError(
+                f"docking.top_n ({self.docking.top_n}) が docking.n_poses "
+                f"({self.docking.n_poses}) より多い。Vina が保持しないポーズは選べない"
+            )
+        if self.frame.verdict_green_a >= self.frame.verdict_amber_a:
+            raise ValueError(
+                "frame.verdict_green_a は frame.verdict_amber_a より小さくなければならない"
+            )
+        return self
+
+    def dump(self) -> dict[str, Any]:
+        """マニフェストに書く形。"""
+        return self.model_dump(mode="json")
+
+
+__all__ = [
+    "MD",
+    "PRESENCE_CUTOFFS",
+    "STRICT_CUTOFFS",
+    "Analysis",
+    "Config",
+    "Docking",
+    "Frame",
+    "Output",
+    "Prep",
+    "QualityControl",
+    "Ranking",
+    "Resources",
+    "Retention",
+]

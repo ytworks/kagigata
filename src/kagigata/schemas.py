@@ -207,10 +207,43 @@ def _output_csv_schema(_root: click.Group | None) -> dict[str, Any]:
     return output_csv_schema()
 
 
+def _config_schema(_root: click.Group | None) -> dict[str, Any]:
+    """設定の JSON Schema。pydantic が生成するので実装とずれ得ない。
+
+    各フィールドの `description` に既定値の根拠が入っているので、これを読めば
+    設定の意味がソースを読まずに分かる。
+    """
+    from .config.schema import PRESENCE_CUTOFFS, STRICT_CUTOFFS, Config
+
+    schema = Config.model_json_schema()
+    # ProLIF のカットオフはモデルの外（モジュール定数）にあるので、ここで添える。
+    # 2セットある理由と、差が何を意味するかを運ぶ。
+    schema["prolif_cutoffs"] = {
+        "presence": {k: _jsonable(v) for k, v in PRESENCE_CUTOFFS.items()},
+        "strict": {k: _jsonable(v) for k, v in STRICT_CUTOFFS.items()},
+        "note": (
+            "presence がティア分けを駆動し、strict が geom_quality を駆動する。"
+            "両者の占有率の差が結果のカットオフ感度そのものであり、occupancy と "
+            "occupancy_strict の両方を出力列に持つ理由"
+        ),
+    }
+    return schema
+
+
+def _jsonable(value: Any) -> Any:
+    """タプル（角度の範囲）を JSON の配列にする。"""
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return list(value)
+    return value
+
+
 #: 名前 → スキーマを作る関数。`available()` はこれの鍵を返す。
 #: `root` を取るのは CLI 木だけなので、シグネチャを揃えて受け流す。
 _BUILDERS: dict[str, Callable[[click.Group | None], dict[str, Any]]] = {
     "cli": _cli_schema,
+    "config": _config_schema,
     "errors": lambda _root: _errors_schema(),
     "doctor": lambda _root: _doctor_schema(),
     "output-csv": _output_csv_schema,
