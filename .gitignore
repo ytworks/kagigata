@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# テスト・型
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# run ディレクトリ（成果物。コミットしない）
+runs/
+out/
+
+# 調査用スクリプトの出力
+spikes/out/
+
+# 編集環境
+.idea/
+.vscode/
+*.swp
+.DS_Store
