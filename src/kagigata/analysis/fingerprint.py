@@ -124,11 +124,23 @@ def run_fingerprint(
             presence_fp.generate(ligand_molecule, protein_molecule, metadata=True)
         ):
             interaction, ligand_residue, protein_residue = key
+            # **`parent_indices` を使う。`indices` は残基ローカルである。**
+            #
+            # ここは一度間違えた。実 PPI（リガンドが複数残基）で確かめて分かった:
+            #
+            #     GLN4.B の HBDonor:  indices=(0,1)  parent_indices=(52,53)
+            #
+            # `indices` はその残基の中の番号で、`parent_indices` が分子の中の番号。
+            # `indices` をテンプレートの `parent_indices` に食わせると**分子の先頭
+            # 残基の原子を指す**ので、最初の残基以外すべてで帰属が壊れる
+            # （実測で GLN4 の相互作用が PHE1 の原子として記録されていた）。
+            # 単一残基のリガンドでは両者が一致するので、低分子のテストでは露見しない。
             ligand_atoms = tuple(
-                int(ligand.parent_indices[index]) for index in metadata["indices"]["ligand"]
+                int(ligand.parent_indices[index]) for index in metadata["parent_indices"]["ligand"]
             )
             protein_atoms = tuple(
-                int(protein.parent_indices[index]) for index in metadata["indices"]["protein"]
+                int(protein.parent_indices[index])
+                for index in metadata["parent_indices"]["protein"]
             )
             protein_chain, protein_resseq, protein_resname = _residue_of(protein_residue)
             ligand_chain, ligand_resseq, ligand_resname = _residue_of(ligand_residue)

@@ -333,3 +333,115 @@ def test_rdkit_templates_give_real_bond_orders() -> None:
     double = sum(1 for bond in molecule.GetBonds() if bond.GetBondTypeAsDouble() == 2.0)
     assert aromatic > 0, "芳香原子が1つも無い（結合次数が入っていない）"
     assert double > 0, "二重結合が1つも無い（結合次数が入っていない）"
+
+
+# --------------------------------------------------------------------------
+# ゲート 2 の残り: **複数残基のリガンド**（PPI）で確かめる
+# --------------------------------------------------------------------------
+def test_indices_are_residue_local_but_parent_indices_are_molecule_level() -> None:
+    """**退行テスト。実 PPI で踏んだ。**
+
+    上の `test_parent_indices_address_the_original_molecule` は単一残基の対で
+    確かめているので、`indices` と `parent_indices` が一致してしまい**区別が付かない**
+    （そのテストの注記自身が「PPI では別途確かめる必要がある」と書いていた）。
+
+    複数残基のリガンドでは一致しない。実測:
+
+        GLN4.B の HBDonor:  indices=(0,1)   parent_indices=(52,53)
+
+    `indices` はその残基の中の番号で、`parent_indices` が分子の中の番号。
+    実装が `indices` をテンプレートの `parent_indices` に食わせていたので、
+    **分子の先頭残基の原子を指していた**（GLN4 の相互作用が PHE1 の原子として
+    記録されていた）。座標は「構造の中のもっともらしい点」に見えるので気付けない。
+    """
+    from pathlib import Path
+
+    import MDAnalysis as mda
+
+    from kagigata.analysis.molecules import load_templates, to_prolif
+    from kagigata.config.schema import PRESENCE_CUTOFFS, Config
+
+    topology = Path(__file__).parent.parent / "data" / "synthetic_complex_topology.pdb"
+    universe = mda.Universe(str(topology))
+    templates = load_templates(topology)
+    ligand, protein = templates.group(("B",)), templates.group(("A",))
+    assert ligand.n_residues > 1, "リガンドが単一残基ではこの検査にならない"
+
+    names = [name for name in PRESENCE_CUTOFFS if name in ("HBDonor", "HBAcceptor")]
+    fingerprint = prolif.Fingerprint(
+        names,
+        parameters={name: PRESENCE_CUTOFFS[name] for name in names},
+        count=True,
+        vicinity_cutoff=Config().analysis.vicinity_cutoff_a,
+    )
+    coordinates = universe.atoms.positions.copy()
+    ifp = fingerprint.generate(
+        to_prolif(ligand, coordinates), to_prolif(protein, coordinates), metadata=True
+    )
+
+    differing = 0
+    for (ligand_residue, _protein_residue), interactions in ifp.items():
+        for metadata in [m for metas in interactions.values() for m in metas]:
+            local = tuple(int(i) for i in metadata["indices"]["ligand"])
+            parent = tuple(int(i) for i in metadata["parent_indices"]["ligand"])
+            if local == parent:
+                continue  # 先頭残基では一致する
+            differing += 1
+            # **正しい読み方**: parent_indices をテンプレートの写像に通すと、
+            # その相互作用の残基に着く。
+            correct = [universe.atoms[int(ligand.parent_indices[i])] for i in parent]
+            assert all(int(atom.resid) == int(ligand_residue.number) for atom in correct), (
+                f"parent_indices が {ligand_residue} 以外の残基を指している: "
+                f"{[(a.resname, int(a.resid), a.name) for a in correct]}"
+            )
+            # **誤った読み方**: indices を同じ写像に通すと別の残基に着く。
+            wrong = [universe.atoms[int(ligand.parent_indices[i])] for i in local]
+            assert any(int(atom.resid) != int(ligand_residue.number) for atom in wrong), (
+                "indices を使っても同じ残基に着いてしまう。この検査が効いていない"
+            )
+
+    assert differing > 0, (
+        "indices と parent_indices が違う観測が 1 つも無い。"
+        "リガンドが複数残基なら必ずあるはずで、前提が崩れている"
+    )
+
+
+def test_fingerprint_attributes_atoms_to_the_right_residue() -> None:
+    """**配線を守る。** `run_fingerprint` が返す原子が、その残基のものであること。
+
+    上のテストは ProLIF の読み方を直接見ている。ここは製品のコード
+    （`analysis/fingerprint.py`）を通して確かめる。
+    """
+    from pathlib import Path
+
+    import MDAnalysis as mda
+
+    from kagigata.analysis.fingerprint import run_fingerprint
+    from kagigata.analysis.molecules import load_templates
+    from kagigata.config.schema import Config
+
+    topology = Path(__file__).parent.parent / "data" / "synthetic_complex_topology.pdb"
+    universe = mda.Universe(str(topology))
+    templates = load_templates(topology)
+    ligand, protein = templates.group(("B",)), templates.group(("A",))
+    coordinates = universe.atoms.positions.copy()
+
+    result = run_fingerprint(ligand, protein, {0: coordinates}, Config(), ligand_is_protein=True)
+    assert result.observations, "相互作用が1つも検出されていない（前提が崩れている）"
+
+    mismatched = []
+    for observation in result.observations:
+        for index in observation.ligand_atoms:
+            atom = universe.atoms[int(index)]
+            if int(atom.resid) != observation.ligand_resseq:
+                mismatched.append(
+                    (
+                        observation.interaction,
+                        f"{observation.ligand_resname}{observation.ligand_resseq}",
+                        f"{atom.resname}{atom.resid}.{atom.name}",
+                    )
+                )
+    assert not mismatched, (
+        f"{len(mismatched)} 件の観測で、リガンド側の原子が別の残基のものになっている: "
+        f"{mismatched[:4]}"
+    )

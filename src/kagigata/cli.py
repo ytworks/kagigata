@@ -293,12 +293,31 @@ def run(
             )
             return
 
-        raise UsageError(
-            ErrorCode.NOT_IMPLEMENTED,
-            "計算ステージ（ドッキング・MD・解析）はまだ実装されていない",
-            "いまは `--dry-run` で計画と見積りを出せる。進行は PROGRESS.md を見ること",
-            details={"implemented": ["validate", "run --dry-run", "doctor", "schema"]},
+        directory.prepare()
+        directory.write_resolved_config(config)
+        atomic_write_json(directory.plan_path, plan.to_payload())
+
+        from .runner.pipeline import run_pipeline
+
+        payload, code = run_pipeline(
+            report.rows,
+            config,
+            directory,
+            typed_mode,
+            pool,
+            # 再開の判定に使うフィンガープリント。**科学的な設定だけ**を入れる
+            # （`resources` は入れない。GPU を変えただけで全部やり直すのは馬鹿げている）。
+            made_from={
+                "md": config.md.model_dump(),
+                "prep": config.prep.model_dump(),
+                "membrane": config.membrane.model_dump(),
+                "seed": config.seed,
+            },
         )
+        # **部分失敗でも形は同じ。** 呼び出し側は `n_failed` と `failed[]` を読む。
+        jsonio.emit(jsonio.ok(payload), fmt=settings.fmt)
+        if code != ExitCode.OK:
+            raise SystemExit(code)
 
 
 def _run_overrides(

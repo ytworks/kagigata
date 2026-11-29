@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS,MD_NS,REPLICAS,NOTES
+ins1,tests/data/complex_touching.pdb,B,A,0.1,2,インスリン A+B。小さく本物の2鎖界面（接触 275 重原子ペア、最接近 1.97 Å）

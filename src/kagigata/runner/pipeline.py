@@ -1,0 +1,361 @@
+"""ステージを繋いで `kagigata run` の本体を動かす。
+
+**手書きのランナーである**（Snakemake も Nextflow も使わない。計画 §9）。決定的な
+理由は、再開を mtime ではなく**科学的設定の内容フィンガープリント**で判定しなければ
+ならないこと。「`md.ns` を 20 から 50 に変えました」という対処可能なメッセージを
+出すには、設定の差分を名指しで比べる必要があり、それは本質的に手書きになる。
+
+    B(PPI):  prep_complex → split_chains → single_pose ─┐
+                                                         ├→ build_systems → md
+    A(低分子): prep_receptor → … → select_poses ────────┘   → fingerprint → rank
+                                                             → pharmacophore → report
+
+両頭部が `list[PoseSpec]` を出すので、ここから下は**どちらが走ったか知らない**。
+いま実装されているのは B の頭部で、A（ドッキング）は未実装。
+
+**部分失敗は形を変えない。** 行ごとに失敗を抱えても JSON の形は成功時と同一で、
+呼び出し側は `n_failed` と `failed[]` を読む（ankyra の規約）。
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .. import jsonio
+from ..config.schema import Config
+from ..errors import ErrorCode, ExitCode, KagigataError
+from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow
+from ..specs import PoseSpec
+from .md_job import SYSTEM_DIRNAME
+from .plan import seed_for
+from .rundir import RunDir
+from .supervisor import JobState, MDJob, Supervisor
+
+Row = SmallMoleculeRow | PpiRow
+
+
+class PipelineError(KagigataError):
+    """ステージの接続で止まった。"""
+
+
+def head_poses(row: Row, config: Config, run_dir: RunDir) -> list[PoseSpec]:
+    """頭部を走らせて `PoseSpec` を出す。モードで分岐するのはここだけ。"""
+    if isinstance(row, PpiRow):
+        from ..stages.prep_ppi import POSE_INDEX, prepare_pose
+
+        system_dir = run_dir.row_dir(row.row_id) / "md" / f"pose_{POSE_INDEX}" / SYSTEM_DIRNAME
+        return [prepare_pose(row, config, system_dir)]
+
+    raise PipelineError(
+        ErrorCode.NOT_IMPLEMENTED,
+        "低分子経路の頭部（ドッキング）はまだ実装されていない",
+        "いまは --mode ppi が端から端まで通る。進行は PROGRESS.md を見ること",
+        details={"implemented_modes": ["ppi"]},
+    )
+
+
+def md_jobs_for(poses: list[PoseSpec], row: Row, config: Config, run_dir: RunDir) -> list[MDJob]:
+    """ポーズ × レプリカのジョブを作り、`job.json` に目標と種を書く。
+
+    **進捗を消さない。** 既に `completed_ns` があるジョブはそれを保つ（再開の経路）。
+    **レプリカは独立な種から始める**（共有平衡化から分岐させると再現性の指標が
+    同語反復に膨れる。計画 §6）。
+    """
+    replicas = row.replicas or config.md.replicas
+    target_ns = row.md_ns or config.md.ns
+    jobs: list[MDJob] = []
+    for pose in poses:
+        for replica in range(replicas):
+            seed = seed_for(config.seed, row.row_id, pose.pose_index, replica)
+            job = MDJob(
+                row_id=row.row_id,
+                pose=pose.pose_index,
+                replica=replica,
+                target_ns=target_ns,
+                seed=seed,
+                job_dir=run_dir.md_dir(row.row_id, pose.pose_index, replica),
+            )
+            job.job_dir.mkdir(parents=True, exist_ok=True)
+            existing = job.read_state()
+            fields: dict[str, Any] = {"target_ns": target_ns, "seed": seed}
+            if not existing.get("completed_ns"):
+                fields |= {
+                    "state": str(JobState.PENDING),
+                    "completed_ns": 0.0,
+                    "attempts": 0,
+                }
+            job.write_state(**fields)
+            jobs.append(job)
+    return jobs
+
+
+def trajectory_inputs(poses: list[PoseSpec], jobs: list[MDJob], config: Config) -> list[Any]:
+    """完了した MD から解析の入力を作る。
+
+    **軌道の部分集合トポロジを読む**（全系ではない）。`frame.json` を渡すのが要点で、
+    これが無いと出力座標が入力 PDB の座標系にならない。
+    """
+    from ..frame.inputframe import InputFrame
+    from ..stages.analyze import TrajectoryInput
+
+    by_pose = {pose.pose_index: pose for pose in poses}
+    inputs: list[Any] = []
+    for job in jobs:
+        state = job.read_state()
+        if str(state.get("state")) != str(JobState.DONE):
+            continue
+        pose = by_pose.get(job.pose)
+        if pose is None:
+            continue
+        segments = sorted(job.job_dir.glob("traj.*.xtc"))
+        topology = job.job_dir / "subset_topology.pdb"
+        if not segments or not topology.exists():
+            continue
+        # **部分集合のトポロジに対する原子対応が要る。** 全系の `frame.json` は
+        # 番号が合わないので、ここで部分集合に読み替える。
+        frame = InputFrame.load(pose.frame_dir)
+        inputs.append(
+            TrajectoryInput(
+                run_id=job.job_id,
+                topology=topology,
+                # MDAnalysis は軌道のリストを受けるので、セグメントは論理的に連結できる。
+                trajectory=segments[0] if len(segments) == 1 else segments,  # type: ignore[arg-type]
+                ligand_chains=pose.ligand_chains,
+                protein_chains=pose.receptor_chains,
+                ligand_is_protein=pose.ligand.is_protein,
+                input_frame=_frame_for_subset(frame, topology),
+            )
+        )
+    _ = config
+    return inputs
+
+
+def _frame_for_subset(frame: Any, subset_topology: Path) -> Any:
+    """全系の原子対応を、部分集合トポロジの番号に読み替える。
+
+    MD は**リガンド＋ポケット 10 Å の残基だけ**を軌道に書く（計画 §7）。したがって
+    解析が読むトポロジの原子番号は全系の番号ではない。鍵（鎖・残基番号・挿入コード・
+    原子名）で引き直せば、同じ入力 PDB の座標に辿り着く。
+    """
+    from ..frame.inputframe import InputFrame, _atoms_of_pdb, _key_of
+
+    subset_keys, _positions = _atoms_of_pdb(subset_topology)
+    # 入力 PDB 側の鍵 → 入力 PDB の原子番号。
+    input_keys, _ = _atoms_of_pdb(frame.input_pdb)
+    by_key: dict[tuple[str, int, str, str], int] = {}
+    for index, key in enumerate(input_keys):
+        by_key.setdefault(key, index)
+
+    atom_map: dict[int, int] = {}
+    for subset_index, key in enumerate(subset_keys):
+        found = by_key.get(_key_of(*key))
+        if found is not None:
+            atom_map[subset_index] = found
+
+    return InputFrame(
+        input_pdb=frame.input_pdb,
+        input_pdb_sha256=frame.input_pdb_sha256,
+        atom_map=atom_map,
+        input_positions=frame.input_positions,
+        n_topology_atoms=len(subset_keys),
+        provenance={
+            **frame.provenance,
+            "subset_topology": str(subset_topology),
+            "n_subset_atoms": len(subset_keys),
+            "n_subset_mapped": len(atom_map),
+            "note": "軌道は部分集合なので、全系の番号から鍵で引き直した",
+        },
+    )
+
+
+def _seeds_of(row: Row, poses: list[PoseSpec], config: Config) -> list[tuple[Any, int]]:
+    """導出した種を (run_id, 種) で列挙する。**全部 provenance に記録する**
+    （種無しの RNG をどこにも置かない、が設計判断。計画 §10）。"""
+    replicas = row.replicas or config.md.replicas
+    out: list[tuple[Any, int]] = []
+    for pose in poses:
+        for replica in range(replicas):
+            run_id = f"{row.row_id}/pose_{pose.pose_index}/rep_{replica}"
+            out.append(
+                (_NamedRun(run_id), seed_for(config.seed, row.row_id, pose.pose_index, replica))
+            )
+    return out
+
+
+@dataclass(frozen=True)
+class _NamedRun:
+    """`run_id` だけを持つ入れ物（種の記録に使う）。"""
+
+    run_id: str
+
+
+def run_row(
+    row: Row,
+    config: Config,
+    run_dir: RunDir,
+    supervisor: Supervisor,
+    *,
+    made_from: dict[str, Any],
+) -> dict[str, Any]:
+    """1 行を端から端まで通す。例外は呼び出し側が行の失敗として扱う。"""
+    started = time.perf_counter()
+    poses = head_poses(row, config, run_dir)
+    jobs = md_jobs_for(poses, row, config, run_dir)
+
+    md_summary = supervisor.run(jobs, made_from=made_from)
+
+    inputs = trajectory_inputs(poses, jobs, config)
+    if not inputs:
+        # **科学的に空とクラッシュを区別する。** 呼び出し側が分岐できる必要がある。
+        raise PipelineError(
+            ErrorCode.NO_STABLE_POSE,
+            f"{row.row_id}: 解析できる MD が 1 本も無い"
+            f"（完了 {md_summary['n_done']} / 失敗 {md_summary['n_failed']} /"
+            f" 中断 {md_summary['n_interrupted']}）",
+            "ジョブのログ（`kagigata status --output DIR` が場所を返す）を見ること。"
+            "中断なら同じコマンドで再開できる",
+            details={"md": md_summary},
+        )
+
+    result = analyse_and_export(row, poses, inputs, config, run_dir, md_summary)
+    result["seconds"] = round(time.perf_counter() - started, 1)
+    return result
+
+
+def analyse_and_export(
+    row: Row,
+    poses: list[PoseSpec],
+    inputs: list[Any],
+    config: Config,
+    run_dir: RunDir,
+    md_summary: dict[str, Any],
+) -> dict[str, Any]:
+    """尾部（解析 → 順位付け → 出力）を走らせる。"""
+    from ..exports.csv_out import rows_for, write_csv
+    from ..exports.kagiana_query import write_query
+    from ..exports.pymol_out import write_pymol
+    from ..exports.sidecar import build_provenance, write_provenance
+    from ..stages.analyze import analyze
+
+    target_ns = row.md_ns or config.md.ns
+    analysis = analyze(inputs, config, md_ns_per_run=target_ns)
+
+    exports = run_dir.row_dir(row.row_id) / "exports"
+    exports.mkdir(parents=True, exist_ok=True)
+    reference_pdb = str(row.pdb_path)
+    rows = rows_for(
+        analysis.ranked,
+        source_mode=row.mode,
+        reference_pdb=reference_pdb,
+        n_poses=len(poses),
+        n_replicas=len(inputs),
+        row_id=row.row_id,
+    )
+    csv_path = write_csv(exports / "pharmacophores.csv", rows)
+    pml_path = write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
+    query_path, n_points = write_query(
+        exports / "kagiana_query.csv", rows, top_k=config.output.kagiana_top_k
+    )
+    provenance = build_provenance(
+        config,
+        mode=row.mode,
+        inputs={"pdb": reference_pdb, "row_id": row.row_id},
+        versions=analysis.versions,
+        seeds={job.run_id: int(job_seed) for job, job_seed in _seeds_of(row, poses, config)},
+        gpu_uuids=sorted({str(x) for x in md_summary.get("gpu_uuids", []) if x}),
+        frame_diagnostics=analysis.frame_diagnostics,
+        qc={"md": md_summary, "n_runs_analyzed": len(inputs)},
+    )
+    provenance_path = write_provenance(exports / "provenance.json", provenance)
+
+    jsonio.progress(
+        "row_done",
+        row=row.row_id,
+        n_ranked=len(analysis.ranked),
+        n_rows=len(rows),
+        n_query_points=n_points,
+    )
+    return {
+        "row_id": row.row_id,
+        "mode": row.mode,
+        "n_poses": len(poses),
+        "n_runs_analyzed": len(inputs),
+        "n_ranked": len(analysis.ranked),
+        "n_csv_rows": len(rows),
+        "md": md_summary,
+        "outputs": {
+            "pharmacophores_csv": str(csv_path),
+            "pymol": str(pml_path),
+            "kagiana_query": str(query_path),
+            "provenance": str(provenance_path),
+            "n_query_points": n_points,
+        },
+    }
+
+
+def run_pipeline(
+    rows: list[Row],
+    config: Config,
+    run_dir: RunDir,
+    mode: Mode,
+    pool: list[Any],
+    *,
+    made_from: dict[str, Any],
+) -> tuple[dict[str, Any], ExitCode]:
+    """全行を通す。**部分失敗でも形は変えない。**
+
+    返すのは (payload, 終了コード)。`ExitCode.PARTIAL` は「一部完了・一部失敗で、
+    結果は書かれた」の意味で、`FAILURE` は全滅。呼び出し側がこの 3 つを区別できる
+    ことが、AI エージェントにとって最も要る性質（計画 §10）。
+    """
+    supervisor = Supervisor(config, pool, run_dir=run_dir.path)
+    done: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    for row in rows:
+        jsonio.progress("row_start", row=row.row_id, mode=mode)
+        try:
+            done.append(run_row(row, config, run_dir, supervisor, made_from=made_from))
+        except KagigataError as error:
+            failed.append({"row_id": row.row_id, **error.to_payload()["error"]})
+            jsonio.progress("row_failed", row=row.row_id, code=error.code)
+        except Exception as error:
+            failed.append(
+                {
+                    "row_id": row.row_id,
+                    "code": ErrorCode.UNEXPECTED,
+                    "message": f"{type(error).__name__}: {error}",
+                    "hint": "--debug を付けて再実行し、トレースバックを添えて報告すること",
+                }
+            )
+            jsonio.progress("row_failed", row=row.row_id, code=ErrorCode.UNEXPECTED)
+
+    payload = {
+        "mode": mode,
+        "run_dir": str(run_dir.path),
+        "n_rows": len(rows),
+        "n_done": len(done),
+        "n_failed": len(failed),
+        "rows": done,
+        "failed": failed,
+        "gpu_uuids": [getattr(gpu, "uuid", str(gpu)) for gpu in pool],
+    }
+    if failed and done:
+        return payload, ExitCode.PARTIAL
+    if failed:
+        return payload, ExitCode.FAILURE
+    return payload, ExitCode.OK
+
+
+__all__ = [
+    "PipelineError",
+    "analyse_and_export",
+    "head_poses",
+    "md_jobs_for",
+    "run_pipeline",
+    "run_row",
+    "trajectory_inputs",
+]

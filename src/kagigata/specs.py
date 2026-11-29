@@ -1,0 +1,91 @@
+"""頭部と尾部の接合型。
+
+2つのユースケースは**頭部だけが違い、尾部を共有する**。接合が綺麗になるのは、
+両頭部が `list[PoseSpec]` を出し、**下流がどちらが走ったか知らない**から:
+
+    A:  prep_receptor → prep_ligand → dock → select_poses ─┐
+                                                            ├→ build_systems → md
+    B:  prep_complex → split_chains → single_pose ─────────┘    → fingerprint → rank
+
+`LigandSpec` が初日から「鎖」と「低分子」の両方を扱うのが要点である。PPI 固有の
+リスク（リガンドがポリマーで、ProLIF の分子構築が複雑）を型の段階で封じ込める。
+
+パッケージ直下に置くのは層の都合で、`stages/*` も `runner/*` もここを**下向きに**
+import する（`stages/*` は互いを import しない規約。CLAUDE.md）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+LigandKind = Literal["small_molecule", "chain"]
+
+
+@dataclass(frozen=True)
+class LigandSpec:
+    """ファーマコフォアを求める対象。低分子でも、タンパク質鎖でもよい。"""
+
+    kind: LigandKind
+    #: 低分子のとき: 3D 配座の SDF。
+    sdf: Path | None = None
+    #: 鎖のとき（PPI）: リガンドとして見る鎖。
+    chains: tuple[str, ...] = ()
+    #: 低分子のとき: 形式電荷。**仮定であって結果ではない**ので記録する。
+    net_charge: int | None = None
+    #: 低分子のとき: 与えられた SMILES（プロトン化状態はこれが決める）。
+    smiles: str = ""
+
+    @property
+    def is_protein(self) -> bool:
+        return self.kind == "chain"
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "sdf": str(self.sdf) if self.sdf else None,
+            "chains": list(self.chains),
+            "net_charge": self.net_charge,
+            "smiles": self.smiles,
+        }
+
+
+@dataclass(frozen=True)
+class PoseSpec:
+    """1 つの MD 仮説。
+
+    経路 A は上位 N 個、経路 B は**厳密に 1 個**を出す（ポーズが 1 種類しかない）。
+    """
+
+    row_id: str
+    #: 経路 B は常に 0。
+    pose_index: int
+    #: 受容体側の鎖。
+    receptor_chains: tuple[str, ...]
+    ligand: LigandSpec
+    #: 組み立てた系を置いたディレクトリ（`prep/store.py`）。レプリカで共有する。
+    system_dir: Path
+    #: 入力 PDB との原子対応を置いたディレクトリ（`frame/inputframe.py`）。
+    #: ふつう `system_dir` と同じ。出力座標が入力 PDB の座標系になる根拠。
+    frame_dir: Path
+    #: ドッキングのスコアと順位、または `{"source": "input_complex"}`。
+    provenance: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def ligand_chains(self) -> tuple[str, ...]:
+        return self.ligand.chains
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "row_id": self.row_id,
+            "pose_index": self.pose_index,
+            "receptor_chains": list(self.receptor_chains),
+            "ligand": self.ligand.to_payload(),
+            "system_dir": str(self.system_dir),
+            "frame_dir": str(self.frame_dir),
+            "provenance": self.provenance,
+        }
+
+
+__all__ = ["LigandKind", "LigandSpec", "PoseSpec"]
