@@ -64,7 +64,7 @@ def test_a_carboxylate_without_hydrogen_gets_a_negative_charge() -> None:
     )
 
     assigned = fix_formal_charges(molecule)
-    assert assigned["carboxylate"] == 1, assigned
+    assert assigned["anionic"] == 1, assigned
 
     charges = {
         atom.GetPDBResidueInfo().GetName().strip(): atom.GetFormalCharge()
@@ -98,7 +98,7 @@ def test_a_protonated_carboxylic_acid_is_left_neutral() -> None:
     )
     molecule = _residue(with_hydrogen)
     assigned = fix_formal_charges(molecule)
-    assert assigned["carboxylate"] == 0, "プロトン化された酸に電荷を付けた"
+    assert assigned["anionic"] == 0, "プロトン化された酸に電荷を付けた"
     assert all(atom.GetFormalCharge() == 0 for atom in molecule.GetAtoms())
 
 
@@ -131,6 +131,158 @@ END
         f"NZ の電荷が {nz.GetFormalCharge():+d}。RDKit の価からの推論が変わったなら、"
         "`charges.py` で明示的に付ける必要がある"
     )
+
+
+#: ヒドロキシル（Ser OG）。PDBFixer は H を明示的に付けるので中性のまま。
+SERINE = """\
+ATOM      1  N   SER A   1       0.000   0.000   0.000  1.00  0.00           N
+ATOM      2  CA  SER A   1       1.458   0.000   0.000  1.00  0.00           C
+ATOM      3  CB  SER A   1       2.000   1.420   0.000  1.00  0.00           C
+ATOM      4  OG  SER A   1       3.420   1.450   0.000  1.00  0.00           O
+ATOM      5  HG  SER A   1       3.740   2.350   0.000  1.00  0.00           H
+ATOM      6  C   SER A   1       1.990  -0.760   1.200  1.00  0.00           C
+ATOM      7  O   SER A   1       1.300  -1.000   2.190  1.00  0.00           O
+END
+"""
+
+#: チオラート。残基名を `CYS` にしてある（SG に水素を付けない形）。
+#:
+#: RDKit は `CYS` にテンプレートを持つので主鎖 C=O が入り、次数が知覚される。
+#: 実測: `CYS` は ['DOUBLE', 'SINGLE']、`CYM` は ['SINGLE'] のみ。
+CYSTEINATE = """\
+ATOM      1  N   CYS A   1       0.000   0.000   0.000  1.00  0.00           N
+ATOM      2  CA  CYS A   1       1.458   0.000   0.000  1.00  0.00           C
+ATOM      3  CB  CYS A   1       2.000   1.420   0.000  1.00  0.00           C
+ATOM      4  SG  CYS A   1       3.810   1.450   0.000  1.00  0.00           S
+ATOM      5  HB2 CYS A   1       1.650   1.950   0.880  1.00  0.00           H
+ATOM      6  HB3 CYS A   1       1.650   1.950  -0.880  1.00  0.00           H
+ATOM      7  C   CYS A   1       1.990  -0.760   1.200  1.00  0.00           C
+ATOM      8  O   CYS A   1       1.300  -1.000   2.190  1.00  0.00           O
+END
+"""
+
+
+def test_a_hydroxyl_is_left_neutral() -> None:
+    """**側鎖ヒドロキシルに電荷を付けてはいけない。**
+
+    規則を「暗黙の H を足された O/S」に広げたので、Ser/Thr/Tyr の OH を巻き込まない
+    ことを固定する。巻き込むと中性の残基が `Anionic` として出て、**存在しない塩橋**が
+    報告される。明示的な H があるので触らないのが正しい。
+    """
+    molecule = _residue(SERINE)
+    assigned = fix_formal_charges(molecule)
+    assert assigned["anionic"] == 0, f"ヒドロキシルに電荷を付けた: {assigned}"
+    assert all(atom.GetFormalCharge() == 0 for atom in molecule.GetAtoms())
+
+
+def test_a_thiolate_gets_a_negative_charge() -> None:
+    """**退行テスト。** チオラートの硫黄に −1 を付けること。
+
+    残基名の表（ASP/GLU/OXT だけ）だった頃は 0 のままだった（実測）。亜鉛配位の
+    システインは普通にチオラートで、そこが中性だと金属・イオン性の接触が出ない。
+    """
+    molecule = _residue(CYSTEINATE)
+    assigned = fix_formal_charges(molecule)
+    assert assigned["anionic"] == 1, f"チオラートに電荷が付いていない: {assigned}"
+    sulfur = next(atom for atom in molecule.GetAtoms() if atom.GetSymbol() == "S")
+    assert sulfur.GetFormalCharge() == -1, f"SG の電荷が {sulfur.GetFormalCharge():+d}"
+    assert sulfur.GetNumImplicitHs() == 0, "暗黙の水素が残っている"
+
+
+def test_cym_is_refused_because_rdkit_has_no_template_for_it() -> None:
+    """**境界例を固定する。`CYM` は力場にはあるが RDKit にテンプレートが無い。**
+
+    実測:
+
+        CYS  ['DOUBLE', 'SINGLE']   テンプレートあり
+        CYM  ['SINGLE']             **テンプレートが無い**
+
+    つまり系の構築（`createSystem`）は通るのに、解析では次数が入らない。素朴に
+    規則を当てると**主鎖カルボニルの O まで −1 になる**（実測で 2 原子が帯電した）。
+    推測せず拒み、名前で記録するのが正しい。
+    """
+    molecule = _residue(CYSTEINATE.replace("CYS", "CYM"))
+    assigned = fix_formal_charges(molecule)
+    assert assigned["anionic"] == 0, f"次数の分からない残基に電荷を付けた: {assigned}"
+    assert assigned["unperceived_residues"] == ["CYM1.A"], assigned
+
+
+def test_a_phosphodiester_gets_one_negative_charge() -> None:
+    """**退行テスト。核酸骨格。**
+
+    1BNA（DNA 二重らせん）を製品と同じ経路で通したときの実測:
+
+        鎖 A  379 原子、リン 11 個、全体電荷 **+0**（正解 −11）
+              RDKit が足した暗黙 H: 11 原子、すべて `OP2`
+
+    ASP189 OD2 と同じパターンが 11 残基すべてで起きていた。核酸は既定力場に
+    テンプレートがあるので**系の構築は通り、解析まで到達する** — つまり
+    黙って間違った答えが出る経路だった。
+
+    ここでは 1 ヌクレオチドぶんのホスホジエステルを切り出して検査する
+    （RDKit の核酸テンプレートが結合次数を入れるので OP1 が二重、OP2 が単結合になる）。
+    """
+    nucleotide = """\
+ATOM      1  P    DA A   2       0.000   0.000   0.000  1.00  0.00           P
+ATOM      2  OP1  DA A   2       0.300  -1.430   0.200  1.00  0.00           O
+ATOM      3  OP2  DA A   2       0.400   0.700  -1.280  1.00  0.00           O
+ATOM      4  O5'  DA A   2       0.700   0.700   1.280  1.00  0.00           O
+ATOM      5  C5'  DA A   2       0.500   0.100   2.560  1.00  0.00           C
+ATOM      6  O3'  DA A   2      -1.570   0.100  -0.100  1.00  0.00           O
+ATOM      7  C3'  DA A   2      -2.700   0.950  -0.150  1.00  0.00           C
+END
+"""
+    molecule = _residue(nucleotide)
+    assigned = fix_formal_charges(molecule)
+    from rdkit import Chem
+
+    net = Chem.GetFormalCharge(molecule)
+    assert net == -1, (
+        f"ホスホジエステルの電荷が {net:+d}（−1 が正解）。付けた記録: {assigned}。"
+        "核酸骨格のリン酸が中性のままなら、タンパク質–核酸界面の"
+        "イオン性接触が原理的に検出されない"
+    )
+
+
+def test_a_residue_with_unperceived_bond_orders_is_refused_not_guessed() -> None:
+    """**結合次数が入っていない残基には電荷を付けず、名前で記録する。**
+
+    RDKit に残基テンプレートが無いと `proximityBonding` が**全部を単結合にする**。
+    実測で POPC 脂質（残基名 `POP`）は 1 残基 133 本すべてが単結合で、エステルの
+    カルボニル酸素 `O22`・`O32` が各 −1 に帯電していた（正解 0。本来は C=O）。
+    遊離リン酸 `PO4` も 4 本すべて単結合になり、素朴に当てると −4（正解 −2）になる。
+
+    **推測せず拒む。** 黙って間違えるより、間違えないで見えるようにする。
+    """
+    phosphate = """\
+HETATM    1  P   PO4 A   1       0.000   0.000   0.000  1.00  0.00           P
+HETATM    2  O1  PO4 A   1       1.520   0.000   0.000  1.00  0.00           O
+HETATM    3  O2  PO4 A   1      -0.510   1.430   0.000  1.00  0.00           O
+HETATM    4  O3  PO4 A   1      -0.510  -0.720   1.240  1.00  0.00           O
+HETATM    5  O4  PO4 A   1      -0.510  -0.720  -1.240  1.00  0.00           O
+END
+"""
+    molecule = _residue(phosphate)
+    assigned = fix_formal_charges(molecule)
+    from rdkit import Chem
+
+    assert assigned["anionic"] == 0, f"次数の分からない基に電荷を付けた: {assigned}"
+    assert Chem.GetFormalCharge(molecule) == 0
+    assert assigned["unperceived_residues"] == ["PO41.A"], (
+        f"疑った残基が記録されていない: {assigned}"
+    )
+
+
+def test_a_standard_residue_is_not_mistaken_for_unperceived() -> None:
+    """**標準残基を「次数未知」と誤判定しないこと。**
+
+    判定を残基単位にしたので、普通のアミノ酸を巻き込むと**全部の電荷が止まる**
+    （元の症状に戻る）。主鎖カルボニル C=O があるので掛からないのが正しい。
+    実在の run 5 系・全鎖で疑われた残基が無いことを実測で確認している。
+    """
+    for label, text in (("ASP", ASPARTATE), ("SER", SERINE), ("CYS", CYSTEINATE)):
+        assigned = fix_formal_charges(_residue(text))
+        assert assigned["unperceived_residues"] == [], f"{label} を次数未知と誤判定した"
 
 
 def test_summary_reports_the_net_charge() -> None:

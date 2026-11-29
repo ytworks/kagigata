@@ -258,8 +258,43 @@ def analyze_trajectory(
     )
 
     diagnostics = summarise(fits, config.frame.verdict_green_a, config.frame.verdict_amber_a)
+    # **電荷の割り当てを記録に残す。** これが無いと「塩橋が出ない」と
+    # 「塩橋が検出できない」を区別できない（`analysis/charges.py` に実測の経緯）。
+    # 結合次数が知覚されなかった残基はここに名前で出る。
+    diagnostics["charges"] = _charge_record(templates, inputs)
     groups = _group_observations(fingerprint, restored, universe, inputs, config, reference)
     return groups, diagnostics, fingerprint
+
+
+def _charge_record(templates: Any, inputs: TrajectoryInput) -> dict[str, Any]:
+    """鎖ごとの形式電荷の割り当てと、次数が知覚されなかった残基。
+
+    配位子の鎖は SDF の既知の化学に差し替えるので、トポロジから読んだ割り当ては
+    使われない。記録でもそう明示する（読む人が取り違えないように）。
+    """
+    unperceived = sorted(
+        {
+            name
+            for chain, record in templates.charges.items()
+            if chain not in inputs.ligand_chains or inputs.ligand_sdf is None
+            for name in record.get("unperceived_residues", ())
+        }
+    )
+    from ..analysis.charges import charge_summary
+
+    return {
+        "by_chain": templates.charges,
+        # 鎖ごとの正味の形式電荷。**読む人が真っ先に検算する数字**
+        # （「この鎖は +4 のはず」が合っているかで、割り当て全体の妥当性が分かる）。
+        "net_by_chain": {
+            chain: charge_summary(template.molecule)
+            for chain, template in templates.by_chain.items()
+        },
+        "ligand_from_sdf": inputs.ligand_sdf is not None,
+        # 次数が入らなかった残基。電荷を付けていないので、イオン性接触は出ない。
+        "unperceived_residues": unperceived,
+        "n_unperceived_residues": len(unperceived),
+    }
 
 
 def _group_observations(
