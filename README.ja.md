@@ -147,18 +147,28 @@ scripts/lint.sh
 | CLI の契約（標準出力の純度、終了コード、`schema`） | 単体テスト 74 件が通る |
 | GPU プールの解決、`CUDA_VISIBLE_DEVICES` の意味論 | 合成したマシン構成に対して検査済み |
 | CUDA 上の OpenMM（sm_120, driver 595.99.02） | **検証済み: 10 ステップ積分、エネルギー有限** |
+| cuPotential バックエンド | **検証済み: stock の 2.9 倍、エネルギーは 0.01% 以内で一致** |
+| MD のスループット | **実測: 3300 ns/day（cuPotential）/ 1139（stock）、49k 原子** |
 | ProLIF のドナー／アクセプタ規約と原子番号体系 | **ProLIF 2.2.3 に対して検証済み** |
 | Vina 1.2.7 の Python バインディング | import し、メソッドと引数を確認 |
 | Docker イメージ | Dockerfile は書いた。**まだビルドしていない** |
+| 膜オプション（脂質二重膜） | 設定のみ。**構築は未実装** |
 | ドッキング・MD・フィンガープリント・順位付け・出力 | **未実装** |
 
 import 検査では現れない種類の発見が2件あり、繰り返す価値がある。
 
-**`cuda-version` はドライバのサポート上限に合わせること。** 兄弟プロジェクトから
-`cuda-version=13.4` を写したところ NVRTC 13.4 が入り、その PTX をこのドライバ（CUDA 13.2）が
-読めなかった。`import openmm` は成功し、コンテキスト作成が
-`CUDA_ERROR_UNSUPPORTED_PTX_VERSION` で落ちた。`doctor` が import の確認ではなく実際に
-コンテキストを作って 10 ステップ積分するのは、このためである。
+**CUDA は構成要素ごと揃えて入れること。** `cuda-version=13.4` だけを固定すると
+`cuda-cudart` と `libnvjitlink` が入らず、`import openmm` は成功するのにコンテキスト作成が
+`CUDA_ERROR_UNSUPPORTED_PTX_VERSION` で落ちる。最初は「ドライバが 13.4 に対して古い」と
+診断したが、それは誤りだった。cudart・nvrtc・nvjitlink・cufft を 13.4 で揃えれば、**この
+ドライバのままで stock OpenMM も cuPotential も動く。** 教訓は「version メタパッケージだけを
+固定しても構成要素は揃わない」こと。`doctor` が import の確認ではなく実際にコンテキストを
+作って 10 ステップ積分するのは、このためである。
+
+**cuPotential はこの箱で stock OpenMM の 2.9 倍だった。** 49k 原子系で 3300 対 1139 ns/day、
+ポテンシャルエネルギーは 0.01% 以内で一致。MD の既定バックエンドにしており、プラグインが
+無い環境では stock に落ちる。conda-forge には無く NVIDIA の GitHub リリースから入るので、
+Dockerfile で版と SHA256 を固定している。
 
 **ProLIF は相互作用をリガンド側の視点で命名する。** `HBDonor` はリガンドがドナーという意味。
 `HBDonor` ではリガンド側の原子が2つ返る（ドナー重原子とその水素）ので、ファーマコフォアの点は

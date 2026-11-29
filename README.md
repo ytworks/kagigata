@@ -153,17 +153,28 @@ What has actually been run, as opposed to written:
 | CLI contract (stdout purity, exit codes, `schema`) | 74 unit tests pass |
 | GPU pool resolution, `CUDA_VISIBLE_DEVICES` semantics | tested against synthetic machines |
 | OpenMM on CUDA (sm_120, driver 595.99.02) | **verified: 10 steps integrated, finite energy** |
+| cuPotential backend | **verified: 2.9× faster than stock, energies agree to 0.01%** |
+| MD throughput | **measured: 3300 ns/day (cuPotential) / 1139 (stock) at 49k atoms** |
 | ProLIF donor/acceptor convention and atom indexing | **verified against ProLIF 2.2.3** |
 | Vina 1.2.7 Python bindings | imported, methods and signatures confirmed |
 | Docker image | Dockerfile written, **not yet built** |
+| Membrane option (lipid bilayer) | config only, **builder not implemented** |
 | Docking, MD, fingerprinting, ranking, output | **not implemented** |
 
 Two findings are worth repeating because they would not show up in an import check:
 
-**`cuda-version` must match what the driver supports.** Copying `cuda-version=13.4` from a sibling
-project installed NVRTC 13.4, whose PTX this driver (CUDA 13.2) cannot load; `import openmm`
-succeeded and context creation failed with `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`. This is why
-`doctor` builds a real context and integrates ten steps instead of checking imports.
+**CUDA must be installed as a complete component set.** Pinning `cuda-version=13.4` alone
+installed NVRTC 13.4 without `cuda-cudart` or `libnvjitlink`, and context creation failed with
+`CUDA_ERROR_UNSUPPORTED_PTX_VERSION` while `import openmm` succeeded. The first diagnosis — that
+the driver was too old for 13.4 — was wrong: with cudart, nvrtc, nvjitlink and cufft all at 13.4,
+both stock OpenMM and cuPotential run on this driver. The lesson is that pinning the version
+metapackage does not pin the components. This is why `doctor` builds a real context and integrates
+ten steps instead of checking imports.
+
+**cuPotential is 2.9× faster than stock OpenMM here**, measured on a 49k-atom system: 3300 versus
+1139 ns/day, with potential energies agreeing to 0.01%. It is the default MD backend, with stock
+OpenMM as the fallback. It comes from NVIDIA's GitHub release rather than conda-forge, so the
+Dockerfile pins its version and SHA256.
 
 **ProLIF names interactions from the ligand's point of view.** `HBDonor` means the ligand donates.
 For `HBDonor` it returns two ligand atoms — the donor heavy atom and its hydrogen — so the

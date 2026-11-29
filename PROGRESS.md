@@ -34,18 +34,25 @@ Draft PR: https://github.com/ytworks/kagigata/pull/1（ブランチ `m0-environm
 
 ### 判明したこと（重要）
 
-**1. `cuda-version` はドライバの上限に合わせる。** cuFEP の `environment.yml` から
-`cuda-version=13.4` を写したところ、`cuda-nvrtc 13.4` が入り、OpenMM のコンテキスト作成が
-`CUDA_ERROR_UNSUPPORTED_PTX_VERSION (222)` で落ちた。この箱の driver 595.99.02 は
-**CUDA 13.2 まで**（`nvidia-smi` の CUDA Version 欄）。`13.2` に下げて解決。
+**1. CUDA は 13.4 を構成要素ごと揃える（M0 の診断を訂正した）。**
 
-- `import openmm` は成功していた。**import 検査では絶対に気付けない。**
-  だから `doctor` は実際にコンテキストを作って 10 ステップ積分する。この検査が
-  M0 の存在理由そのもので、設計判断が実地で裏付けられた。
-- cuFEP で 13.4 が成立しているのは Dockerfile 側が CUDA ベースイメージの版を build arg で
-  固定し、NVIDIA のチャネルからプラグインを足しているため。**env ファイル単体を別の箱に
-  持っていくと再現しない。** 「cuFEP の pin は実証済み」は env ファイルについては言えない。
-- ドライバを上げたら `docker/environment.yml` の `cuda-version` も上げる。
+当初 cuFEP の env から `cuda-version=13.4` を写したところ、OpenMM のコンテキスト作成が
+`CUDA_ERROR_UNSUPPORTED_PTX_VERSION (222)` で落ちた。これを「driver 595.99.02 は CUDA 13.2
+までだから 13.4 は使えない」と読んで 13.2 に下げたが、**その診断は不完全だった。**
+
+実際の原因は**構成要素の欠落**。そのときの env には `cuda-nvrtc 13.4` しか入っておらず、
+`cuda-cudart` と `libnvjitlink` が無かった。13.4 を cudart・nvrtc・nvjitlink・cufft まで
+揃えると、**このドライバのままで stock OpenMM の CUDA も cuPotential も動く**（実測確認）。
+CUDA のマイナーバージョン互換が効く構成になるため。
+
+教訓は「version メタパッケージだけを固定しても構成要素は揃わない」こと。
+`environment.yml` は `cuda-version=13.4` ＋ 各構成要素の範囲指定（cuPotential 0.3.5 の
+`depends` をそのまま写す）に直した。`libnvjitlink` を固定しないと 13.5 に解けて
+プラグインの `<13.5` を外し、`CUFFT_NVJITLINK_FAILURE` で落ちる。
+
+`doctor` が実際にコンテキストを作って 10 ステップ積分する設計の価値は変わらない
+（`import openmm` はどちらの壊れ方でも成功していた）。変わったのは、その検査が
+**何を捕まえたのか**の解釈である。
 
 **2. M2 のゲート2件を先に決着させた**（`tests/unit/test_prolif_conventions.py`）。
 環境が温まっていたので前倒しした。計画で最大の科学的未知としていたもの。
@@ -105,6 +112,39 @@ CLAUDE.md の方針どおり無効化せず 5 モジュールに分割した。�
 実際に走っている cuFEP のプロセス（`nvidia-cuda-mps-server` ほか）の PID を名指しして
 終了コード 5 で拒否する。
 
+**5. スループットを実測した。推測は 3.7 倍悲観的で、cuPotential はさらに 2.9 倍速い。**
+
+当初 1 GPU あたり 300 ns/day と推測していたが、実測（TIP3P 水箱、PME 1.0 nm、HBonds、
+4 fs、混合精度、20,000 ステップ、GPU 1 枚）はこうだった:
+
+| 系の大きさ | stock OpenMM | cuPotential |
+|---|---|---|
+| 24k 原子 | 1599 ns/day | — |
+| **49k 原子** | **1139 ns/day** | **3300 ns/day** |
+| 99k 原子 | 707 ns/day | — |
+
+ポテンシャルエネルギーは stock -654455、cuPotential -654394 kJ/mol で **0.01% 以内に一致**
+（独立な確率的軌道なので完全一致は期待しない。桁と値が合っていることが確認点）。
+
+実時間の見積りが一桁変わった（2 GPU、既定の top_n=5 × replicas=3 × 20 ns）:
+
+| | 低分子 1 行 | 低分子 10 行 | PPI 1 行 |
+|---|---|---|---|
+| 当初の推測 | 13 h | 5.3 日 | 3 h |
+| stock 実測 | 3.5 h | 1.4 日 | 0.9 h |
+| **cuPotential 実測** | **1.2 h** | **0.5 日** | **0.2 h** |
+
+**対話的な反復を妨げる水準ではない。** 「5 日かかるので top_n を下げよ」という助言は
+過剰だった。助言の仕組みは残すが、閾値（1 日超）に当たるのは stock で 10 行以上のとき
+だけになる。`--dry-run` は見積りと併せて、仮定したバックエンド・原子数・ns/day も出す
+ので利用者が検算できる。
+
+**6. cuPotential のプラグイン 0.3.5 で踏んだ落とし穴を全部記録した。**
+`NonbondedForce` が厳密に1つ、`PME`/`LJPME`、`ewaldErrorTolerance=5e-4` 厳密、
+箱の各辺がカットオフの3倍以上、精度は mixed か single、そして CUDA 構成要素の範囲。
+`libnvjitlink` が 13.5 に上がると `CUFFT_NVJITLINK_FAILURE` で落ちる。
+配布物名に `sm_120` が入っており、プリコンパイル済みカーネルを同梱している。
+
 ### 設計判断として固定したもの
 
 - **`resources` と `retention` はどのステージの依存にも入らない。** 使う GPU を変えても
@@ -136,6 +176,12 @@ CLAUDE.md の方針どおり無効化せず 5 モジュールに分割した。�
 - `docs/protocol.md`・`docs/configuration.md`・`docs/LICENSING.md`・`README.ja.md` が未作成。
   `docs/configuration.md` は設定モデルと同時に作る（既定値ブロックの byte 一致テスト付き）。
 - Docker イメージは未ビルド。`docker/Dockerfile` は書いたが、この箱で build を通していない。
-- CI は未設定（`.github/workflows/`）。
+- CI は未実行（`.github/workflows/` は書いた）。
 - `conda-lock` は入れていない。ロックは `micromamba env export --explicit` で作った
-  （326 行）。`micromamba create --file` で読める形式で、依存を増やさずに再現性が取れる。
+  （329 パッケージ）。`micromamba create --file` で読める形式で、依存を増やさずに
+  再現性が取れる。**cuPotential はチャネル外なのでロックに入れず、Dockerfile 側で
+  版と SHA256 を固定して取る。**
+- cuPotential の `Backend` Protocol（cuFEP の `backends/` を取り込む）は未実装。
+  設定（`md.backend`）と `doctor` の検査と見積りは入っている。
+- 膜の構築（cuFEP の `prep/membrane.py` と `prep/orient.py` を取り込む）は未実装。
+  設定（`membrane` ブロック）は入っている。

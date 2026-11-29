@@ -94,3 +94,6 @@ cuFEP と同じ規約で、理由は「科学スタックの版が結果を左�
 - コミットの前に上のコマンドを走らせ、**コマンド自身の終了コードを読む**。
   パイプ（`pytest | tail`）は最後の段の状態を報告し、失敗を隠す。
 - 小さく刻んでコミットし、都度 push する。レビューの単位は pull request。
+- **GitHub は `gh` が使える**（`/usr/bin/gh`、ytworks で認証済み）。PR の作成・更新は
+  これで行う。`gh pr edit --title` が効かないことがあるので、題を変えるときは
+  `gh api -X PATCH repos/ytworks/kagigata/pulls/<n> -f title=...` を使う。
