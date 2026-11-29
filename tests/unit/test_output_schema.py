@@ -259,3 +259,60 @@ def test_nullable_ppi_columns_are_marked() -> None:
     """1つのスキーマで両モードを賄うので、PPI 専用列は低分子で空になる。"""
     for name in ("ligand_chain", "ligand_resseq", "ligand_resname", "terminal_residue"):
         assert BY_NAME[name].nullable, f"{name} は低分子モードで空になるので nullable"
+
+
+# --------------------------------------------------------------------------
+# docs/protocol.md との同期
+# --------------------------------------------------------------------------
+def _without_emphasis(text: str) -> str:
+    """markdown の強調と改行と空白を落とす（文の同一性だけを見る）。"""
+    import re
+
+    stripped = re.sub(r"[*`>]", "", text)
+    return re.sub(r"\s+", "", stripped)
+
+
+def test_claims_text_appears_in_the_protocol_document() -> None:
+    """**「主張できないこと」の本文が文書とコードで同じであること。**
+
+    `CLAIMS` は本プロダクトで最も重要な文章である。利用者は `score` を因果的に
+    読むので、「これは結合自由エネルギーの測定ではない」が出力と文書の両方に
+    同じ言葉で載っている必要がある。片方だけ直すと、もう片方が嘘になる。
+
+    強調記号（`**`）と空白は無視する。文書では読みやすさのために強調を入れる。
+    """
+    from pathlib import Path
+
+    from kagigata.io.schema import CLAIMS
+
+    document = Path(__file__).resolve().parents[2] / "docs" / "protocol.md"
+    assert document.exists(), f"{document} が無い"
+    text = _without_emphasis(document.read_text(encoding="utf-8"))
+
+    missing = [
+        sentence
+        for sentence in CLAIMS.split("。")
+        if len(sentence) > 12 and _without_emphasis(sentence) not in text
+    ]
+    assert not missing, (
+        "CLAIMS の次の文が docs/protocol.md に無い（片方だけ直したのでは）:\n  "
+        + "\n  ".join(sentence[:80] for sentence in missing)
+    )
+
+
+def test_the_protocol_document_names_the_versions() -> None:
+    """解析・順位付けの版と座標系が文書に載っていること。
+
+    数値が変わる変更には版の更新が要る（CLAUDE.md のテスト方針 6）。文書が版を
+    名指ししていないと、読者がどの版の説明を読んでいるか分からない。
+    """
+    from pathlib import Path
+
+    from kagigata.io.schema import ANALYSIS_VERSION, COORD_FRAME, RANKING_VERSION
+
+    document = (Path(__file__).resolve().parents[2] / "docs" / "protocol.md").read_text(
+        encoding="utf-8"
+    )
+    assert f"ANALYSIS_VERSION` = {ANALYSIS_VERSION}" in document
+    assert f"RANKING_VERSION` = {RANKING_VERSION}" in document
+    assert COORD_FRAME in document

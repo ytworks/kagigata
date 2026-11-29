@@ -1,0 +1,185 @@
+# 設定
+
+全項目とその根拠。**既定値のブロックはコードから生成してあり、単体テスト
+（`tests/unit/test_config.py`）が byte 一致を検査する。** 片方だけ直すと落ちる。
+
+設定は `extra="forbid"`。綴りを間違えた項目は黙って無視されず、名指しで拒否される
+（AI エージェントが駆動する前提では、黙って既定値に落ちるのが最悪である）。
+
+優先順は `CLI フラグ > 環境変数 > 設定ファイル > 既定値`。
+
+## 既定値
+
+<!-- GENERATED: scripts/check_config_docs.py が検査する。手で書き換えないこと -->
+```yaml
+analysis:
+  bootstrap_resamples: 1000
+  count_all_combinations: true
+  flicker_frames: 1
+  min_n_eff_for_ci: 10.0
+  n_jobs: null
+  stride: 1
+  subsite_min_fraction: 0.2
+  subsite_min_separation_a: 2.0
+  vicinity_cutoff_a: 6.0
+  water_bridge: false
+docking:
+  cpu_budget: null
+  engine: vina
+  exhaustiveness: 32
+  max_box_volume_a3: 64000.0
+  n_poses: 20
+  pose_rmsd_cluster_a: 2.0
+  scoring: vina
+  threads_per_worker: 4
+  top_n: 5
+  workers: 16
+frame:
+  backbone_only: true
+  pocket_state_min_fraction: 0.2
+  pooled_core: true
+  rigid_core_cutoff_a: 8.0
+  verdict_amber_a: 2.0
+  verdict_green_a: 1.0
+md:
+  backend: cupotential
+  hmr_solute_only: true
+  independent_equilibration: true
+  keep_cutoff_a: 10.0
+  ns: 20.0
+  padding_a: 10.0
+  replicas: 3
+  salt_molar: 0.15
+  save_interval_ps: 10.0
+  temperature_k: 300.0
+  timestep_fs: 4.0
+membrane:
+  enabled: false
+  equilibration_ns: 10.0
+  exclude_lipid_interactions: true
+  lipid: POPC
+  lipid_forcefield: amber19/lipid21.xml
+  orientation: auto
+  padding_nm: 1.5
+output:
+  kagiana_top_k: 4
+  keep: analysis
+  pymol_script: true
+prep:
+  keep_waters: false
+  ligand_forcefield: openff
+  ph: 7.4
+qc:
+  box_margin_a: 5.0
+  max_ligand_rmsd_a: 4.0
+  max_zero_contact_fraction: 0.2
+ranking:
+  interaction_prior: {}
+  profile: default
+  tier_core_ci_lo: 0.5
+  tier_supporting_occupancy: 0.2
+  w_geometry: 0.1
+  w_occupancy: 0.4
+  w_persistence: 0.15
+  w_precision: 0.1
+  w_reproducibility: 0.25
+resources:
+  allow_busy_gpus: false
+  gpu_ids: 6,7
+  jobs_per_gpu: 1
+  max_foreign_utilization_pct: 20.0
+  min_free_vram_gb: 8.0
+  mps: false
+  numa_pin: true
+retention:
+  decimate_after_analysis: true
+  max_project_gb: 20.0
+  min_free_gb: 20.0
+seed: 0
+```
+
+## なぜその値なのか
+
+### `resources` — 計算資源
+
+| 項目 | 既定 | 根拠 |
+|---|---|---|
+| `gpu_ids` | **無し（必須）** | もっともらしい既定（`0,1`）はこの箱で走っている別ジョブ（cuFEP）に正面衝突する。どの経路からも未設定なら `run` は usage エラーで拒否する |
+| `jobs_per_gpu` | 1 | **実測。** 本番が支配する長さで、MPS 無しの 2 ジョブは 0.67 倍（33% の損失）。さらに cuPotential が Xid 43 で落ちた。MPS 有りなら 1.4〜2.2 倍 |
+| `mps` | false | MPS は**マシン全体の共有状態**。明示的に有効にすること。`jobs_per_gpu > 1` には必須 |
+| `min_free_vram_gb` | 8 | 他テナントが本当に仕事をしていれば、ここが下限を割る。**使用率では判定しない**（合間に 0% に見え、Xid のあと 100% に張り付く） |
+
+### `docking` — ドッキング（Vina 1.2.7、CPU のみ）
+
+| 項目 | 既定 | 根拠 |
+|---|---|---|
+| `top_n` | 5 | MD に回すポーズ数。**2.0 Å RMSD クラスタの代表**から採る |
+| `pose_rmsd_cluster_a` | 2.0 | スコア上位 N をそのまま流すと MD 予算の大半が同じポーズの再計算に消える。これが `reproducibility` を意味のある指標にする条件 |
+| `threads_per_worker` | 4 | **`Vina(cpu=0)` は「全コアを使う」。** 既定のまま 16 ワーカーを立てると 128 コアに約 2,000 スレッドを張ってスラッシングする |
+| `max_box_volume_a3` | 64000 | マップは RAM に載り体積に比例する。ワーカーを OOM させる前に `INVALID_BOX` で落とす |
+
+### `md` — 分子動力学
+
+| 項目 | 既定 | 根拠 |
+|---|---|---|
+| `backend` | cupotential | **実測で stock の約 2.4 倍**（実タンパク質系）。無い環境では stock に落ちる。**膜系では使えない**（下記） |
+| `ns` | 20.0 | 1 run の長さ |
+| `replicas` | 3 | **1 本では再現性が定義できない。** PPI も既定 3 |
+| `independent_equilibration` | true | **共有平衡化から分岐させてはいけない。** 分岐させると再現性指標が同語反復に膨れる |
+| `save_interval_ps` | 10.0 | 占有率の精度は独立サンプル数で決まるので 20 ps でも足りるが、**寿命とイベント数の分解能は保存間隔が床になる**。部分集合化で 10 ps でも 1 run 約 30 MB |
+| `keep_cutoff_a` | 10.0 | 保存するのはリガンド＋ポケット 10 Å 以内の残基**全体**。ProLIF は 6 Å しか要らないが、広いカットオフでの再解析のための余白 |
+| `hmr_solute_only` | true | **HMR を水に適用してはいけない。** 水の再配向が約 1.5 倍遅くなり、水媒介解析が壊れる |
+
+### `membrane` — 脂質二重膜（既定で無効）
+
+| 項目 | 既定 | 根拠 |
+|---|---|---|
+| `enabled` | **false** | **自動判定しない。** 構造から推測して外すと「なぜか結果が変わる」という最悪の形で間違える |
+| `orientation` | auto | `auto` は 2 手法の合意を要求する。**一致しないなら拒否する** — 外れた配向は膜を斜めに入れ、タンパク質が貫通しないまま平衡化が進む。**OPM/PDBTM 由来なら `input` が確実** |
+| `equilibration_ns` | 10.0 | 脂質の再配列は遅く、短いと膜の面積が落ち着かないまま本番に入る。水系の 1 ns では足りない |
+| `exclude_lipid_interactions` | true | 脂質はリガンドの周りに大量にあり、設計の制約にならない接触で順位付けが埋まる |
+
+**`md.backend: cupotential` と組み合わせられない。** 実測で cuPotential 0.3.5 が
+膜系（35,208 原子、POPC 108 残基）の平衡化の最初の段で
+`CUDA_ERROR_LAUNCH_FAILED (719)` を出して落ちた。同じ系が stock OpenMM では完走する。
+設定の検証が拒否する。
+
+### `analysis` — 相互作用の検出
+
+| 項目 | 既定 | 根拠 |
+|---|---|---|
+| `count_all_combinations` | true | ProLIF の既定（`count=False`）は残基ペア×相互作用あたり最初の原子組み合わせのみ保持するため、**「別のリガンド基が同じ相互作用を満たしている」事実が静かに失われる** |
+| `vicinity_cutoff_a` | 6.0 | ProLIF が近傍とみなす範囲 |
+| `water_bridge` | false | 既定オフ（水媒介は保存間隔と水の HMR に敏感） |
+| `bootstrap_resamples` | 1000 | **移動ブロックブートストラップ。** 素朴な i.i.d. ブートストラップは CI を約 10 倍狭くし、しかもそれが見えない |
+| `min_n_eff_for_ci` | 10.0 | **`n_eff` がこれを下回ると CI を印字しない。** 偽の精度を出さない |
+| `flicker_frames` | 1 | **フリッカーフィルタ。** 硬いカットオフでの無加工のイベント計数は `n_events` を 10〜100 倍に膨らませ、測っているのはカットオフのちらつきになる |
+| `subsite_min_separation_a` | 2.0 | **多峰の雲を平均すると、フィーチャが一度も存在しない座標を出す。** そこに基を設計すると衝突する |
+
+### `frame` — 入力座標系への復元（**本プロダクトの中核**）
+
+| 項目 | 既定 | 根拠 |
+|---|---|---|
+| `backbone_only` | true | **側鎖を入れてはいけない**（ポケットの動きが座標系を回す）。**リガンドを入れたら測定そのものが壊れる**。脂質も入れない（動くので） |
+| `rigid_core_cutoff_a` | 8.0 | 結合サイト近傍に限る。全タンパク質主鎖でフィットするとポケットが 1〜1.5 Å 無警告で滑る |
+| `pooled_core` | true | **全 run をプールして一度決める。** run ごとに決めると `sigma_between_run` が違う物差しの比較になる |
+| `verdict_green_a` / `verdict_amber_a` | 1.0 / 2.0 | フレームごと fit RMSD の判定（GREEN / AMBER / RED）。出力列 `frame_verdict` |
+
+### `ranking` — 重要度
+
+**複合スコアは利便性であり、列こそが成果物**（`docs/protocol.md`）。重みは
+設定可能・バージョン付きで、使用値を全出力に記録する。
+
+**相互作用種による事前重み付けは既定で行わない（全種 1.0）。** cuFEP の
+`INTERACTION_WEIGHTS` を流用する案があったが、あれは Boresch 拘束のアンカー残基
+選択用に調整されたもので、ファーマコフォア重要度の事前分布ではない。流用すると
+疎水・芳香ファーマコフォアが系統的に沈み、**MDM2–p53 の正解（Phe19/Trp23/Leu26 —
+まさに疎水・芳香）を自分で埋めてしまう**。
+
+### `retention` / `output` — ディスクと成果物
+
+| 項目 | 既定 | 根拠 |
+|---|---|---|
+| `min_free_gb` | 20 | **各 MD ジョブの前に**検査する。4 ユーザ共有のファイルシステムでは書き込み中にディスクが消え得る |
+| `keep` | analysis | 再開用の全系状態を捨てる。`results` なら軌道も捨てて約 5 MB/行 |
+| `kagiana_top_k` | 4 | kagiana は**全点一致**を要求するので、クエリは上位 K 点のみ |

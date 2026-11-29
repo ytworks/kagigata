@@ -1,0 +1,74 @@
+# ライセンス
+
+kagigata 自身は **Apache-2.0**（[LICENSE](../LICENSE)）。
+
+**結論を先に書く: 公式イメージを公開してはいけない。** GHCR のパッケージは
+private のままにする。理由は下記のとおりで、**最も効くのは GPL ではなく
+NVIDIA のライセンス**である。
+
+## 計画の記述を訂正する（実測）
+
+計画（`docs/plans/`）は「GPL の ProLIF/MDAnalysis」と書いていたが、**実測した
+ライセンスは違った**:
+
+| 依存 | 版 | ライセンス | 計画の記述 |
+|---|---|---|---|
+| ProLIF | 2.2.3 | **Apache-2.0** | 「GPL」→ **誤り** |
+| MDAnalysis | 2.11.0 | **LGPL-3.0+** | 「GPL」→ **誤り**（LGPL は弱い） |
+| mdtraj | 1.11.2 | LGPL-2.1+ | 言及なし |
+| Meeko | 0.8.0 | LGPL-2.1 | 言及なし |
+| gemmi | 0.7.5 | MPL-2.0 | 言及なし |
+| **cuPotential**（nv-openmm-plugin） | 0.3.5 | **NVIDIA 独自（proprietary）** | 「NVIDIA Software License Agreement」→ 正しい |
+| RDKit / Vina / OpenMM / pdbfixer / openff-toolkit | — | BSD-3 / Apache-2.0 / MIT 系 | — |
+
+**結論は変わらないが、根拠が変わる。** LGPL は「改変して配布するならソースを出す」
+「再リンクを許す」であって、未改変のライブラリを同梱するだけなら、ライセンス文と
+ソースの入手方法を示せば足りる。公開を止める決定的な理由は**そちらではなく
+cuPotential** である。
+
+## cuPotential は再配布できない
+
+イメージの `/licenses` にライセンス文を置いてある。要点:
+
+```
+Files: nv_openmm_plugin/lib/libcupo*.so* in the wheel and release-channel conda packages
+These files are NVIDIA proprietary and are NOT covered by the Apache 2.0
+license in LICENSE-apache.txt.
+```
+
+プラグインの一部（`libcupo*.so`）は **NVIDIA 独自で Apache-2.0 の対象外**。
+したがって cuPotential を含むイメージを public に push することは、NVIDIA の
+バイナリの再配布に当たる。**やらない。**
+
+`--build-arg WITH_CUPOTENTIAL=0` で cuPotential を含まないイメージを作れる。
+それでも LGPL（MDAnalysis / mdtraj / Meeko）の義務は残るので、公開するなら
+ライセンス文の同梱と、対応するソースの入手方法の提示が要る。
+
+## いまの運用
+
+| | 決定 |
+|---|---|
+| 配布形態 | **社内／自分用のみ**（オーナー確定事項） |
+| GHCR | **private** のまま。public にしない |
+| イメージ内のライセンス文 | `/licenses`（cuPotential 同梱の `notices/` をコピーしている。GitHub から取らないのは、取得が失敗し得るうえ入れた版と文書がずれるため） |
+
+社内利用に留まる限り、LGPL も NVIDIA のライセンスも「配布」の要件を発動しない。
+**public にする判断をするときは、この文書を読み直すこと。**
+
+## 取り込んだコード
+
+同一オーナーの兄弟プロダクトから取り込んだもの。**いずれも Apache-2.0 で、
+kagigata と同一**なので取り込みに問題はない。帰属はモジュールの docstring に
+残してある。
+
+| 取り込み先 | 出所 | 何を取り込んだか |
+|---|---|---|
+| `src/kagigata/prep/orient.py` | cuFEP `src/cufep/prep/orient.py` | 膜の配向 2 手法（transfer energy / hydrophobic slab）と合意の判定。`memembed`（AmberTools の外部コマンド）は落とした |
+| 環境の pin | cuFEP `docker/environment.yml` | この GPU・ドライバで実証済みの組み合わせを出発点にした（その後、CUDA の構成要素は実測で組み替えた。`docker/environment.yml` に経緯） |
+| 規約 | ankyra（`SMILES` 列の綴り、エラーに対処法を付ける、部分失敗でも JSON の形は同一） | コードではなく規約として踏襲 |
+
+## 第三者のライセンス文
+
+イメージの `/licenses` に cuPotential のものが入る。他の依存は conda パッケージに
+同梱されたライセンス文が `/opt/env` の各所に入っている（conda-forge の慣習）。
+公開するなら、`THIRD_PARTY/` にまとめ直すこと。

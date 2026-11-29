@@ -166,3 +166,31 @@ def test_schema_config_carries_the_prolif_cutoffs() -> None:
     assert set(payload["prolif_cutoffs"]["presence"]) == set(PRESENCE_CUTOFFS)
     # タプル（角度の範囲）が JSON の配列になっていること
     assert payload["prolif_cutoffs"]["presence"]["HBDonor"]["DHA_angle"] == [130, 180]
+
+
+# --------------------------------------------------------------------------
+# docs/configuration.md との同期
+# --------------------------------------------------------------------------
+def test_defaults_match_the_documentation() -> None:
+    """**既定値ブロックがコードと byte 一致すること。**
+
+    設定の既定値は「この数字はなぜその値か」を説明する文書と対になっていないと
+    意味がない。コードだけ変えると文書が嘘になり、文書だけ変えると読者が実在
+    しない設定を書く。どちらも静かに起きるので機械に検査させる。
+
+    意図して既定値を変えたときは
+    `python scripts/check_config_docs.py --write` で直し、**根拠の表も手で
+    更新すること**（値が変わった理由は機械には書けない）。
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, str(root / "scripts" / "check_config_docs.py")],
+        capture_output=True,
+        text=True,
+        cwd=root,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
