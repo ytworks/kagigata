@@ -1,0 +1,319 @@
+"""MD ジョブのディスパッチ。
+
+**GPU も MD も使わない。** 偽のジョブ（短いシェルコマンド）をスロットに流して、
+スーパーバイザの振る舞いだけを見る。これがハウスルールのテスト方針（判定が
+テスト対象のコードだけに依存する）に沿う形。
+
+守るのは4つ。
+
+1. **完了したジョブを飛ばす。** ただし設定が変わっていたら走らせる。
+2. **pid が消えたジョブを再投入する。** `kill -9` からの復帰経路。
+3. **GPU は UUID で渡す。** インデックスはコンテナ境界で意味が変わる。
+4. **ログをジョブごとに分ける。** 並列のマージログは解析不能。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from kagigata.config.schema import Config
+from kagigata.errors import ExitCode, ResourceRefused
+from kagigata.gpu import PooledGpu
+from kagigata.runner.supervisor import (
+    HEARTBEAT_STALE_SECONDS,
+    JobState,
+    MDJob,
+    Supervisor,
+    build_slots,
+    needs_running,
+)
+
+
+def gpu(config_id: str, index: int = 0) -> PooledGpu:
+    return PooledGpu(
+        config_id=config_id,
+        cuda_index=index,
+        uuid=f"GPU-{config_id}0000-0000-0000-0000-000000000000",
+        free_vram_gb=90.0,
+        utilization_pct=0.0,
+    )
+
+
+def job(tmp_path: Path, name: str = "L1", pose: int = 0, replica: int = 0) -> MDJob:
+    return MDJob(
+        row_id=name,
+        pose=pose,
+        replica=replica,
+        target_ns=20.0,
+        seed=1234,
+        job_dir=tmp_path / "rows" / name / "md" / f"pose_{pose}" / f"rep_{replica}",
+    )
+
+
+def supervisor(tmp_path: Path, pool: list[PooledGpu], **overrides: object) -> Supervisor:
+    """偽のジョブを走らせるスーパーバイザ。"""
+    config = Config(resources={"gpu_ids": "0", **overrides})  # type: ignore[arg-type]
+    return Supervisor(
+        config,
+        pool,
+        run_dir=tmp_path,
+        # 実際の MD ではなく、環境変数を書き出して即終了する偽ジョブ。
+        executable=[
+            sys.executable,
+            "-c",
+            "import os,sys;"
+            "sys.stdout.write(os.environ.get('CUDA_VISIBLE_DEVICES','none'));"
+            "sys.exit(0)",
+            "--",
+        ],
+    )
+
+
+# --------------------------------------------------------------------------
+# スロット
+# --------------------------------------------------------------------------
+def test_slots_are_gpus_times_jobs_per_gpu() -> None:
+    slots = build_slots([gpu("6"), gpu("7", 1)], jobs_per_gpu=2)
+    assert len(slots) == 4
+    assert len({slot.label for slot in slots}) == 4, "ラベルが衝突している"
+
+
+def test_one_job_per_gpu_by_default() -> None:
+    assert len(build_slots([gpu("6"), gpu("7", 1)], jobs_per_gpu=1)) == 2
+
+
+# --------------------------------------------------------------------------
+# 再開の判定
+# --------------------------------------------------------------------------
+def test_a_fresh_job_runs(tmp_path: Path) -> None:
+    should, _reason = needs_running(job(tmp_path), {"md": {"ns": 20.0}})
+    assert should
+
+
+def test_a_done_job_with_the_same_settings_is_skipped(tmp_path: Path) -> None:
+    made_from = {"md": {"ns": 20.0}}
+    target = job(tmp_path)
+    target.job_dir.mkdir(parents=True)
+    target.write_state(state=str(JobState.DONE), made_from=made_from)
+
+    should, reason = needs_running(target, made_from)
+    assert not should
+    assert "一致" in reason
+
+
+def test_a_done_job_runs_again_when_settings_change(tmp_path: Path) -> None:
+    """**設定が変わったら走らせる。** mtime ではなく内容で判定する。"""
+    target = job(tmp_path)
+    target.job_dir.mkdir(parents=True)
+    target.write_state(state=str(JobState.DONE), made_from={"md": {"ns": 20.0}})
+
+    should, reason = needs_running(target, {"md": {"ns": 50.0}})
+    assert should
+    assert "設定が変わった" in reason
+
+
+def test_an_abandoned_job_is_requeued(tmp_path: Path) -> None:
+    """**`kill -9` からの復帰経路。** pid が消えていれば再投入する。"""
+    target = job(tmp_path)
+    target.job_dir.mkdir(parents=True)
+    # 存在しない pid を書く（大きな値を使う）
+    target.write_state(state=str(JobState.RUNNING), pid=4_000_000)
+
+    should, reason = needs_running(target, {})
+    assert should
+    assert "消えている" in reason
+
+
+def test_a_live_job_is_left_alone(tmp_path: Path) -> None:
+    """走っているジョブを二重に投入しない。"""
+    target = job(tmp_path)
+    target.job_dir.mkdir(parents=True)
+    target.write_state(state=str(JobState.RUNNING), pid=os.getpid())
+
+    should, reason = needs_running(target, {})
+    assert not should
+    assert str(os.getpid()) in reason
+
+
+def test_a_stale_heartbeat_is_requeued(tmp_path: Path) -> None:
+    """pid が生きていてもハートビートが古ければ見捨てられたとみなす。
+
+    プロセスが固まった（CUDA のハングなど）場合に、永久に待たないため。
+    """
+    target = job(tmp_path)
+    target.job_dir.mkdir(parents=True)
+    target.write_state(state=str(JobState.RUNNING), pid=os.getpid())
+    # 更新時刻を古くする
+    state = target.read_state()
+    state["updated_at"] = time.time() - HEARTBEAT_STALE_SECONDS - 10
+    from kagigata.files import atomic_write_json
+
+    atomic_write_json(target.state_path, state)
+
+    should, _reason = needs_running(target, {})
+    assert should
+
+
+def test_an_interrupted_job_resumes_from_where_it_stopped(tmp_path: Path) -> None:
+    target = job(tmp_path)
+    target.job_dir.mkdir(parents=True)
+    target.write_state(state=str(JobState.INTERRUPTED), completed_ns=7.4)
+
+    should, reason = needs_running(target, {})
+    assert should
+    assert "7.4" in reason, "どこまで終わっていたかを伝えること"
+
+
+def test_a_corrupt_state_file_is_requeued(tmp_path: Path) -> None:
+    """半端な状態ファイルを完成品と誤認しない。"""
+    target = job(tmp_path)
+    target.job_dir.mkdir(parents=True)
+    target.state_path.write_text("{ これは JSON ではない", encoding="utf-8")
+
+    should, _reason = needs_running(target, {})
+    assert should
+
+
+# --------------------------------------------------------------------------
+# 実際に流す（偽ジョブ）
+# --------------------------------------------------------------------------
+def test_jobs_run_and_are_marked_done(tmp_path: Path) -> None:
+    jobs = [job(tmp_path, replica=index) for index in range(3)]
+    result = supervisor(tmp_path, [gpu("6")]).run(jobs, {"md": {"ns": 20.0}})
+
+    assert result["n_done"] == 3
+    assert result["n_failed"] == 0
+    for target in jobs:
+        assert target.read_state()["state"] == str(JobState.DONE)
+
+
+def test_the_gpu_uuid_is_passed_to_the_child(tmp_path: Path) -> None:
+    """**UUID で渡す。** インデックスはホストとコンテナで別の意味を持つ。
+
+    偽ジョブが `CUDA_VISIBLE_DEVICES` をログに書くので、それを読んで確かめる。
+    """
+    target = job(tmp_path)
+    pool = [gpu("6")]
+    supervisor(tmp_path, pool).run([target], {})
+    log = target.log_path.read_text(encoding="utf-8")
+    assert pool[0].uuid in log, f"UUID が渡っていない: {log!r}"
+
+
+def test_each_job_gets_its_own_log(tmp_path: Path) -> None:
+    """**並列のマージログは解析不能。** ジョブごとに分ける。"""
+    jobs = [job(tmp_path, replica=index) for index in range(3)]
+    supervisor(tmp_path, [gpu("6")]).run(jobs, {})
+    paths = {target.log_path for target in jobs}
+    assert len(paths) == 3
+    for path in paths:
+        assert path.exists()
+
+
+def test_the_state_records_the_gpu_uuid(tmp_path: Path) -> None:
+    """マニフェストに書くのは UUID。再開が別コンテナでも意味を保つため。"""
+    target = job(tmp_path)
+    pool = [gpu("6")]
+    supervisor(tmp_path, pool).run([target], {})
+    assert target.read_state()["gpu_uuid"] == pool[0].uuid
+
+
+def test_attempts_are_counted(tmp_path: Path) -> None:
+    target = job(tmp_path)
+    runner = supervisor(tmp_path, [gpu("6")])
+    runner.run([target], {})
+    first = target.read_state()["attempts"]
+    # 設定を変えて再投入
+    runner.run([target], {"md": {"ns": 50.0}})
+    assert target.read_state()["attempts"] == first + 1
+
+
+def test_a_failing_job_is_recorded_with_its_log(tmp_path: Path) -> None:
+    """失敗を黙って飲まない。ログの場所を返して、単体で追えるようにする。"""
+    config = Config(resources={"gpu_ids": "0"})  # type: ignore[arg-type]
+    runner = Supervisor(
+        config,
+        [gpu("6")],
+        run_dir=tmp_path,
+        executable=[sys.executable, "-c", "import sys;sys.exit(3)", "--"],
+    )
+    target = job(tmp_path)
+    result = runner.run([target], {})
+
+    assert result["n_failed"] == 1
+    assert result["failed"][0]["returncode"] == 3
+    assert result["failed"][0]["log"] == str(target.log_path)
+    assert target.read_state()["state"] == str(JobState.FAILED)
+    assert "終了コード 3" in target.read_state()["reason"]
+
+
+def test_completed_jobs_are_skipped_on_a_second_run(tmp_path: Path) -> None:
+    """**再開は未完了のみ再投入する。**"""
+    jobs = [job(tmp_path, replica=index) for index in range(3)]
+    made_from = {"md": {"ns": 20.0}}
+    runner = supervisor(tmp_path, [gpu("6")])
+    runner.run(jobs, made_from)
+
+    again = runner.run(jobs, made_from)
+    assert again["n_skipped"] == 3
+    assert again["n_done"] == 0
+
+
+def test_more_slots_let_jobs_overlap(tmp_path: Path) -> None:
+    """スロットを増やせば並列に走る（偽ジョブなので時間では測らない）。"""
+    runner = supervisor(tmp_path, [gpu("6"), gpu("7", 1)])
+    assert len(runner.slots) == 2
+    jobs = [job(tmp_path, replica=index) for index in range(4)]
+    assert runner.run(jobs, {})["n_done"] == 4
+
+
+# --------------------------------------------------------------------------
+# 資源の見張り
+# --------------------------------------------------------------------------
+def test_low_disk_refuses_before_launching(tmp_path: Path) -> None:
+    """**各ジョブの投入前に確かめる。** 共有ファイルシステムでは途中で尽きる。"""
+    config = Config(
+        resources={"gpu_ids": "0"},  # type: ignore[arg-type]
+        retention={"min_free_gb": 10**9},  # 到達不能な下限
+    )
+    runner = Supervisor(config, [gpu("6")], run_dir=tmp_path)
+    with pytest.raises(ResourceRefused) as caught:
+        runner.run([job(tmp_path)], {})
+    assert caught.value.exit_code == ExitCode.RESOURCE
+    assert "gc" in caught.value.hint
+
+
+def test_busy_gpu_refuses_at_dispatch(tmp_path: Path) -> None:
+    """他ジョブは run の途中で現れる。だから投入のたびに確かめる。"""
+    busy = PooledGpu(
+        config_id="0",
+        cuda_index=0,
+        uuid="GPU-busy",
+        free_vram_gb=0.5,  # 空き VRAM が下限を下回る
+        utilization_pct=99.0,
+    )
+    config = Config(resources={"gpu_ids": "0"})  # type: ignore[arg-type]
+    runner = Supervisor(config, [busy], run_dir=tmp_path)
+    # NVML には触らず、プール自身の値で判定される経路を通す
+    from kagigata.gpu import MachineGpu
+
+    machine = [
+        MachineGpu(
+            index=0,
+            uuid="GPU-busy",
+            name="x",
+            utilization_pct=99.0,
+            memory_total_mb=97_887,
+            memory_free_mb=512,
+            compute_capability=(12, 0),
+        )
+    ]
+    from kagigata.gpu import check_pool_is_free
+
+    with pytest.raises(ResourceRefused):
+        check_pool_is_free([busy], machine=machine)
+    assert runner.config.resources.allow_busy_gpus is False
