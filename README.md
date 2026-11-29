@@ -156,10 +156,10 @@ What has actually been run, as opposed to written:
 | cuPotential backend | **verified: 2.9× faster than stock, energies agree to 0.01%** |
 | MD throughput | **measured: 3300 ns/day (cuPotential) / 1139 (stock) at 49k atoms** |
 | ProLIF donor/acceptor convention and atom indexing | **verified against ProLIF 2.2.3** |
-| Vina 1.2.7 Python bindings | imported, methods and signatures confirmed |
-| Docker image | Dockerfile written, **not yet built** |
-| Membrane option (lipid bilayer) | config only, **builder not implemented** |
-| Docking, MD, fingerprinting, ranking, output | **not implemented** |
+| Vina 1.2.7 Python bindings | **verified on real runs** (maps reused per receptor+box) |
+| Docker image | **built; all development and validation ran inside it.** The deliverable is `docker/Dockerfile` + `conda-linux-64.lock`; the image itself is not distributed (`docs/LICENSING.md`) |
+| Membrane option (lipid bilayer) | **verified on a real run** (glycophorin A dimer) |
+| Docking, MD, fingerprinting, ranking, output | **both routes run end to end.** Five validation systems recover their known answers (`docs/validation.md`) |
 
 Two findings are worth repeating because they would not show up in an import check:
 
@@ -190,6 +190,13 @@ pharmacophore point must be the heavy atom; a centroid lands over 0.3 Å off tow
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE). Note that ProLIF and MDAnalysis are GPL-licensed; kagigata is
-for internal use, and publishing an image containing them would be distribution. See
-`docs/LICENSING.md`.
+Apache-2.0. See [LICENSE](LICENSE).
+
+kagigata is for internal use and **no container image is distributed** — the deliverable is the
+build definition under `docker/`, which you build yourself. That removes the distribution question
+entirely.
+
+If you ever do decide to distribute an image, read `docs/LICENSING.md` first. Measured licenses
+differ from what you might assume: ProLIF 2.2.3 is **Apache-2.0** and MDAnalysis 2.11 is
+**LGPL-3.0+**, not GPL. The binding constraint is **cuPotential**, whose `libcupo*.so` are NVIDIA
+proprietary and cannot be redistributed; `--build-arg WITH_CUPOTENTIAL=0` builds without them.

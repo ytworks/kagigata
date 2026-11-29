@@ -5,8 +5,15 @@
 ## 現在の状態
 
 **M0〜M5 が通った。両ユースケースと膜オプションが端から端まで動き、検証系を
-5 系流した。** 残っているのは GHCR への公開（**トークンの権限待ち**。下記）と、
-新しい既定（1 ポーズ・1 レプリカ・100 ns）での通し。
+5 系流した。** 残っているのは新しい既定（1 ポーズ・1 レプリカ・100 ns）での通し。
+
+**配布形態が決まった（2026-11-30、オーナー判断）。「公式 Docker というのは
+Dockerfile があれば十分」** — 成果物は `docker/Dockerfile` ＋
+`docker/conda-linux-64.lock` で、**イメージはレジストリに置かない**。
+利用者は自分でビルドする。これで M5 の残件だった GHCR への公開が消え、
+cuPotential（NVIDIA 独自バイナリ）の再配布という論点も消える
+（`docs/LICENSING.md`）。代わりに**ビルドが通ること自体が検査対象**になるので、
+CI の `image` ジョブ（`WITH_CUPOTENTIAL=0`）がその番をする。
 
 ### 既定値をオーナーの判断で変えた（2026-11-30）
 
@@ -46,7 +53,7 @@ Draft PR: https://github.com/ytworks/kagigata/pull/1（ブランチ `m0-environm
 | M4 両ユースケース端から端まで | **済**（PPI と低分子） |
 | M4.4 最初の実走ゲート | **済** |
 | M4.5 膜オプション | **済**（グリコフォリン A で通し） |
-| M5 検証と公開 | **検証は済**（5 系）。**GHCR は権限待ち** |
+| M5 検証と配布 | **済**。検証 5 系。配布は `docker/` のビルド定義（イメージは置かない） |
 
 テスト: `tests/unit` 466 件（CPU のみ）＋ `tests/gpu` 5 件。
 ゲート: ruff、行数 600、層の規約、README 対応、設定ドキュメントの byte 一致。
@@ -66,17 +73,21 @@ Draft PR: https://github.com/ytworks/kagigata/pull/1（ブランチ `m0-environm
 | 結晶パッキング風（陰性対照） | **core 0 件**、最大占有率 0.163 |
 | kagiana 連携 | `kagiana_query.csv` が `validate` と `pharm3d` をそのまま通った |
 
-### GHCR への公開が止まっている理由
+### 配布: イメージではなくビルド定義
 
-`gh` のトークンのスコープが `gist, read:org, repo, workflow` で、
-**`write:packages` が無い**ためイメージを push できない。
+オーナー判断で**イメージはレジストリに置かない**。成果物は
+`docker/Dockerfile` ＋ `docker/conda-linux-64.lock`。
 
-- 公開するのは **private パッケージ**として（`docs/LICENSING.md`。cuPotential の
-  バイナリは NVIDIA 独自で再配布できないので public にはしない）
-- CI の `image` ジョブは**ビルドだけ**を検査する（`WITH_CUPOTENTIAL=0`）
-- タグ昇格のゲートはこの箱での `doctor --require-cuda`（手動）
+- CI の `image` ジョブが `WITH_CUPOTENTIAL=0` でビルドを検査する
+  （cuPotential はチャネル外で取得に資格が要るため CI では外す）
+- cuPotential 込みのビルドと `doctor --require-cuda` はこの箱で手動
+- ライセンス上の論点は**配布しないことで消えた**（`docs/LICENSING.md`）。
+  将来配布する判断をするなら、あの文書を読み直すこと
 
-**必要なのは `write:packages` を含むトークン**である。
+**記録として**: `gh` のトークンのスコープは `gist, read:org, repo, workflow` で
+`write:packages` を含まないが、`docker login ghcr.io` 自体は通る。
+以前「権限で push できない」と書いたのはスコープ一覧からの推測で、不正確だった。
+いずれにせよ push はしない。
 
 ## M0 の結果
 
@@ -435,7 +446,9 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
    `core` に上がれない行が多い。MDM2–p53 の Leu26 を外したのも同じ理由の可能性がある。
    100 ns 1 本なら `n_eff` は増えるが、`reproducibility_basis` が `time_blocks` に
    なるので、**ティアの意味が変わったうえでの比較**になることに注意。
-2. **GHCR へ push**（`write:packages` を含むトークンが要る）。
+2. **全スイートが遅い**（479 件）。`test_md_job.py` の末尾付近（CPU で実 MD を
+   走らせるテスト）で 9 分以上止まる。CI の `unit` ジョブがこれを回すので、
+   所要時間そのものが直すべき対象。
 3. `frame_verdict` の閾値。barnase–barstar の fit RMSD が 0.62 / 0.97 / 1.036 Å で
    **閾値 1.0 Å に重なっている**。剛直な複合体を複数測るまで動かさない。
 4. 未実装のサブコマンド（`report` は `exports/` が揃っているので薄く書ける）。
@@ -454,7 +467,6 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
   あるのにテンプレートが無い」実例。拒んで記録するところまでしかやっていない。
   直すなら SMILES/CONECT で化学を外から与える経路が要る（低分子リガンドは
   既に SDF でそうしている）。
-- GHCR への push は未了（private のまま。`write:packages` 待ち）。
 - `kagigata` の未実装サブコマンド: `inspect` / `analyze` / `rank` / `report` /
   `gc` / `cancel`。`report` は M2 の `exports/` が揃っているので薄く書ける。
 - ロックは `micromamba env export --explicit` で作っている（337 パッケージ）。

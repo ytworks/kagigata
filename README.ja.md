@@ -150,10 +150,10 @@ scripts/lint.sh
 | cuPotential バックエンド | **検証済み: stock の 2.9 倍、エネルギーは 0.01% 以内で一致** |
 | MD のスループット | **実測: 3300 ns/day（cuPotential）/ 1139（stock）、49k 原子** |
 | ProLIF のドナー／アクセプタ規約と原子番号体系 | **ProLIF 2.2.3 に対して検証済み** |
-| Vina 1.2.7 の Python バインディング | import し、メソッドと引数を確認 |
-| Docker イメージ | Dockerfile は書いた。**まだビルドしていない** |
-| 膜オプション（脂質二重膜） | 設定のみ。**構築は未実装** |
-| ドッキング・MD・フィンガープリント・順位付け・出力 | **未実装** |
+| Vina 1.2.7 の Python バインディング | **実走で検証済み**（受容体＋ボックス単位でマップ再利用） |
+| Docker イメージ | **ビルドして全ての開発・検証をその中で走らせた。** 成果物は `docker/Dockerfile` ＋ `conda-linux-64.lock` で、イメージは配布しない（`docs/LICENSING.md`） |
+| 膜オプション（脂質二重膜） | **実走で検証済み**（グリコフォリン A 二量体） |
+| ドッキング・MD・フィンガープリント・順位付け・出力 | **両経路が端から端まで実走。** 検証系 5 件で既知の答えを復元（`docs/validation.md`） |
 
 import 検査では現れない種類の発見が2件あり、繰り返す価値がある。
 
@@ -183,6 +183,12 @@ Dockerfile で版と SHA256 を固定している。
 
 ## ライセンス
 
-Apache-2.0。[LICENSE](LICENSE) を参照。なお ProLIF と MDAnalysis は GPL なので、
-kagigata は社内利用であり、それらを含むイメージを公開することは「配布」に当たる。
-`docs/LICENSING.md` を参照。
+Apache-2.0。[LICENSE](LICENSE) を参照。
+
+kagigata は社内利用で、**イメージは配布しない** — 成果物は `docker/` のビルド定義であり、
+利用者が自分でビルドする。これで「配布」の論点が消える。
+
+配布する判断をするときは、先に `docs/LICENSING.md` を読むこと。実測したライセンスは
+思い込みと違っていた: ProLIF 2.2.3 は **Apache-2.0**、MDAnalysis 2.11 は **LGPL-3.0+** で、
+どちらも GPL ではない。効くのは **cuPotential** で、`libcupo*.so` が NVIDIA 独自で
+再配布できない。`--build-arg WITH_CUPOTENTIAL=0` でそれを含まないイメージが作れる。
