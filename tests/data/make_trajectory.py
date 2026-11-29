@@ -8,8 +8,16 @@
 できず、検査対象のコードで測って初めて分かる — 循環する。合成なら占有率を厳密に
 0.5 に仕込んで、コードが 0.5 を復元することを検査できる。
 
-**化学だけは本物にする。** ProLIF は結合次数と水素を見るので、ペプチドは
-`Chem.MolFromSequence` で連結を正しく作り、ETKDG + MMFF で緩める。動かすのは座標だけ。
+**化学だけは本物にする。** 入力は実在の構造（`make_fixtures.py` が作る）だが、
+結晶構造には水素が無い。**ProLIF は明示水素を要求する**ので、ここで PDBFixer に
+水素を付けさせてから軌道を作る。
+
+フィクスチャの役割分担:
+
+- `receptor.pdb` など（**水素なし**）… 利用者が渡す形。入力検証のテストが使う。
+- `synthetic_*_topology.pdb`（**水素あり**）… 調製後の形。解析のテストが使う。
+
+この分け方は本番の流れと同じ（入力は結晶構造、MD は調製後の系）。
 
 ## 作るもの
 
@@ -63,11 +71,37 @@ def _write_trajectory(path: Path, universe: object, frames: list[np.ndarray]) ->
             writer.write(universe.atoms)  # type: ignore[attr-defined]
 
 
+def protonate(source: Path, destination: Path) -> Path:
+    """PDBFixer で水素を付ける。**ProLIF が明示水素を要求するため。**
+
+    MD ではなく調製（CPU で速い）。結晶構造に水素が無いのは当然なので、
+    ここを省くと解析の経路がそもそも動かない。
+    """
+    from openmm import app
+    from pdbfixer import PDBFixer
+
+    fixer = PDBFixer(filename=str(source))
+    fixer.findMissingResidues()
+    fixer.findNonstandardResidues()
+    fixer.replaceNonstandardResidues()
+    fixer.findMissingAtoms()
+    fixer.addMissingAtoms()
+    fixer.addMissingHydrogens(7.4)
+    with destination.open("w") as handle:
+        app.PDBFile.writeFile(fixer.topology, fixer.positions, handle, keepIds=True)
+
+    # **CONECT は書かない。** 書くと RDKit のテンプレートと衝突して水素に 3 本の
+    # 結合が付く（`Explicit valence for atom H, 3`）。結合次数は解析側が RDKit に
+    # `proximityBonding=True` で読ませて入れる（`analysis/molecules.py`）。
+    return destination
+
+
 def make_rigid(here: Path) -> dict[str, object]:
     """剛体運動だけの軌道。往復テストの地面。"""
     import MDAnalysis as mda
 
-    universe = mda.Universe(str(here / "receptor.pdb"))
+    protonate(here / "receptor.pdb", here / "synthetic_topology.pdb")
+    universe = mda.Universe(str(here / "synthetic_topology.pdb"))
     reference = universe.atoms.positions.copy()
     centre = reference.mean(axis=0)
     axis = np.array([0.3, 0.6, 0.74])
@@ -79,7 +113,6 @@ def make_rigid(here: Path) -> dict[str, object]:
         frames.append(((reference - centre) @ rotation.T + centre + shift).astype(np.float32))
 
     universe.atoms.positions = reference
-    universe.atoms.write(str(here / "synthetic_topology.pdb"))
     _write_trajectory(here / "synthetic_rigid.xtc", universe, frames)
 
     final_shift = np.array([1.0, -0.4, 0.7]) * DRIFT_PER_FRAME_A * (N_FRAMES - 1)
@@ -101,7 +134,8 @@ def make_complex(here: Path) -> dict[str, object]:
     """2 本鎖の軌道。鎖 B を動かして占有率を仕込む。"""
     import MDAnalysis as mda
 
-    universe = mda.Universe(str(here / "complex_touching.pdb"))
+    protonate(here / "complex_touching.pdb", here / "synthetic_complex_topology.pdb")
+    universe = mda.Universe(str(here / "synthetic_complex_topology.pdb"))
     reference = universe.atoms.positions.copy()
     try:
         ligand = universe.select_atoms("chainID B")
@@ -137,7 +171,6 @@ def make_complex(here: Path) -> dict[str, object]:
         frames.append(((coordinates - centre) @ rotation.T + centre + shift).astype(np.float32))
 
     universe.atoms.positions = reference
-    universe.atoms.write(str(here / "synthetic_complex_topology.pdb"))
     _write_trajectory(here / "synthetic_complex.xtc", universe, frames)
 
     print(

@@ -1,17 +1,15 @@
 """ProLIF による相互作用の検出。
 
-cuFEP の `analysis/interactions.py` と同じ要所を踏む（`count=True`、
-`vicinity_cutoff=6.0`、RDKit 芳香性の補正）。本プロダクト固有なのは、
-**フレームを参照座標系に戻してから点を拾う**ところ。
+**入力は「重ね合わせ済みの座標」。** 関数が生の軌道ではなくフレームごとの復元座標を
+受け取るので、「重ね合わせてから点を拾う」という順序が構造として現れる。順序を逆に
+すると出力座標が MD の箱の座標系になり、入力 PDB に重ねられない。
 
-実測で確認した ProLIF 2.2.3 の約束（`tests/unit/test_prolif_conventions.py`）:
+**MDAnalysis の結合次数推測は使わない**（`molecules.py` に理由）。分子は RDKit に
+残基テンプレートから作らせ、フレームごとに座標だけ差し替える。
 
-- `fp.run(traj, lig_ag, prot_ag)` は MDAnalysis AtomGroup を取る。**PPI も同じ API**で、
-  鎖選択を 2 つ渡すだけ。
-- `fp.ifp[frame].interactions()` が `InteractionData(ligand, protein, interaction,
-  metadata)` を返す。
-- `metadata["parent_indices"]["ligand"]` が元の分子の原子番号。
-- `HBDonor` はリガンドがドナーで、(重原子, 水素) の 2 原子が返る。
+presence と strict の 2 セットのカットオフで 2 回評価する。**両者の占有率の差が
+結果のカットオフ感度そのもの**で、それを出すかどうかが「再現可能な解析」と
+「誰も記録していない閾値に結論が静かに依存した解析」の分かれ目になる。
 """
 
 from __future__ import annotations
@@ -23,6 +21,7 @@ import numpy as np
 
 from ..config.schema import PRESENCE_CUTOFFS, STRICT_CUTOFFS, Config
 from ..pharm.mapping import BY_INTERACTION
+from .molecules import ChainTemplate
 
 
 @dataclass(frozen=True)
@@ -31,20 +30,17 @@ class Observation:
 
     frame: int
     interaction: str
-    #: タンパク質側の残基。
     protein_chain: str
     protein_resseq: int
     protein_resname: str
+    #: **元のトポロジでの**原子番号（部分分子の番号ではない）。
     protein_atoms: tuple[int, ...]
-    #: リガンド側の参加原子（**元の分子の原子番号**）。
     ligand_atoms: tuple[int, ...]
-    #: PPI のときのリガンド側残基。低分子では空。
     ligand_chain: str = ""
     ligand_resseq: int = 0
     ligand_resname: str = ""
     distance: float = float("nan")
     angle: float = float("nan")
-    #: strict のカットオフでも成立したか。
     strict: bool = False
 
 
@@ -54,97 +50,116 @@ class FingerprintResult:
 
     observations: list[Observation] = field(default_factory=list)
     n_frames: int = 0
-    #: 使ったカットオフ。出力ヘッダと provenance に入れる。
     parameters: dict[str, Any] = field(default_factory=dict)
     versions: dict[str, str] = field(default_factory=dict)
 
-    def by_frame(self) -> dict[int, list[Observation]]:
-        grouped: dict[int, list[Observation]] = {}
-        for observation in self.observations:
-            grouped.setdefault(observation.frame, []).append(observation)
-        return grouped
-
-
-def with_rdkit_aromaticity(molecule: Any) -> Any:
-    """RDKit の芳香性の見方を揃える。
-
-    cuFEP が同じ補正を入れている。MDAnalysis 経由で作った分子は芳香性の割り当てが
-    揺れることがあり、**揺れると 1 つの相互作用が 2 つの型ラベルに割れる**。
-    """
-    from rdkit import Chem
-
-    copy = Chem.Mol(molecule)
-    Chem.SetAromaticity(copy, Chem.AromaticityModel.AROMATICITY_RDKIT)
-    return copy
-
 
 def interaction_names(config: Config) -> list[str]:
-    """使う相互作用の名前。`VdWContact` は入らない（対応表が持つ判断）。"""
+    """使う相互作用。`VdWContact` は入らない（対応表が持つ判断）。"""
     names = [name for name in BY_INTERACTION if name in PRESENCE_CUTOFFS]
     if config.analysis.water_bridge:
         names.append("WaterBridge")
     return names
 
 
-def _metadata_value(metadata: dict[str, Any], *keys: str) -> float:
-    for key in keys:
+def _angle_of(metadata: dict[str, Any]) -> float:
+    """角度の指標。相互作用ごとに鍵の名前が違う。NaN は「測っていない」の意味。"""
+    for key in ("DHA_angle", "angle", "AXD_angle", "XAR_angle"):
         value = metadata.get(key)
         if value is not None:
             return float(value)
-    # 角度を持たない相互作用では存在しない。NaN は「測っていない」の意味。
     return float("nan")
 
 
-def _angle_of(metadata: dict[str, Any]) -> float:
-    """角度の指標。相互作用ごとに鍵の名前が違う。"""
-    return _metadata_value(metadata, "DHA_angle", "angle", "AXD_angle", "XAR_angle")
+def _residue_of(identifier: Any) -> tuple[str, int, str]:
+    """ProLIF の `ResidueId` から (鎖, 番号, 名前)。"""
+    return (
+        str(getattr(identifier, "chain", "") or ""),
+        int(getattr(identifier, "number", 0) or 0),
+        str(getattr(identifier, "name", "") or ""),
+    )
 
 
 def run_fingerprint(
-    ligand_atoms: Any,
-    protein_atoms: Any,
-    trajectory: Any,
+    ligand: ChainTemplate,
+    protein: ChainTemplate,
+    frames: dict[int, np.ndarray],
     config: Config,
     *,
     ligand_is_protein: bool = False,
 ) -> FingerprintResult:
-    """軌道に ProLIF を 2 回かける（presence と strict）。
+    """重ね合わせ済みの座標に ProLIF をかける。
 
-    2 回かけるのは、**両者の占有率の差が結果のカットオフ感度そのもの**だから。
-    これを出すかどうかが「再現可能な解析」と「誰も記録していない閾値に結論が静かに
-    依存した解析」の分かれ目になる。
+    `frames` はフレーム番号 → **元のトポロジ全原子の復元座標**。
     """
+    import MDAnalysis
     import prolif
+
+    from .molecules import to_prolif
 
     names = interaction_names(config)
     presence = {name: PRESENCE_CUTOFFS[name] for name in names if name in PRESENCE_CUTOFFS}
     strict = {name: STRICT_CUTOFFS[name] for name in names if name in STRICT_CUTOFFS}
 
-    strict_keys = _run_once(prolif, ligand_atoms, protein_atoms, trajectory, names, strict, config)
-    observations: list[Observation] = []
-    for frame, data in _iter_observations(
-        prolif, ligand_atoms, protein_atoms, trajectory, names, presence, config
-    ):
-        key = (
-            frame,
-            data.interaction,
-            data.protein_chain,
-            data.protein_resseq,
-            data.ligand_atoms,
-        )
-        observations.append(Observation(**{**data.__dict__, "strict": key in strict_keys}))
+    presence_fp = prolif.Fingerprint(
+        names,
+        parameters=presence,
+        count=config.analysis.count_all_combinations,
+        vicinity_cutoff=config.analysis.vicinity_cutoff_a,
+    )
+    strict_fp = prolif.Fingerprint(
+        names,
+        parameters=strict,
+        count=config.analysis.count_all_combinations,
+        vicinity_cutoff=config.analysis.vicinity_cutoff_a,
+    )
 
-    import MDAnalysis
+    observations: list[Observation] = []
+    for frame, coordinates in sorted(frames.items()):
+        ligand_molecule = to_prolif(ligand, coordinates)
+        protein_molecule = to_prolif(protein, coordinates)
+
+        strict_keys = _keys_of(strict_fp.generate(ligand_molecule, protein_molecule, metadata=True))
+        for key, metadata in _entries_of(
+            presence_fp.generate(ligand_molecule, protein_molecule, metadata=True)
+        ):
+            interaction, ligand_residue, protein_residue = key
+            ligand_atoms = tuple(
+                int(ligand.parent_indices[index]) for index in metadata["indices"]["ligand"]
+            )
+            protein_atoms = tuple(
+                int(protein.parent_indices[index]) for index in metadata["indices"]["protein"]
+            )
+            protein_chain, protein_resseq, protein_resname = _residue_of(protein_residue)
+            ligand_chain, ligand_resseq, ligand_resname = _residue_of(ligand_residue)
+            observations.append(
+                Observation(
+                    frame=int(frame),
+                    interaction=str(interaction),
+                    protein_chain=protein_chain or protein.chain,
+                    protein_resseq=protein_resseq,
+                    protein_resname=protein_resname,
+                    protein_atoms=protein_atoms,
+                    ligand_atoms=ligand_atoms,
+                    ligand_chain=(ligand_chain or ligand.chain) if ligand_is_protein else "",
+                    ligand_resseq=ligand_resseq if ligand_is_protein else 0,
+                    ligand_resname=ligand_resname if ligand_is_protein else "",
+                    distance=float(metadata.get("distance", float("nan"))),
+                    angle=_angle_of(metadata),
+                    strict=(interaction, str(ligand_residue), str(protein_residue)) in strict_keys,
+                )
+            )
 
     return FingerprintResult(
         observations=observations,
-        n_frames=len(trajectory),
+        n_frames=len(frames),
         parameters={
-            "presence": {k: _jsonable(v) for k, v in presence.items()},
-            "strict": {k: _jsonable(v) for k, v in strict.items()},
+            "presence": _jsonable(presence),
+            "strict": _jsonable(strict),
             "vicinity_cutoff_a": config.analysis.vicinity_cutoff_a,
             "count": config.analysis.count_all_combinations,
             "ligand_is_protein": ligand_is_protein,
+            "bond_orders": "RDKit の残基テンプレート（MDAnalysis の推測は使わない）",
         },
         versions={
             "prolif": str(prolif.__version__),
@@ -153,118 +168,34 @@ def run_fingerprint(
     )
 
 
+def _entries_of(ifp: Any) -> Any:
+    """ProLIF の 1 フレーム分の結果を ((種, リガンド残基, タンパク質残基), metadata) に開く。"""
+    for (ligand_residue, protein_residue), interactions in ifp.items():
+        for interaction, occurrences in interactions.items():
+            for metadata in occurrences:
+                yield (interaction, ligand_residue, protein_residue), metadata
+
+
+def _keys_of(ifp: Any) -> set[tuple[str, str, str]]:
+    """strict で成立した (種, リガンド残基, タンパク質残基) の集合。"""
+    return {
+        (str(interaction), str(ligand_residue), str(protein_residue))
+        for (ligand_residue, protein_residue), interactions in ifp.items()
+        for interaction in interactions
+    }
+
+
 def _jsonable(value: Any) -> Any:
     if isinstance(value, dict):
-        return {k: _jsonable(v) for k, v in value.items()}
+        return {key: _jsonable(item) for key, item in value.items()}
     if isinstance(value, tuple):
         return list(value)
     return value
-
-
-def _fingerprint(prolif: Any, names: list[str], cutoffs: dict[str, Any], config: Config) -> Any:
-    return prolif.Fingerprint(
-        names,
-        parameters=cutoffs,
-        count=config.analysis.count_all_combinations,
-        vicinity_cutoff=config.analysis.vicinity_cutoff_a,
-    )
-
-
-def _iter_observations(
-    prolif: Any,
-    ligand_atoms: Any,
-    protein_atoms: Any,
-    trajectory: Any,
-    names: list[str],
-    cutoffs: dict[str, Any],
-    config: Config,
-) -> Any:
-    fingerprint = _fingerprint(prolif, names, cutoffs, config)
-    fingerprint.run(
-        trajectory, ligand_atoms, protein_atoms, progress=False, n_jobs=config.analysis.n_jobs or 1
-    )
-    for frame, ifp in fingerprint.ifp.items():
-        for data in ifp.interactions():
-            yield frame, _observation_from(frame, data)
-
-
-def _run_once(
-    prolif: Any,
-    ligand_atoms: Any,
-    protein_atoms: Any,
-    trajectory: Any,
-    names: list[str],
-    cutoffs: dict[str, Any],
-    config: Config,
-) -> set[tuple[Any, ...]]:
-    """strict の成立集合を作る。鍵は (フレーム, 種, 残基, リガンド原子)。"""
-    found: set[tuple[Any, ...]] = set()
-    for frame, observation in _iter_observations(
-        prolif, ligand_atoms, protein_atoms, trajectory, names, cutoffs, config
-    ):
-        found.add(
-            (
-                frame,
-                observation.interaction,
-                observation.protein_chain,
-                observation.protein_resseq,
-                observation.ligand_atoms,
-            )
-        )
-    return found
-
-
-def _observation_from(frame: int, data: Any) -> Observation:
-    """ProLIF の `InteractionData` を `Observation` にする。
-
-    **`parent_indices` を使う。** `indices` は残基ペアの部分分子の中での番号で、
-    単一残基のリガンドでは一致してしまうが、PPI（複数残基）ではずれる。
-    """
-    metadata = data.metadata
-    protein = data.protein
-    ligand = data.ligand
-    return Observation(
-        frame=int(frame),
-        interaction=str(data.interaction),
-        protein_chain=str(getattr(protein, "chain", "") or ""),
-        protein_resseq=int(getattr(protein, "number", 0) or 0),
-        protein_resname=str(getattr(protein, "name", "") or ""),
-        protein_atoms=tuple(int(i) for i in metadata["parent_indices"]["protein"]),
-        ligand_atoms=tuple(int(i) for i in metadata["parent_indices"]["ligand"]),
-        ligand_chain=str(getattr(ligand, "chain", "") or ""),
-        ligand_resseq=int(getattr(ligand, "number", 0) or 0),
-        ligand_resname=str(getattr(ligand, "name", "") or ""),
-        distance=float(metadata.get("distance", float("nan"))),
-        angle=_angle_of(metadata),
-    )
-
-
-def occupancy_series(
-    result: FingerprintResult,
-    key: tuple[str, int, str, tuple[int, ...]],
-) -> np.ndarray:
-    """あるキーの成立／不成立をフレーム順の 0/1 列にする。
-
-    キーは (相互作用, 残基番号, 鎖, リガンド原子)。`stats/` に渡す形。
-    """
-    interaction, resseq, chain, ligand_atoms = key
-    present = np.zeros(result.n_frames, dtype=bool)
-    for observation in result.observations:
-        if (
-            observation.interaction == interaction
-            and observation.protein_resseq == resseq
-            and observation.protein_chain == chain
-            and observation.ligand_atoms == ligand_atoms
-        ):
-            present[observation.frame] = True
-    return present
 
 
 __all__ = [
     "FingerprintResult",
     "Observation",
     "interaction_names",
-    "occupancy_series",
     "run_fingerprint",
-    "with_rdkit_aromaticity",
 ]

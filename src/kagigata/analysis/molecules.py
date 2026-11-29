@@ -1,0 +1,181 @@
+"""軌道を ProLIF に渡せる分子にする。**MDAnalysis の結合次数推測を使わない。**
+
+ここは設計を一度変えた箇所で、理由を残しておく価値がある。
+
+当初は ProLIF の `fp.run(traj, lig_ag, prot_ag)` に MDAnalysis の AtomGroup を
+渡していた。これは ProLIF の標準的な使い方だが、**MDAnalysis の結合次数推測が実在の
+タンパク質で破綻する**。試した 3 本の鎖のうち 2 本が `KeyError: 4`（四重結合を
+作ろうとする）で落ちた:
+
+    1CRN 鎖 A              推測 OK
+    4INS（インスリン）鎖 A  推測 OK
+    4INS 鎖 B              失敗
+    1BRS（バルナーゼ）鎖 A  推測 OK
+    1BRS 鎖 D              失敗
+
+構造固有の癖ではなく系統的な制約なので、**実 PPI では必ず踏む**。
+
+代わりに RDKit に PDB を読ませる。`proximityBonding=True` にすると残基テンプレートと
+距離から結合次数が入り、実測で芳香 52 原子・二重結合 62 本という正しい化学になった。
+MDAnalysis は**座標を読むためだけ**に使う。
+
+**CONECT を書いてはいけない。** 書くと RDKit のテンプレートと衝突して、水素に
+3 本の結合が付く（`Explicit valence for atom H, 3`）。これも実測で踏んだ。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+@dataclass
+class ChainTemplate:
+    """1 つの鎖の RDKit 分子と、元のトポロジでの原子番号。
+
+    `parent_indices` を持つのが要点。ProLIF が返す番号はこの部分分子の中の番号なので、
+    元のトポロジに戻すために写像が要る。
+    """
+
+    chain: str
+    molecule: Any
+    #: この部分分子の原子 i が、元のトポロジの何番か。
+    parent_indices: np.ndarray
+    n_residues: int = 0
+
+    def with_coordinates(self, coordinates: np.ndarray) -> Any:
+        """元のトポロジの全原子座標から、この鎖の配座を差し替えた分子を返す。"""
+        from rdkit.Chem import Conformer
+
+        molecule = self.molecule
+        conformer = Conformer(molecule.GetNumAtoms())
+        chosen = coordinates[self.parent_indices]
+        for index in range(molecule.GetNumAtoms()):
+            conformer.SetAtomPosition(index, chosen[index].tolist())
+        copy = type(molecule)(molecule)
+        copy.RemoveAllConformers()
+        copy.AddConformer(conformer, assignId=True)
+        return copy
+
+
+@dataclass
+class TopologyTemplates:
+    """トポロジから作った鎖ごとのテンプレート。**1 回だけ作って使い回す。**
+
+    フレームごとに作り直すと、結合次数や芳香性の割り当てが揺れることがあり、
+    **1 つの相互作用が 2 つの型ラベルに割れる**。
+    """
+
+    by_chain: dict[str, ChainTemplate] = field(default_factory=dict)
+    n_atoms: int = 0
+    note: str = ""
+
+    def group(self, chains: tuple[str, ...]) -> ChainTemplate:
+        """複数の鎖をまとめて 1 つのテンプレートにする（PPI のリガンド側など）。"""
+        if len(chains) == 1:
+            return self.by_chain[chains[0]]
+        from rdkit import Chem
+
+        combined: Any = None
+        indices: list[int] = []
+        for chain in chains:
+            template = self.by_chain[chain]
+            combined = (
+                template.molecule
+                if combined is None
+                else Chem.CombineMols(combined, template.molecule)
+            )
+            indices.extend(template.parent_indices.tolist())
+        return ChainTemplate(
+            chain="+".join(chains),
+            molecule=combined,
+            parent_indices=np.array(indices, dtype=int),
+            n_residues=sum(self.by_chain[chain].n_residues for chain in chains),
+        )
+
+
+def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
+    """トポロジ PDB から鎖ごとの RDKit 分子を作る。
+
+    **`proximityBonding=True` で読む。** 残基テンプレートと距離から結合次数が入る。
+    `False` だと結合が 0 本になり、ProLIF が残基の断片化として止まる（実測）。
+    """
+    from rdkit import Chem, RDLogger
+
+    # RDKit は PDB の細かな不備を標準エラー出力に直接書く。こちらの構造化エラーと
+    # 混ざると機械可読性が壊れるので黙らせる。
+    RDLogger.DisableLog("rdApp.*")
+
+    whole = Chem.MolFromPDBFile(
+        str(topology_pdb), removeHs=False, sanitize=True, proximityBonding=True
+    )
+    if whole is None:
+        raise ValueError(
+            f"{topology_pdb} を RDKit で読めない。CONECT 行があると"
+            "テンプレートと衝突するので、トポロジには書かないこと"
+        )
+
+    by_chain_atoms: dict[str, list[int]] = {}
+    for atom in whole.GetAtoms():
+        info = atom.GetPDBResidueInfo()
+        chain = (info.GetChainId() if info else "") or "A"
+        by_chain_atoms.setdefault(chain, []).append(atom.GetIdx())
+
+    templates: dict[str, ChainTemplate] = {}
+    for chain, atom_indices in by_chain_atoms.items():
+        molecule = _submol(whole, atom_indices)
+        templates[chain] = ChainTemplate(
+            chain=chain,
+            molecule=molecule,
+            parent_indices=np.array(atom_indices, dtype=int),
+            n_residues=_count_residues(molecule),
+        )
+
+    return TopologyTemplates(
+        by_chain=templates,
+        n_atoms=whole.GetNumAtoms(),
+        note=(
+            "RDKit が残基テンプレートから結合次数を入れた"
+            "（MDAnalysis の推測は実在のタンパク質で破綻するため使わない）"
+        ),
+    )
+
+
+def _submol(whole: Any, atom_indices: list[int]) -> Any:
+    """指定原子だけの部分分子。原子の順序は `atom_indices` の順になる。"""
+    from rdkit import Chem
+
+    keep = set(atom_indices)
+    editable = Chem.RWMol(whole)
+    for index in sorted(set(range(whole.GetNumAtoms())) - keep, reverse=True):
+        editable.RemoveAtom(index)
+    molecule = editable.GetMol()
+    Chem.SanitizeMol(molecule)
+    return molecule
+
+
+def _count_residues(molecule: Any) -> int:
+    seen: set[tuple[str, int]] = set()
+    for atom in molecule.GetAtoms():
+        info = atom.GetPDBResidueInfo()
+        if info is not None:
+            seen.add((info.GetResidueName(), info.GetResidueNumber()))
+    return len(seen)
+
+
+def to_prolif(template: ChainTemplate, coordinates: np.ndarray) -> Any:
+    """この鎖を 1 フレームの座標で `prolif.Molecule` にする。"""
+    import prolif
+
+    return prolif.Molecule.from_rdkit(template.with_coordinates(coordinates))
+
+
+__all__ = [
+    "ChainTemplate",
+    "TopologyTemplates",
+    "load_templates",
+    "to_prolif",
+]

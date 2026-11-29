@@ -30,13 +30,17 @@ from ..pharm.points import mean_direction, orient_towards, point_from_atoms, rin
 
 @dataclass
 class TrajectoryInput:
-    """解析する 1 本の軌道。"""
+    """解析する 1 本の軌道。
+
+    鎖を名前で指定する（MDAnalysis の選択文字列ではない）。分子は RDKit に
+    残基テンプレートから作らせるので、鎖で切り出せれば足りる。
+    """
 
     run_id: str
     topology: Path
     trajectory: Path
-    ligand_selection: str
-    protein_selection: str
+    ligand_chains: tuple[str, ...]
+    protein_chains: tuple[str, ...]
     #: リガンドがタンパク質鎖か（PPI）。
     ligand_is_protein: bool = False
 
@@ -52,21 +56,20 @@ class AnalyzeResult:
     n_frames: int = 0
 
 
-def build_rigid_core(universe: Any, ligand_selection: str, config: Config) -> RigidCore:
+def build_rigid_core(universe: Any, ligand_indices: np.ndarray, config: Config) -> RigidCore:
     """参照構造（軌道の最初のフレーム）から剛直コアを決める。
 
     **一度だけ決めて固定する。** フレームごとに選び直すと選択自体が揺れて、
     座標系が静かに動く。
     """
     atoms = universe.atoms
-    ligand = universe.select_atoms(ligand_selection)
     return rigid_core_from_reference(
         atoms.positions.copy(),
         atom_names=[str(name) for name in atoms.names],
         chain_ids=[_chain_of(atom) for atom in atoms],
         residue_numbers=[int(resid) for resid in atoms.resids],
         elements=[_element_of(atom) for atom in atoms],
-        ligand_indices=np.asarray(ligand.indices, dtype=int),
+        ligand_indices=np.asarray(ligand_indices, dtype=int),
         cutoff_a=config.frame.rigid_core_cutoff_a,
         backbone_only=config.frame.backbone_only,
     )
@@ -102,6 +105,12 @@ def analyze_trajectory(
     """
     import MDAnalysis as mda
 
+    from ..analysis.molecules import load_templates
+
+    templates = load_templates(inputs.topology)
+    ligand_template = templates.group(inputs.ligand_chains)
+    protein_template = templates.group(inputs.protein_chains)
+
     universe = mda.Universe(str(inputs.topology), str(inputs.trajectory))
     reference = (
         reference_positions
@@ -109,27 +118,27 @@ def analyze_trajectory(
         else mda.Universe(str(inputs.topology)).atoms.positions.copy()
     )
     rigid = (
-        core if core is not None else build_rigid_core(universe, inputs.ligand_selection, config)
+        core
+        if core is not None
+        else build_rigid_core(universe, ligand_template.parent_indices, config)
     )
 
-    ligand = universe.select_atoms(inputs.ligand_selection)
-    protein = universe.select_atoms(inputs.protein_selection)
-
-    fingerprint = run_fingerprint(
-        ligand,
-        protein,
-        universe.trajectory,
-        config,
-        ligand_is_protein=inputs.ligand_is_protein,
-    )
-
-    # 復元した座標をフレームごとに持つ。点を拾うのはこの後。
+    # **重ね合わせてから点を拾う。** 順序を逆にすると出力座標が MD の箱の座標系に
+    # なり、入力 PDB に重ねられない。だから検出には復元済みの座標を渡す。
     restored: dict[int, np.ndarray] = {}
     fits: list[float] = []
     for frame in universe.trajectory:
         coordinates, fit = superpose(frame.positions, rigid.indices, rigid.reference)
         restored[int(frame.frame)] = coordinates
         fits.append(fit)
+
+    fingerprint = run_fingerprint(
+        ligand_template,
+        protein_template,
+        restored,
+        config,
+        ligand_is_protein=inputs.ligand_is_protein,
+    )
 
     diagnostics = summarise(fits, config.frame.verdict_green_a, config.frame.verdict_amber_a)
     groups = _group_observations(fingerprint, restored, universe, inputs, config, reference)
@@ -304,9 +313,16 @@ def analyze(
     if not runs:
         return AnalyzeResult()
 
+    from ..analysis.molecules import load_templates
+
     reference_universe = mda.Universe(str(runs[0].topology))
     reference = reference_universe.atoms.positions.copy()
-    shared_core = build_rigid_core(reference_universe, runs[0].ligand_selection, config)
+    first_templates = load_templates(runs[0].topology)
+    shared_core = build_rigid_core(
+        reference_universe,
+        first_templates.group(runs[0].ligand_chains).parent_indices,
+        config,
+    )
 
     merged: dict[tuple[str, int, str, str], GroupedObservations] = {}
     diagnostics: dict[str, Any] = {}

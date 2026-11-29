@@ -27,8 +27,8 @@ APART = DATA / "complex_apart.pdb"
 WITH_METAL = DATA / "with_metal.pdb"
 
 #: receptor.pdb のタンパク質を確実に覆うボックス。
-#: フィクスチャは重心が原点付近、x が -7.2..5.4、y が -3.9..4.5 の範囲。
-GOOD_BOX = {"X": "0.0", "Y": "0.0", "Z": "0.0", "DX": "20", "DY": "20", "DZ": "20"}
+#: フィクスチャは 1CRN 鎖 A（クランビン）。重原子の重心は (9.3, 9.8, 7.0)。
+GOOD_BOX = {"X": "9.3", "Y": "9.8", "Z": "7.0", "DX": "20", "DY": "20", "DZ": "20"}
 
 
 def write_csv(path: Path, rows: list[dict[str, str]], header: list[str] | None = None) -> Path:
@@ -295,13 +295,13 @@ def test_box_volume_limit_is_configurable(tmp_path: Path) -> None:
 def test_box_barely_touching_protein_warns(tmp_path: Path) -> None:
     """原子は入っているが数が足りない場合。拒否はせず警告する。
 
-    ペプチドの端に小さなボックスを置くと 5 原子だけ入る（実測）。
+    構造の端に小さなボックスを置くと 3 原子だけ入る（実測）。
     拒否する 0 原子と、通る 20 原子以上の間。
     """
     report = validate_file(
         write_csv(
             tmp_path / "in.csv",
-            [smallmol_row(X="4.4", Y="0.0", Z="0.0", DX="4", DY="4", DZ="4")],
+            [smallmol_row(X="23.0", Y="9.8", Z="7.0", DX="6", DY="6", DZ="6")],
         ),
         "small-molecule",
     )

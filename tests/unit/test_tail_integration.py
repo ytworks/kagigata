@@ -44,8 +44,8 @@ def analysed() -> Any:
             run_id="rep0",
             topology=TOPOLOGY,
             trajectory=TRAJECTORY,
-            ligand_selection="chainID B",
-            protein_selection="chainID A",
+            ligand_chains=("B",),
+            protein_chains=("A",),
             ligand_is_protein=True,
         )
     ]

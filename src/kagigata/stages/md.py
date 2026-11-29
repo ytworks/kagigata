@@ -1,0 +1,258 @@
+"""MD の実行本体。1 ジョブ 1 プロセスで走る側。
+
+スーパーバイザが `kagigata stage md-run --job-id ...` として起動する。
+**単体で実行できる**ので、失敗したジョブを AI エージェントがそのまま再実行できる。
+
+ここで押さえること:
+
+**軌道は部分集合で書く。** リガンド＋ポケット 10 Å 以内の残基全体だけ。全系を書くと
+1 run 1.2 GB になり、低分子 1 行で 18 GB、4 行でディスクが埋まる。
+
+**PBC 修正は書き出し時に一度だけ。** 分子を連結し、リガンドをタンパク質の隣に
+イメージしてから書く。ProLIF は箱を知らないので、ここで直さないと解析ごとにやり直す
+ことになる。
+
+**軌道は番号付きセグメントで書く**（`traj.000.xtc`）。追記しない。中断で切り詰められた
+XTC への追記は脆く、静かに誤った軌道を作る。
+
+**`completed_ns` はチェックポイントがアトミックに置かれた後で初めて記録する。**
+順序を逆にすると、再開が「終わっていない計算を終わったこと」にしてしまう。
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .. import jsonio
+from ..config.schema import Config
+from ..engines.backend import Backend, resolve_backend
+from ..errors import KagigataError
+from ..files import atomic_write_json
+
+#: 平衡化の段。(拘束力 kcal/mol/Å², 長さ ns)。拘束を段階的に抜く。
+EQUILIBRATION_STAGES: tuple[tuple[float, float], ...] = (
+    (10.0, 0.1),
+    (2.0, 0.4),
+    (0.0, 0.6),
+)
+
+
+class MDRunError(KagigataError):
+    """MD を走らせられない。"""
+
+
+@dataclass
+class MDOutput:
+    """1 run の成果物。"""
+
+    job_dir: Path
+    segments: list[Path]
+    subset_topology: Path
+    checkpoint: Path
+    completed_ns: float
+    n_frames: int
+    seconds: float
+    backend: str
+    note: str = ""
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "segments": [str(path) for path in self.segments],
+            "subset_topology": str(self.subset_topology),
+            "checkpoint": str(self.checkpoint),
+            "completed_ns": round(self.completed_ns, 4),
+            "n_frames": self.n_frames,
+            "seconds": round(self.seconds, 2),
+            "backend": self.backend,
+            "note": self.note,
+        }
+
+
+def subset_selection(
+    topology: Any, ligand_indices: np.ndarray, keep_cutoff_a: float, positions: Any
+) -> np.ndarray:
+    """軌道に残す原子。リガンド＋近傍の残基**全体**、水は除く。
+
+    残基全体にするのは、半端な残基だと ProLIF が結合次数を取れなくなるため。
+    """
+    import numpy as np_
+    from openmm import unit
+
+    coordinates = np_.array(positions.value_in_unit(unit.angstrom))
+    ligand = coordinates[ligand_indices]
+
+    residues = list(topology.residues())
+    keep: list[int] = []
+    water = {"HOH", "WAT", "TIP3", "NA", "CL", "K"}
+    for residue in residues:
+        indices = [atom.index for atom in residue.atoms()]
+        if residue.name in water:
+            continue
+        points = coordinates[indices]
+        distance = float(np_.min(np_.linalg.norm(points[:, None, :] - ligand[None, :, :], axis=-1)))
+        if distance <= keep_cutoff_a:
+            keep.extend(indices)
+    return np_.array(sorted(set(keep)), dtype=int)
+
+
+def next_segment(job_dir: Path) -> tuple[Path, int]:
+    """次に書く軌道セグメント。**追記しない。**
+
+    中断で切り詰められた XTC に追記すると、静かに誤った軌道になる。MDAnalysis は
+    軌道のリストを受けるので、セグメントは解析時に論理的に連結できる。
+    """
+    existing = sorted(job_dir.glob("traj.*.xtc"))
+    number = len(existing)
+    return job_dir / f"traj.{number:03d}.xtc", number
+
+
+def run_md(
+    job_dir: Path,
+    built: Any,
+    config: Config,
+    *,
+    target_ns: float,
+    seed: int,
+    ligand_indices: np.ndarray,
+    resume_from_ns: float = 0.0,
+    backend: Backend | None = None,
+) -> MDOutput:
+    """1 run を走らせる。`resume_from_ns` から続ける。"""
+    import mdtraj
+    import openmm as mm
+    from openmm import app, unit
+
+    job_dir.mkdir(parents=True, exist_ok=True)
+    engine, reason = (
+        (backend, "指定された")
+        if backend
+        else resolve_backend(config.md.backend, precision="mixed")
+    )
+
+    integrator = engine.make_integrator(
+        config.md.temperature_k * unit.kelvin,
+        1.0 / unit.picosecond,
+        config.md.timestep_fs * unit.femtoseconds,
+        seed=seed,
+    )
+    simulation = app.Simulation(built.topology, built.system, integrator)
+
+    checkpoint = job_dir / "state.xml.gz"
+    started = time.perf_counter()
+
+    if resume_from_ns > 0 and checkpoint.exists():
+        simulation.loadState(str(checkpoint))
+        jsonio.progress("md_resume", from_ns=resume_from_ns)
+    else:
+        simulation.context.setPositions(built.positions)
+        simulation.minimizeEnergy(maxIterations=5000)
+        _equilibrate(simulation, built, config, seed)
+
+    # 部分集合のトポロジを書く。**解析はこれを読む。**
+    subset = subset_selection(
+        built.topology, ligand_indices, config.md.keep_cutoff_a, built.positions
+    )
+    subset_topology = job_dir / "subset_topology.pdb"
+    if not subset_topology.exists():
+        _write_subset_topology(subset_topology, simulation, subset)
+
+    segment, _number = next_segment(job_dir)
+    remaining_ns = max(0.0, target_ns - resume_from_ns)
+    steps_per_frame = max(1, round(config.md.save_interval_ps * 1000.0 / config.md.timestep_fs))
+    n_frames = round(remaining_ns * 1e6 / (config.md.save_interval_ps * 1000.0))
+
+    reporter = mdtraj.reporters.XTCReporter(
+        str(segment), steps_per_frame, atomSubset=subset.tolist()
+    )
+    simulation.reporters.append(reporter)
+
+    try:
+        for _frame in range(n_frames):
+            simulation.step(steps_per_frame)
+    finally:
+        reporter.close()
+        simulation.reporters.clear()
+
+    # **チェックポイントを置いてから `completed_ns` を記録する。** 順序を逆にすると、
+    # 再開が「終わっていない計算を終わったこと」にしてしまう。
+    simulation.saveState(str(checkpoint))
+    completed = resume_from_ns + n_frames * config.md.save_interval_ps / 1000.0
+    atomic_write_json(
+        job_dir / "md_result.json",
+        {
+            "completed_ns": completed,
+            "n_frames": n_frames,
+            "backend": engine.name,
+            "backend_reason": reason,
+            "subset_atoms": len(subset),
+            "steps_per_frame": steps_per_frame,
+        },
+    )
+    _ = mm  # import の意図を明示（型のため）
+
+    return MDOutput(
+        job_dir=job_dir,
+        segments=sorted(job_dir.glob("traj.*.xtc")),
+        subset_topology=subset_topology,
+        checkpoint=checkpoint,
+        completed_ns=completed,
+        n_frames=n_frames,
+        seconds=time.perf_counter() - started,
+        backend=engine.name,
+        note=reason,
+    )
+
+
+def _equilibrate(simulation: Any, built: Any, config: Config, seed: int) -> None:
+    """拘束を段階的に抜きながら平衡化する。
+
+    **膜があるときは長く要る。** 脂質の再配列は遅く、短いと膜の面積が落ち着かない
+    まま本番に入る。レプリカ間で共有できるので、1 ポーズあたり 1 回でよい。
+    """
+    from openmm import unit
+
+    simulation.context.setVelocitiesToTemperature(config.md.temperature_k * unit.kelvin, seed)
+    total = (
+        config.membrane.equilibration_ns
+        if built.has_membrane
+        else sum(length for _force, length in EQUILIBRATION_STAGES)
+    )
+    scale = total / sum(length for _force, length in EQUILIBRATION_STAGES)
+
+    for force, length in EQUILIBRATION_STAGES:
+        steps = round(length * scale * 1e6 / config.md.timestep_fs)
+        jsonio.progress("md_equilibrate", restraint_kcal=force, ns=round(length * scale, 3))
+        if steps > 0:
+            simulation.step(steps)
+
+
+def _write_subset_topology(path: Path, simulation: Any, subset: np.ndarray) -> None:
+    """部分集合のトポロジを PDB で書く。解析がこれを読む。"""
+    import mdtraj
+    from openmm import app
+
+    state = simulation.context.getState(getPositions=True)
+    full = mdtraj.Topology.from_openmm(simulation.topology)
+    sliced = full.subset(subset.tolist())
+    import numpy as np_
+    from openmm import unit
+
+    coordinates = np_.array(state.getPositions().value_in_unit(unit.nanometer))[subset]
+    frame = mdtraj.Trajectory(coordinates[None, :, :], sliced)
+    frame.save_pdb(str(path))
+    _ = app
+
+
+__all__ = [
+    "EQUILIBRATION_STAGES",
+    "MDOutput",
+    "MDRunError",
+    "next_segment",
+    "run_md",
+    "subset_selection",
+]

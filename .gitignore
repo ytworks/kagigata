@@ -26,3 +26,4 @@ spikes/out/
 .vscode/
 *.swp
 .DS_Store
+tests/data/_raw/

@@ -217,66 +217,119 @@ def test_vdw_contact_is_not_in_our_interaction_set() -> None:
 #
 # M0 で「単一残基では indices と parent_indices が一致して区別が付かない」と
 # 記録した未決事項。**ここで決着させる。**
+#
+# なお検出の経路は MDAnalysis の AtomGroup から RDKit のテンプレートに変えた
+# （`analysis/molecules.py` に理由: MDAnalysis の結合次数推測が実在のタンパク質で
+# 破綻し、試した 3 鎖のうち 2 鎖が落ちた）。番号の写像が要るという知見は変わらず、
+# いまは `ChainTemplate.parent_indices` として構造に組み込まれている。
 # --------------------------------------------------------------------------
-PPI_FIXTURE = Path(__file__).parent.parent / "data" / "complex_touching.pdb"
+PPI_FIXTURE = Path(__file__).parent.parent / "data" / "synthetic_complex_topology.pdb"
 
 
 @pytest.mark.skipif(not PPI_FIXTURE.exists(), reason="PPI フィクスチャが無い")
-def test_ppi_parent_indices_differ_from_local_indices() -> None:
-    """**PPI では `indices` と `parent_indices` がずれる。**
+def test_prolif_indices_are_local_to_the_submolecule() -> None:
+    """**ProLIF が返す番号は部分分子の中の番号。** 元のトポロジの番号ではない。
 
-    `indices` は残基ペアの部分分子の中での番号、`parent_indices` は元の分子の番号。
-    単一残基のリガンドでは一致してしまうので、この違いは複数残基でしか見えない。
-
-    実測で `local=(0, 5)` に対し `parent=(20, 52)` となり、parent だけが正しい原子
-    （`N` と `H`、ALA5）を指した。**`indices` を使うと、まったく別の原子から座標を
-    読むことになる。**
-
-    ついでに、PPI が低分子と同じ API で動くこと（鎖選択を 2 つ渡すだけ）も確かめる。
+    だから `ChainTemplate.parent_indices` で写す必要がある。写さなければ、
+    鎖 B（トポロジの後半にある）の座標を鎖 A の原子から読むことになる。
     """
-    mda = pytest.importorskip("MDAnalysis")
+    import numpy as np
+
+    from kagigata.analysis.molecules import load_templates, to_prolif
+
+    templates = load_templates(PPI_FIXTURE)
+    ligand = templates.group(("B",))
+    receptor = templates.group(("A",))
+
+    # 鎖 B はトポロジの後半にあるので、部分分子の番号と元の番号は一致しない。
+    assert int(ligand.parent_indices[0]) > 0, "鎖 B が先頭から始まっている（前提が崩れた）"
+    assert int(ligand.parent_indices[0]) != 0
+
+    coordinates = np.zeros((templates.n_atoms, 3))
+    import MDAnalysis as mda
+
     universe = mda.Universe(str(PPI_FIXTURE))
-    ligand = universe.select_atoms("chainID B")
-    receptor = universe.select_atoms("chainID A")
-    assert len(ligand) > 0 and len(receptor) > 0, "鎖の選択に失敗した"
-    assert len(ligand.residues) > 1, "リガンドが複数残基でなければこの検査は無意味"
+    coordinates = universe.atoms.positions
 
     fingerprint = prolif.Fingerprint(["HBDonor", "HBAcceptor", "Hydrophobic"], count=True)
-    fingerprint.run(universe.trajectory, ligand, receptor, progress=False, n_jobs=1)
-
-    found = [data for ifp in fingerprint.ifp.values() for data in ifp.interactions()]
+    ifp = fingerprint.generate(
+        to_prolif(ligand, coordinates), to_prolif(receptor, coordinates), metadata=True
+    )
+    found = [
+        metadata
+        for interactions in ifp.values()
+        for occurrences in interactions.values()
+        for metadata in occurrences
+    ]
     assert found, "接触する2鎖なのに相互作用が検出されない"
 
-    mismatches = 0
-    for data in found:
-        local = tuple(int(i) for i in data.metadata["indices"]["ligand"])
-        parent = tuple(int(i) for i in data.metadata["parent_indices"]["ligand"])
-        # parent は元の Universe の原子番号として成立していなければならない
-        assert all(0 <= index < len(universe.atoms) for index in parent)
-        if local != parent:
-            mismatches += 1
+    n_ligand_atoms = ligand.molecule.GetNumAtoms()
+    mapped_differ = 0
+    for metadata in found:
+        for local in metadata["indices"]["ligand"]:
+            # 部分分子の番号なので、必ずその大きさの中に収まる
+            assert 0 <= int(local) < n_ligand_atoms
+            if int(ligand.parent_indices[int(local)]) != int(local):
+                mapped_differ += 1
 
-    assert mismatches > 0, (
-        "PPI で indices と parent_indices が一致してしまった。この検査の前提"
-        "（複数残基なら部分分子の番号がずれる）が崩れているので、実装が "
-        "parent_indices を使っている根拠を再確認すること"
+    assert mapped_differ > 0, (
+        "写像が恒等になっている。鎖 B がトポロジの先頭から始まっていないなら、番号は必ずずれるはず"
     )
 
 
 @pytest.mark.skipif(not PPI_FIXTURE.exists(), reason="PPI フィクスチャが無い")
-def test_ppi_works_with_the_same_api_as_small_molecules() -> None:
-    """PPI も `fp.run(traj, lig_ag, prot_ag)` で動く（鎖選択を 2 つ渡すだけ）。
+def test_parent_indices_point_at_the_right_atoms() -> None:
+    """写した番号が、元のトポロジで同じ元素・同じ残基を指すこと。"""
+    from kagigata.analysis.molecules import load_templates
 
-    別の API が要るなら、経路を分ける設計にしなければならなかった。
-    """
     mda = pytest.importorskip("MDAnalysis")
     universe = mda.Universe(str(PPI_FIXTURE))
+    templates = load_templates(PPI_FIXTURE)
+    ligand = templates.group(("B",))
+
+    for local in (0, 5, ligand.molecule.GetNumAtoms() - 1):
+        parent = int(ligand.parent_indices[local])
+        submol_atom = ligand.molecule.GetAtomWithIdx(local)
+        topology_atom = universe.atoms[parent]
+        assert submol_atom.GetSymbol().upper() == str(topology_atom.element).upper() or (
+            submol_atom.GetSymbol().upper() == str(topology_atom.name)[0].upper()
+        ), f"local={local} parent={parent} で元素が合わない"
+
+
+@pytest.mark.skipif(not PPI_FIXTURE.exists(), reason="PPI フィクスチャが無い")
+def test_ppi_uses_the_same_detection_path_as_small_molecules() -> None:
+    """PPI も低分子も同じ経路（RDKit テンプレート → `fp.generate`）で動く。
+
+    別の経路が要るなら、設計を分けなければならなかった。
+    """
+    from kagigata.analysis.molecules import load_templates, to_prolif
+
+    mda = pytest.importorskip("MDAnalysis")
+    universe = mda.Universe(str(PPI_FIXTURE))
+    templates = load_templates(PPI_FIXTURE)
+    coordinates = universe.atoms.positions
+
     fingerprint = prolif.Fingerprint(["HBDonor", "HBAcceptor"], count=True)
-    fingerprint.run(
-        universe.trajectory,
-        universe.select_atoms("chainID B"),
-        universe.select_atoms("chainID A"),
-        progress=False,
-        n_jobs=1,
+    ifp = fingerprint.generate(
+        to_prolif(templates.group(("B",)), coordinates),
+        to_prolif(templates.group(("A",)), coordinates),
+        metadata=True,
     )
-    assert fingerprint.ifp is not None
+    assert ifp is not None
+
+
+@pytest.mark.skipif(not PPI_FIXTURE.exists(), reason="PPI フィクスチャが無い")
+def test_rdkit_templates_give_real_bond_orders() -> None:
+    """**これが MDAnalysis の推測を捨てた理由。**
+
+    残基テンプレートから読めば芳香性と二重結合が入る。入らなければ
+    PiStacking・CationPi・Cationic/Anionic が検出できず、出力から静かに消える。
+    """
+    from kagigata.analysis.molecules import load_templates
+
+    templates = load_templates(PPI_FIXTURE)
+    molecule = templates.group(("A", "B")).molecule
+    aromatic = sum(1 for atom in molecule.GetAtoms() if atom.GetIsAromatic())
+    double = sum(1 for bond in molecule.GetBonds() if bond.GetBondTypeAsDouble() == 2.0)
+    assert aromatic > 0, "芳香原子が1つも無い（結合次数が入っていない）"
+    assert double > 0, "二重結合が1つも無い（結合次数が入っていない）"

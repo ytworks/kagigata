@@ -1,146 +1,194 @@
 #!/usr/bin/env python3
-"""テスト用の小さな PDB を生成する。出力はコミットする。**CI では走らせない。**
+"""テスト用の PDB を実在の構造から作る。出力はコミットする。**CI では走らせない。**
 
     python tests/data/make_fixtures.py
 
-**ペプチドは RDKit に作らせる。** 当初は PDB の ATOM 行を手で組み立てていたが、
-**座標を手で作ったせいで幾何が化学的に妥当でなく**、MDAnalysis の結合認識が
-破綻した（酸素に 5 本の結合が付き `AtomValenceException`）。距離から結合を推測する
-経路を通るものは、幾何が正しくないと使えない。
+**実在の構造を使う。** 当初は PDB を手で組み立て、次に RDKit の
+`MolFromSequence` で作ったが、どちらも MD の経路で詰まった:
 
-`Chem.MolFromSequence` で連結を正しく作り、ETKDG で埋め込んで MMFF で緩めると、
-結合長が 0.98〜1.55 Å の妥当な構造になる。ProLIF は MDAnalysis 経由で結合次数を
-見るので、ここが正しくないと何も検出できない。
+1. 手書き → 幾何が化学的に妥当でなく、MDAnalysis の結合認識が破綻
+   （酸素に 5 本の結合が付き `AtomValenceException`）
+2. RDKit 由来 → **PDBFixer が全重原子を「欠けている」と報告**して最小化が NaN。
+   原子名は正しい（N CA C O CB）のに、残基テンプレートに合わせられなかった
 
-作るもの:
+実在の PDB なら PDBFixer が欠け原子 0・欠け末端 0 で通る（実測）。原子名・末端・
+連結が本物だからで、そこを合成で再現しようとするのは筋が悪い。
 
-- `receptor.pdb`         単一鎖 A のペプチド。低分子モードの受容体。
-- `complex_touching.pdb` 鎖 A と B が接触。PPI モードの正常系。
-- `complex_apart.pdb`    鎖 A と B が 40 Å 離れている。「界面が無い」の検査用。
-- `with_metal.pdb`       鎖 A に亜鉛。金属の警告の検査用。
+## 出典
+
+- `1CRN` クランビン（46 残基、単一鎖）。小さく高分解能。
+- `4INS` インスリン（鎖 A 21 残基 + 鎖 B 30 残基）。**小さく本物の2鎖界面**を持つ。
+
+いずれも RCSB PDB から取得。元ファイルはコミットせず**派生物だけをコミットする**ので、
+テストはネットワークを要らない。
 """
 
 from __future__ import annotations
 
+import json
+import urllib.request
 from pathlib import Path
 
 import numpy as np
 
-#: 鎖の配列。ポリアラニンにするのは、主鎖の N-H と C=O で鎖間 H 結合が作れて、
-#: かつ小さいまま保てるから。
-SEQUENCE = "AAAAAA"
-
-#: 接触させるときの鎖間距離（Å）。主鎖同士が H 結合圏に入る距離。
-CONTACT_GAP_A = 4.2
+BASE_URL = "https://files.rcsb.org/download"
 
 #: 離すときの距離（Å）。接触が 0 件になる距離。
 APART_GAP_A = 40.0
 
 
-def build_chain(sequence: str, chain: str, seed: int) -> object:
-    """配列から水素付きの 3D ペプチドを作る。"""
-    from rdkit import Chem
-    from rdkit.Chem import AllChem
-
-    molecule = Chem.MolFromSequence(sequence)
-    if molecule is None:
-        raise RuntimeError(f"配列を解釈できない: {sequence}")
-    molecule = Chem.AddHs(molecule, addCoords=True)
-    if AllChem.EmbedMolecule(molecule, randomSeed=seed) != 0:
-        raise RuntimeError("3D 埋め込みに失敗した")
-    AllChem.MMFFOptimizeMolecule(molecule, maxIters=500)
-
-    # **水素に残基情報を継がせる。** `AddHs` は PDB 情報を付けないので、そのまま
-    # 書くと水素が UNL（不明残基）になり、ProLIF が「残基が断片化している」と
-    # 言って止まる。重原子の隣から継ぐ。
-    for atom in molecule.GetAtoms():
-        info = atom.GetPDBResidueInfo()
-        if info is not None:
-            info.SetChainId(chain)
-            continue
-        if atom.GetSymbol() != "H":
-            continue
-        for neighbour in atom.GetNeighbors():
-            parent = neighbour.GetPDBResidueInfo()
-            if parent is None:
-                continue
-            copied = Chem.AtomPDBResidueInfo()
-            copied.SetResidueName(parent.GetResidueName())
-            copied.SetResidueNumber(parent.GetResidueNumber())
-            copied.SetChainId(chain)
-            copied.SetName(f" H{atom.GetIdx() % 100:<2d}")
-            copied.SetIsHeteroAtom(False)
-            atom.SetMonomerInfo(copied)
-            break
-    return molecule
+def fetch(pdb_id: str, cache: Path) -> Path:
+    """PDB を取得する（キャッシュする）。生成時だけネットワークを使う。"""
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / f"{pdb_id.lower()}.pdb"
+    if not path.exists():
+        url = f"{BASE_URL}/{pdb_id.upper()}.pdb"
+        print(f"取得: {url}")
+        with urllib.request.urlopen(url, timeout=60) as response:
+            path.write_bytes(response.read())
+    return path
 
 
-def coordinates(molecule: object) -> np.ndarray:
-    return np.array(molecule.GetConformer().GetPositions())  # type: ignore[attr-defined]
+def select(source: Path, chains: tuple[str, ...]) -> list[str]:
+    """指定した鎖の ATOM 行を取り出す。水と補因子は落とす。
 
-
-def translate(molecule: object, shift: np.ndarray) -> None:
-    conformer = molecule.GetConformer()  # type: ignore[attr-defined]
-    for index in range(molecule.GetNumAtoms()):  # type: ignore[attr-defined]
-        position = np.array(conformer.GetAtomPosition(index))
-        conformer.SetAtomPosition(index, (position + shift).tolist())
-
-
-def write_pdb(path: Path, molecules: list[object], extra_lines: list[str] | None = None) -> None:
-    """分子を 1 つの PDB に書く。
-
-    **CONECT を必ず書く。** 書かないと MDAnalysis が距離から結合を推測するしかなく、
-    ProLIF が「残基が断片化している」と言って止まる（ProLIF のエラーメッセージ自身が
-    「明示的な結合を入れよ」と勧めている）。当初 `flavor=2`（CONECT を書かない）に
-    していて、そこで詰まった。
-
-    複数鎖は `CombineMols` で 1 つにしてから書く。自分で原子番号を振り直すと
-    CONECT の参照が壊れるため。
+    落とすのは、フィクスチャを小さく保ち、検査の意図を絞るため。
     """
-    from rdkit import Chem
+    kept: list[str] = []
+    for line in source.read_text(encoding="utf-8").splitlines():
+        if (line.startswith("ATOM") and line[21] in chains) or (
+            line.startswith("TER") and len(line) > 21 and line[21] in chains
+        ):
+            kept.append(line)
+    return kept
 
-    combined = molecules[0]
-    for molecule in molecules[1:]:
-        combined = Chem.CombineMols(combined, molecule)  # type: ignore[arg-type]
 
-    block = Chem.MolToPDBBlock(combined, flavor=32)  # type: ignore[arg-type]
-    lines = [line for line in block.splitlines() if not line.startswith("END")]
-    if extra_lines:
-        lines.extend(extra_lines)
-    path.write_text("\n".join([*lines, "END", ""]), encoding="utf-8")
+def coordinates_of(lines: list[str]) -> np.ndarray:
+    return np.array(
+        [
+            [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+            for line in lines
+            if line.startswith(("ATOM", "HETATM"))
+        ]
+    )
+
+
+def translated(lines: list[str], shift: np.ndarray) -> list[str]:
+    """ATOM 行の座標をずらす。桁を崩さないよう固定幅で書き戻す。"""
+    moved: list[str] = []
+    for line in lines:
+        if not line.startswith(("ATOM", "HETATM")):
+            moved.append(line)
+            continue
+        position = np.array([float(line[30:38]), float(line[38:46]), float(line[46:54])]) + shift
+        moved.append(
+            f"{line[:30]}{position[0]:>8.3f}{position[1]:>8.3f}{position[2]:>8.3f}{line[54:]}"
+        )
+    return moved
+
+
+def heavy_atoms(lines: list[str]) -> np.ndarray:
+    """重原子の座標。元素は 77-78 桁、無ければ原子名の先頭で判断する。"""
+    points: list[list[float]] = []
+    for line in lines:
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        element = line[76:78].strip() or line[12:16].strip()[:1]
+        if element.upper().startswith("H"):
+            continue
+        points.append([float(line[30:38]), float(line[38:46]), float(line[46:54])])
+    return np.array(points)
+
+
+def interface_pairs(left: list[str], right: list[str], cutoff: float = 4.5) -> tuple[int, float]:
+    """(接触する重原子ペア数, 最接近距離)。"""
+    a, b = heavy_atoms(left), heavy_atoms(right)
+    distances = np.linalg.norm(a[:, None, :] - b[None, :, :], axis=-1)
+    return int(np.count_nonzero(distances <= cutoff)), float(distances.min())
+
+
+def write_pdb(path: Path, lines: list[str], header: list[str] | None = None) -> None:
+    body = [*(header or []), *lines, "END", ""]
+    path.write_text("\n".join(body), encoding="utf-8")
     n_atoms = sum(1 for line in lines if line.startswith(("ATOM", "HETATM")))
-    print(f"書いた: {path.name}（{n_atoms} 原子, CONECT あり）")
+    print(f"書いた: {path.name}（{n_atoms} 原子）")
 
 
 def main() -> None:
     here = Path(__file__).parent
+    cache = here / "_raw"
 
-    # 単一鎖の受容体
-    chain_a = build_chain(SEQUENCE, "A", seed=0xC0FFEE)
-    write_pdb(here / "receptor.pdb", [chain_a])
+    crambin = fetch("1CRN", cache)
+    insulin = fetch("4INS", cache)
 
-    # 接触する2鎖。主鎖同士が H 結合圏に入るように、x 方向へずらす。
-    left = build_chain(SEQUENCE, "A", seed=0xC0FFEE)
-    right = build_chain(SEQUENCE, "B", seed=0xC0FFEE)
-    span = coordinates(left)[:, 0].max() - coordinates(left)[:, 0].min()
-    translate(right, np.array([span * 0.0 + CONTACT_GAP_A, 0.0, 0.0]))
-    write_pdb(here / "complex_touching.pdb", [left, right])
+    receptor = select(crambin, ("A",))
+    write_pdb(
+        here / "receptor.pdb",
+        receptor,
+        header=["REMARK   kagigata fixture: 1CRN chain A (crambin)"],
+    )
 
-    # 離れた2鎖
-    left = build_chain(SEQUENCE, "A", seed=0xC0FFEE)
-    right = build_chain(SEQUENCE, "B", seed=0xC0FFEE)
-    translate(right, np.array([APART_GAP_A, 0.0, 0.0]))
-    write_pdb(here / "complex_apart.pdb", [left, right])
+    chain_a = select(insulin, ("A",))
+    chain_b = select(insulin, ("B",))
+    pairs, closest = interface_pairs(chain_a, chain_b)
+    print(f"  界面: 重原子ペア {pairs} 件, 最接近 {closest:.2f} Å")
+    if pairs < 10:
+        raise RuntimeError(f"界面が小さすぎる（{pairs} ペア）")
+    write_pdb(
+        here / "complex_touching.pdb",
+        [*chain_a, *chain_b],
+        header=["REMARK   kagigata fixture: 4INS chains A+B (insulin)"],
+    )
 
-    # 金属入り。亜鉛を鎖 A の重心近くに置く。
-    chain_a = build_chain(SEQUENCE, "A", seed=0xC0FFEE)
-    centre = coordinates(chain_a).mean(axis=0)
+    apart = translated(chain_b, np.array([APART_GAP_A, 0.0, 0.0]))
+    pairs_apart, _closest = interface_pairs(chain_a, apart)
+    print(f"  離隔: 重原子ペア {pairs_apart} 件")
+    if pairs_apart != 0:
+        raise RuntimeError("離したのに接触が残っている")
+    write_pdb(
+        here / "complex_apart.pdb",
+        [*chain_a, *apart],
+        header=["REMARK   kagigata fixture: 4INS chains A+B, B translated 40 A"],
+    )
+
+    centre = coordinates_of(receptor).mean(axis=0)
     zinc = (
-        f"HETATM    1 ZN    ZN A 100    "
-        f"{centre[0]:>8.3f}{centre[1]:>8.3f}{centre[2] + 4.0:>8.3f}"
+        f"HETATM 9999 ZN    ZN A 900    "
+        f"{centre[0]:>8.3f}{centre[1]:>8.3f}{centre[2] + 6.0:>8.3f}"
         f"  1.00  0.00          ZN  "
     )
-    write_pdb(here / "with_metal.pdb", [chain_a], extra_lines=[zinc])
+    write_pdb(
+        here / "with_metal.pdb",
+        [*receptor, zinc],
+        header=["REMARK   kagigata fixture: 1CRN chain A + one Zn"],
+    )
+
+    (here / "FIXTURES.md").write_text(
+        json.dumps(
+            {
+                "generated_by": "tests/data/make_fixtures.py",
+                "sources": {
+                    "receptor.pdb": "RCSB 1CRN chain A (crambin, 46 residues)",
+                    "complex_touching.pdb": "RCSB 4INS chains A+B (insulin)",
+                    "complex_apart.pdb": "RCSB 4INS chains A+B, chain B translated 40 A",
+                    "with_metal.pdb": "RCSB 1CRN chain A + one synthetic Zn",
+                },
+                "why_real_structures": (
+                    "手書きの PDB は MDAnalysis の結合認識を破綻させ、RDKit の "
+                    "MolFromSequence 由来は PDBFixer が全重原子を欠けていると報告して "
+                    "最小化が NaN になった。実在の構造なら原子名・末端・連結が本物で、"
+                    "PDBFixer が欠け原子 0 で通る"
+                ),
+                "note": "元の PDB はコミットしない（tests/data/_raw は追跡しない）",
+            },
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print("書いた: FIXTURES.md")
 
 
 if __name__ == "__main__":
