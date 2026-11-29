@@ -91,9 +91,35 @@ MPS_AGGREGATE_FACTOR = 1.5
 #: どうなるか」の記録として残す。
 TIME_SLICED_AGGREGATE_FACTOR = 0.67
 
-#: 1 run の軌道のディスク見積り（GB）。約 1,400 原子 × 2,000 フレーム ≈ 17 MB に
-#: チェックポイントとログの余裕を見た値。
-GB_PER_RUN = 0.025
+#: XTC の 1 原子 1 フレームあたりのバイト数（**実測**）。
+#:
+#: 実走した 2 系から測った。XTC は圧縮されるので、float32 の生の 12 B/原子より
+#: ずっと小さい:
+#:
+#:     トリプシン  744 KiB /（200 フレーム × 985 原子） = 3.87 B
+#:     MDM2–p53    967 KiB /（200 フレーム × 1285 原子） = 3.86 B
+#:
+#: 2 系でほぼ一致したので、原子数とフレーム数に比例すると見てよい。
+BYTES_PER_ATOM_FRAME = 3.9
+
+#: 軌道に残す部分集合の原子数の仮定（リガンド＋ポケット 10 Å 以内の残基全体）。
+#: 実走で 985〜1,285 原子だったので、余裕側に取る。
+ASSUMED_SUBSET_ATOMS = 1400
+
+#: 1 run あたりの軌道以外の見積り（GB）。**実測。**
+#:
+#: 実走した run ディレクトリを測ったら 4.4 MB で、ほぼ全部が再開用の
+#: チェックポイント `state.xml.gz`（4.4 MB）だった。残りは
+#: `subset_topology.pdb` 79 KB とログ類で 10 KB 未満:
+#:
+#:     state.xml.gz          4398 KiB   ← 全系の状態。原子数に比例する
+#:     subset_topology.pdb     79 KiB
+#:     job.json / job.log / md_result.json  約 5 KiB
+#:
+#: `ns` には比例しないので固定費として足す。`output.keep` が `analysis` 以下なら
+#: 解析後に `state.xml.gz` は捨てられるが、**走っている最中には要る**ので
+#: 見積りには入れる。
+PER_RUN_OVERHEAD_GB = 0.005
 
 #: 平衡化の長さ（ns 相当）。プロダクションに比べて小さいが無視はしない。
 EQUILIBRATION_NS = 1.1
@@ -188,6 +214,27 @@ class RunPlan:
         }
 
 
+def disk_gb_for(jobs: list[MDJobPlan], config: Config) -> float:
+    """計画のディスク所要（GB）。**`ns` と保存間隔に比例させる。**
+
+    以前は 1 run あたり 0.025 GB の**定数**で、20 ns・2,000 フレームを前提にしていた。
+    既定が 100 ns になった時点で実測と 2.2 倍ずれた（見積り 25 MB 対 実測約 54 MB）。
+    ディスクは**上限超過なら拒否する**側の数字なので、小さく出るのは危ない:
+    受け付けたバッチが書いている最中にディスクを使い切り、半端な成果物が残る
+    （計画 §7 が最悪の失敗モードとして挙げているもの）。
+
+    フレーム数は `ns` と `md.save_interval_ps` から出す。保存を細かくすれば
+    その分だけ増えるのが式に乗る。
+    """
+    frames_per_ns = 1000.0 / max(config.md.save_interval_ps, 1e-9)
+    total = 0.0
+    for job in jobs:
+        frames = job.ns * frames_per_ns
+        trajectory_gb = frames * ASSUMED_SUBSET_ATOMS * BYTES_PER_ATOM_FRAME / 1024**3
+        total += trajectory_gb + PER_RUN_OVERHEAD_GB
+    return total
+
+
 def build_plan(
     rows: list[SmallMoleculeRow | PpiRow],
     config: Config,
@@ -238,7 +285,7 @@ def build_plan(
         jobs=jobs,
         gpu_uuids=uuids,
         slots=slots,
-        disk_gb=len(jobs) * GB_PER_RUN,
+        disk_gb=disk_gb_for(jobs, config),
         hours=hours,
         waves=waves,
         backend=config.md.backend,
@@ -283,15 +330,18 @@ def _advice(plan: RunPlan, config: Config, mode: Mode) -> list[str]:
 
 
 __all__ = [
+    "ASSUMED_SUBSET_ATOMS",
+    "BYTES_PER_ATOM_FRAME",
     "CUPOTENTIAL_SPEEDUP",
     "DEFAULT_SYSTEM_ATOMS",
     "EQUILIBRATION_NS",
-    "GB_PER_RUN",
     "MEASURED_NS_PER_DAY",
     "MPS_AGGREGATE_FACTOR",
+    "PER_RUN_OVERHEAD_GB",
     "TIME_SLICED_AGGREGATE_FACTOR",
     "MDJobPlan",
     "RunPlan",
     "build_plan",
+    "disk_gb_for",
     "ns_per_day_for",
 ]
