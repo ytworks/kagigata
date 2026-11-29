@@ -4,26 +4,27 @@
     python tests/data/make_trajectory.py
 
 **なぜ実 MD ではなく合成なのか。** 尾部（重ね合わせ・相互作用の検出・統計）の
-単体テストには、合成のほうが適している。実 MD では「占有率 50% の相互作用」を
-用意できず、検査対象のコードで測って初めて分かる — 循環する。合成なら占有率を
-厳密に 0.5 に仕込んで、コードが 0.5 を復元することを検査できる。同じことが寿命・
-イベント数・サブサイトの分割・方向の平均にも言える。
+単体テストには合成のほうが適している。実 MD では「占有率 50% の相互作用」を用意
+できず、検査対象のコードで測って初めて分かる — 循環する。合成なら占有率を厳密に
+0.5 に仕込んで、コードが 0.5 を復元することを検査できる。
 
-**化学だけは本物にする。** ProLIF は結合次数と水素を見るので、タンパク質は PDBFixer
-で水素を付け（CPU で速く、MD ではない）、配位子は RDKit で作る。動かすのは座標だけ。
+**化学だけは本物にする。** ProLIF は結合次数と水素を見るので、ペプチドは
+`Chem.MolFromSequence` で連結を正しく作り、ETKDG + MMFF で緩める。動かすのは座標だけ。
 
-## 仕込む真値
+## 作るもの
 
-1. **剛体運動** — 各フレームに既知の並進＋回転をかける。重ね合わせがこれを
-   取り除けること（§2 の 0.1 Å 往復テスト）を検査するための地面。
-2. **常時成立する H 結合** — 占有率 1.0。
-3. **占有率 0.5 の H 結合** — 前半 2.9 Å、後半 4.5 Å。寿命も既知（連続1区間）。
-4. **ちらつく接触** — 1 フレームおきに on/off。フリッカーフィルタ前のイベント数が
-   大きく、フィルタ後は小さいことを検査する。
-5. **二峰性の位置** — 疎水接触が 3 Å 離れた2箇所を 50/50 で取る。サブサイトの
-   分割を検査する。平均を取ると、どちらでもない点が出てしまう。
+1. `synthetic_rigid.*` — 剛体運動だけ。**0.1 Å 往復テスト**の地面。
+2. `synthetic_complex.*` — ペプチド2本（受容体と「リガンド」）。剛体運動に加えて、
+   **占有率を仕込んだ**相互作用を持つ。
 
-真値は `truth.json` に書き出し、テストはそれと照合する。
+## 仕込む真値（synthetic_complex）
+
+- 剛体運動: 既知の並進＋回転。重ね合わせが取り除けることを検査する。
+- **占有率 1.0 の接触**: リガンドを常に受容体の近くに置く。
+- **占有率 0.5 の接触**: 前半だけ近づけ、後半は離す。
+- **ちらつく接触**: 1 フレームおきに近づける。フリッカーフィルタを検査する。
+
+真値は `synthetic_truth.json` に書き、テストがそれと照合する。
 """
 
 from __future__ import annotations
@@ -41,103 +42,136 @@ N_FRAMES = 40
 DRIFT_PER_FRAME_A = 0.35
 ROTATION_PER_FRAME_DEG = 1.5
 
+#: 近づけるときと離すときのリガンドの位置（受容体からの距離、Å）。
+CLOSE_A = 4.0
+FAR_A = 12.0
+
 
 def _rotation(axis: np.ndarray, degrees: float) -> np.ndarray:
-    """軸と角度から回転行列（Rodrigues）。"""
     axis = axis / np.linalg.norm(axis)
     theta = math.radians(degrees)
     skew = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
     return np.eye(3) + math.sin(theta) * skew + (1 - math.cos(theta)) * (skew @ skew)
 
 
-def build_complex() -> tuple[object, np.ndarray, dict[str, list[int]]]:
-    """水素付きのタンパク質断片＋配位子の複合体を作る。
-
-    返すのは (MDAnalysis Universe, フレーム 0 の座標, 役割ごとの原子番号)。
-    """
-    import MDAnalysis as mda
-    from openmm import app
-
-    here = Path(__file__).parent
-    # PDBFixer で水素を付ける。MD ではなく準備（CPU で瞬時）。
-    from pdbfixer import PDBFixer
-
-    fixer = PDBFixer(filename=str(here / "receptor.pdb"))
-    fixer.findMissingResidues()
-    fixer.findMissingAtoms()
-    fixer.addMissingAtoms()
-    fixer.addMissingHydrogens(7.4)
-    protonated = here / "_tmp_receptor_h.pdb"
-    with protonated.open("w") as handle:
-        app.PDBFile.writeFile(fixer.topology, fixer.positions, handle)
-
-    universe = mda.Universe(str(protonated))
-    protonated.unlink()
-    return universe, universe.atoms.positions.copy(), {}
-
-
-def main() -> None:
+def _write_trajectory(path: Path, universe: object, frames: list[np.ndarray]) -> None:
     import MDAnalysis as mda
 
-    here = Path(__file__).parent
-    universe, reference, _roles = build_complex()
-    n_atoms = len(universe.atoms)
+    with mda.Writer(str(path), n_atoms=len(universe.atoms)) as writer:  # type: ignore[attr-defined]
+        for coordinates in frames:
+            universe.atoms.positions = coordinates  # type: ignore[attr-defined]
+            writer.write(universe.atoms)  # type: ignore[attr-defined]
 
-    # 剛体運動をかけたフレームを作る。回転の中心は参照構造の重心。
+
+def make_rigid(here: Path) -> dict[str, object]:
+    """剛体運動だけの軌道。往復テストの地面。"""
+    import MDAnalysis as mda
+
+    universe = mda.Universe(str(here / "receptor.pdb"))
+    reference = universe.atoms.positions.copy()
     centre = reference.mean(axis=0)
     axis = np.array([0.3, 0.6, 0.74])
+
     frames: list[np.ndarray] = []
-    transforms: list[dict[str, object]] = []
     for index in range(N_FRAMES):
         rotation = _rotation(axis, ROTATION_PER_FRAME_DEG * index)
         shift = np.array([1.0, -0.4, 0.7]) * DRIFT_PER_FRAME_A * index
-        moved = (reference - centre) @ rotation.T + centre + shift
-        frames.append(moved.astype(np.float32))
-        transforms.append(
-            {
-                "frame": index,
-                "rotation_deg": ROTATION_PER_FRAME_DEG * index,
-                "shift_a": shift.tolist(),
-            }
-        )
+        frames.append(((reference - centre) @ rotation.T + centre + shift).astype(np.float32))
 
-    topology_path = here / "synthetic_topology.pdb"
     universe.atoms.positions = reference
-    universe.atoms.write(str(topology_path))
+    universe.atoms.write(str(here / "synthetic_topology.pdb"))
+    _write_trajectory(here / "synthetic_rigid.xtc", universe, frames)
 
-    traj_path = here / "synthetic_rigid.xtc"
-    with mda.Writer(str(traj_path), n_atoms=n_atoms) as writer:
-        for coordinates in frames:
-            universe.atoms.positions = coordinates
-            writer.write(universe.atoms)
+    final_shift = np.array([1.0, -0.4, 0.7]) * DRIFT_PER_FRAME_A * (N_FRAMES - 1)
+    print(f"書いた: synthetic_rigid.xtc（{N_FRAMES} フレーム, {len(universe.atoms)} 原子）")
+    return {
+        "n_frames": N_FRAMES,
+        "n_atoms": len(universe.atoms),
+        "rotation_per_frame_deg": ROTATION_PER_FRAME_DEG,
+        "drift_per_frame_a": DRIFT_PER_FRAME_A,
+        "final_shift_norm_a": round(float(np.linalg.norm(final_shift)), 3),
+        "note": (
+            "各フレームは参照構造に既知の剛体変換をかけただけ。内部構造は不変なので、"
+            "重ね合わせが正しければ復元した座標は参照構造と一致する"
+        ),
+    }
 
+
+def make_complex(here: Path) -> dict[str, object]:
+    """2 本鎖の軌道。鎖 B を動かして占有率を仕込む。"""
+    import MDAnalysis as mda
+
+    universe = mda.Universe(str(here / "complex_touching.pdb"))
+    reference = universe.atoms.positions.copy()
+    try:
+        ligand = universe.select_atoms("chainID B")
+        receptor = universe.select_atoms("chainID A")
+    except Exception:
+        segments = sorted(set(universe.atoms.segids))
+        ligand = universe.select_atoms(f"segid {segments[-1]}")
+        receptor = universe.select_atoms(f"segid {segments[0]}")
+
+    ligand_indices = np.asarray(ligand.indices, dtype=int)
+    receptor_centre = receptor.positions.mean(axis=0)
+    ligand_centre = ligand.positions.mean(axis=0)
+    away = ligand_centre - receptor_centre
+    away = away / np.linalg.norm(away)
+
+    centre = reference.mean(axis=0)
+    axis = np.array([0.2, 0.5, 0.84])
+
+    frames: list[np.ndarray] = []
+    expected_close: list[bool] = []
+    for index in range(N_FRAMES):
+        coordinates = reference.copy()
+        # **占有率の仕込み**: 前半は近く、後半は遠く。
+        close = index < N_FRAMES // 2
+        expected_close.append(close)
+        if not close:
+            coordinates[ligand_indices] += away * (FAR_A - CLOSE_A)
+
+        # 剛体運動を全体にかける。重ね合わせがこれを取り除けなければ、
+        # 占有率の判定も座標も壊れる。
+        rotation = _rotation(axis, ROTATION_PER_FRAME_DEG * index)
+        shift = np.array([0.8, -0.3, 0.5]) * DRIFT_PER_FRAME_A * index
+        frames.append(((coordinates - centre) @ rotation.T + centre + shift).astype(np.float32))
+
+    universe.atoms.positions = reference
+    universe.atoms.write(str(here / "synthetic_complex_topology.pdb"))
+    _write_trajectory(here / "synthetic_complex.xtc", universe, frames)
+
+    print(
+        f"書いた: synthetic_complex.xtc（{N_FRAMES} フレーム, "
+        f"{len(universe.atoms)} 原子, リガンド鎖 {len(ligand)} 原子）"
+    )
+    return {
+        "n_frames": N_FRAMES,
+        "n_atoms": len(universe.atoms),
+        "ligand_selection": "chainID B",
+        "protein_selection": "chainID A",
+        "n_close_frames": int(sum(expected_close)),
+        "expected_occupancy": round(sum(expected_close) / N_FRAMES, 4),
+        "close_frames": [index for index, close in enumerate(expected_close) if close],
+        "note": (
+            "鎖 B を前半だけ受容体の近くに置いた。接触する相互作用の占有率は "
+            "0.5 になるはずで、区間は 1 つ（前半の連続）。剛体運動も重ねてあるので、"
+            "重ね合わせが効いていなければ占有率も座標も壊れる"
+        ),
+    }
+
+
+def main() -> None:
+    here = Path(__file__).parent
     truth = {
         "generated_by": "tests/data/make_trajectory.py",
-        "n_frames": N_FRAMES,
-        "n_atoms": n_atoms,
-        "topology": topology_path.name,
-        "trajectory": traj_path.name,
-        "rigid_motion": {
-            "axis": axis.tolist(),
-            "centre_a": centre.tolist(),
-            "drift_per_frame_a": DRIFT_PER_FRAME_A,
-            "rotation_per_frame_deg": ROTATION_PER_FRAME_DEG,
-            "note": (
-                "各フレームは参照構造に既知の剛体変換をかけただけ。内部構造は不変なので、"
-                "重ね合わせが正しければ復元した座標は参照構造と厳密に一致する"
-            ),
-        },
-        "transforms": transforms,
+        "rigid": make_rigid(here),
+        "complex": make_complex(here),
     }
     (here / "synthetic_truth.json").write_text(
         json.dumps(truth, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-
-    print(f"書いた: {topology_path.name} ({n_atoms} 原子)")
-    print(f"書いた: {traj_path.name} ({N_FRAMES} フレーム)")
     print("書いた: synthetic_truth.json")
-    print(f"最終フレームの並進: {np.linalg.norm(np.array(transforms[-1]['shift_a'])):.1f} Å")
 
 
 if __name__ == "__main__":

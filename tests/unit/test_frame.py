@@ -153,7 +153,7 @@ def test_round_trip_recovers_the_reference_within_0_1_a() -> None:
     assert worst < ROUND_TRIP_TOLERANCE_A, (
         f"全原子の最大ずれが {worst:.3f} Å（許容 {ROUND_TRIP_TOLERANCE_A} Å）"
     )
-    assert truth["n_frames"] == len(universe.trajectory)
+    assert truth["rigid"]["n_frames"] == len(universe.trajectory)
 
 
 @pytest.mark.skipif(not TRAJECTORY.exists(), reason="合成軌道のフィクスチャが無い")

@@ -1,0 +1,268 @@
+"""共通尾部を端から端まで。**M2 の完了条件。**
+
+軌道 → PBC/重ね合わせ → ProLIF → 点と方向 → 統計 → 順位付け → 出力。
+MD も GPU も要らない（合成軌道を使う）。
+
+**仕込んだ真値を復元することを検査する。** 合成フィクスチャは占有率 0.5 を厳密に
+仕込んであるので、コードがそれを 0.5 と出すかを直接見られる。実 MD ではこの形の
+検査が作れない（何が正解か分からない）。
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kagigata.config import Config
+from kagigata.io.schema import COLUMN_NAMES, COORD_FRAME
+
+DATA = Path(__file__).parent.parent / "data"
+TOPOLOGY = DATA / "synthetic_complex_topology.pdb"
+TRAJECTORY = DATA / "synthetic_complex.xtc"
+TRUTH = DATA / "synthetic_truth.json"
+
+pytestmark = pytest.mark.skipif(not TRAJECTORY.exists(), reason="合成軌道のフィクスチャが無い")
+
+
+@pytest.fixture(scope="module")
+def truth() -> dict[str, Any]:
+    return json.loads(TRUTH.read_text(encoding="utf-8"))["complex"]
+
+
+@pytest.fixture(scope="module")
+def analysed() -> Any:
+    """尾部を 1 回だけ走らせて使い回す（ProLIF が重いため）。"""
+    pytest.importorskip("prolif")
+    from kagigata.stages.analyze import TrajectoryInput, analyze
+
+    runs = [
+        TrajectoryInput(
+            run_id="rep0",
+            topology=TOPOLOGY,
+            trajectory=TRAJECTORY,
+            ligand_selection="chainID B",
+            protein_selection="chainID A",
+            ligand_is_protein=True,
+        )
+    ]
+    return analyze(runs, Config(), md_ns_per_run=20.0)
+
+
+@pytest.fixture(scope="module")
+def rows(analysed: Any) -> list[dict[str, Any]]:
+    from kagigata.exports import rows_for
+
+    return rows_for(
+        analysed.ranked,
+        source_mode="ppi",
+        reference_pdb=str(DATA / "complex_touching.pdb"),
+        n_poses=1,
+        n_replicas=1,
+        row_id="P1",
+    )
+
+
+# --------------------------------------------------------------------------
+# 真値の復元
+# --------------------------------------------------------------------------
+def test_the_tail_finds_interactions(analysed: Any) -> None:
+    assert analysed.n_frames > 0
+    assert analysed.ranked, "接触する2鎖なのに相互作用が1件も出ない"
+
+
+def test_planted_occupancy_is_recovered(analysed: Any, truth: dict[str, Any]) -> None:
+    """**仕込んだ占有率をそのまま復元すること。**
+
+    リガンド鎖を前半だけ近づけてあるので、接触の占有率は 0.5 になる。
+    重ね合わせが効いていなければ、この値も座標も壊れる。
+    """
+    expected = float(truth["expected_occupancy"])
+    occupancies = [float(item.metrics["occupancy"]) for item in analysed.ranked]
+    assert occupancies, "占有率が1つも出ていない"
+    assert any(abs(value - expected) < 0.05 for value in occupancies), (
+        f"仕込んだ占有率 {expected} が復元されない（出たのは {occupancies}）"
+    )
+
+
+def test_planted_episode_count_is_recovered(analysed: Any) -> None:
+    """前半の連続 1 区間なので、イベント数は 1。"""
+    events = [int(item.metrics["n_events"]) for item in analysed.ranked]
+    assert 1 in events, f"連続 1 区間のはずがイベント数は {events}"
+
+
+def test_superposition_removed_the_rigid_motion(analysed: Any) -> None:
+    """**フレームには既知の剛体運動が重なっている。**
+
+    重ね合わせが効いていれば fit RMSD は小さく、`frame_verdict` は GREEN になる。
+    効いていなければここが RED になり、座標を信じるなと出る。
+    """
+    diagnostics = analysed.frame_diagnostics["rep0"]
+    assert diagnostics["verdict"] == "GREEN", diagnostics
+    assert diagnostics["mean_a"] < 0.1
+
+
+def test_no_ci_with_too_few_independent_samples(analysed: Any) -> None:
+    """**40 フレームで 1 回しか切り替わらない列に区間は出せない。**
+
+    偽の精度を出すより出せないと言う、という判断がここで効く。結果として
+    ティアは core にならない（core は CI の下限で切るため）。
+    """
+    for item in analysed.ranked:
+        if float(item.metrics["n_eff"]) < Config().analysis.min_n_eff_for_ci:
+            assert item.metrics["occupancy_ci95_lo"] is None
+            assert item.tier != "core", "CI が出ない行を core にしてはいけない"
+
+
+# --------------------------------------------------------------------------
+# 出力の形
+# --------------------------------------------------------------------------
+def test_rows_have_every_column(rows: list[dict[str, Any]]) -> None:
+    assert rows, "行が生成されていない"
+    for row in rows:
+        assert set(row) == set(COLUMN_NAMES), (
+            f"列が合わない: 余り {set(row) - set(COLUMN_NAMES)}, "
+            f"欠け {set(COLUMN_NAMES) - set(row)}"
+        )
+
+
+def test_required_outputs_are_filled(rows: list[dict[str, Any]]) -> None:
+    """仕様が名指しした5項目が、実際に値を持つこと。"""
+    for row in rows:
+        assert row["protein_resseq"] != ""
+        assert row["protein_resname"] != ""
+        assert row["interaction_type"] != ""
+        assert row["pharmacophore_type"] != ""
+        for axis in ("x", "y", "z"):
+            assert row[axis] != "", f"{axis} が空"
+
+
+def test_every_row_declares_its_coordinate_frame(rows: list[dict[str, Any]]) -> None:
+    """座標系の取り違えが最大のリスクなので、行ごとに明記する。"""
+    for row in rows:
+        assert row["coord_frame"] == COORD_FRAME
+
+
+def test_ppi_rows_carry_the_ligand_residue(rows: list[dict[str, Any]]) -> None:
+    """**PPI ではどの残基を模倣すべきかが分かることに価値がある。**"""
+    for row in rows:
+        assert row["ligand_resname"] != "", "PPI なのにリガンド側残基が空"
+        assert row["ligand_chain"] != ""
+        assert row["ligand_group"] != ""
+
+
+def test_small_molecule_mode_leaves_ppi_columns_empty(analysed: Any) -> None:
+    """1 つのスキーマで両モードを賄うので、PPI 専用列は低分子で空になる。"""
+    from kagigata.exports import rows_for
+
+    rows = rows_for(
+        analysed.ranked,
+        source_mode="small-molecule",
+        reference_pdb="x.pdb",
+        n_poses=5,
+        n_replicas=3,
+        row_id="L1",
+    )
+    # 束は PPI 由来なので extra は入っているが、列の存在自体を確かめる
+    for row in rows:
+        assert "ligand_resname" in row
+        assert row["source_mode"] == "small-molecule"
+
+
+def test_nan_metrics_are_written_as_empty(rows: list[dict[str, Any]]) -> None:
+    """**NaN を書いてはいけない。** 消費側が数値として読んで壊れる。
+
+    角度を持たない相互作用では `mean_angle_deg` が空欄になる。
+    """
+    for row in rows:
+        for column in ("mean_angle_deg", "sd_angle_deg"):
+            assert str(row[column]).lower() != "nan"
+
+
+# --------------------------------------------------------------------------
+# ファイル出力
+# --------------------------------------------------------------------------
+def test_csv_round_trips(tmp_path: Path, rows: list[dict[str, Any]]) -> None:
+    from kagigata.exports import write_csv
+
+    path = write_csv(tmp_path / "pharmacophores.csv", rows)
+    text = path.read_text(encoding="utf-8")
+
+    # 但し書きがヘッダに入っていること。CSV を直接開いた人にも届かせる。
+    assert "# kagigata" in text
+    assert "結合自由エネルギー" in text
+    assert f"coord_frame={COORD_FRAME}" in text
+
+    parsed = list(csv.DictReader(line for line in text.splitlines() if not line.startswith("#")))
+    assert len(parsed) == len(rows)
+    assert list(parsed[0]) == list(COLUMN_NAMES)
+
+
+def test_kagiana_query_uses_the_right_vocabulary(
+    tmp_path: Path, rows: list[dict[str, Any]]
+) -> None:
+    """**対になるツールがそのまま読める形式であること。**"""
+    from kagigata.exports import write_query
+    from kagigata.io.schema import PHARMACOPHORE_TYPES
+
+    path, n_points = write_query(tmp_path / "query.csv", rows, top_k=4)
+    assert n_points > 0
+
+    parsed = list(csv.DictReader(path.read_text(encoding="utf-8").splitlines()))
+    assert list(parsed[0]) == ["feature_type", "X", "Y", "Z"]
+    for point in parsed:
+        assert point["feature_type"] in PHARMACOPHORE_TYPES
+        for axis in ("X", "Y", "Z"):
+            float(point[axis])  # 数値として読めること
+
+
+def test_kagiana_query_respects_top_k(tmp_path: Path, rows: list[dict[str, Any]]) -> None:
+    """**kagiana は全点一致を要求する。** 多く出すとヒットが出なくなる。"""
+    from kagigata.exports import write_query
+
+    _path, n_points = write_query(tmp_path / "q.csv", rows, top_k=1)
+    assert n_points == 1
+
+
+def test_pymol_script_loads_the_reference(tmp_path: Path, rows: list[dict[str, Any]]) -> None:
+    """**座標系の取り違えを目視で捕まえるための出力。**
+
+    入力 PDB を読んでファーマコフォアを重ねるので、ポケットの外に飛んでいれば
+    一目で分かる。
+    """
+    from kagigata.exports import write_pymol
+
+    path = write_pymol(tmp_path / "x.pml", rows, "reference.pdb")
+    text = path.read_text(encoding="utf-8")
+    assert "load reference.pdb, receptor" in text
+    assert text.count("pseudoatom") >= len([r for r in rows if r["x"] != ""])
+    assert "ポケットの中にあるか" in text, "何を見るべきかを書いておく"
+
+
+def test_provenance_records_how_it_was_measured(tmp_path: Path, analysed: Any) -> None:
+    """**何をどう測ったかを全部残す。** 数字が将来変わったとき原因を追えるように。"""
+    from kagigata.exports.sidecar import build_provenance, write_provenance
+
+    payload = build_provenance(
+        Config(),
+        mode="ppi",
+        inputs={"pdb": "x.pdb"},
+        versions=analysed.versions,
+        seeds={"run": 0},
+        gpu_uuids=["GPU-abc"],
+        frame_diagnostics=analysed.frame_diagnostics,
+    )
+    path = write_provenance(tmp_path / "provenance.json", payload)
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+
+    assert loaded["coord_frame"] == COORD_FRAME
+    assert "結合自由エネルギー" in loaded["claims"], "但し書きを sidecar にも入れる"
+    assert loaded["prolif_cutoffs"]["presence"], "カットオフを記録していない"
+    assert loaded["prolif_cutoffs"]["strict"], "strict のカットオフも記録する"
+    assert loaded["score_formula"]["weights"], "スコア式の重みを記録していない"
+    assert loaded["software_versions"].get("prolif"), "ProLIF の版を記録していない"
+    assert loaded["gpu_uuids"] == ["GPU-abc"], "GPU は UUID で記録する"
+    assert loaded["frame_diagnostics"]["rep0"]["verdict"]

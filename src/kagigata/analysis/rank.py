@@ -1,0 +1,339 @@
+"""観測を集計してティアと順位を付ける。
+
+**スコアは物理量ではない。** 「シミュレーション中でその接触がどれだけ持続的・
+再現的か」の順位であって、結合自由エネルギーへの寄与の測定ではない。だから:
+
+- 主たる出力は**ティアと種内順位**。固定電荷力場は π スタッキングとカチオン–π を
+  系統的に過小安定化し塩橋を過大安定化するので、**種をまたいだ全順序は支持できない**。
+- 順位付けに使った**全ての量を列として出す**。複合値は利便性であり、列が成果物。
+- 式と重みをバージョン付きで記録する。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from ..config.schema import Config
+from ..io.schema import RANKING_VERSION
+from ..stats.bootstrap import occupancy_with_ci
+from ..stats.cluster import ClusterResult, split_point_cloud
+from ..stats.lifetimes import lifetime_stats
+
+
+@dataclass
+class GroupedObservations:
+    """同じグルーピングキーに属する観測の束。
+
+    キーは (鎖, 残基番号, 相互作用種, リガンドフィーチャ)。**リガンドフィーチャを
+    入れるのが要点** — 入れないと、1 つの残基を叩く 2 つの別の基が平均され、
+    その間の何も無い点が出る。
+    """
+
+    protein_chain: str
+    protein_resseq: int
+    protein_resname: str
+    interaction: str
+    ligand_feature_id: str
+    #: run ごとの成立／不成立の列。**run を混ぜない**（run 等重みにするため）。
+    series_by_run: dict[str, np.ndarray] = field(default_factory=dict)
+    #: 参照座標系に戻した点。
+    points: list[np.ndarray] = field(default_factory=list)
+    #: 方向ベクトル（定義できる種のみ）。
+    directions: list[np.ndarray] = field(default_factory=list)
+    distances: list[float] = field(default_factory=list)
+    angles: list[float] = field(default_factory=list)
+    #: strict でも成立したフレーム数。
+    n_strict: int = 0
+    #: 補助情報（PPI のリガンド側残基など）。
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def key(self) -> tuple[str, int, str, str]:
+        return (
+            self.protein_chain,
+            self.protein_resseq,
+            self.interaction,
+            self.ligand_feature_id,
+        )
+
+
+@dataclass
+class RankedInteraction:
+    """順位付けが終わった 1 件。出力 CSV の 1 行に対応する。"""
+
+    group: GroupedObservations
+    metrics: dict[str, Any]
+    cluster: ClusterResult
+    tier: str = "marginal"
+    score: float = 0.0
+    rank: int = 0
+    rank_within_type: int = 0
+    rank_occupancy_only: int = 0
+
+
+def pooled_occupancy(series_by_run: dict[str, np.ndarray]) -> tuple[float, np.ndarray]:
+    """run 等重みの占有率と、連結した列。
+
+    **フレーム数で重み付けしない。** フレーム数の多い run が支配すると、
+    再現性の指標が飾りになる。
+    """
+    if not series_by_run:
+        return 0.0, np.array([])
+    per_run = [float(np.mean(series)) for series in series_by_run.values() if len(series)]
+    joined = np.concatenate([series for series in series_by_run.values() if len(series)])
+    return (float(np.mean(per_run)) if per_run else 0.0), joined
+
+
+def reproducibility(series_by_run: dict[str, np.ndarray], threshold: float = 0.1) -> dict[str, Any]:
+    """run 間の再現性。`run 内 occupancy >= threshold` を「観測」とする。"""
+    per_run = {
+        name: float(np.mean(series)) for name, series in series_by_run.items() if len(series)
+    }
+    if not per_run:
+        return {
+            "reproducibility": 0.0,
+            "n_runs_observed": 0,
+            "n_runs_qc_pass": 0,
+            "occupancy_between_run_sd": 0.0,
+            "occupancy_per_run": {},
+        }
+    observed = [name for name, value in per_run.items() if value >= threshold]
+    return {
+        "reproducibility": len(observed) / len(per_run),
+        "n_runs_observed": len(observed),
+        "n_runs_qc_pass": len(per_run),
+        "occupancy_between_run_sd": float(np.std(list(per_run.values()))),
+        "occupancy_per_run": {name: round(value, 4) for name, value in per_run.items()},
+    }
+
+
+def convergence(series_by_run: dict[str, np.ndarray]) -> dict[str, float]:
+    """前半と後半の占有率。差が大きい行は MD 途中で形成・破壊された = 未収束。"""
+    first: list[float] = []
+    second: list[float] = []
+    for series in series_by_run.values():
+        if len(series) < 4:
+            continue
+        middle = len(series) // 2
+        first.append(float(np.mean(series[:middle])))
+        second.append(float(np.mean(series[middle:])))
+    return {
+        "occupancy_first_half": float(np.mean(first)) if first else 0.0,
+        "occupancy_second_half": float(np.mean(second)) if second else 0.0,
+    }
+
+
+def geometric_quality(group: GroupedObservations, n_present: int) -> float:
+    """strict のカットオフでも成立した割合。幾何が窓の中心に寄っているかの代理。"""
+    if n_present <= 0:
+        return 0.0
+    return float(min(1.0, group.n_strict / n_present))
+
+
+def score_of(metrics: dict[str, Any], config: Config) -> tuple[float, dict[str, float]]:
+    """複合スコアと、その成分。
+
+    成分を返すのは**全部を列として出す**ため。複合値だけでは、なぜその順位なのかが
+    追えない。
+    """
+    ranking = config.ranking
+    occupancy = float(metrics.get("occupancy") or 0.0)
+    repro = float(metrics.get("reproducibility") or 0.0)
+
+    # 持続性は、平均寿命を軌道長で割って 0-1 にする。
+    md_ns = float(metrics.get("md_ns_per_run") or 1.0)
+    lifetime = float(metrics.get("mean_lifetime_ns") or 0.0)
+    persistence = float(min(1.0, lifetime / md_ns)) if md_ns > 0 else 0.0
+
+    geometry = float(metrics.get("geom_quality") or 0.0)
+    rmsf = float(metrics.get("rmsf") or 0.0)
+    precision = 1.0 / (1.0 + (rmsf / 1.5) ** 2)
+
+    components = {
+        "S_occ": round(occupancy, 6),
+        "S_rep": round(repro, 6),
+        "S_pers": round(persistence, 6),
+        "S_geom": round(geometry, 6),
+        "S_prec": round(precision, 6),
+    }
+    raw = (
+        ranking.w_occupancy * occupancy
+        + ranking.w_reproducibility * repro
+        + ranking.w_persistence * persistence
+        + ranking.w_geometry * geometry
+        + ranking.w_precision * precision
+    )
+    # 相互作用種の事前重み。**既定は空（全種 1.0）。** cuFEP の重みを流用すると
+    # 疎水・芳香が系統的に沈み、MDM2-p53 の正解を自分で埋めてしまう。
+    prior = ranking.interaction_prior.get(metrics.get("interaction_type", ""), 1.0)
+    return round(float(raw * prior), 6), components
+
+
+def tier_of(metrics: dict[str, Any], config: Config) -> str:
+    """ティア。**これが主たる出力。**
+
+    `core` に `occupancy_ci95_lo` を要求するのは、**点推定ではなく下限で切る**ため。
+    短い MD で偶然高く出た占有率を core に入れない。CI が出せない（n_eff が小さい）
+    行は core にしない。
+    """
+    ranking = config.ranking
+    ci_lo = metrics.get("occupancy_ci95_lo")
+    observed = int(metrics.get("n_runs_observed") or 0)
+    verdict = str(metrics.get("frame_verdict") or "GREEN")
+
+    if (
+        ci_lo is not None
+        and float(ci_lo) >= ranking.tier_core_ci_lo
+        and observed >= 2
+        and verdict != "RED"
+    ):
+        return "core"
+    if (
+        float(metrics.get("occupancy") or 0.0) >= ranking.tier_supporting_occupancy
+        and observed >= 2
+    ):
+        return "supporting"
+    return "marginal"
+
+
+def rank_groups(
+    groups: list[GroupedObservations],
+    config: Config,
+    *,
+    frame_interval_ns: float,
+    md_ns_per_run: float,
+    frame_verdict: str = "GREEN",
+) -> list[RankedInteraction]:
+    """束を集計し、ティアと順位を付ける。"""
+    ranked: list[RankedInteraction] = []
+
+    for group in groups:
+        occupancy, joined = pooled_occupancy(group.series_by_run)
+        ci = occupancy_with_ci(
+            joined,
+            n_resamples=config.analysis.bootstrap_resamples,
+            min_n_eff=config.analysis.min_n_eff_for_ci,
+            seed=config.seed,
+        )
+        lifetime = lifetime_stats(
+            joined.astype(bool),
+            frame_interval_ns=frame_interval_ns,
+            flicker_frames=config.analysis.flicker_frames,
+        )
+        points = np.array(group.points) if group.points else np.empty((0, 3))
+        cluster = (
+            split_point_cloud(
+                points,
+                min_fraction=config.analysis.subsite_min_fraction,
+                min_separation_a=config.analysis.subsite_min_separation_a,
+                seed=config.seed,
+            )
+            if len(points)
+            else ClusterResult([], False, {"reason": "点が無い"})
+        )
+
+        n_present = int(np.count_nonzero(joined)) if len(joined) else 0
+        metrics: dict[str, Any] = {
+            "interaction_type": group.interaction,
+            "occupancy": occupancy,
+            "occupancy_strict": (group.n_strict / len(joined)) if len(joined) else 0.0,
+            "occupancy_ci95_lo": ci["ci_lo"],
+            "occupancy_ci95_hi": ci["ci_hi"],
+            "tau_int_ns": (ci["tau_int"] or 0.0) * frame_interval_ns,
+            "n_eff": ci["n_eff"],
+            "n_frames_analyzed": len(joined),
+            "geom_quality": geometric_quality(group, n_present),
+            "mean_distance_a": float(np.mean(group.distances)) if group.distances else float("nan"),
+            "sd_distance_a": float(np.std(group.distances)) if group.distances else float("nan"),
+            "mean_angle_deg": _nanmean(group.angles),
+            "sd_angle_deg": _nanstd(group.angles),
+            "md_ns_per_run": md_ns_per_run,
+            "frame_verdict": frame_verdict,
+            **reproducibility(group.series_by_run),
+            **convergence(group.series_by_run),
+            **lifetime,
+        }
+        if cluster.subsites:
+            metrics["rmsf"] = cluster.subsites[0].spread_a
+
+        score, components = score_of(metrics, config)
+        metrics.update(components)
+        metrics["score_profile"] = config.ranking.profile
+        metrics["ranking_version"] = RANKING_VERSION
+
+        ranked.append(
+            RankedInteraction(
+                group=group,
+                metrics=metrics,
+                cluster=cluster,
+                tier=tier_of(metrics, config),
+                score=score,
+            )
+        )
+
+    _assign_ranks(ranked)
+    return ranked
+
+
+def _nanmean(values: list[float]) -> float:
+    usable = [value for value in values if not np.isnan(value)]
+    return float(np.mean(usable)) if usable else float("nan")
+
+
+def _nanstd(values: list[float]) -> float:
+    usable = [value for value in values if not np.isnan(value)]
+    return float(np.std(usable)) if usable else float("nan")
+
+
+#: ティアの並び順。出力はこの順に並ぶ。
+TIER_ORDER = {"core": 0, "supporting": 1, "marginal": 2}
+
+
+def _assign_ranks(ranked: list[RankedInteraction]) -> None:
+    """ティア順→スコア順に並べ、3 種類の順位を振る。
+
+    同点は `occupancy_ci95_lo` で解く（下限が高いほうを上に）。決定的にするため。
+    """
+
+    def sort_key(item: RankedInteraction) -> tuple[Any, ...]:
+        ci_lo = item.metrics.get("occupancy_ci95_lo")
+        return (
+            TIER_ORDER.get(item.tier, 9),
+            -item.score,
+            -(float(ci_lo) if ci_lo is not None else -1.0),
+            item.group.protein_resseq,
+            item.group.interaction,
+        )
+
+    ranked.sort(key=sort_key)
+    for position, item in enumerate(ranked, start=1):
+        item.rank = position
+
+    # 種内順位。**種をまたいだ比較より確かなのはこちら。**
+    by_type: dict[str, int] = {}
+    for item in ranked:
+        by_type[item.group.interaction] = by_type.get(item.group.interaction, 0) + 1
+        item.rank_within_type = by_type[item.group.interaction]
+
+    # 占有率だけで並べた順位。スコアの効き方を見るための対照。
+    for position, item in enumerate(
+        sorted(ranked, key=lambda x: -float(x.metrics.get("occupancy") or 0.0)), start=1
+    ):
+        item.rank_occupancy_only = position
+
+
+__all__ = [
+    "TIER_ORDER",
+    "GroupedObservations",
+    "RankedInteraction",
+    "convergence",
+    "geometric_quality",
+    "pooled_occupancy",
+    "rank_groups",
+    "reproducibility",
+    "score_of",
+    "tier_of",
+]

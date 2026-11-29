@@ -1,0 +1,365 @@
+"""軌道から出力 CSV までの尾部。**両ユースケース共通。**
+
+ここが M2 の完了条件にあたる処理で、MD も GPU も要らない（軌道が既にあればよい）。
+流れ:
+
+    軌道 → PBC 修正 → 剛直コアの決定 → フレームごとの重ね合わせ
+         → ProLIF（presence / strict）→ 点と方向の抽出 → 束にまとめる
+         → 統計と順位付け → CSV / PyMOL / kagiana クエリ
+
+**点を拾うのは重ね合わせの後。** 順序を逆にすると、出力座標が MD の箱の座標系に
+なってしまい、入力 PDB に重ねられない。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ..analysis.fingerprint import FingerprintResult, Observation, run_fingerprint
+from ..analysis.rank import GroupedObservations, RankedInteraction, rank_groups
+from ..config.schema import Config
+from ..frame import RigidCore, rigid_core_from_reference, superpose
+from ..frame.diagnostics import summarise
+from ..pharm.mapping import DirectionKind, PointRule, mapping_for, residue_group
+from ..pharm.points import mean_direction, orient_towards, point_from_atoms, ring_normal
+
+
+@dataclass
+class TrajectoryInput:
+    """解析する 1 本の軌道。"""
+
+    run_id: str
+    topology: Path
+    trajectory: Path
+    ligand_selection: str
+    protein_selection: str
+    #: リガンドがタンパク質鎖か（PPI）。
+    ligand_is_protein: bool = False
+
+
+@dataclass
+class AnalyzeResult:
+    """尾部の結果。"""
+
+    ranked: list[RankedInteraction] = field(default_factory=list)
+    frame_diagnostics: dict[str, Any] = field(default_factory=dict)
+    versions: dict[str, str] = field(default_factory=dict)
+    parameters: dict[str, Any] = field(default_factory=dict)
+    n_frames: int = 0
+
+
+def build_rigid_core(universe: Any, ligand_selection: str, config: Config) -> RigidCore:
+    """参照構造（軌道の最初のフレーム）から剛直コアを決める。
+
+    **一度だけ決めて固定する。** フレームごとに選び直すと選択自体が揺れて、
+    座標系が静かに動く。
+    """
+    atoms = universe.atoms
+    ligand = universe.select_atoms(ligand_selection)
+    return rigid_core_from_reference(
+        atoms.positions.copy(),
+        atom_names=[str(name) for name in atoms.names],
+        chain_ids=[_chain_of(atom) for atom in atoms],
+        residue_numbers=[int(resid) for resid in atoms.resids],
+        elements=[_element_of(atom) for atom in atoms],
+        ligand_indices=np.asarray(ligand.indices, dtype=int),
+        cutoff_a=config.frame.rigid_core_cutoff_a,
+        backbone_only=config.frame.backbone_only,
+    )
+
+
+def _chain_of(atom: Any) -> str:
+    for attribute in ("chainID", "segid"):
+        value = getattr(atom, attribute, "")
+        if value:
+            return str(value)
+    return "A"
+
+
+def _element_of(atom: Any) -> str:
+    element = getattr(atom, "element", "")
+    if element:
+        return str(element)
+    name = str(getattr(atom, "name", ""))
+    return name[0] if name else "C"
+
+
+def analyze_trajectory(
+    inputs: TrajectoryInput,
+    config: Config,
+    *,
+    reference_positions: np.ndarray | None = None,
+    core: RigidCore | None = None,
+) -> tuple[list[GroupedObservations], dict[str, Any], FingerprintResult]:
+    """1 本の軌道を解析して、束と診断を返す。
+
+    `core` を渡せるようにしているのは、**全 run をプールした剛直コア**を使うため。
+    run ごとに決めると `sigma_between_run` が比較不能になる。
+    """
+    import MDAnalysis as mda
+
+    universe = mda.Universe(str(inputs.topology), str(inputs.trajectory))
+    reference = (
+        reference_positions
+        if reference_positions is not None
+        else mda.Universe(str(inputs.topology)).atoms.positions.copy()
+    )
+    rigid = (
+        core if core is not None else build_rigid_core(universe, inputs.ligand_selection, config)
+    )
+
+    ligand = universe.select_atoms(inputs.ligand_selection)
+    protein = universe.select_atoms(inputs.protein_selection)
+
+    fingerprint = run_fingerprint(
+        ligand,
+        protein,
+        universe.trajectory,
+        config,
+        ligand_is_protein=inputs.ligand_is_protein,
+    )
+
+    # 復元した座標をフレームごとに持つ。点を拾うのはこの後。
+    restored: dict[int, np.ndarray] = {}
+    fits: list[float] = []
+    for frame in universe.trajectory:
+        coordinates, fit = superpose(frame.positions, rigid.indices, rigid.reference)
+        restored[int(frame.frame)] = coordinates
+        fits.append(fit)
+
+    diagnostics = summarise(fits, config.frame.verdict_green_a, config.frame.verdict_amber_a)
+    groups = _group_observations(fingerprint, restored, universe, inputs, config, reference)
+    return groups, diagnostics, fingerprint
+
+
+def _group_observations(
+    fingerprint: FingerprintResult,
+    restored: dict[int, np.ndarray],
+    universe: Any,
+    inputs: TrajectoryInput,
+    config: Config,
+    reference: np.ndarray,
+) -> list[GroupedObservations]:
+    """観測をグルーピングキーで束にし、点と方向を拾う。"""
+    is_hydrogen = np.array([_element_of(atom).upper() == "H" for atom in universe.atoms])
+    groups: dict[tuple[str, int, str, str], GroupedObservations] = {}
+
+    for observation in fingerprint.observations:
+        try:
+            mapping = mapping_for(observation.interaction)
+        except KeyError:
+            continue  # 採用していない相互作用（理由は mapping.EXCLUDED が持つ）
+
+        coordinates = restored.get(observation.frame)
+        if coordinates is None:
+            continue
+
+        feature_id = _feature_id(observation, inputs)
+        key = (
+            observation.protein_chain,
+            observation.protein_resseq,
+            observation.interaction,
+            feature_id,
+        )
+        group = groups.get(key)
+        if group is None:
+            group = GroupedObservations(
+                protein_chain=observation.protein_chain,
+                protein_resseq=observation.protein_resseq,
+                protein_resname=observation.protein_resname,
+                interaction=observation.interaction,
+                ligand_feature_id=feature_id,
+                extra=_extra_for(observation, inputs),
+            )
+            groups[key] = group
+
+        series = group.series_by_run.setdefault(
+            inputs.run_id, np.zeros(fingerprint.n_frames, dtype=bool)
+        )
+        series[observation.frame] = True
+
+        point = _point_for(mapping.point_rule, coordinates, observation, is_hydrogen)
+        if point is not None:
+            group.points.append(point)
+            direction = _direction_for(mapping.direction, coordinates, observation, point)
+            if direction is not None:
+                group.directions.append(direction)
+
+        group.distances.append(observation.distance)
+        group.angles.append(observation.angle)
+        if observation.strict:
+            group.n_strict += 1
+
+    return list(groups.values())
+
+
+def _feature_id(observation: Observation, inputs: TrajectoryInput) -> str:
+    """リガンド側フィーチャの識別子。
+
+    PPI ではリガンド側残基そのものが識別子になる（どの残基を模倣すべきかが分かる）。
+    低分子では原子番号から作る。**対称の畳み込みは RDKit の分子が要る**ので、
+    分子を持てる経路（`stages/pharmacophore.py`）で後から精緻化する。
+    """
+    if inputs.ligand_is_protein:
+        return f"{observation.ligand_resname}{observation.ligand_resseq}.{observation.ligand_chain}"
+    return "a" + "-".join(str(index) for index in sorted(observation.ligand_atoms))
+
+
+def _extra_for(observation: Observation, inputs: TrajectoryInput) -> dict[str, Any]:
+    """出力の補助列。PPI ではリガンド側残基の情報を入れる。"""
+    if not inputs.ligand_is_protein:
+        return {}
+    group, _family = residue_group(observation.ligand_resname)
+    return {
+        "ligand_chain": observation.ligand_chain,
+        "ligand_resseq": observation.ligand_resseq,
+        "ligand_resname": observation.ligand_resname,
+        "ligand_group": group,
+    }
+
+
+def _point_for(
+    rule: PointRule,
+    coordinates: np.ndarray,
+    observation: Observation,
+    is_hydrogen: np.ndarray,
+) -> np.ndarray | None:
+    try:
+        return point_from_atoms(
+            coordinates,
+            observation.ligand_atoms,
+            rule,
+            is_hydrogen=is_hydrogen,
+            feature_indices=observation.ligand_atoms,
+        )
+    except ValueError:
+        # 原子が足りないなどで点が作れない。黙って誤った点を作らない。
+        return None
+
+
+def _direction_for(
+    kind: DirectionKind,
+    coordinates: np.ndarray,
+    observation: Observation,
+    point: np.ndarray,
+) -> np.ndarray | None:
+    """1 フレームぶんの方向ベクトル。"""
+    if kind is DirectionKind.NONE:
+        return None
+
+    partner = (
+        coordinates[list(observation.protein_atoms)].mean(axis=0)
+        if observation.protein_atoms
+        else None
+    )
+    if kind is DirectionKind.POLAR:
+        if partner is None:
+            return None
+        vector = partner - point
+        norm = float(np.linalg.norm(vector))
+        return vector / norm if norm > 1e-9 else None
+
+    # AXIAL: 環の法線。符号は相手の方向に揃える（揃えないと平均が壊れる）。
+    if len(observation.ligand_atoms) < 3:
+        return None
+    try:
+        normal = ring_normal(coordinates, observation.ligand_atoms)
+    except ValueError:
+        return None
+    return orient_towards(normal, partner, point) if partner is not None else normal
+
+
+def summarise_directions(group: GroupedObservations, kind: DirectionKind) -> dict[str, Any]:
+    """束の方向をまとめる。種類に応じた平均を使う。"""
+    if not group.directions:
+        return {}
+    axis, cone = mean_direction(np.array(group.directions), kind)
+    if axis is None:
+        return {"dir_cone_halfangle_deg": cone}
+    return {
+        "direction_x": round(float(axis[0]), 4),
+        "direction_y": round(float(axis[1]), 4),
+        "direction_z": round(float(axis[2]), 4),
+        "dir_cone_halfangle_deg": cone,
+    }
+
+
+def analyze(
+    runs: list[TrajectoryInput],
+    config: Config,
+    *,
+    md_ns_per_run: float,
+) -> AnalyzeResult:
+    """複数 run を解析して順位付けまで行う。
+
+    **剛直コアは最初の run から決めて全 run で共有する。** run ごとに決めると
+    `sigma_between_run` が違う物差しの比較になる。
+    """
+    import MDAnalysis as mda
+
+    if not runs:
+        return AnalyzeResult()
+
+    reference_universe = mda.Universe(str(runs[0].topology))
+    reference = reference_universe.atoms.positions.copy()
+    shared_core = build_rigid_core(reference_universe, runs[0].ligand_selection, config)
+
+    merged: dict[tuple[str, int, str, str], GroupedObservations] = {}
+    diagnostics: dict[str, Any] = {}
+    versions: dict[str, str] = {}
+    parameters: dict[str, Any] = {}
+    n_frames = 0
+
+    for run in runs:
+        groups, run_diagnostics, fingerprint = analyze_trajectory(
+            run, config, reference_positions=reference, core=shared_core
+        )
+        diagnostics[run.run_id] = run_diagnostics
+        versions = fingerprint.versions
+        parameters = fingerprint.parameters
+        n_frames += fingerprint.n_frames
+        for group in groups:
+            existing = merged.get(group.key)
+            if existing is None:
+                merged[group.key] = group
+                continue
+            existing.series_by_run.update(group.series_by_run)
+            existing.points.extend(group.points)
+            existing.directions.extend(group.directions)
+            existing.distances.extend(group.distances)
+            existing.angles.extend(group.angles)
+            existing.n_strict += group.n_strict
+
+    worst = max(
+        (str(value.get("verdict", "GREEN")) for value in diagnostics.values()),
+        key=lambda verdict: {"GREEN": 0, "AMBER": 1, "RED": 2}.get(verdict, 0),
+        default="GREEN",
+    )
+    ranked = rank_groups(
+        list(merged.values()),
+        config,
+        frame_interval_ns=config.md.save_interval_ps / 1000.0,
+        md_ns_per_run=md_ns_per_run,
+        frame_verdict=worst,
+    )
+    return AnalyzeResult(
+        ranked=ranked,
+        frame_diagnostics=diagnostics,
+        versions=versions,
+        parameters=parameters,
+        n_frames=n_frames,
+    )
+
+
+__all__ = [
+    "AnalyzeResult",
+    "TrajectoryInput",
+    "analyze",
+    "analyze_trajectory",
+    "build_rigid_core",
+    "summarise_directions",
+]
