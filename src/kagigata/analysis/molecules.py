@@ -75,6 +75,21 @@ class TopologyTemplates:
 
     def group(self, chains: tuple[str, ...]) -> ChainTemplate:
         """複数の鎖をまとめて 1 つのテンプレートにする（PPI のリガンド側など）。"""
+        if not chains:
+            # **黙って molecule=None を返してはいけない。** 一度そうなっていて、
+            # 低分子経路で受容体の鎖が空のまま渡り、解析のずっと先で
+            # `'NoneType' object has no attribute 'GetNumAtoms'` になった。
+            # 鎖の決定は呼び出し側の責任なので、ここで名指しして落ちる。
+            raise ValueError(
+                "鎖が 1 つも指定されていない（ある鎖: "
+                f"{', '.join(sorted(self.by_chain)) or 'なし'}）"
+            )
+        missing = [chain for chain in chains if chain not in self.by_chain]
+        if missing:
+            raise ValueError(
+                f"鎖 {', '.join(missing)} がトポロジに無い"
+                f"（ある鎖: {', '.join(sorted(self.by_chain))}）"
+            )
         if len(chains) == 1:
             return self.by_chain[chains[0]]
         from rdkit import Chem

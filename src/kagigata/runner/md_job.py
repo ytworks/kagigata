@@ -34,12 +34,10 @@ from typing import Any
 from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, ExitCode, KagigataError
+from ..prep.store import SYSTEM_DIRNAME
 from ..stages.md import run_md
 from .rundir import RunDir
 from .supervisor import JobState, MDJob
-
-#: 系を置くディレクトリの名前（ポーズ単位。レプリカ間で共有する）。
-SYSTEM_DIRNAME = "system"
 
 
 class JobSpecError(KagigataError):
@@ -214,7 +212,6 @@ class JobInterrupted(Exception):
 
 
 __all__ = [
-    "SYSTEM_DIRNAME",
     "JobInterrupted",
     "JobSpecError",
     "parse_job_id",

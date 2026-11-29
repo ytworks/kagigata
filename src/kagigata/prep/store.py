@@ -31,6 +31,11 @@ import numpy as np
 from ..errors import ErrorCode, KagigataError
 from ..files import atomic_write_bytes, atomic_write_json
 
+#: 系を置くディレクトリの名前。**ポーズ単位**で、レプリカ間で共有する。
+#: ここに置くのは層の都合で、頭部（`stages/`）とスーパーバイザ（`runner/`）の
+#: 両方がこの名前を知る必要がある。
+SYSTEM_DIRNAME = "system"
+
 #: 保存するファイルの名前。再開の判定に使うので固定する。
 SYSTEM_XML = "system.xml.gz"
 TOPOLOGY_PDB = "topology.pdb"
@@ -154,6 +159,7 @@ def _positions_array(positions: Any) -> np.ndarray:
 __all__ = [
     "META_JSON",
     "POSITIONS_NPY",
+    "SYSTEM_DIRNAME",
     "SYSTEM_XML",
     "TOPOLOGY_PDB",
     "SystemStoreError",

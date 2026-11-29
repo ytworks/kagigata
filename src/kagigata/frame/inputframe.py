@@ -181,7 +181,7 @@ def build_input_frame(
     対応が付かない原子（水素、PDBFixer が補った原子）は写像に入らない。
     それらは重ね合わせの土台に使えず、出力では `rebuilt_region` の対象になる。
     """
-    from ..runner.rundir import sha256_of
+    from ..files import sha256_of
 
     input_pdb = Path(input_pdb)
     input_keys, input_positions = _atoms_of_pdb(input_pdb)

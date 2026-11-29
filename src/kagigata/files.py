@@ -23,6 +23,7 @@ JSON の原子的書き込みを足したもの。
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -133,10 +134,20 @@ def free_disk_gb(path: str | Path) -> float:
     return usage.f_bavail * usage.f_frsize / (1024**3)
 
 
+def sha256_of(path: str | Path) -> str:
+    """ファイルの sha256。入力が差し替わったことを検出するために使う。"""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 __all__ = [
     "atomic_write",
     "atomic_write_bytes",
     "atomic_write_json",
     "free_disk_gb",
     "read_json",
+    "sha256_of",
 ]

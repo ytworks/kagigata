@@ -77,7 +77,7 @@ def stage_system(run_dir: RunDir, row_id: str, config, backend_name: str) -> int
 
 def make_jobs(run_dir: RunDir, row_id: str, replicas: int, ns: float) -> list[MDJob]:
     """レプリカぶんのジョブを作り、`job.json` に目標と種を書く。"""
-    from kagigata.runner.plan import seed_for
+    from kagigata.seeds import seed_for
 
     jobs: list[MDJob] = []
     for replica in range(replicas):

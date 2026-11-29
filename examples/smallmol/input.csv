@@ -1,0 +1,2 @@
+ID,PDB,SMILES,X,Y,Z,DX,DY,DZ,MD_NS,REPLICAS,N_POSES,NOTES
+ben1,tests/data/receptor.pdb,NC(=N)c1ccccc1,9.27,9.79,6.97,20,20,20,0.05,2,2,クランビン表面への機構確認。ポケットは無いので科学的な意味は無い

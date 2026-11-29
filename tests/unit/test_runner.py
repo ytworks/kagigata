@@ -18,7 +18,7 @@ from kagigata.inputs.rows import Box, PpiRow, SmallMoleculeRow
 from kagigata.runner import Manifest, RunDir, StageState, build_plan, stages_for
 from kagigata.runner.dag import STAGES, TAIL_STAGE_NAMES, downstream_of
 from kagigata.runner.manifest import settings_differences, settings_for
-from kagigata.runner.plan import MAX_SEED, seed_for
+from kagigata.seeds import MAX_SEED, seed_for
 
 
 def smallmol(row_id: str = "L1", **kwargs: object) -> SmallMoleculeRow:
@@ -493,3 +493,41 @@ def test_plan_records_every_seed() -> None:
     plan = build_plan([smallmol()], Config(), "small-molecule", ["GPU-a"])
     payload = plan.to_payload()
     assert all("seed" in job for job in payload["jobs"])
+
+
+def test_row_failures_are_reported_without_crashing(tmp_path: Path) -> None:
+    """**エラーの報告が落ちないこと。**
+
+    退行テスト。`KagigataError.to_payload()` は中身をそのまま返すのに、
+    `payload["error"]` を取ろうとして `KeyError: 'error'` を出し、**行の本当の
+    失敗を隠した**。エラーを報告するコードが落ちるのは最悪の壊れ方で、
+    その run では何が起きたか分からなくなる。
+    """
+    from kagigata.config.schema import Config
+    from kagigata.errors import ErrorCode, ExitCode
+    from kagigata.inputs.rows import PpiRow
+    from kagigata.runner import pipeline as pipeline_module
+    from kagigata.runner.pipeline import PipelineError, run_pipeline
+    from kagigata.runner.rundir import RunDir
+
+    run_dir = RunDir.create(tmp_path / "run")
+    run_dir.prepare()
+    row = PpiRow(row_number=2, row_id="r1", pdb_path=tmp_path / "x.pdb", ligand_chains=("B",))
+
+    def explode(*_args: object, **_kwargs: object) -> list:
+        raise PipelineError(ErrorCode.NO_INTERFACE, "界面が無い", "鎖の選択を確かめること")
+
+    original = pipeline_module.head_poses
+    pipeline_module.head_poses = explode  # type: ignore[assignment]
+    try:
+        payload, code = run_pipeline([row], Config(), run_dir, "ppi", [], made_from={})
+    finally:
+        pipeline_module.head_poses = original  # type: ignore[assignment]
+
+    assert code == ExitCode.FAILURE
+    assert payload["n_failed"] == 1 and payload["n_done"] == 0
+    (failure,) = payload["failed"]
+    # **形が成功時と同じこと**（呼び出し側は `n_failed` と `failed[]` を読む）。
+    assert failure["row_id"] == "r1"
+    assert failure["code"] == ErrorCode.NO_INTERFACE
+    assert failure["message"] and failure["hint"]

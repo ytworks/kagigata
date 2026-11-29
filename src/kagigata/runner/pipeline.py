@@ -28,9 +28,9 @@ from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, ExitCode, KagigataError
 from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow
+from ..seeds import seed_for
 from ..specs import PoseSpec
 from .md_job import SYSTEM_DIRNAME
-from .plan import seed_for
 from .rundir import RunDir
 from .supervisor import JobState, MDJob, Supervisor
 
@@ -49,12 +49,11 @@ def head_poses(row: Row, config: Config, run_dir: RunDir) -> list[PoseSpec]:
         system_dir = run_dir.row_dir(row.row_id) / "md" / f"pose_{POSE_INDEX}" / SYSTEM_DIRNAME
         return [prepare_pose(row, config, system_dir)]
 
-    raise PipelineError(
-        ErrorCode.NOT_IMPLEMENTED,
-        "低分子経路の頭部（ドッキング）はまだ実装されていない",
-        "いまは --mode ppi が端から端まで通る。進行は PROGRESS.md を見ること",
-        details={"implemented_modes": ["ppi"]},
-    )
+    # 低分子は `pose_<n>/system/` を `top_n` 個作る（`stages/prep_smallmol.py`）。
+
+    from ..stages.prep_smallmol import prepare_poses
+
+    return prepare_poses(row, config, run_dir.row_dir(row.row_id) / "md")
 
 
 def md_jobs_for(poses: list[PoseSpec], row: Row, config: Config, run_dir: RunDir) -> list[MDJob]:
@@ -92,8 +91,21 @@ def md_jobs_for(poses: list[PoseSpec], row: Row, config: Config, run_dir: RunDir
     return jobs
 
 
-def trajectory_inputs(poses: list[PoseSpec], jobs: list[MDJob], config: Config) -> list[Any]:
-    """完了した MD から解析の入力を作る。
+def trajectory_inputs(
+    poses: list[PoseSpec], jobs: list[MDJob], config: Config
+) -> dict[int, list[Any]]:
+    """完了した MD から解析の入力を作る。**ポーズごとに分けて返す。**
+
+    **ポーズをまたいでプールしない**（計画 §4.1）。理由は 2 つあり、どちらも重い:
+
+    - 収束していないポーズをまたいで平均すると、**どの軌道でも真でない
+      キメラのファーマコフォア**が出る。ポーズが違えば結合モードが違う。
+    - 剛直コアは全 run で共有するが、**ポーズごとに部分集合トポロジが違う**
+      （保存するのはポケット 10 Å 以内の残基なので、ポーズが動けば中身が変わる）。
+      原子番号は共有できない。実測で `IndexError: index 416 is out of bounds
+      for axis 0 with size 416` になった。
+
+    レプリカ同士は同じ系・同じ部分集合なので、ポーズの中ではプールできる。
 
     **軌道の部分集合トポロジを読む**（全系ではない）。`frame.json` を渡すのが要点で、
     これが無いと出力座標が入力 PDB の座標系にならない。
@@ -102,7 +114,7 @@ def trajectory_inputs(poses: list[PoseSpec], jobs: list[MDJob], config: Config) 
     from ..stages.analyze import TrajectoryInput
 
     by_pose = {pose.pose_index: pose for pose in poses}
-    inputs: list[Any] = []
+    inputs: dict[int, list[Any]] = {}
     for job in jobs:
         state = job.read_state()
         if str(state.get("state")) != str(JobState.DONE):
@@ -117,7 +129,7 @@ def trajectory_inputs(poses: list[PoseSpec], jobs: list[MDJob], config: Config) 
         # **部分集合のトポロジに対する原子対応が要る。** 全系の `frame.json` は
         # 番号が合わないので、ここで部分集合に読み替える。
         frame = InputFrame.load(pose.frame_dir)
-        inputs.append(
+        inputs.setdefault(job.pose, []).append(
             TrajectoryInput(
                 run_id=job.job_id,
                 topology=topology,
@@ -228,12 +240,21 @@ def run_row(
 def analyse_and_export(
     row: Row,
     poses: list[PoseSpec],
-    inputs: list[Any],
+    inputs_by_pose: dict[int, list[Any]],
     config: Config,
     run_dir: RunDir,
     md_summary: dict[str, Any],
 ) -> dict[str, Any]:
-    """尾部（解析 → 順位付け → 出力）を走らせる。"""
+    """尾部（解析 → 順位付け → 出力）を走らせる。
+
+    **ポーズ（結合モード）ごとに解析する。** プールしないのは、収束していない
+    ポーズをまたいで平均すると**どの軌道でも真でないキメラのファーマコフォア**が
+    出るため（計画 §4.1）。行には `binding_mode_id` が入るので、どのポーズの
+    結果かが出力から分かる。
+
+    **順位はモードの中でだけ意味がある。** モードをまたいだ順位は、別の仮説を
+    並べて比べることになるので付けない（`rank` は各モード内の値）。
+    """
     from ..exports.csv_out import rows_for, write_csv
     from ..exports.kagiana_query import write_query
     from ..exports.pymol_out import write_pymol
@@ -241,19 +262,37 @@ def analyse_and_export(
     from ..stages.analyze import analyze
 
     target_ns = row.md_ns or config.md.ns
-    analysis = analyze(inputs, config, md_ns_per_run=target_ns)
-
     exports = run_dir.row_dir(row.row_id) / "exports"
     exports.mkdir(parents=True, exist_ok=True)
     reference_pdb = str(row.pdb_path)
-    rows = rows_for(
-        analysis.ranked,
-        source_mode=row.mode,
-        reference_pdb=reference_pdb,
-        n_poses=len(poses),
-        n_replicas=len(inputs),
-        row_id=row.row_id,
-    )
+
+    rows: list[dict[str, Any]] = []
+    diagnostics: dict[str, Any] = {}
+    versions: dict[str, str] = {}
+    n_ranked = 0
+    n_runs_analyzed = 0
+    for pose_index in sorted(inputs_by_pose):
+        runs = inputs_by_pose[pose_index]
+        analysis = analyze(runs, config, md_ns_per_run=target_ns)
+        n_ranked += len(analysis.ranked)
+        n_runs_analyzed += len(runs)
+        versions = analysis.versions or versions
+        diagnostics[f"pose_{pose_index}"] = analysis.frame_diagnostics
+        for item in analysis.ranked:
+            # **どのポーズの結果かを行に残す。** これが無いと、別の結合モードの
+            # 行が混ざったまま 1 つの表として読まれる。
+            item.metrics["binding_mode_id"] = f"pose_{pose_index}"
+        rows.extend(
+            rows_for(
+                analysis.ranked,
+                source_mode=row.mode,
+                reference_pdb=reference_pdb,
+                n_poses=len(poses),
+                n_replicas=len(runs),
+                row_id=row.row_id,
+            )
+        )
+    analysis_versions = versions
     csv_path = write_csv(exports / "pharmacophores.csv", rows)
     pml_path = write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
     query_path, n_points = write_query(
@@ -263,18 +302,24 @@ def analyse_and_export(
         config,
         mode=row.mode,
         inputs={"pdb": reference_pdb, "row_id": row.row_id},
-        versions=analysis.versions,
+        versions=analysis_versions,
         seeds={job.run_id: int(job_seed) for job, job_seed in _seeds_of(row, poses, config)},
         gpu_uuids=sorted({str(x) for x in md_summary.get("gpu_uuids", []) if x}),
-        frame_diagnostics=analysis.frame_diagnostics,
-        qc={"md": md_summary, "n_runs_analyzed": len(inputs)},
+        frame_diagnostics=diagnostics,
+        qc={
+            "md": md_summary,
+            "n_runs_analyzed": n_runs_analyzed,
+            "n_binding_modes": len(inputs_by_pose),
+            "note": ("ポーズ（結合モード）ごとに解析している。順位はモードの中でだけ意味がある"),
+        },
     )
     provenance_path = write_provenance(exports / "provenance.json", provenance)
 
     jsonio.progress(
         "row_done",
         row=row.row_id,
-        n_ranked=len(analysis.ranked),
+        n_binding_modes=len(inputs_by_pose),
+        n_ranked=n_ranked,
         n_rows=len(rows),
         n_query_points=n_points,
     )
@@ -282,8 +327,9 @@ def analyse_and_export(
         "row_id": row.row_id,
         "mode": row.mode,
         "n_poses": len(poses),
-        "n_runs_analyzed": len(inputs),
-        "n_ranked": len(analysis.ranked),
+        "n_binding_modes": len(inputs_by_pose),
+        "n_runs_analyzed": n_runs_analyzed,
+        "n_ranked": n_ranked,
         "n_csv_rows": len(rows),
         "md": md_summary,
         "outputs": {
@@ -320,7 +366,11 @@ def run_pipeline(
         try:
             done.append(run_row(row, config, run_dir, supervisor, made_from=made_from))
         except KagigataError as error:
-            failed.append({"row_id": row.row_id, **error.to_payload()["error"]})
+            # **`to_payload()` は中身をそのまま返す**（`{"error": ...}` では包まない）。
+            # 一度ここで `["error"]` を取ろうとして `KeyError` を出し、
+            # **本当の失敗を隠した**。エラーの報告が落ちるのは最悪の壊れ方なので、
+            # 以後ここは素直に展開する。
+            failed.append({"row_id": row.row_id, **error.to_payload()})
             jsonio.progress("row_failed", row=row.row_id, code=error.code)
         except Exception as error:
             failed.append(

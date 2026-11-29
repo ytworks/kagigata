@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,15 +38,6 @@ LOG_NAME = "kagigata.log"
 PLAN_NAME = "plan.json"
 RESULT_CSV = "pharmacophores.csv"
 PROVENANCE = "provenance.json"
-
-
-def sha256_of(path: str | Path) -> str:
-    """ファイルの sha256。入力が差し替わったことを検出するために使う。"""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 @dataclass
@@ -214,5 +204,4 @@ __all__ = [
     "PROVENANCE",
     "RESULT_CSV",
     "RunDir",
-    "sha256_of",
 ]
