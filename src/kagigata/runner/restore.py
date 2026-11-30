@@ -222,7 +222,7 @@ def _frame_for_subset(frame: Any, subset_topology: Path) -> Any:
     （黙って最初の 1 つを採ると、上の 0.7063 Å がそのまま起きる）。
     """
     from ..frame.inputframe import InputFrame, _atoms_of_pdb, _key_of
-    from ..stages.md import SUBSET_ATOMS_JSON
+    from ..frame.subset import SUBSET_ATOMS_JSON
 
     subset_keys, _positions = _atoms_of_pdb(subset_topology)
     atom_map: dict[int, int] = {}

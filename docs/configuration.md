@@ -49,6 +49,7 @@ md:
   equilibration_ns: 1.1
   hmr_solute_only: true
   independent_equilibration: true
+  keep_all_solute: false
   keep_cutoff_a: 10.0
   ns: 100.0
   padding_a: 10.0
@@ -133,6 +134,7 @@ seed: 0
 | `independent_equilibration` | true | **共有平衡化から分岐させてはいけない。** 分岐させると再現性指標が同語反復に膨れる |
 | `save_interval_ps` | 10.0 | 占有率の精度は独立サンプル数で決まるので 20 ps でも足りるが、**寿命とイベント数の分解能は保存間隔が床になる**。部分集合化で 10 ps でも 1 run 約 30 MB |
 | `keep_cutoff_a` | 10.0 | 保存するのはリガンド＋ポケット 10 Å 以内の残基**全体**。ProLIF は 6 Å しか要らないが、広いカットオフでの再解析のための余白 |
+| `keep_all_solute` | false | 範囲は**調製時の距離**で決まるので、あとからポケットに入る残基は解析に存在しない（実測: 調製時 12 Å の残基が次のフレームで 3 Å でも、10 Å 保存では両方欠落）。可動部を持つ系では有効にする。ディスクは約 35 倍。無効のままでも、保存外の溶質が近づいたフレーム数を `md_result.json` に記録するので「接触なし」と「保存しなかった」は区別できる |
 | `hmr_solute_only` | true | **HMR を水に適用してはいけない。** 水の再配向が約 1.5 倍遅くなり、水媒介解析が壊れる |
 
 ### `membrane` — 脂質二重膜（既定で無効）

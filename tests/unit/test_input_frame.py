@@ -233,8 +233,8 @@ def test_the_subset_mapping_survives_insertion_codes(tmp_path: Path) -> None:
     import numpy as np
 
     from kagigata.frame.inputframe import InputFrame, _atoms_of_pdb
+    from kagigata.frame.subset import SUBSET_ATOMS_JSON
     from kagigata.runner.restore import _frame_for_subset
-    from kagigata.stages.md import SUBSET_ATOMS_JSON
 
     atoms = [
         ("A", -1, " ", "GLY", "N", 0.0),

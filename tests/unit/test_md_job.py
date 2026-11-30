@@ -18,6 +18,7 @@ GPU は要らない（CPU プラットフォームで数千ステップ回すだ
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -787,3 +788,102 @@ def test_the_md_result_alone_is_not_completion_evidence(tmp_path: Path) -> None:
     # 整合していて解析記録も実在する（軌道を捨てたあとの正当な復元）。
     restored = job_with_result("good", done, planned, parquet_frames=planned)
     assert _completion_evidence(restored, target_ns, save_ps)
+
+
+def test_a_partner_outside_the_saved_range_is_counted(tmp_path: Path) -> None:
+    """**保存範囲の外からポケットに入る相手を数えること。**
+
+    レビュー指摘 [P1]: 保存範囲は**調製時の距離**で一度決まるので、あとから
+    ポケットに入る残基は解析に存在しない。実測 — 調製時にリガンドから 12 Å
+    離れた Asp の OD1 を次のフレームで 3 Å に置くと、既定 10 Å の保存では
+    **両フレームから欠落**した（15 Å 保存なら両方読めた）。出力からは
+    「接触なし」と「相手を保存しなかった」を区別できない。
+
+    2 つの経路を入れた。(1) `md.keep_all_solute` で全溶質を保存できる。
+    (2) 保存外の溶質がリガンド近傍に入ったフレームを**数えて記録する**。
+    """
+    from openmm import app, unit
+
+    from kagigata.stages.md import _PbcCorrectedXTCReporter, solute_indices, subset_selection
+
+    topology = app.Topology()
+    chain = topology.addChain()
+
+    def add(resname: str, names: tuple[str, ...]) -> list[Any]:
+        residue = topology.addResidue(resname, chain)
+        return [topology.addAtom(name, app.element.carbon, residue) for name in names]
+
+    add("LIG", ("C1", "C2"))
+    add("LEU", ("N", "CA", "CB"))
+    add("ASP", ("N", "CA", "OD1"))
+    add("HOH", ("O",))
+
+    # Å 単位。リガンド原点、LEU 5 Å、ASP 12 Å、水 3 Å。
+    coordinates = np.array(
+        [
+            [0, 0, 0],
+            [1, 0, 0],
+            [5, 0, 0],
+            [6, 0, 0],
+            [7, 0, 0],
+            [12, 0, 0],
+            [13, 0, 0],
+            [14, 0, 0],
+            [3, 0, 0],
+        ],
+        dtype=float,
+    )
+    positions = unit.Quantity(coordinates, unit.angstrom)
+    ligand_indices = np.array([0, 1])
+
+    # (1) 既定では 12 Å の Asp は落ちる。全溶質保存なら入る。
+    narrow = subset_selection(topology, ligand_indices, 10.0, positions)
+    wide = subset_selection(topology, ligand_indices, 15.0, positions)
+    everything = subset_selection(topology, ligand_indices, 10.0, positions, True)
+    assert 5 not in set(narrow.tolist()), "この検査の前提（既定で Asp が落ちる）が崩れている"
+    assert 5 in set(wide.tolist()) and 5 in set(everything.tolist())
+    assert 8 not in set(everything.tolist()), "水を保存している"
+
+    # (2) 保存外の溶質が近づいたフレームを数える。
+    outside = np.setdiff1d(solute_indices(topology), narrow)
+    reporter = _PbcCorrectedXTCReporter(
+        str(tmp_path / "traj.000.xtc"),
+        1,
+        subset=narrow,
+        topology=topology,
+        ligand_indices=ligand_indices,
+        outside_solute=outside,
+        near_cutoff_a=6.0,
+    )
+
+    class _State:
+        def __init__(self, nanometres: np.ndarray) -> None:
+            self._positions = nanometres
+
+        def getPositions(self, asNumpy: bool = False) -> Any:
+            return unit.Quantity(self._positions, unit.nanometer)
+
+        def getPeriodicBoxVectors(self) -> Any:
+            return unit.Quantity(np.diag([20.0, 20.0, 20.0]), unit.nanometer)
+
+        def getTime(self) -> Any:
+            return unit.Quantity(0.0, unit.picosecond)
+
+    class _Simulation:
+        def __init__(self, state: _State) -> None:
+            self.context = type("C", (), {"getState": lambda *_: state})()
+            self.currentStep = 0
+
+    try:
+        far_state = _State(coordinates / 10.0)  # nm
+        reporter.report(_Simulation(far_state), far_state)
+        assert reporter.unsaved_near_frames == 0, "12 Å 離れた相手を近傍と数えている"
+
+        close = coordinates.copy()
+        close[5:8] = np.array([[3, 0, 0], [4, 0, 0], [5, 0, 0]], dtype=float)
+        near_state = _State(close / 10.0)
+        reporter.report(_Simulation(near_state), near_state)
+        assert reporter.unsaved_near_frames == 1, "近づいた相手を数えていない"
+        assert reporter.unsaved_near_max == 3
+    finally:
+        reporter.close()
