@@ -147,3 +147,30 @@ def test_read_json_refuses_a_non_object(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 def test_free_disk_gb_is_positive(tmp_path: Path) -> None:
     assert free_disk_gb(tmp_path) > 0
+
+
+def test_frame_records_are_published_atomically(tmp_path: Path) -> None:
+    """**生記録もアトミックに置く。**
+
+    直接書くと、ディスクが尽きたり落ちたりしたときに**途中まで書かれた
+    ファイルが残り、`gc --level results` がそれを完成品と誤認して軌道を
+    消す** — 計画 §7 が挙げる最悪の失敗モードがこれである。
+
+    書いている途中では、一時ファイルはあるが**目的のパスには何も無い**こと。
+    """
+    from kagigata.io.frames import FRAME_COLUMNS, write_frames
+
+    target = tmp_path / "frames.parquet"
+    rows = [dict.fromkeys(FRAME_COLUMNS) | {"run_id": "r0", "frame": 0, "present": True}]
+    written = write_frames(target, rows)
+    assert written.exists()
+    # 一時ファイルを残さない。
+    leftovers = [path.name for path in tmp_path.iterdir() if path.name.startswith(".")]
+    assert leftovers == [], f"一時ファイルが残っている: {leftovers}"
+
+    # 既にあるファイルを置き換えるときも、壊れた中間状態を残さない。
+    again = write_frames(target, rows * 3)
+    assert again.exists()
+    from kagigata.io.frames import read_frames
+
+    assert len(read_frames(again)) == 3

@@ -891,3 +891,68 @@ def test_reanalysis_refuses_when_the_reference_structure_changed(tmp_path: Path)
     with pytest.raises(ReferenceChanged, match="中身が変わっている") as caught:
         reanalyze(tmp_path / "out")
     assert row_id in str(caught.value), "行を名指ししていない"
+
+
+def test_rerank_keeps_subsites_of_one_interaction_at_one_rank(tmp_path: Path) -> None:
+    """**退行テスト。`[1,1,2]` が `[1,2,3]` になっていた。**
+
+    レビュー指摘 [P2] `runner/postrun.py:191`: 初回（`rank.py`）は**相互作用**に
+    順位を振り、`exports/csv_out.py` がサブサイトごとに行を出すので、同じ
+    相互作用のサブサイト 2 行は同じ順位を持つ。`rerank` は**行**を数えていた
+    ので、**重みを変えずに呼んでも順位が変わった**。
+
+    `rank` は便宜の列だが、変わらない操作で変わるのは信用を落とす
+    （`rerank` の売りは「MD を再計算せずに順位だけ付け直す」こと）。
+    """
+    from kagigata.runner.postrun import rerank
+
+    def row(
+        rank: str, interaction_id: str, resseq: str, interaction: str, score: str
+    ) -> dict[str, Any]:
+        return _row(
+            ID="r1",
+            tier="core",
+            rank=rank,
+            interaction_id=interaction_id,
+            score=score,
+            interaction_type=interaction,
+            protein_resseq=resseq,
+            protein_resname="LEU",
+            occupancy="0.9",
+            occupancy_ci95_lo="0.8",
+            reproducibility="1.0",
+            n_runs_observed="3",
+            frame_verdict="GREEN",
+            md_ns_per_run="100",
+            mean_lifetime_ns="20",
+            geom_quality="0.8",
+            rmsf="0.5",
+            binding_mode_id="pose_0",
+            ligand_feature_id="c0",
+        )
+
+    # 同じ相互作用のサブサイト 2 行（rank 1）と、別の相互作用（rank 2）。
+    rows = [
+        row("1", "A57-Hydrophobic-c0-s0", "57", "Hydrophobic", "0.9"),
+        row("1", "A57-Hydrophobic-c0-s1", "57", "Hydrophobic", "0.9"),
+        row("2", "A54-HBDonor-c1-s0", "54", "HBDonor", "0.5"),
+    ]
+    run_dir = _run_dir(tmp_path, rows, with_frames=False)
+    rerank(run_dir, Config())
+
+    written = read_rows(run_dir / "rows" / "r1" / "exports" / "pharmacophores.csv")
+    by_id = {item["interaction_id"]: item["rank"] for item in written}
+    assert by_id["A57-Hydrophobic-c0-s0"] == by_id["A57-Hydrophobic-c0-s1"], (
+        f"同じ相互作用のサブサイトに別の順位が付いた: {by_id}"
+    )
+    # 相互作用は 2 つなので、出る順位は 1 と 2 の 2 種類だけ
+    # （どちらが 1 位かは再計算したスコアが決めるので、ここでは問わない）。
+    assert set(by_id.values()) == {"1", "2"}, by_id
+    # サブサイト 2 行は同じ順位を共有するので、順位ごとの行数は 2 と 1 になる。
+    from collections import Counter
+
+    assert sorted(Counter(by_id.values()).values()) == [1, 2], by_id
+
+    # `rank_within_type` も相互作用の単位（サブサイトで増えない）。
+    within = {item["interaction_id"]: item["rank_within_type"] for item in written}
+    assert within["A57-Hydrophobic-c0-s0"] == within["A57-Hydrophobic-c0-s1"], within

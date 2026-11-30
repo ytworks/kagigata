@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from kagigata.config import Config
@@ -699,3 +700,90 @@ def test_frame_records_from_every_run_survive_the_merge(tmp_path: Path) -> None:
     rows = frame_rows([item.group for item in result.ranked])
     runs = {row["run_id"] for row in rows if row["present"]}
     assert runs == {"rep0", "rep1"}, f"合流で run が落ちている: {sorted(runs)}"
+
+
+def test_the_residue_range_excludes_residue_zero_and_reads_the_old_format() -> None:
+    """**退行テスト 2 件。** どちらも範囲指定が静かに効かなくなる形。
+
+    レビュー指摘 [P1] `analysis/grouping.py:63`:
+
+    1. **残基番号 0 が範囲 19-26 を素通りした。** 条件が
+       `and observation.ligand_resseq` だったので、0 が真理値で偽になり
+       判定自体を飛ばしていた。PDB の残基番号 0 は正当な値である。
+    2. **旧 `pose.json` の範囲が再解析で `None` に戻った。** 範囲を
+       `ligand.resid_range` に持つようにする前の run は
+       `provenance.ligand_resid_range` にしか持っていない。
+    """
+    from dataclasses import replace
+
+    from kagigata.analysis.fingerprint import FingerprintResult, Observation
+    from kagigata.analysis.grouping import _group_observations
+    from kagigata.specs import PoseSpec
+    from kagigata.stages.analyze import TrajectoryInput
+
+    # --- 1. 残基 0 ---------------------------------------------------------
+    class _Atom:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.element = type("E", (), {"symbol": "N"})()
+            self.segid = "B"
+            self.resid = 0
+
+    class _Atoms(list):
+        pass
+
+    universe = type("U", (), {"atoms": _Atoms([_Atom("N"), _Atom("NZ")])})()
+
+    def observation(resseq: int) -> Observation:
+        return Observation(
+            frame=0,
+            interaction="HBDonor",
+            protein_chain="A",
+            protein_resseq=54,
+            protein_resname="LEU",
+            ligand_atoms=(0,),
+            protein_atoms=(1,),
+            ligand_chain="B",
+            ligand_resseq=resseq,
+            ligand_resname="GLY",
+        )
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology=TOPOLOGY,
+        trajectory=TRAJECTORY,
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=True,
+        ligand_resid_range=(19, 26),
+    )
+    fingerprint = FingerprintResult(observations=[observation(0)], n_frames=1)
+    groups = _group_observations(
+        fingerprint, {0: np.zeros((2, 3))}, universe, inputs, Config(), np.zeros((2, 3))
+    )
+    assert groups == [], "残基 0 が範囲 19-26 を素通りしている"
+
+    # 範囲内（22）は通る（絞りすぎていないこと）。
+    fingerprint = FingerprintResult(observations=[observation(22)], n_frames=1)
+    groups = _group_observations(
+        fingerprint, {0: np.zeros((2, 3))}, universe, inputs, Config(), np.zeros((2, 3))
+    )
+    assert len(groups) == 1, "範囲内の残基まで落ちている"
+
+    # --- 2. 旧形式の読み戻し ----------------------------------------------
+    payload = {
+        "row_id": "p1",
+        "pose_index": 0,
+        "receptor_chains": ["A"],
+        "ligand": {"kind": "chain", "chains": ["B"]},
+        "system_dir": "/x",
+        "frame_dir": "/x",
+        "provenance": {"ligand_resid_range": [19, 26]},
+    }
+    assert PoseSpec.from_payload(payload).ligand.resid_range == (19, 26), (
+        "旧 pose.json の範囲が再解析で None に戻る"
+    )
+    # 新形式が優先されること（両方あるとき）。
+    payload["ligand"] = {"kind": "chain", "chains": ["B"], "resid_range": [5, 9]}
+    assert PoseSpec.from_payload(payload).ligand.resid_range == (5, 9)
+    _ = replace

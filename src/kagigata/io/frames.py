@@ -22,8 +22,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
+
+from ..files import atomic_write
 
 #: `frames.parquet` の列。**出力 CSV と同じ鍵**で束を同定する。
 FRAME_COLUMNS: tuple[str, ...] = (
@@ -136,6 +139,12 @@ def write_frames(path: str | Path, rows: list[dict[str, Any]]) -> Path:
 
     **落とすときも書く。** 書かずに済ませると、`gc --level results` が
     「parquet があるから軌道を捨ててよい」という前提のまま軌道を消す。
+
+    **アトミックに置く**（一時ファイル → `os.replace`）。直接書くと、
+    ディスクが尽きたり落ちたりしたときに**途中まで書かれたファイルが残り、
+    `gc` がそれを完成品と誤認して軌道を消す** — 計画 §7 が挙げる最悪の
+    失敗モードがこれである。読めるかどうかの検査は `gc` 側にもあるが、
+    そこに頼る前にここで作らないほうがよい。
     """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -146,14 +155,19 @@ def write_frames(path: str | Path, rows: list[dict[str, Any]]) -> Path:
         return _write_csv_fallback(target.with_suffix(".csv"), rows)
 
     table = pa.table({name: [row.get(name) for row in rows] for name in FRAME_COLUMNS})
-    pq.write_table(table, target)
+    temporary = target.with_name(f".{target.name}.tmp")
+    try:
+        pq.write_table(table, temporary)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
     return target
 
 
 def _write_csv_fallback(path: Path, rows: list[dict[str, Any]]) -> Path:
     import csv
 
-    with path.open("w", encoding="utf-8", newline="") as handle:
+    with atomic_write(path, newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(FRAME_COLUMNS), extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)

@@ -56,12 +56,15 @@ def _is_true(value: Any) -> bool:
 def select_points(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
     """クエリに出す点を選ぶ。
 
-    選び方は「ティア順→順位順」で、**同じ残基から複数の点を出さない**。同じ残基の
-    別サブサイトを両方入れると、全点一致の条件を同時に満たせなくなる（リガンドは
-    1 つの基を 2 箇所に置けない）。
+    選び方は順位順で、**同じリガンドフィーチャから複数の点を出さない**。
+    kagiana は全点一致を要求するので、**1 つの基を 2 箇所に置く条件**を出すと
+    どの分子も満たせない（リガンドは 1 つの基を 2 箇所に置けない）。
+
+    座標が信用できない点（）と、単一点として報告できない点
+    （）も外す。
     """
     chosen: list[dict[str, Any]] = []
-    seen_features: set[tuple[Any, Any]] = set()
+    seen_features: set[Any] = set()
     # **順位は数値で並べる。** `report --query` は CSV から読み直すので
     # `rank` が文字列になり、辞書順だと 1, 10, 11, 12 が上位に来る
     # （実測: 1〜13 位の表を再出力すると上位 4 点が 1・10・11・12 位になった。
@@ -81,8 +84,30 @@ def select_points(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]
         # 検索用の点だけ。
         if not _is_true(row.get("point_from_fdef")):
             continue
-        # 同じ (残基, リガンドフィーチャ) から 2 点出さない。
-        key = (row.get("protein_resseq"), row.get("ligand_feature_id"))
+        # **座標が信用できない点は出さない。**
+        #
+        # `frame_verdict == RED` は参照座標系への重ね合わせが 2 Å 以上ずれて
+        # いるという判定で、そのとき出力列の座標は信用しないと決めてある
+        # （`docs/protocol.md`）。信用しない座標を**必須条件**として出すのは
+        # 筋が通らない。`localized=False` は雲が単一点として報告できない
+        # （多峰）という意味なので、こちらも 1 点では表せない。
+        if str(row.get("frame_verdict", "")).upper() == "RED":
+            continue
+        if str(row.get("localized", "")).strip().lower() in ("false", "0", "no"):
+            continue
+        # **同じリガンドフィーチャから 2 点出さない。**
+        #
+        # レビュー指摘: 同一モード内でも点は共起しなければならない。kagiana は
+        # 全点一致を要求するので、**1 つの基を 2 箇所に置く条件**を出すと、
+        # どの分子も満たせない。以前は (残基, フィーチャ) の組で見ていたので、
+        # 同じフィーチャが別の残基と組んだ 2 点が両方入れた — 時間的に交互に
+        # 起きている接触でも、クエリでは同時に要求される。
+        #
+        # フィーチャ ID が空のときは「同じ基」と断定できないので、
+        # (残基, フィーチャ) の組で見る従来の判定に落ちる。**空を全部同じ基と
+        # 見なして 1 点に潰すほうが危ない**（出せる点を黙って捨てる）。
+        feature = str(row.get("ligand_feature_id") or "")
+        key: Any = feature if feature else (row.get("protein_resseq"), feature)
         if key in seen_features:
             continue
         seen_features.add(key)

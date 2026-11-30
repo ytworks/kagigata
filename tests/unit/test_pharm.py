@@ -984,3 +984,96 @@ def test_the_query_reads_point_from_fdef_as_a_string_too() -> None:
     assert len(select_points([row(True)], top_k=4)) == 1
     assert len(select_points([row("False")], top_k=4)) == 0
     assert len(select_points([row("")], top_k=4)) == 0
+
+
+def test_the_query_does_not_ask_one_group_to_sit_in_two_places() -> None:
+    """**同一モード内でも点は共起しなければならない。**
+
+    レビュー指摘（指摘 1 の残り）: kagiana は**全点一致**を要求するので、
+    同じリガンドフィーチャの点を 2 つ出すと「1 つの基を 2 箇所に置け」という
+    条件になり、**どの分子も満たせない**。以前は (残基, フィーチャ) の組で
+    見ていたので、同じフィーチャが別の残基と組んだ 2 点が両方入れた —
+    時間的に交互に起きている接触でも、クエリでは同時に要求される。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(rank: int, resseq: int, feature: str) -> dict[str, object]:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor",
+            "point_from_fdef": True,
+            "x": float(rank),
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": resseq,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+
+    # 同じフィーチャ c0 が、別の残基（189 と 220）と組んでいる 2 点。
+    chosen = select_points([row(1, 189, "c0"), row(2, 220, "c0"), row(3, 57, "c1")], top_k=4)
+    features = [item["ligand_feature_id"] for item in chosen]
+    assert features == ["c0", "c1"], f"同じ基を 2 箇所に置く条件が出ている: {features}"
+
+
+def test_the_query_leaves_out_points_whose_coordinates_are_not_trusted() -> None:
+    """**信用しない座標を必須条件にしない。**
+
+    `frame_verdict=RED` は参照座標系への重ね合わせが 2 Å 以上ずれている判定で、
+    そのとき座標は信用しないと決めてある（`docs/protocol.md`）。
+    `localized=False` は雲が単一点として報告できない（多峰）という意味。
+    どちらも 1 点では表せない。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(rank: int, feature: str, **extra: object) -> dict[str, object]:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor",
+            "point_from_fdef": True,
+            "x": float(rank),
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": 100 + rank,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+            **extra,
+        }
+
+    rows = [
+        row(1, "c0", frame_verdict="RED"),
+        row(2, "c1", localized=False),
+        row(3, "c2"),
+    ]
+    chosen = select_points(rows, top_k=4)
+    assert [item["ligand_feature_id"] for item in chosen] == ["c2"], (
+        "信用しない座標や単一点にできない点がクエリに入っている"
+    )
+
+
+def test_an_empty_feature_id_does_not_collapse_every_point() -> None:
+    """**フィーチャ ID が空でも点を捨てすぎない。**
+
+    空を「全部同じ基」と見なすと、出せる点を黙って捨てることになる。
+    断定できないので (残基, フィーチャ) の組で見る従来の判定に落ちる。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(rank: int, resseq: int) -> dict[str, object]:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor",
+            "point_from_fdef": True,
+            "x": float(rank),
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": resseq,
+            "ligand_feature_id": "",
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+
+    chosen = select_points([row(1, 189), row(2, 220)], top_k=4)
+    assert len(chosen) == 2, "空のフィーチャ ID で点を 1 つに潰している"

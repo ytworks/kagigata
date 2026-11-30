@@ -16,7 +16,8 @@ import する（`stages/*` は互いを import しない規約。CLAUDE.md）。
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -114,14 +115,25 @@ class PoseSpec:
         （どの鎖がリガンドか、SDF がどれか、ドッキングのスコアが何だったかは
         推測では復元できない）。
         """
+        provenance = dict(payload.get("provenance") or {})
+        ligand = LigandSpec.from_payload(payload["ligand"])
+        # **旧形式の読み戻し。** レビュー指摘 [P1]: 残基範囲を
+        # `ligand.resid_range` に持つようにする前の `pose.json` は、
+        # `provenance.ligand_resid_range` にしか持っていない。読み戻さないと
+        # **再解析で範囲が `None` に戻り、範囲外の残基が設計制約として復活する**。
+        if ligand.resid_range is None:
+            legacy = provenance.get("ligand_resid_range")
+            if legacy and len(legacy) == 2:
+                with suppress(TypeError, ValueError):
+                    ligand = replace(ligand, resid_range=(int(legacy[0]), int(legacy[1])))
         return cls(
             row_id=str(payload["row_id"]),
             pose_index=int(payload["pose_index"]),
             receptor_chains=tuple(payload.get("receptor_chains") or ()),
-            ligand=LigandSpec.from_payload(payload["ligand"]),
+            ligand=ligand,
             system_dir=Path(payload["system_dir"]),
             frame_dir=Path(payload["frame_dir"]),
-            provenance=dict(payload.get("provenance") or {}),
+            provenance=provenance,
         )
 
 

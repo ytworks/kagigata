@@ -179,15 +179,31 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
                     item[0].get("interaction_type", ""),
                 )
             )
+            # **採番の単位は「相互作用」で、行ではない。**
+            #
+            # レビュー指摘 [P2]: 初回（`rank.py`）は相互作用に順位を振り、
+            # `exports/csv_out.py` がサブサイトごとに行を出すので、**同じ
+            # 相互作用のサブサイト 2 行は同じ順位を持つ**（`[1,1,2]`）。
+            # こちらが行を数えていたので `[1,2,3]` になり、**重みを変えずに
+            # 呼んでも順位が変わった**。
+            #
+            # 相互作用の同定は `interaction_id` の `-s<サブサイト>` を落とした
+            # もの（`_interaction_id` が作る安定な識別子）。
             by_type: dict[str, int] = {}
-            for position, (row, components, score, tier) in enumerate(entries, start=1):
-                interaction = row.get("interaction_type", "")
-                by_type[interaction] = by_type.get(interaction, 0) + 1
+            ranks: dict[str, int] = {}
+            within_type: dict[str, int] = {}
+            for row, components, score, tier in entries:
+                key = _interaction_key(row)
+                if key not in ranks:
+                    ranks[key] = len(ranks) + 1
+                    interaction = row.get("interaction_type", "")
+                    by_type[interaction] = by_type.get(interaction, 0) + 1
+                    within_type[key] = by_type[interaction]
                 before = (row.get("tier"), row.get("score"), row.get("rank"))
                 row["tier"] = tier
                 row["score"] = f"{score:.6f}"
-                row["rank"] = str(position)
-                row["rank_within_type"] = str(by_type[interaction])
+                row["rank"] = str(ranks[key])
+                row["rank_within_type"] = str(within_type[key])
                 row["score_profile"] = config.ranking.profile
                 row["ranking_version"] = RANKING_VERSION
                 for name, value in components.items():
@@ -218,6 +234,25 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
         # 和が 1 でなければ 0-1 の外に出る。読む人が尺度を誤解しないため。
         "weight_sum": round(sum(weights.values()), 6),
     }
+
+
+def _interaction_key(row: dict[str, Any]) -> str:
+    """同じ相互作用の行（サブサイトが違うだけ）を同じ鍵にする。
+
+    `interaction_id` は `…-s<サブサイト>` で終わるので、そこを落とす
+    （`exports/csv_out._interaction_id` が作っている形）。`interaction_id` が
+    無い古い CSV のために、列からの組み立てにも落ちる。
+    """
+    identifier = str(row.get("interaction_id") or "")
+    if identifier:
+        head, separator, tail = identifier.rpartition("-s")
+        if separator and tail.isdigit():
+            return head
+        return identifier
+    return "|".join(
+        str(row.get(name, ""))
+        for name in ("protein_chain", "protein_resseq", "interaction_type", "ligand_feature_id")
+    )
 
 
 def report(

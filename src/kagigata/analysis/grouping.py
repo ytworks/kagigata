@@ -99,7 +99,13 @@ def _group_observations(
         # 範囲外の残基は MD には要る（断片の立体配座を保つ）が、**設計の制約には
         # ならない** — 「19-26 のペプチドを模倣したい」人に 18 番のドナーを
         # 渡すのは、作れないものを要求することになる（レビュー指摘 [P2]）。
-        if inputs.ligand_resid_range is not None and observation.ligand_resseq:
+        # **残基 0 も範囲の判定にかける。**
+        #
+        # レビュー指摘 [P1]: 条件が `and observation.ligand_resseq` だったので、
+        # **残基番号 0 が真理値で偽になり、範囲 19-26 を素通りした**。
+        # PDB の残基番号 0 は正当な値である（負の番号もある）。
+        # 「リガンド側残基がある観測か」は残基名で判断する。
+        if inputs.ligand_resid_range is not None and observation.ligand_resname:
             low, high = inputs.ligand_resid_range
             if not (low <= observation.ligand_resseq <= high):
                 excluded_out_of_range += 1
