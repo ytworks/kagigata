@@ -1883,3 +1883,169 @@ def test_a_ppi_ring_is_identified_by_the_ring_the_coordinate_came_from() -> None
     # **クエリは 1 点が正しい。** 2 つの環は同じフレームで接触しないので、
     # 全点一致を要求する kagiana のクエリに両方を入れたら誰も満たせない。
     assert len(points) == 1
+
+
+def test_the_fdef_point_never_depends_on_the_atom_order() -> None:
+    """**退行テスト。候補が同数で並ぶと、原子記載順で点が決まっていた。**
+
+    環の取り違えを「完全一致」で直したあとも、**疎水の経路に同じ漏れが
+    残っていた**。16 分子の全接触部位を 12 通りの原子順で測ると 72 部位で点が
+    動き、最悪はデカリン・ナフタレンの環融合炭素で **2.4 Å**。融合炭素は
+    `LumpedHydrophobe` の 6 員環 2 つに等しく属し、どちらも原子数 6 なので
+    「最大」が決まらず、先に当たった環の中心が出ていた。
+
+    2 つの環はグラフ自己同型で等価なので、正規順位も「観測原子の重心に近い
+    候補」という幾何の規則も縮退する（幾何で裏返すとフレームごとに跳ぶので
+    もっと悪い）。だから**決まらないときは点を出さない**。
+
+    ここでは代表として、縮環（ナフタレン・デカリン）と単環（ベンゼン・
+    トルエン）、荷電基（酢酸イオン）を原子順 6 通りで測る。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fdef_points import _fdef_features_by_atom, _point_for
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.pharm.mapping import PointRule
+
+    cases = [
+        ("ナフタレン", "c1ccc2ccccc2c1", PointRule.FEATURE_CENTROID, "Hydrophobe"),
+        ("デカリン", "C1CCC2CCCCC2C1", PointRule.FEATURE_CENTROID, "Hydrophobe"),
+        ("ベンゼン", "c1ccccc1", PointRule.FEATURE_CENTROID, "Hydrophobe"),
+        ("トルエン", "Cc1ccccc1", PointRule.FEATURE_CENTROID, "Hydrophobe"),
+        ("酢酸イオン", "CC(=O)[O-]", PointRule.GROUP_CENTROID, "NegIonizable"),
+    ]
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    for name, smiles, rule, family in cases:
+        base = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        assert AllChem.EmbedMolecule(base, randomSeed=5) == 0
+        heavy = [atom.GetIdx() for atom in base.GetAtoms() if atom.GetSymbol() != "H"]
+
+        prepared = []
+        for seed in range(6):
+            order = list(range(base.GetNumAtoms()))
+            np.random.default_rng(seed).shuffle(order)
+            molecule = Chem.RenumberAtoms(base, order)
+            template = _Template()
+            template.molecule = molecule
+            template.parent_indices = np.arange(molecule.GetNumAtoms())
+            inverse = [0] * len(order)
+            for new, old in enumerate(order):
+                inverse[old] = new
+            prepared.append(
+                (
+                    molecule.GetConformer().GetPositions(),
+                    _fdef_features_by_atom(template),
+                    np.array([a.GetSymbol() == "H" for a in molecule.GetAtoms()]),
+                    inverse,
+                )
+            )
+
+        for site in heavy:
+            results = []
+            for coordinates, features, is_hydrogen, inverse in prepared:
+                observation = Observation(
+                    frame=0,
+                    interaction="Hydrophobic",
+                    protein_chain="A",
+                    protein_resseq=1,
+                    protein_resname="LEU",
+                    ligand_atoms=(inverse[site],),
+                    protein_atoms=(0,),
+                )
+                found = _point_for(rule, coordinates, observation, is_hydrogen, features, family)
+                results.append((None, "") if found is None else (np.asarray(found[0]), found[1]))
+
+            # **族名も同じでなければならない**（`point_from_fdef` が変わり、
+            # 検索用の必須点に入るかどうかが原子順で変わってしまう）。
+            assert len({label for _, label in results}) == 1, (
+                f"{name} の原子 {site}: 原子順で fdef 由来かどうかが変わる"
+            )
+            points = [point for point, _ in results if point is not None]
+            if len(points) > 1:
+                spread = max(float(np.linalg.norm(a - b)) for a in points for b in points)
+                assert spread < 1e-6, f"{name} の原子 {site}: 原子順で点が {spread:.3f} Å 動く"
+
+
+def test_an_ambiguous_hydrophobic_contact_keeps_the_row_but_not_the_query_point() -> None:
+    """融合炭素への疎水接触は**決まらない**ので、点を出さない（行は残す）。
+
+    ナフタレンの融合炭素は 6 員環 2 つに等しく属する。観測は「この炭素が
+    接触した」しか言っておらず、どちらの環がファーマコフォアかを決めていない。
+    片方を選べば、同じだけ支持される点から 2.4 Å 離れた必須条件を主張する
+    ことになる。融合でない炭素は 1 つに決まるので、従来どおり環の中心が出る。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fdef_points import _fdef_features_by_atom, _fdef_point, _point_for
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.pharm.mapping import PointRule
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccc2ccccc2c1"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=5) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+    is_hydrogen = np.array([a.GetSymbol() == "H" for a in molecule.GetAtoms()])
+
+    def observe(atom: int) -> Observation:
+        return Observation(
+            frame=0,
+            interaction="Hydrophobic",
+            protein_chain="A",
+            protein_resseq=1,
+            protein_resname="LEU",
+            ligand_atoms=(atom,),
+            protein_atoms=(0,),
+        )
+
+    # 融合炭素 = `LumpedHydrophobe` の候補が 2 つある原子。
+    fused = [
+        index
+        for index, by_family in features.items()
+        if len((by_family or {}).get("LumpedHydrophobe", ())) > 1
+    ]
+    assert len(fused) == 2, "ナフタレンの融合炭素は 2 つ"
+
+    for atom in fused:
+        assert _fdef_point(coordinates, observe(atom), features, "Hydrophobe") is None
+        found = _point_for(
+            PointRule.FEATURE_CENTROID,
+            coordinates,
+            observe(atom),
+            is_hydrogen,
+            features,
+            "Hydrophobe",
+        )
+        assert found is not None, "接触は実在するので行は残る"
+        assert found[1] == "", "fdef 由来でない点を検索クエリに入れてしまう"
+
+    # 融合でない炭素は 1 つに決まる（偽の取りこぼしをしない）。
+    plain = next(
+        index
+        for index, by_family in features.items()
+        if len((by_family or {}).get("LumpedHydrophobe", ())) == 1
+    )
+    found = _point_for(
+        PointRule.FEATURE_CENTROID,
+        coordinates,
+        observe(plain),
+        is_hydrogen,
+        features,
+        "Hydrophobe",
+    )
+    assert found is not None and found[1] == "LumpedHydrophobe"

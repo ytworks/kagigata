@@ -124,33 +124,59 @@ def _chosen_feature(
       ではなく両方 1.0** になり、点は**どちらの環にも無い位置**に出た
       （実測: 各中心から 1.062 Å。2 つの環中心の中点）。
 
-    選び方は `_fdef_point` の docstring にある規則そのままで、ここに 1 つだけ
-    置く。識別と座標が同じフィーチャを指していることが要件である。
+    ## 規則は 1 つ: **決まるときだけ返す**
+
+    族の優先順で、候補がある最初の族を見る。その族の候補（観測原子から集めて
+    `(原子集合, 重み)` で重複を除いたもの）から、
+    `(観測原子を含む数, 原子数)` の辞書式最大を採る。環
+    （`match_observed_set=True`）では**完全一致**のみを候補にする。
+    **最大が 2 つ以上あるなら None を返す。**
+
+    ### 「最大の 1 つを採る」では駄目だった（原子順が結果に漏れる）
+
+    16 分子の全接触部位を 12 通りの原子記載順で測ると、**72 部位**で点が動いた。
+    最悪はデカリンとナフタレンの環融合炭素への疎水接触で **2.4 Å**。融合炭素は
+    `LumpedHydrophobe` の 6 員環 2 つに等しく属し、どちらも原子数 6 なので
+    「最大」が決まらず、**原子順で先に当たった環の中心**が出ていた。
+
+    ### 正規順位や幾何では解けない
+
+    2 つの環は**グラフ自己同型で等価**なので `CanonicalRankAtoms` の順位は
+    縮退し、「観測原子の重心に近い候補」という幾何の規則も縮退する。幾何で
+    裏返すと原子順ではなく**フレームごとに**点が 2.4 Å 跳ぶので、むしろ悪い。
+
+    だから「決まらない」を結論にする。観測は「この炭素が疎水接触した」しか
+    言っておらず、**どちらの環がファーマコフォアかを決めていない**。片方を
+    選べば、同じだけ支持される点から 2.4 Å 離れた必須条件を主張することになる。
+    接触は実在するので記録は残り（呼び出し側が接触原子の重心に落とす）、
+    族名を返さないことで `point_from_fdef` が偽になり**検索用の必須点から
+    外れる**。識別子側は観測原子名に落ちるので、こちらも原子順に依らない。
     """
     wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
     observed = {int(index) for index in observation.ligand_atoms}
-    chosen: FdefFeature | None = None
-    chosen_family = ""
-    chosen_score = -1.0
-    for index in observation.ligand_atoms:
-        by_family = features_by_atom.get(int(index)) or {}
-        for name in wanted:
-            found = by_family.get(name)
-            if not found:
-                continue
-            for candidate in found:
-                atoms = set(candidate[0])
-                if match_observed_set:
-                    # **完全一致のみ。** 部分一致を許すと隣の環が通る。
-                    if atoms != observed:
-                        continue
-                    score = 1.0
-                else:
-                    score = float(len(atoms))
-                if score > chosen_score:
-                    chosen, chosen_family, chosen_score = candidate, name, score
-            break
-    return None if chosen is None else (chosen, chosen_family)
+    for name in wanted:
+        # 候補は観測原子すべてから集め、**集め方の順序が結果に出ないように**
+        # `(原子集合, 重み)` で重複を除く。
+        pool: dict[FdefFeature, None] = {}
+        for index in observation.ligand_atoms:
+            for candidate in (features_by_atom.get(int(index)) or {}).get(name, ()):
+                pool[candidate] = None
+        if not pool:
+            continue
+        if match_observed_set:
+            best = [candidate for candidate in pool if set(candidate[0]) == observed]
+        else:
+            scored = [
+                ((len(observed & set(atoms)), len(atoms)), (atoms, weights))
+                for atoms, weights in pool
+            ]
+            top = max(score for score, _ in scored)
+            best = [candidate for score, candidate in scored if score == top]
+        if len(best) != 1:
+            # 0 件 = その族に合うフィーチャが無い。2 件以上 = **観測が決めない**。
+            return None
+        return best[0], name
+    return None
 
 
 def _fdef_point(
