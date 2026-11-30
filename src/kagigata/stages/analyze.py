@@ -21,8 +21,17 @@ import numpy as np
 
 from .. import jsonio
 from ..analysis.annotate import annotate, summarise_directions
+from ..analysis.charge_record import _charge_record
 from ..analysis.fingerprint import FingerprintResult, Observation, run_fingerprint
 from ..analysis.rank import GroupedObservations, RankedInteraction, rank_groups
+from ..analysis.residue_metrics import (
+    _annotate_feature_environment,
+    _chain_of,
+    _element_of,
+    _pocket_states,
+    _residue_shape,
+    _sidechain_rmsf,
+)
 from ..config.schema import Config
 from ..frame import RigidCore, rigid_core_from_reference, superpose
 from ..frame.diagnostics import summarise
@@ -180,22 +189,6 @@ def _lipid_indices(universe: Any) -> np.ndarray:
     )
 
 
-def _chain_of(atom: Any) -> str:
-    for attribute in ("chainID", "segid"):
-        value = getattr(atom, attribute, "")
-        if value:
-            return str(value)
-    return "A"
-
-
-def _element_of(atom: Any) -> str:
-    element = getattr(atom, "element", "")
-    if element:
-        return str(element)
-    name = str(getattr(atom, "name", ""))
-    return name[0] if name else "C"
-
-
 def analyze_trajectory(
     inputs: TrajectoryInput,
     config: Config,
@@ -274,39 +267,25 @@ def analyze_trajectory(
     # 「塩橋が検出できない」を区別できない（`analysis/charges.py` に実測の経緯）。
     # 結合次数が知覚されなかった残基はここに名前で出る。
     diagnostics["charges"] = _charge_record(templates, inputs)
+    # **残基ごとの側鎖の揺らぎ。** 出力列 `protein_sidechain_rmsf`。
+    # `rmsf`（ファーマコフォア点の揺らぎ）とは別の量で、「その残基の側鎖が
+    # そもそも動いているか」を伝える。主鎖は剛直でも側鎖が揺れていれば、
+    # その点を設計の制約として使うときの意味が変わる。
+    diagnostics["sidechain_rmsf"] = _sidechain_rmsf(universe, restored)
+    # **リガンド側残基の二次構造と相対埋没度。** PPI の出力列
+    # `secondary_structure` と `ligand_res_rel_burial`。どちらも
+    # 「どの残基を模倣すべきか」の判断に使う（ヘリックスの一面を埋める残基と、
+    # ループの先端で偶然触っている残基は、設計上まったく別物である）。
+    diagnostics["residue_shape"] = _residue_shape(inputs, restored)
+    # **ポケットの状態。** 出力列 `pocket_state_id` / `n_pocket_states_observed`。
+    # fit RMSD が二峰性なら、単一の平均点を出すのは誤りである（計画 §2）。
+    diagnostics["pocket_states"] = _pocket_states(fits, config)
     groups = _group_observations(fingerprint, restored, universe, inputs, config, reference)
+    # **配位子フィーチャの局所環境。** 出力列 `ligand_feature_env_smiles`。
+    # どの原子かは `ligand_atom_names` で分かるが、**その原子が何に付いているか**
+    # は設計で別の情報である（芳香環上の窒素と脂肪鎖上の窒素は置き換えが違う）。
+    _annotate_feature_environment(groups, ligand_template)
     return groups, diagnostics, fingerprint
-
-
-def _charge_record(templates: Any, inputs: TrajectoryInput) -> dict[str, Any]:
-    """鎖ごとの形式電荷の割り当てと、次数が知覚されなかった残基。
-
-    配位子の鎖は SDF の既知の化学に差し替えるので、トポロジから読んだ割り当ては
-    使われない。記録でもそう明示する（読む人が取り違えないように）。
-    """
-    unperceived = sorted(
-        {
-            name
-            for chain, record in templates.charges.items()
-            if chain not in inputs.ligand_chains or inputs.ligand_sdf is None
-            for name in record.get("unperceived_residues", ())
-        }
-    )
-    from ..analysis.charges import charge_summary
-
-    return {
-        "by_chain": templates.charges,
-        # 鎖ごとの正味の形式電荷。**読む人が真っ先に検算する数字**
-        # （「この鎖は +4 のはず」が合っているかで、割り当て全体の妥当性が分かる）。
-        "net_by_chain": {
-            chain: charge_summary(template.molecule)
-            for chain, template in templates.by_chain.items()
-        },
-        "ligand_from_sdf": inputs.ligand_sdf is not None,
-        # 次数が入らなかった残基。電荷を付けていないので、イオン性接触は出ない。
-        "unperceived_residues": unperceived,
-        "n_unperceived_residues": len(unperceived),
-    }
 
 
 def _group_observations(
@@ -383,6 +362,7 @@ def _group_observations(
         for index in observation.ligand_atoms:
             if 0 <= int(index) < len(universe.atoms):
                 group.ligand_atom_names.add(str(universe.atoms[int(index)].name).strip())
+                group.ligand_atom_indices.add(int(index))
 
         group.distances.append(observation.distance)
         group.angles.append(observation.angle)
@@ -543,6 +523,7 @@ def analyze(
             # run でだけ関与した原子が落ちていた（`protein_atoms` 列も同じ）。
             existing.protein_atom_names |= group.protein_atom_names
             existing.ligand_atom_names |= group.ligand_atom_names
+            existing.ligand_atom_indices |= group.ligand_atom_indices
 
     # **観測されなかった run を 0 で埋める。** これをしないと、
     # `series_by_run` に「見えた run だけ」が入り:

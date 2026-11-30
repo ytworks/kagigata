@@ -508,6 +508,7 @@ def run_pipeline(
     pool: list[Any],
     *,
     made_from: dict[str, Any],
+    max_runtime_s: float | None = None,
 ) -> tuple[dict[str, Any], ExitCode]:
     """全行を通す。**部分失敗でも形は変えない。**
 
@@ -519,7 +520,28 @@ def run_pipeline(
     done: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
 
+    started = time.monotonic()
     for row in rows:
+        # **時間上限。** 超えたら `cancel` と同じ経路で中断を要求する
+        # （独自に止めない。走っているジョブに最終状態を書かせる）。
+        if max_runtime_s is not None and time.monotonic() - started > max_runtime_s:
+            from .control import cancel
+
+            cancel(run_dir.path)
+            jsonio.progress(
+                "max_runtime_reached",
+                elapsed_s=round(time.monotonic() - started, 1),
+                limit_s=max_runtime_s,
+            )
+            failed.append(
+                {
+                    "row_id": row.row_id,
+                    "code": ErrorCode.UNEXPECTED,
+                    "message": f"--max-runtime {max_runtime_s} 秒を超えたので投入しなかった",
+                    "hint": "同じコマンドで再開できる（完了した MD は再実行しない）",
+                }
+            )
+            continue
         jsonio.progress("row_start", row=row.row_id, mode=mode)
         try:
             done.append(run_row(row, config, run_dir, supervisor, made_from=made_from))

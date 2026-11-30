@@ -4,7 +4,10 @@
 （`pharmacophores.csv` の先頭コメント、`provenance.json` の `claims`）に同じ本文が
 入っており、`src/kagigata/io/schema.py` の `CLAIMS` が唯一の出所である。
 
-- `ANALYSIS_VERSION` = 4（解析の数値が変わるときに上げる）
+- `ANALYSIS_VERSION` = 5（解析の数値が変わるときに上げる）
+  - 5: 空だった 6 列を埋め、**π スタッキング（F2F / E2F）を有効にした**。
+    カットオフ表に無かったので全 run で 1 件も検出されておらず、
+    MDM2–p53 のように芳香サブサイトが正解の系で正解の一部を取り落としていた
   - 4: `ligand_atom_names` を埋めるようにした（列だけあって空だった）。併せて
     run をまたぐ原子名の合流を直した（2 本目以降の run でだけ関与した原子が
     落ちていた。`protein_atoms` も同じ）

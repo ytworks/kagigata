@@ -74,10 +74,20 @@ def annotate(
     for item in ranked:
         mapping = mapping_for(item.group.interaction)
         item.metrics.update(summarise_directions(item.group, mapping.direction))
+        # **下位種を出す。** `FaceToFace` と `EdgeToFace` は環の置き方が違うので、
+        # 潰すと設計指示が失われる（計画 §1.3）。合成版の `PiStacking` を使わず
+        # 下位種を別の相互作用として取っているので、ここに写すだけでよい。
+        item.metrics["interaction_subtype"] = mapping.subtype
         item.metrics["local_frame_rmsd"] = round(local_frame_rmsd, 4)
         residue = (item.group.protein_chain, item.group.protein_resseq)
         item.metrics["protein_in_rigid_core"] = residue in core_residues
         item.metrics["rebuilt_region"] = residue in rebuilt
+        # **側鎖の揺らぎ。** run をまたいで平均する（run 等重み）。
+        # 主鎖が剛直でも側鎖が揺れていれば、その点を設計の制約として使うときの
+        # 意味が変わる。`rmsf`（点の揺らぎ）とは別の量である。
+        item.metrics["protein_sidechain_rmsf"] = _sidechain_rmsf_of(
+            diagnostics, item.group.protein_chain, item.group.protein_resseq
+        )
         flags: list[str] = []
         if item.metrics.get("frame_verdict") == "RED":
             flags.append("frame_unreliable")
@@ -116,6 +126,26 @@ def annotate(
         item.metrics["ambiguous_protonation_nearby"] = (
             residue in titratable or ligand_residue in titratable
         )
+        # **リガンド側残基の形。** 二次構造は最頻値、埋没度は run 間の平均。
+        shape = _residue_shape_of(diagnostics, *ligand_residue)
+        item.metrics["secondary_structure"] = shape.get("secondary_structure", "")
+        item.metrics["ligand_res_rel_burial"] = shape.get("rel_burial", "")
+        # **フィーチャの局所環境。** どの原子かは `ligand_atom_names` が伝えるが、
+        # その原子が何に付いているかは別の情報である（芳香環上の窒素と脂肪鎖上の
+        # 窒素では、置き換えの自由度がまったく違う）。
+        item.metrics["ligand_feature_env_smiles"] = str(
+            item.group.extra.get("ligand_feature_env_smiles") or ""
+        )
+        # **ポケットの状態。** 二峰性なら単一の平均点を出すのは誤りなので、
+        # 状態の数を出す（計画 §2）。run をまたいだ最大を取る。
+        states = [
+            int(record["pocket_states"]["n_states"])
+            for record in diagnostics.values()
+            if isinstance(record, dict) and "pocket_states" in record
+        ]
+        if states:
+            item.metrics["n_pocket_states_observed"] = max(states)
+            item.metrics["pocket_state_id"] = "mixed" if max(states) > 1 else "single"
         if item.metrics["terminal_residue"]:
             flags.append("terminal_residue")
         if item.metrics["ambiguous_protonation_nearby"]:
@@ -125,6 +155,49 @@ def annotate(
 
 #: 主鎖の原子名。`backbone_mediated` の判定に使う。
 BACKBONE_ATOM_NAMES = frozenset({"N", "CA", "C", "O", "OXT"})
+
+
+def _residue_shape_of(diagnostics: dict[str, Any], chain: str, resseq: int) -> dict[str, Any]:
+    """リガンド側残基の二次構造と埋没度を run 間でまとめる。
+
+    二次構造は**最頻値**（記号なので平均できない）、埋没度は run 等重みの平均。
+    """
+    key = f"{str(chain).upper()}:{int(resseq)}"
+    records = [
+        record["residue_shape"][key]
+        for record in diagnostics.values()
+        if isinstance(record, dict) and key in (record.get("residue_shape") or {})
+    ]
+    if not records:
+        return {}
+    out: dict[str, Any] = {}
+    codes = [str(item["secondary_structure"]) for item in records if "secondary_structure" in item]
+    if codes:
+        out["secondary_structure"] = max(set(codes), key=codes.count)
+    burials = [float(item["rel_burial"]) for item in records if "rel_burial" in item]
+    if burials:
+        out["rel_burial"] = round(sum(burials) / len(burials), 4)
+    return out
+
+
+def _sidechain_rmsf_of(diagnostics: dict[str, Any], chain: str, resseq: int) -> float | str:
+    """その残基の側鎖 RMSF を run 間で平均する。無ければ空文字。
+
+    **run 等重みで平均する**（フレーム数の多い run に引きずられない）。
+    値が無いのは、側鎖を持たない残基（グリシン）か、その残基が部分集合
+    トポロジに入っていない場合。**0 で埋めない** — 「揺らいでいない」と
+    「測っていない」は別である。
+    """
+    key = f"{chain}:{int(resseq)}"
+    values = [
+        float(record["sidechain_rmsf"][key])
+        for record in diagnostics.values()
+        if isinstance(record, dict) and key in (record.get("sidechain_rmsf") or {})
+    ]
+    if not values:
+        return ""
+    return round(sum(values) / len(values), 4)
+
 
 #: プロトン化状態が pH と環境で変わり得る残基。**仮定であることを印にする。**
 TITRATABLE_RESNAMES = frozenset({"HIS", "HID", "HIE", "HIP", "ASP", "GLU", "CYS", "LYS", "TYR"})

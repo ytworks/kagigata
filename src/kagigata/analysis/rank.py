@@ -61,6 +61,9 @@ class GroupedObservations:
     #: `protein_atom_names` で出していたのに、リガンド側は列だけあって
     #: 空のままだった。
     ligand_atom_names: set[str] = field(default_factory=set)
+    #: リガンド側で関与した原子の番号（部分集合トポロジ）。
+    #: `ligand_feature_env_smiles` を作るのに要る（名前では分子の中の位置が決まらない）。
+    ligand_atom_indices: set[int] = field(default_factory=set)
     #: 補助情報（PPI のリガンド側残基など）。
     extra: dict[str, Any] = field(default_factory=dict)
 

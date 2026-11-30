@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import os
 import sys
-from pathlib import Path
+import time
 from typing import Any, cast
 
 import click
 
 from . import PROGRAM_NAME, SCHEMA_VERSION, __version__, jsonio
 from . import cli_postrun as _postrun
+from . import cli_stage as _stage
 from . import schemas as schema_module
 from .cli_support import CONTEXT_SETTINGS, SETTINGS_KEY, Settings, settings_of
 from .config.load import load_config
@@ -43,6 +44,7 @@ from .inputs.rows import Mode
 from .runner import RunDir, build_plan
 from .runner.control import clear_cancel_request, write_manifest
 from .runner.plan import check_no_override_conflict
+from .runner.postrun import GC_LEVELS
 
 
 @click.group(context_settings=CONTEXT_SETTINGS)
@@ -208,6 +210,40 @@ def validate(
 @click.option("--n-poses", "top_n", type=int, default=None, help="MD に回すポーズ数。")
 @click.option("--seed", type=int, default=None, help="乱数の種。")
 @click.option(
+    "--rows",
+    "row_filter",
+    default=None,
+    help="この ID の行だけを走らせる（カンマ区切り）。**入力 CSV は変えない**ので、"
+    "同じ入力で行ごとに分けて流せる。",
+)
+@click.option(
+    "--keep",
+    type=click.Choice(GC_LEVELS),
+    default=None,
+    help="終わったあとに残す度合い。`output.keep` を上書きし、最後に `gc` と同じ掃除をする。",
+)
+@click.option(
+    "--max-runtime",
+    type=float,
+    default=None,
+    help="この秒数を超えたら中断を要求する（`cancel` と同じ経路でチェックポイントする）。",
+)
+@click.option(
+    "--resume/--no-resume",
+    "resume",
+    default=True,
+    show_default=True,
+    help="完了した MD を飛ばすか。**既定は飛ばす。** `--no-resume` は完了記録を無視して"
+    "全部やり直す（`--force-rerun md` と同じ）。",
+)
+@click.option(
+    "--force-rerun",
+    "force_rerun",
+    default=None,
+    help="このステージを完了記録に関わらずやり直す（いまは `md` のみ）。危険な操作なので"
+    "**フラグが確認そのもの**である。",
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     help="計画だけを出す。**着手前にコストを知るための口。** plan.json 以外は書かない。",
@@ -227,6 +263,11 @@ def run(
     replicas: int | None,
     top_n: int | None,
     seed: int | None,
+    row_filter: str | None,
+    keep: str | None,
+    max_runtime: float | None,
+    resume: bool,
+    force_rerun: str | None,
     dry_run: bool,
 ) -> None:
     """ワークフローを走らせる。
@@ -259,6 +300,20 @@ def run(
     # **CLI のフラグと行の指定が衝突していたら、ここで拒む。** 黙って片方を
     # 選ぶと、利用者は 100 ns を頼んで 2 ns を得る（実測で踏んだ）。
     check_no_override_conflict(report.rows, ns=ns, replicas=replicas, n_poses=top_n)
+
+    # **行を絞る。** 入力 CSV は変えないので、同じ入力で行ごとに分けて流せる。
+    # 知らない ID は黙って無視しない（絞ったつもりで全部走るのを防ぐ）。
+    if row_filter:
+        wanted = [name.strip() for name in row_filter.split(",") if name.strip()]
+        known = {row.row_id for row in report.rows}
+        unknown = [name for name in wanted if name not in known]
+        if unknown:
+            raise UsageError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"--rows に無い ID がある: {', '.join(unknown)}",
+                f"入力にある ID は {', '.join(sorted(known))}",
+            )
+        report.rows = [row for row in report.rows if row.row_id in wanted]
     plan = build_plan(report.rows, config, typed_mode, [gpu.uuid for gpu in pool])
 
     directory = RunDir.create(output_dir)
@@ -303,14 +358,29 @@ def run(
             pool,
             # 再開の判定に使うフィンガープリント。**科学的な設定だけ**を入れる
             # （`resources` は入れない。GPU を変えただけで全部やり直すのは馬鹿げている）。
-            made_from={
-                "md": config.md.model_dump(),
-                "prep": config.prep.model_dump(),
-                "membrane": config.membrane.model_dump(),
-                "seed": config.seed,
-            },
+            # 再開の判定に使うフィンガープリント。**`--no-resume` と
+            # `--force-rerun md` は、意図的に一致しない値を混ぜて無効化する**
+            # （記録を消すのではなく、比較を外させる。消すと「いつ完了したか」が
+            # 失われ、後から何が起きたか追えなくなる）。
+            made_from=(
+                {
+                    "md": config.md.model_dump(),
+                    "prep": config.prep.model_dump(),
+                    "membrane": config.membrane.model_dump(),
+                    "seed": config.seed,
+                }
+                if resume and force_rerun not in ("md",)
+                else {"force_rerun": time.time()}
+            ),
+            max_runtime_s=max_runtime,
         )
         # **部分失敗でも形は同じ。** 呼び出し側は `n_failed` と `failed[]` を読む。
+        # **`--keep` の掃除は最後に。** 解析が終わってから捨てる
+        # （先に捨てると解析できない。`gc` と同じ実装を呼ぶ）。
+        if keep is not None:
+            from .runner.postrun import collect_garbage
+
+            payload["gc"] = collect_garbage(directory.path, keep)
         jsonio.emit(jsonio.ok(payload), fmt=settings.fmt)
         if code != ExitCode.OK:
             raise SystemExit(code)
@@ -354,56 +424,6 @@ def _run_overrides(
     if seed is not None:
         overrides["seed"] = seed
     return overrides
-
-
-# --------------------------------------------------------------------------
-# stage（1 ステージだけを走らせる口。スーパーバイザもここを呼ぶ）
-# --------------------------------------------------------------------------
-@cli.group(name="stage")
-def stage_group() -> None:
-    """1 ステージだけを走らせる。
-
-    **`run` が内部で使う口でもある。** MD はジョブごとに別プロセスで走るので、
-    スーパーバイザが `stage md-run` を起動する。同じコマンドを手で叩けるので、
-    失敗した 1 ジョブだけを再実行・デバッグできる。
-    """
-
-
-@stage_group.command(name="md-run")
-@click.option("--output", "output_dir", required=True, help="run ディレクトリ。")
-@click.option(
-    "--job-id",
-    "job_id",
-    required=True,
-    help="走らせるジョブ（`<row_id>/pose_<p>/rep_<r>`）。",
-)
-@click.option(
-    "--config", "config_path", default=None, help="設定 YAML。省くと run の解決済み設定。"
-)
-@click.pass_context
-def stage_md_run(ctx: click.Context, output_dir: str, job_id: str, config_path: str | None) -> None:
-    """MD の 1 ジョブ（1 ポーズ × 1 レプリカ）を走らせる。
-
-    `job.json` の `completed_ns` から再開する。SIGTERM を受けるとチェックポイントを
-    書いて **exit 130** を返し、同じコマンドで続けられる。
-
-    **GPU の指定はこのコマンドの引数ではない。** 親が `CUDA_VISIBLE_DEVICES` に
-    GPU の UUID を入れて渡す（OpenMM を import する前に効かせる必要があるため）。
-    """
-    from .runner.md_job import JobInterrupted, run_md_job
-
-    settings = settings_of(ctx)
-    run_dir = RunDir(Path(output_dir))
-    # 既定は run ディレクトリの解決済み設定。ジョブごとに設定が変わらないことが
-    # 再現性の前提なので、`--config` は明示的に上書きしたいときだけ使う。
-    resolved = config_path or (str(run_dir.config_path) if run_dir.config_path.exists() else None)
-    config = load_config(resolved, {})
-    try:
-        payload = run_md_job(output_dir, job_id, config)
-    except JobInterrupted as interrupted:
-        jsonio.emit(jsonio.ok(interrupted.payload), fmt=settings.fmt)
-        raise SystemExit(ExitCode.INTERRUPTED) from None
-    jsonio.emit(jsonio.ok(payload), fmt=settings.fmt)
 
 
 # --------------------------------------------------------------------------
@@ -553,6 +573,10 @@ def _debug_requested(args: list[str]) -> bool:
 # 向きを片方向にしておかないと循環 import になる。
 for _command in _postrun.COMMANDS:
     cli.add_command(_command)
+
+# **`stage` も別モジュールにある**（`cli_stage.py`）。1 ステージだけを走らせる口で、
+# スーパーバイザが子プロセスから呼ぶ経路でもある。
+cli.add_command(_stage.stage_group)
 
 
 # `[project.scripts]` の `kagigata = "kagigata.cli:main"` は、console_scripts の

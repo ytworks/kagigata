@@ -423,3 +423,46 @@ def test_atom_names_from_every_run_are_kept(analysed: Any) -> None:
         assert item.metrics["protein_atoms"] or item.metrics["ligand_atom_names"], (
             f"どちらの原子名も空: {item.metrics['interaction_type']}"
         )
+
+
+def test_every_output_column_is_either_filled_or_structurally_empty(
+    rows: list[dict[str, Any]],
+) -> None:
+    """**94 列のうち「未実装で空」が無いこと。**
+
+    実装前は 13 列が空で、うち 6 列は**全 run を通じて一度も埋まったことが
+    なかった**（`ligand_atom_names` / `ligand_feature_env_smiles` /
+    `interaction_subtype` / `ligand_res_rel_burial` / `secondary_structure` /
+    `pocket_state_id` ＋ `n_pocket_states_observed` / `protein_sidechain_rmsf`）。
+    列があるのに永久に空なのは、契約としては嘘である。
+
+    この入力（PPI、ポーズ 1 つ、芳香環の積み重なり無し、挿入コード無し）で
+    構造的に空になるものだけを許す。それ以外が空なら実装の抜けである。
+    """
+    structurally_empty = {
+        "protein_icode",  # 挿入コードを持つ残基が無い
+        "interaction_subtype",  # F2F / E2F が成立していない（有効にはしてある）
+        "ligand_group",  # 残基グループの表に無い残基
+        "binding_mode_id",  # ポーズが 1 つ
+        "notes",  # 特記事項なし
+        "flags",  # フラグなし
+        "occupancy_ci95_lo",  # n_eff < 10 の行がある
+        "occupancy_ci95_hi",
+        "sigma_between_run",  # 1 run なので run 間σは出さない
+        "r68",
+        "r90",
+        "dir_cone_halfangle_deg",  # 方向を持たない種
+        "direction_x",
+        "direction_y",
+        "direction_z",
+        "cov_axis1_xyz",
+        "anisotropy",
+        "rmsf",
+        "subsite_occupancy",
+        "tau_int_ns",
+    }
+    always_empty = {
+        name for name in rows[0] if all(str(row.get(name, "")).strip() == "" for row in rows)
+    }
+    unexpected = sorted(always_empty - structurally_empty)
+    assert not unexpected, f"未実装で空の列がある: {unexpected}"

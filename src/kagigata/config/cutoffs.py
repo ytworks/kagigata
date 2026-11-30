@@ -37,6 +37,25 @@ PRESENCE_CUTOFFS: Final[dict[str, dict[str, Any]]] = {
     "PiCation": {"distance": 4.5, "angle": (0, 30)},
     "XBDonor": {"distance": 3.5, "AXD_angle": (130, 180), "XAR_angle": (80, 140)},
     "XBAcceptor": {"distance": 3.5, "AXD_angle": (130, 180), "XAR_angle": (80, 140)},
+    # **芳香環の積み重なり。F2F と E2F を別に取る。**
+    #
+    # ProLIF の `PiStacking` は両者の合成だが、**環の置き方が違うので潰すと
+    # 設計指示が失われる**（計画 §1.3）。したがって合成版は使わず、下位種を
+    # 別の相互作用として有効にし、`interaction_subtype` に出す。
+    #
+    # **有効にしていなかったので、検証した全系で π スタッキングが 1 件も
+    # 出ていなかった**（実測）。MDM2–p53 のように芳香サブサイトが正解の系で、
+    # 正解の一部を検出できていなかったことになる。
+    #
+    # 値は ProLIF の既定（F2F 5.5 Å / 面の角 0-35° / 法線-重心の角 0-33°、
+    # E2F 6.5 Å / 50-90° / 0-30° / 交差半径 1.5 Å）。
+    "FaceToFace": {"distance": 5.5, "plane_angle": (0, 35), "normal_to_centroid_angle": (0, 33)},
+    "EdgeToFace": {
+        "distance": 6.5,
+        "plane_angle": (50, 90),
+        "normal_to_centroid_angle": (0, 30),
+        "intersect_radius": 1.5,
+    },
     "MetalDonor": {"distance": 2.8},
     "MetalAcceptor": {"distance": 2.8},
 }
@@ -51,6 +70,14 @@ STRICT_CUTOFFS: Final[dict[str, dict[str, Any]]] = {
     "PiCation": {"distance": 4.2, "angle": (0, 20)},
     "XBDonor": {"distance": 3.3, "AXD_angle": (150, 180), "XAR_angle": (80, 140)},
     "XBAcceptor": {"distance": 3.3, "AXD_angle": (150, 180), "XAR_angle": (80, 140)},
+    # strict は距離を詰め、面の角を狭める（他の種と同じ方針）。
+    "FaceToFace": {"distance": 4.5, "plane_angle": (0, 25), "normal_to_centroid_angle": (0, 25)},
+    "EdgeToFace": {
+        "distance": 5.5,
+        "plane_angle": (60, 90),
+        "normal_to_centroid_angle": (0, 22),
+        "intersect_radius": 1.5,
+    },
     "MetalDonor": {"distance": 2.5},
     "MetalAcceptor": {"distance": 2.5},
 }
