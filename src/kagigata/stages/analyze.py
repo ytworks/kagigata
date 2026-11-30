@@ -351,6 +351,8 @@ def _group_observations(
             group.points.append(point)
             # run ごとにも持つ（`sigma_between_run` の分離に要る）。
             group.points_by_run.setdefault(inputs.run_id, []).append(point)
+            # どのフレームの点かも持つ（`frames.parquet` に座標を書くため）。
+            group.frames_by_run.setdefault(inputs.run_id, []).append(int(observation.frame))
             direction = _direction_for(mapping.direction, coordinates, observation, point)
             if direction is not None:
                 group.directions.append(direction)
@@ -531,6 +533,7 @@ def analyze(
             existing.series_by_run.update(group.series_by_run)
             existing.points.extend(group.points)
             existing.points_by_run.update(group.points_by_run)
+            existing.frames_by_run.update(group.frames_by_run)
             existing.directions.extend(group.directions)
             existing.distances.extend(group.distances)
             existing.angles.extend(group.angles)

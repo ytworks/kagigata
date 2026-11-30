@@ -31,15 +31,12 @@ from ..files import atomic_write_json, read_json
 from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow
 from ..seeds import seed_for
 from ..specs import PoseSpec
+from .failure import PipelineError, _no_inputs_error
 from .md_job import SYSTEM_DIRNAME
 from .rundir import RunDir
 from .supervisor import JobState, MDJob, Supervisor
 
 Row = SmallMoleculeRow | PpiRow
-
-
-class PipelineError(KagigataError):
-    """ステージの接続で止まった。"""
 
 
 #: ポーズの仕様を置くファイル名。`pose_<n>/` に入る。
@@ -298,103 +295,6 @@ def run_row(
     return result
 
 
-#: ジョブのログに出たら「環境の失敗」と見なす文字列。
-#:
-#: **全部実測で踏んだ。** barnase の検証中に GPU 7 が使用率 100%・メモリ 0 MiB・
-#: プロセス 0 で固まり（`PROGRESS.md` が記録している Xid 後の症状）、
-#: cuPotential のカーネルが `unspecified launch failure` で落ちた。
-CUDA_FAILURE_SIGNATURES = (
-    "unspecified launch failure",
-    "CUDA_ERROR_LAUNCH_FAILED",
-    "CUDA_ERROR_ILLEGAL_ADDRESS",
-    "CUDA_ERROR_OUT_OF_MEMORY",
-    "does not support all required kernels",
-    "CUDA error",
-    "cuStreamSynchronize",
-    "no CUDA-capable device",
-)
-
-
-def _job_log_tail(entry: dict[str, Any], limit: int = 4000) -> str:
-    """失敗したジョブのログの末尾。分類の根拠にする。"""
-    path = entry.get("log")
-    if not path:
-        return ""
-    try:
-        text = Path(str(path)).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return text[-limit:]
-
-
-def _no_inputs_error(row: Row, md_summary: dict[str, Any]) -> PipelineError:
-    """解析できる軌道が無いときのエラー。**理由で分類する。**
-
-    計画 §5 が要求しているのはこれである —「全ポーズ棄却時は専用終了コードで
-    『安定ポーズなし』を返す。**AI 呼び出し側が「クラッシュ」と「科学的に空」を
-    区別できる必要がある**」。
-
-    **実測で踏んだ症状。** GPU が固まって MD が落ちたのに `no_stable_pose` と
-    報告された。barnase–barstar は**剛直界面の陽性対照**なので、エージェントが
-    読めば「安定な複合体を作らない」と結論する — 真実の逆である。
-
-    したがって:
-
-    - ジョブが CUDA / ドライバの失敗で落ちた → **環境の失敗**（科学的結論ではない）
-    - 中断されている → 再開できる（科学的結論ではない）
-    - ジョブは完走したが解析できる軌道が無い → **ここで初めて** `no_stable_pose`
-    """
-    failed = list(md_summary.get("failed") or [])
-    n_done = int(md_summary.get("n_done") or 0)
-    n_interrupted = int(md_summary.get("n_interrupted") or 0)
-    counts = f"（完了 {n_done} / 失敗 {md_summary.get('n_failed')} / 中断 {n_interrupted}）"
-
-    cuda_hits: list[str] = []
-    for entry in failed:
-        tail = _job_log_tail(entry)
-        for signature in CUDA_FAILURE_SIGNATURES:
-            if signature in tail:
-                cuda_hits.append(f"{entry.get('job_id')}: {signature}")
-                break
-    if cuda_hits:
-        return PipelineError(
-            ErrorCode.CUDA_PLATFORM_UNAVAILABLE,
-            f"{row.row_id}: MD が CUDA の失敗で落ちた{counts}。"
-            f"**これは科学的な結論ではない** — {'; '.join(cuda_hits[:3])}",
-            "GPU が壊れている疑いがある。`kagigata doctor --require-cuda` で"
-            "実際に積分できるかを確かめ、別の GPU を `--gpu-ids` に指定して再実行すること"
-            "（使用率 100% かつメモリ 0 MiB かつプロセス 0 は、固まった GPU の症状）",
-            details={"md": md_summary, "cuda_failures": cuda_hits},
-        )
-
-    if n_interrupted:
-        return PipelineError(
-            ErrorCode.RESUME_STATE_MISSING,
-            f"{row.row_id}: 解析できる MD が無く、{n_interrupted} 本が中断されている"
-            f"{counts}。**これは科学的な結論ではない**",
-            "同じコマンドで再開すること（完了した MD は再実行しない）",
-            details={"md": md_summary},
-        )
-
-    if failed:
-        return PipelineError(
-            ErrorCode.MD_FAILED,
-            f"{row.row_id}: MD が全部失敗した{counts}。**これは科学的な結論ではない**",
-            "ジョブのログ（`kagigata status --output DIR` が場所を返す）を見ること",
-            details={"md": md_summary},
-        )
-
-    # ここまで来たら、ジョブは完走したのに解析できる軌道が無い。**科学的に空**。
-    return PipelineError(
-        ErrorCode.NO_STABLE_POSE,
-        f"{row.row_id}: MD は完走したが、解析できる軌道が 1 本も無い{counts}。"
-        "ポーズが品質管理で棄却されたか、軌道が捨てられている",
-        "`kagigata status --output DIR` で棄却の理由を見ること。"
-        "`gc --level results` で軌道を捨てていないかも確かめること",
-        details={"md": md_summary},
-    )
-
-
 def analyse_and_export(
     row: Row,
     poses: list[PoseSpec],
@@ -414,9 +314,10 @@ def analyse_and_export(
     並べて比べることになるので付けない（`rank` は各モード内の値）。
     """
     from ..exports.csv_out import rows_for, write_csv
-    from ..exports.kagiana_query import write_query
+    from ..exports.kagiana_query import write_queries_per_mode
     from ..exports.pymol_out import write_pymol
     from ..exports.sidecar import build_provenance, write_provenance
+    from ..io.frames import FRAMES_NAME, frame_rows, write_frames
     from ..stages.analyze import analyze
 
     target_ns = row.md_ns or config.md.ns
@@ -425,6 +326,10 @@ def analyse_and_export(
     reference_pdb = str(row.pdb_path)
 
     rows: list[dict[str, Any]] = []
+    #: ポーズごとの行。**kagiana のクエリはポーズごとに出す。**
+    rows_by_pose: dict[int, list[dict[str, Any]]] = {}
+    #: フレーム単位の生記録。軌道を捨てても統計を再計算できるようにする。
+    frame_records: list[dict[str, Any]] = []
     diagnostics: dict[str, Any] = {}
     versions: dict[str, str] = {}
     n_ranked = 0
@@ -440,22 +345,34 @@ def analyse_and_export(
             # **どのポーズの結果かを行に残す。** これが無いと、別の結合モードの
             # 行が混ざったまま 1 つの表として読まれる。
             item.metrics["binding_mode_id"] = f"pose_{pose_index}"
-        rows.extend(
-            rows_for(
-                analysis.ranked,
-                source_mode=row.mode,
-                reference_pdb=reference_pdb,
-                n_poses=len(poses),
-                n_replicas=len(runs),
-                row_id=row.row_id,
-            )
+        pose_rows = rows_for(
+            analysis.ranked,
+            source_mode=row.mode,
+            reference_pdb=reference_pdb,
+            n_poses=len(poses),
+            n_replicas=len(runs),
+            row_id=row.row_id,
         )
+        rows_by_pose[pose_index] = pose_rows
+        rows.extend(pose_rows)
+        frame_records.extend(frame_rows([item.group for item in analysis.ranked]))
     analysis_versions = versions
     csv_path = write_csv(exports / "pharmacophores.csv", rows)
     pml_path = write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
-    query_path, n_points = write_query(
-        exports / "kagiana_query.csv", rows, top_k=config.output.kagiana_top_k
-    )
+
+    # **フレーム単位の生記録を書く。** 書いていなかったので、`gc --level results`
+    # が「parquet があるから軌道を捨ててよい」という前提のまま軌道を消していた
+    # （レビュー指摘 [P1]）。集計 CSV だけでは共起・寿命・別のブロック長での
+    # 信頼区間を復元できない。
+    frames_path = write_frames(exports / FRAMES_NAME, frame_records)
+
+    # **kagiana のクエリは結合モードごとに出す。** 1 つにまとめると、
+    # ポーズごとに 1 から振り直した順位が混ざり、**実際には共存しなかった点が
+    # 同一分子への必須条件になる**（kagiana は全点一致を要求する。
+    # レビュー指摘 [P1]）。
+    queries = write_queries_per_mode(exports, rows_by_pose, top_k=config.output.kagiana_top_k)
+    query_path = queries[0]["path"] if queries else ""
+    n_points = sum(int(entry["n_points"]) for entry in queries)
     provenance = build_provenance(
         config,
         mode=row.mode,
@@ -494,6 +411,12 @@ def analyse_and_export(
             "pharmacophores_csv": str(csv_path),
             "pymol": str(pml_path),
             "kagiana_query": str(query_path),
+            # **結合モードごとのクエリを全部返す。** ポーズが複数あるときは
+            # どれを使うかを利用者が決める（こちらが「正しいポーズ」を選んで
+            # はいけない。それは利用者の仮説である）。
+            "kagiana_queries": queries,
+            # フレーム単位の生記録。これがあるから軌道を捨てても統計を再計算できる。
+            "frames": str(frames_path),
             "provenance": str(provenance_path),
             "n_query_points": n_points,
         },

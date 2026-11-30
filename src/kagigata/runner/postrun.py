@@ -34,6 +34,7 @@ from ..analysis.rank import TIER_ORDER, score_of, tier_of
 from ..config.schema import Config
 from ..errors import ExitCode, KagigataError
 from ..exports import write_csv, write_pymol, write_query
+from ..io.frames import FRAMES_NAME
 from ..io.schema import RANKING_VERSION
 
 #: 出力が置かれる場所（run ディレクトリから見た相対）。
@@ -376,6 +377,24 @@ def collect(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]
     return {"rows": out}
 
 
+def _rows_without_frame_records(root: Path) -> list[str]:
+    """フレーム単位の記録が無い行の ID。`gc --level results` の番として使う。
+
+    parquet が無い環境では CSV に落としているので、どちらかがあればよい。
+    """
+    missing: list[str] = []
+    for row_dir in sorted((root / ROWS_DIRNAME).glob("*")):
+        if not row_dir.is_dir():
+            continue
+        exports = row_dir / EXPORTS_DIRNAME
+        if (
+            not (exports / FRAMES_NAME).exists()
+            and not (exports / FRAMES_NAME).with_suffix(".csv").exists()
+        ):
+            missing.append(row_dir.name)
+    return missing
+
+
 def _matching(root: Path, patterns: tuple[str, ...]) -> list[Path]:
     found: list[Path] = []
     for pattern in patterns:
@@ -407,6 +426,23 @@ def collect_garbage(run_dir: str | Path, level: str, *, dry_run: bool = False) -
     if level in ("analysis", "results"):
         targets.extend(_matching(root, CHECKPOINT_GLOBS))
     if level == "results":
+        # **フレーム単位の記録が無い run の軌道は消さない。**
+        #
+        # `results` の前提は「統計は `frames.parquet` から再計算できるので
+        # 軌道は捨ててよい」である（計画 §7）。その parquet が無いまま消すと、
+        # **共起・寿命・別のブロック長での信頼区間が復元不能になる**
+        # （レビュー指摘 [P1]: 書き出す経路自体が無かった）。前提が成り立って
+        # いないときに前提つきの操作をしてはいけない。
+        missing = _rows_without_frame_records(root)
+        if missing:
+            raise PostRunError(
+                "frame_records_missing",
+                f"{len(missing)} 行に {FRAMES_NAME} が無いので軌道を消さない"
+                f"（例: {', '.join(missing[:3])}）。"
+                "消すと共起・寿命・別のブロック長での信頼区間が復元できなくなる",
+                f"`kagigata analyze --output {root} --reanalyze` で生記録を作ってから"
+                "もう一度実行するか、`--level analysis` で止めること",
+            )
         targets.extend(_matching(root, TRAJECTORY_GLOBS))
 
     freed = sum(path.stat().st_size for path in targets)

@@ -842,7 +842,7 @@ def test_a_cuda_failure_is_not_reported_as_an_absent_pose(tmp_path: Path) -> Non
     結論する — 真実の逆である。
     """
     from kagigata.errors import ErrorCode
-    from kagigata.runner.pipeline import _no_inputs_error
+    from kagigata.runner.failure import _no_inputs_error
 
     log = tmp_path / "job.log"
     log.write_text(
@@ -864,7 +864,7 @@ def test_a_cuda_failure_is_not_reported_as_an_absent_pose(tmp_path: Path) -> Non
 def test_an_interrupted_row_is_not_reported_as_an_absent_pose(tmp_path: Path) -> None:
     """中断も科学的な結論ではない。再開できると言うこと。"""
     from kagigata.errors import ErrorCode
-    from kagigata.runner.pipeline import _no_inputs_error
+    from kagigata.runner.failure import _no_inputs_error
 
     summary = {"n_done": 0, "n_failed": 0, "n_interrupted": 2, "failed": []}
     error = _no_inputs_error(ppi("x"), summary)
@@ -879,7 +879,7 @@ def test_completed_jobs_without_trajectories_are_a_scientific_result(tmp_path: P
     呼び出し側の分岐が全部狂う。
     """
     from kagigata.errors import ErrorCode
-    from kagigata.runner.pipeline import _no_inputs_error
+    from kagigata.runner.failure import _no_inputs_error
 
     summary = {"n_done": 3, "n_failed": 0, "n_interrupted": 0, "failed": []}
     error = _no_inputs_error(ppi("x"), summary)

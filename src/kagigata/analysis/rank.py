@@ -73,6 +73,13 @@ class GroupedObservations:
     #: `protein_atom_names` で出していたのに、リガンド側は列だけあって
     #: 空のままだった。
     ligand_atom_names: set[str] = field(default_factory=set)
+    #: `points_by_run` の各点がどのフレームのものか。
+    #:
+    #: **`frames.parquet` に座標を書くのに要る**（点は観測の順に積むだけなので、
+    #: 点の本数から成立フレームを逆算すると合わない。点が定義できない観測が
+    #: あるため）。一度「消費者が無い」として外したが、フレーム単位の生記録を
+    #: 書くようになって消費者ができた。
+    frames_by_run: dict[str, list[int]] = field(default_factory=dict)
     #: リガンド側で関与した原子の番号（部分集合トポロジ）。
     #: `ligand_feature_env_smiles` を作るのに要る（名前では分子の中の位置が決まらない）。
     ligand_atom_indices: set[int] = field(default_factory=set)

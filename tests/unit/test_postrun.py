@@ -41,12 +41,20 @@ def _row(**values: Any) -> dict[str, Any]:
     return row
 
 
-def _run_dir(tmp_path: Path, rows: list[dict[str, Any]]) -> Path:
-    """`run` が書いたのと同じ形の run ディレクトリを作る。"""
+def _run_dir(tmp_path: Path, rows: list[dict[str, Any]], *, with_frames: bool = True) -> Path:
+    """`run` が書いたのと同じ形の run ディレクトリを作る。
+
+    `with_frames` は `frames.parquet` を置くかどうか。**`gc --level results` は
+    これが無いと軌道を消さない**（消すと統計が復元不能になるため）。
+    """
+    from kagigata.io.frames import FRAMES_NAME, write_frames
+
     run_dir = tmp_path / "out"
     exports = run_dir / "rows" / "r1" / "exports"
     exports.mkdir(parents=True)
     write_csv(exports / "pharmacophores.csv", rows)
+    if with_frames:
+        write_frames(exports / FRAMES_NAME, [])
     return run_dir
 
 
@@ -497,12 +505,46 @@ def test_reanalysis_refuses_a_run_without_pose_specs(tmp_path: Path) -> None:
 
 
 def test_reanalysis_refuses_a_run_whose_trajectories_were_collected(tmp_path: Path) -> None:
-    """`gc --level results` で軌道を捨てた run は、そう言って落ちること。"""
+    """軌道を捨てた run は、そう言って落ちること。
+
+    **`gc` は生記録が無ければ軌道を消さない**ようになったので、ここでは
+    生記録を置いたうえで `results` まで掃除してから再解析を試す。
+    「掃除したら再解析できない」は仕様であり、`gc` の `note` にも書いてある。
+    """
     pytest.importorskip("prolif")
+    from kagigata.io.frames import FRAMES_NAME, write_frames
     from kagigata.runner.postrun import collect_garbage, reanalyze
 
     directory, row_id = _synthetic_run(tmp_path / "out")
+    write_frames(directory.row_dir(row_id) / "exports" / FRAMES_NAME, [])
     collect_garbage(tmp_path / "out", "results")
     with pytest.raises(PostRunError, match="軌道"):
         reanalyze(tmp_path / "out")
-    _ = directory, row_id
+
+
+def test_gc_refuses_to_delete_trajectories_without_frame_records(tmp_path: Path) -> None:
+    """**退行テスト。生記録が無いのに軌道を消していた。**
+
+    レビュー指摘 [P1]: `gc --level results` の前提は「統計は `frames.parquet`
+    から再計算できるので軌道は捨ててよい」である（計画 §7）。ところが
+    **その parquet を書き出す経路自体が無かった**。消すと共起・寿命・別の
+    ブロック長での信頼区間が復元できなくなる。
+
+    前提が成り立っていないときに前提つきの操作をしてはいけない。
+    """
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
+    _with_artifacts(run_dir)
+    with pytest.raises(PostRunError, match="frames"):
+        collect_garbage(run_dir, "results")
+
+    # `analysis` までなら通る（軌道を消さないので前提が要らない）。
+    collect_garbage(run_dir, "analysis")
+
+
+def test_gc_deletes_trajectories_once_frame_records_exist(tmp_path: Path) -> None:
+    """生記録があれば軌道を消す（偽の拒否をしない）。"""
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=True)
+    paths = _with_artifacts(run_dir)
+    collect_garbage(run_dir, "results")
+    assert not paths["trajectory"].exists()
+    assert paths["csv"].exists()

@@ -77,3 +77,40 @@ def write_query(path: str | Path, rows: list[dict[str, Any]], top_k: int = 4) ->
 
 
 __all__ = ["COLUMNS", "select_points", "write_query"]
+
+
+def write_queries_per_mode(
+    exports_dir: Any, rows_by_pose: dict[int, list[dict[str, Any]]], *, top_k: int
+) -> list[dict[str, Any]]:
+    """**結合モードごとに** kagiana のクエリを出す。
+
+    レビュー指摘 [P1]: 全ポーズの行を 1 つの `write_query` に渡していた。
+    順位はポーズごとに 1 から振り直されるので、上位 2 点に**別々のポーズの
+    1 位**が入る。kagiana は全点一致を要求するので、**実際には共存しなかった点が
+    同一分子への必須条件になる**。
+
+    ポーズが 1 つなら従来どおり `kagiana_query.csv`。複数あるときは
+    `kagiana_query.pose_<n>.csv` を出し、どれを使うかは利用者が決める
+    （こちらが「正しいポーズ」を選んではいけない。それは MD が答える問いでは
+    なく、利用者の仮説である）。
+    """
+    from pathlib import Path
+
+    directory = Path(exports_dir)
+    written: list[dict[str, Any]] = []
+    poses = sorted(rows_by_pose)
+    for pose_index in poses:
+        rows = rows_by_pose[pose_index]
+        if not rows:
+            continue
+        name = "kagiana_query.csv" if len(poses) == 1 else f"kagiana_query.pose_{pose_index}.csv"
+        path, n_points = write_query(directory / name, rows, top_k=top_k)
+        written.append(
+            {
+                "path": str(path),
+                "binding_mode_id": f"pose_{pose_index}",
+                "n_points": n_points,
+                "top_k": top_k,
+            }
+        )
+    return written
