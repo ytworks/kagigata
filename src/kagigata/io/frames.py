@@ -70,10 +70,13 @@ COVERAGE_NAME = "frames_coverage.json"
 #: `gc` が「古い形式で原子対・幾何の列が足りない記録」や「セグメントの一覧を
 #: 持たない網羅性の記録」を受け取らないようにするための番号（レビュー指摘 [P1]）。
 #:
+#: 5 — セグメントの同定に SHA-256 と相対パスを足した。**同名・同サイズで
+#: 内容の違うファイル**（強制再実行で退避した旧試行と現行）を区別できて
+#: いなかったので、未解析の軌道が消えていた。
 #: 4 — フレーム記録に `binding_mode_id` を足した（共起の照合をポーズに絞る）。
 #: 3 — 網羅性の記録に `segments`（解析したセグメントの名前と大きさ）を足した。
 #: 2 — フレーム記録に原子対と幾何の列を足した。
-FRAMES_FORMAT = 4
+FRAMES_FORMAT = 5
 
 #: この列が無い記録は使えない。**再解析に必須の列だけ**を挙げる。
 #: 統計を再計算するには (run, frame) と成立・幾何・関与原子が要る。
@@ -95,20 +98,44 @@ REQUIRED_FRAME_COLUMNS: tuple[str, ...] = (
 )
 
 
-def segment_identity(path: str | Path) -> dict[str, Any]:
-    """軌道セグメントの同定情報。**名前と大きさ**で十分である。
+def segment_identity(path: str | Path, root: str | Path | None = None) -> dict[str, Any]:
+    """軌道セグメントの同定情報。**内容のハッシュまで取る。**
 
-    セグメントは**追記しない**設計（`traj.000.xtc`, `traj.001.xtc` と番号を
-    振る。計画 §7）なので、一度書かれたファイルの中身は変わらない。
-    したがって (名前, バイト数) が同一性の十分な証拠になる。
-    中身のハッシュは 17 MB × ポーズ数ぶん読むことになるので取らない。
+    レビュー指摘 [P1]: (名前, バイト数) で同一性を見ていたので、**強制再実行で
+    旧試行を `previous.0/` へ退避し、同じ名前・同じ大きさで内容の違う XTC を
+    置くと、未解析の現行ファイルが削除された**。実測 — 40 フレームの 2 本は
+    どちらも 122,152 バイトで、SHA-256 だけが違う。
+
+    セグメントは追記しない設計なので中身は変わらない。だから**内容のハッシュが
+    同一性の証拠**になる。17 MB × ポーズ数を解析のたびに 1 回読むコストは、
+    「未解析の軌道を失う」という取り返しのつかない損失に対して安い。
+
+    `root` を渡すとそこからの相対パスも残す（`previous.<n>/` の下にある
+    同名ファイルと区別するため）。
     """
+    import hashlib
+
     target = Path(path)
     try:
         size = int(target.stat().st_size)
     except OSError:
         size = -1
-    return {"name": target.name, "size": size}
+    digest = ""
+    try:
+        hasher = hashlib.sha256()
+        with target.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
+    except OSError:
+        digest = ""
+    identity: dict[str, Any] = {"name": target.name, "size": size, "sha256": digest}
+    if root is not None:
+        try:
+            identity["path"] = str(target.resolve().relative_to(Path(root).resolve()))
+        except (OSError, ValueError):
+            identity["path"] = target.name
+    return identity
 
 
 def write_coverage(

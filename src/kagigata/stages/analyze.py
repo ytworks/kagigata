@@ -396,7 +396,14 @@ def analyze(
                 merged[group.key] = group
                 continue
             existing.series_by_run.update(group.series_by_run)
+            # **座標とフラグは同じ順序で結合する。**
+            #
+            # レビュー指摘 [P1]: `points` だけを伸ばして `point_fdef_flags` を
+            # 置いていたので、2 本の run を結合すると**座標 200 件・フラグ
+            # 100 件**になった。サブサイトごとの判定は添字でフラグを引くので、
+            # **run の順序だけで検索点が 0 点／1 点に変わった**。
             existing.points.extend(group.points)
+            existing.point_fdef_flags.extend(group.point_fdef_flags)
             existing.points_by_run.update(group.points_by_run)
             existing.frames_by_run.update(group.frames_by_run)
             existing.directions.extend(group.directions)

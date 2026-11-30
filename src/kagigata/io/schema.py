@@ -387,8 +387,17 @@ _METRICS: Final[tuple[Column, ...]] = (
         "`nested_run_then_block`（外側 run・内側ブロックの二段）／"
         "`zero_failure_exact`（全 run が同じ定数。ゼロ失敗の厳密境界）／"
         "`between_run_only`（run ごとに定数で値が違う）／"
-        "`exact_binomial_degenerate_resample`（再標本が退化したので標本数だけ"
-        "から出した）。**空なら区間を出していない**",
+        "**空なら区間を出していない**",
+        nullable=True,
+    ),
+    _c(
+        "ci_method",
+        "string",
+        "metrics",
+        "`occupancy_ci95_lo/hi` の**計算方法**（根拠とは別の事実）。"
+        "`percentile_bootstrap` / `exact_bound`（ゼロ失敗の厳密境界）／"
+        "`run_bootstrap` / `exact_binomial_degenerate_resample`"
+        "（再標本化が退化したので標本数だけから出した）",
         nullable=True,
     ),
     _c(
@@ -540,38 +549,8 @@ CORE_COLUMN_NAMES: Final[tuple[str, ...]] = tuple(column.name for column in COLU
 BY_NAME: Final[dict[str, Column]] = {column.name: column for column in COLUMNS}
 
 
-def output_csv_schema() -> dict[str, object]:
-    """`kagigata schema output-csv` が出す内容。
+from .contract import output_csv_schema  # noqa: E402
 
-    手書きの表ではなくこのモジュールから作るので、実装とずれ得ない。
-    """
-    return {
-        "title": "kagigata pharmacophores.csv",
-        "analysis_version": ANALYSIS_VERSION,
-        "ranking_version": RANKING_VERSION,
-        "coord_frame": COORD_FRAME,
-        "row_meaning": (
-            "1行 = (結合モード, タンパク質残基, 相互作用の種類, リガンドフィーチャ, サブサイト)。"
-            "ティア順、次にスコア順に並ぶ"
-        ),
-        "claims": CLAIMS,
-        "vocabularies": {
-            "tier": list(TIERS),
-            "pharmacophore_type": list(PHARMACOPHORE_TYPES),
-            "dir_kind": list(DIRECTION_KINDS),
-            "frame_verdict": list(FRAME_VERDICTS),
-            "interaction_type": list(INTERACTION_TYPES),
-            "source_mode": list(SOURCE_MODES),
-        },
-        "columns": [column.to_payload() for column in COLUMNS],
-        "column_names": list(COLUMN_NAMES),
-        "core_column_names": list(CORE_COLUMN_NAMES),
-    }
-
-
-#: 出力に必ず添える但し書き。CSV のヘッダコメント、`provenance.json`、
-#: `schema output-csv` の3箇所に同じ本文が入る。
-#: 利用者は `score` を因果的に読んでしまうので、1箇所に書くだけでは足りない。
 __all__ = [
     "ANALYSIS_VERSION",
     "BY_NAME",

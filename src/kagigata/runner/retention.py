@@ -123,6 +123,23 @@ def _trajectories_to_delete(row_dir: Path) -> list[tuple[str, Path]]:
     return found
 
 
+def _same_segment(identity: dict[str, Any], known: list[dict[str, Any]]) -> bool:
+    """解析済みのどれかと**同じファイル**か。
+
+    **内容のハッシュで照合する。** レビュー指摘 [P1]: 名前と大きさだけで
+    見ていたので、強制再実行で退避した旧試行と同名・同サイズの現行ファイルを
+    区別できず、**未解析の軌道が消えた**（実測: 40 フレームの 2 本はどちらも
+    122,152 バイトで SHA-256 だけが違う）。
+
+    記録にハッシュが無い（この項目より前の run）ときは**照合できないので
+    一致とみなさない** — 消す側に倒さない。
+    """
+    digest = str(identity.get("sha256") or "")
+    if not digest:
+        return False  # 現物が読めない。消さない。
+    return any(str(item.get("sha256") or "") == digest for item in known)
+
+
 def _unanalysed_segments(row_dir: Path, coverage: dict[str, Any]) -> list[str]:
     """**解析していないセグメント**の一覧（消してはいけないもの）。
 
@@ -139,15 +156,11 @@ def _unanalysed_segments(row_dir: Path, coverage: dict[str, Any]) -> list[str]:
         if not known:
             problems.append(f"{run_id}/{path.name}: このセグメントは解析していない")
             continue
-        identity = segment_identity(path)
-        if not any(
-            str(item.get("name")) == identity["name"]
-            and int(item.get("size", -1)) == identity["size"]
-            for item in known
-        ):
+        identity = segment_identity(path, row_dir)
+        if not _same_segment(identity, known):
             problems.append(
-                f"{run_id}/{path.name}: 解析したセグメントと一致しない"
-                f"（解析済み: {', '.join(str(item.get('name')) for item in known)}）"
+                f"{run_id}/{identity.get('path', path.name)}: 解析したセグメントと一致しない"
+                "（名前と大きさが同じでも内容が違えば別のファイルである）"
             )
     return problems
 

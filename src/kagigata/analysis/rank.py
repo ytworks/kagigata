@@ -346,6 +346,7 @@ def rank_groups(
             # **区間の根拠を出す。** 空の区間を見たときに「なぜ出ていないか」が
             # 分かるようにする（レビュー指摘 [P1]）。
             "ci_basis": ci.get("ci_basis", ""),
+            "ci_method": ci.get("ci_method", ""),
             "occupancy_per_run": ci.get("occupancy_per_run", {}),
             "n_frames_analyzed": len(joined),
             "geom_quality": geometric_quality(group, n_present),

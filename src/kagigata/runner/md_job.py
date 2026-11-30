@@ -34,6 +34,7 @@ from typing import Any
 from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, ExitCode, KagigataError
+from ..files import quarantine_attempt
 from ..prep.store import SYSTEM_DIRNAME
 from ..stages.md import run_md
 from .rundir import RunDir
@@ -127,6 +128,29 @@ def _install_sigterm_handler() -> None:
     signal.signal(signal.SIGTERM, handler)
 
 
+def _completion_evidence(job_dir: Path) -> str:
+    """「目標 ns に達した」ことの**裏づけ**。無ければ空文字。
+
+    レビュー指摘 [P1]: `completed_ns` だけを信じて `done` を返していたので、
+    **軌道もチェックポイントも無いジョブが完了として扱われた**。記録は
+    壊れたり（旧版の `gc`、手で消した、ディスク満杯）嘘になったりするが、
+    **軌道は嘘をつかない**。
+
+    裏づけとして認めるのは順に:
+
+    1. 軌道セグメントがある（`traj.*.xtc`）
+    2. 再開用の状態がある（`state.xml.gz`。中断から続ける入力）
+    3. この試行の結果記録がある（`md_result.json`。解析が読む成果）
+    """
+    if any(job_dir.glob("traj.*.xtc")):
+        return "traj.*.xtc"
+    if (job_dir / "state.xml.gz").exists():
+        return "state.xml.gz"
+    if (job_dir / "md_result.json").exists():
+        return "md_result.json"
+    return ""
+
+
 def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[str, Any]:
     """1 ジョブを走らせ、`job.json` を更新して結果を返す。"""
     from ..prep.store import load_built
@@ -148,14 +172,39 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
     resume_from_ns = float(state.get("completed_ns") or 0.0)
 
     if resume_from_ns >= target_ns:
-        # 既に目標まで行っている。黙って再計算しない。
-        job.write_state(state=str(JobState.DONE))
-        return {
-            "job_id": job_id,
-            "state": str(JobState.DONE),
-            "completed_ns": resume_from_ns,
-            "note": "目標 ns に達していたので何もしなかった",
-        }
+        # **「目標に達した」は裏づけが要る。**
+        #
+        # レビュー指摘 [P1]: `completed_ns` と `target_ns` がともに 5 ns で
+        # **軌道もチェックポイントも無い `failed` ジョブ**が、この分岐で
+        # `done / 5.0 ns` を返していた。ジョブディレクトリには `job.json` しか
+        # 残らないので、**計算結果が存在しないまま完了になる**。
+        #
+        # 裏づけは「軌道がある」か「解析成果が確定している」のどちらか。
+        # どちらも無ければ進捗を 0 に戻して全長を計算し直す（古い試行は退避）。
+        evidence = _completion_evidence(job.job_dir)
+        if evidence:
+            job.write_state(state=str(JobState.DONE))
+            return {
+                "job_id": job_id,
+                "state": str(JobState.DONE),
+                "completed_ns": resume_from_ns,
+                "note": f"目標 ns に達していたので何もしなかった（裏づけ: {evidence}）",
+            }
+        quarantined = quarantine_attempt(job.job_dir)
+        jsonio.progress(
+            "md_completion_without_evidence",
+            job=job_id,
+            completed_ns=resume_from_ns,
+            target_ns=target_ns,
+            quarantined=str(quarantined) if quarantined else None,
+            note=(
+                "completed_ns は目標に達しているが、軌道もチェックポイントも無い。"
+                "計算結果が存在しないまま完了にはしないので、進捗を 0 に戻して"
+                "全長を計算し直す"
+            ),
+        )
+        job.write_state(state=str(JobState.PENDING), completed_ns=0.0)
+        resume_from_ns = 0.0
 
     built, ligand_indices, _meta = load_built(system_dir_for(run_dir, row_id, pose))
 

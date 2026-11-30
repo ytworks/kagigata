@@ -122,12 +122,10 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
         # 系に `md.salt_molar=0.50` を指定しても再利用されていた（塩濃度は
         # 静電遮蔽を変えるので塩橋の寿命に効く）。条件の記録が無い古い系は
         # 「確認できない」ので拒否する。
-        check_prep_conditions_unchanged(
-            (meta or {}).get("prep"),
-            config,
-            row_id=row.row_id,
-            solvation=(meta or {}).get("provenance"),
-        )
+        # **保存した辞書をそのまま渡す。** 階層を呼び出し側で崩すと、
+        # 照合側が鍵を見つけられず黙って読み飛ばす（レビュー指摘 [P1]:
+        # `provenance.solvation.salt_molar` を 1 段浅く渡していた）。
+        check_prep_conditions_unchanged(None, config, row_id=row.row_id, meta=meta)
         ligand_chains, receptor_chains = resolve_chains(built.topology, row)
         jsonio.progress(
             "prep_ppi_reuse",

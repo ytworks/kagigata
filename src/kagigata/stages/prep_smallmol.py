@@ -143,12 +143,8 @@ def _build_pose(
         )
         # **調製条件も照合する**（PPI と同じ理由。レビュー指摘 [P1]）。
         stored_meta = read_json(system_dir / META_JSON) if (system_dir / META_JSON).exists() else {}
-        check_prep_conditions_unchanged(
-            stored_meta.get("prep"),
-            config,
-            row_id=row.row_id,
-            solvation=stored_meta.get("provenance"),
-        )
+        # 保存した辞書をそのまま渡す（階層を崩さない。PPI と同じ理由）。
+        check_prep_conditions_unchanged(None, config, row_id=row.row_id, meta=stored_meta)
         jsonio.progress(
             "prep_smallmol_reuse", row=row.row_id, pose=pose.pose_index, system_dir=str(system_dir)
         )

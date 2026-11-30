@@ -60,7 +60,7 @@ DEFAULT_COORD_TOLERANCE_A = 1.5
 def cooccurrence_from_records(
     records: list[dict[str, Any]],
     binding_mode_id: str = "",
-) -> dict[tuple[str, str, str], list[tuple[str, int, tuple[float, float, float]]]]:
+) -> dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]:
     """記録から「どの点がどの (run, frame) で、どこに成立したか」を作る。
 
     鍵は出力 CSV と同じ (残基番号, 相互作用種, リガンドフィーチャ)。値は
@@ -76,7 +76,7 @@ def cooccurrence_from_records(
     ポーズ間で照合表が流用され、`pose_1` で共起する 2 点があると `pose_0`
     にも 2 点が出る（同じ指摘の前半）。
     """
-    occupied: dict[tuple[str, str, str], list[tuple[str, int, tuple[float, float, float]]]] = {}
+    occupied: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]] = {}
     for record in records:
         if not _is_true(record.get("present")):
             continue
@@ -87,11 +87,7 @@ def cooccurrence_from_records(
             mode = record.get("binding_mode_id")
             if mode is None or str(mode) != binding_mode_id:
                 continue
-        key = (
-            str(record.get("protein_resseq", "")),
-            str(record.get("interaction_type", "")),
-            str(record.get("ligand_feature_id", "")),
-        )
+        key = _record_key(record)
         try:
             frame = int(record.get("frame"))
             point = (
@@ -155,18 +151,34 @@ def _tolerance_of(row: dict[str, Any]) -> float:
     return DEFAULT_COORD_TOLERANCE_A
 
 
-def _row_key(row: dict[str, Any]) -> tuple[str, str, str]:
-    return (
-        str(row.get("protein_resseq", "")),
-        str(row.get("interaction_type", "")),
-        str(row.get("ligand_feature_id", "")),
-    )
+#: 共起の照合キー。**鎖を含める。**
+#:
+#: レビュー指摘 [P1]: 鎖が入っていなかったので、**A 鎖 189 番と B 鎖 189 番の
+#: 同じフィーチャが同じ鍵になった**。A 鎖の Donor が前半だけ・Acceptor が
+#: 後半だけでも、B 鎖 189 番が後半に接触していると、A 鎖の 2 点が
+#: 「共起確認済み」になる。多量体の受容体では普通に起こる。
+_KEY_COLUMNS = ("protein_chain", "protein_resseq", "interaction_type", "ligand_feature_id")
+
+
+def _record_key(record: dict[str, Any]) -> tuple[str, ...]:
+    """記録側の照合キー。**出力行側と同じ列**で作る。"""
+    return tuple(_as_key(record.get(name)) for name in _KEY_COLUMNS)
+
+
+def _as_key(value: Any) -> str:
+    """`None` を `"None"` にしない（欠けた列は `None` で埋まる）。"""
+    return "" if value is None else str(value)
+
+
+def _row_key(row: dict[str, Any]) -> tuple[str, ...]:
+    """出力行側の照合キー。**記録側と同じ列**で作る。"""
+    return tuple(_as_key(row.get(name)) for name in _KEY_COLUMNS)
 
 
 def select_points(
     rows: list[dict[str, Any]],
     top_k: int,
-    cooccurrence: dict[tuple[str, str, str], list[tuple[str, int, tuple[float, float, float]]]]
+    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]
     | None = None,
     min_cooccurring_frames: int = 1,
 ) -> list[dict[str, Any]]:
@@ -257,7 +269,8 @@ def write_query(
     path: str | Path,
     rows: list[dict[str, Any]],
     top_k: int = 4,
-    cooccurrence: dict[tuple[str, str, str], set[tuple[str, int]]] | None = None,
+    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]
+    | None = None,
 ) -> tuple[Path, int]:
     """クエリ CSV を書く。返すのは (パス, 書いた点の数)。"""
     target = Path(path)

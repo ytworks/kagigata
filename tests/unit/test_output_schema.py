@@ -108,6 +108,7 @@ FROZEN: tuple[str, ...] = (
     "occupancy_between_run_sd",
     "occupancy_per_run",
     "ci_basis",
+    "ci_method",
     "n_events_raw",
     "n_events",
     "mean_lifetime_ns",

@@ -68,17 +68,22 @@ def ligand_rmsd_second_half(
         chosen = positions[:, heavy, :]
         classes = None if classes is None else classes[heavy]
     half = chosen[chosen.shape[0] // 2 :]
+    if classes is not None and len(set(classes.tolist())) != classes.size:
+        # **平均を取る前に等価原子を代表配座へ対応付ける。**
+        #
+        # レビュー指摘 [P1]: 交換を補正する前にフレーム平均を取っていたので、
+        # **後半の中で等価な 2 原子が入れ替わると両方が中点に置かれ**、
+        # どのフレームも中点から離れて見えた（実測: 交換だけで 3 Å、
+        # レビューの例では 6 Å として棄却された）。
+        #
+        # 代表配座は後半の先頭フレーム。各フレームをそこへクラス内で割り当て
+        # 直してから平均と揺らぎを計算する。
+        aligned = np.stack([_align_to(frame, half[0], classes) for frame in half])
+        reference = aligned.mean(axis=0)
+        return float(np.sqrt(np.mean(np.sum((aligned - reference) ** 2, axis=2), axis=1)).mean())
     reference = half.mean(axis=0)
     naive = np.sqrt(np.mean(np.sum((half - reference) ** 2, axis=2), axis=1))
-    if classes is None or len(set(classes.tolist())) == classes.size:
-        return float(naive.mean())
-    corrected = np.array(
-        [
-            _symmetry_corrected_rmsd(frame, reference, classes, value)
-            for frame, value in zip(half, naive, strict=True)
-        ]
-    )
-    return float(corrected.mean())
+    return float(naive.mean())
 
 
 def ligand_rmsd_from_start(
@@ -138,6 +143,32 @@ def ligand_rmsd_from_start(
 #: クラス内の置換で最小化するフレームの下限（Å）。これ未満は素朴な値で足りる
 #: （置換は RMSD を下げる方向しか動かさないので、判定が変わらない）。
 SYMMETRY_CORRECTION_FLOOR_A = 1.0
+
+
+def _align_to(frame: np.ndarray, reference: np.ndarray, classes: np.ndarray) -> np.ndarray:
+    """等価クラスの中で原子を**代表配座へ割り当て直した**座標。
+
+    クラスをまたぐ入れ替えはしない（化学が違う原子を入れ替えるのは意味が
+    無い）。クラス内の最適割り当ては線形割り当て問題で、クラスは小さい。
+
+    これを**平均より前に**かけるのが要点。あとで補正しても、平均そのものが
+    中点に寄ってしまっている（レビュー指摘 [P1]）。
+    """
+    try:
+        from scipy.optimize import linear_sum_assignment
+    except ImportError:  # pragma: no cover - scipy は MDAnalysis が連れてくる
+        return frame
+    aligned = frame.copy()
+    for number in np.unique(classes):
+        members = np.flatnonzero(classes == number)
+        if members.size < 2:
+            continue
+        cost = np.sum((frame[members][:, None, :] - reference[members][None, :, :]) ** 2, axis=2)
+        rows, columns = linear_sum_assignment(cost)
+        # `rows[i]` 番目のフレーム原子が `columns[i]` 番目の参照原子に対応する。
+        for row, column in zip(rows, columns, strict=True):
+            aligned[members[column]] = frame[members[row]]
+    return aligned
 
 
 def _symmetry_corrected_rmsd(

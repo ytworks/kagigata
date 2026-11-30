@@ -396,6 +396,7 @@ def occupancy_with_ci_by_run(
         result["n_runs"] = len(usable)
         result["n_time_blocks"] = round(n_time_blocks, 3)
         result["ci_basis"] = "zero_failure_exact"
+        result["ci_method"] = "exact_bound"
         return result
 
     if all_constant:
@@ -424,6 +425,7 @@ def occupancy_with_ci_by_run(
             "n_time_blocks": round(n_time_blocks, 3),
             "occupancy_per_run": {name: round(value, 4) for name, value in per_run.items()},
             "ci_basis": "between_run_only",
+            "ci_method": "run_bootstrap",
         }
         if n_eff < min_n_eff:
             # **区間を出さない。** 2 本の run が 0 と 1 に割れているとき、
@@ -470,13 +472,23 @@ def occupancy_with_ci_by_run(
         picked = np.concatenate([series[s : s + length] for s in starts])[: series.size]
         return float(picked.mean())
 
+    # **根拠を先に決めて、その根拠どおりに再標本化する。**
+    #
+    # レビュー指摘 [P1]: 表示は「run 内の時間ブロックに基づく区間」なのに、
+    # **実際は run も復元抽出していた**（計算と表示が一致していない）。
+    # run 内の条件付き区間を出すなら、**対象 run を固定して時間ブロックだけ**を
+    # 振るのが筋である。
+    between_run = len(usable) >= min_runs_for_between_run
+
     samples = np.empty(n_resamples, dtype=float)
     for index in range(n_resamples):
-        drawn = (
-            [names[0]]
-            if len(names) == 1
-            else [names[position] for position in rng.integers(0, len(names), size=len(names))]
-        )
+        if between_run:
+            # 外側で run を復元抽出 → run 間のばらつきが区間に入る。
+            drawn = [names[position] for position in rng.integers(0, len(names), size=len(names))]
+        else:
+            # **run は固定。** 観測した run の集合に条件付けた区間で、
+            # 振るのは run 内の時間ブロックだけ。
+            drawn = list(names)
         samples[index] = float(np.mean([block_mean(name) for name in drawn]))
 
     # **区間の根拠が run 間なら、有効標本数は run の数である。**
@@ -498,12 +510,13 @@ def occupancy_with_ci_by_run(
     # 門なので、run 間の区間に当てると「10 本以上のレプリカが要る」ことに
     # なってしまう（5 本でも区間が出ない）。run 間の根拠では run の数が標本数で、
     # その門は `min_runs_for_between_run` 自身である。
-    if len(usable) >= min_runs_for_between_run:
+    if between_run:
         n_eff = float(len(usable))
         result_basis = "nested_run_then_block"
         enough = True
     else:
         n_eff = float(n_time_blocks)
+        # **名前どおりの計算になっている**（run は固定、ブロックだけ振る）。
         result_basis = (
             "within_run_time_blocks"
             if len(usable) == 1
@@ -521,6 +534,8 @@ def occupancy_with_ci_by_run(
         "n_time_blocks": round(n_time_blocks, 3),
         "occupancy_per_run": {name: round(value, 4) for name, value in per_run.items()},
         "ci_basis": result_basis,
+        # **どう計算したか**（根拠とは別の事実）。
+        "ci_method": "percentile_bootstrap",
     }
     if not enough:
         return result
@@ -535,7 +550,11 @@ def occupancy_with_ci_by_run(
     # 標本数だけから出る厳密な二項区間に落とす。
     if hi - lo < DEGENERATE_CI_WIDTH and 0.0 < occupancy < 1.0:
         lo, hi = _exact_binomial_interval(occupancy, n_eff, confidence)
-        result["ci_basis"] = "exact_binomial_degenerate_resample"
+        # **根拠は変えない。** `ci_basis` は「何に基づく区間か」で、
+        # こちらは「どう計算したか」である。混ぜると、根拠を知りたい読者が
+        # 退化の事実に上書きされた表示を見ることになる（レビュー指摘 [P1]:
+        # 計算と表示が一致していない、の別の形）。
+        result["ci_method"] = "exact_binomial_degenerate_resample"
     result["ci_lo"] = lo
     result["ci_hi"] = hi
     return result

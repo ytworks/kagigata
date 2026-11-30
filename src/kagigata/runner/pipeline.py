@@ -346,7 +346,9 @@ def analyse_and_export(
             paths = (
                 run.trajectory if isinstance(run.trajectory, (list, tuple)) else [run.trajectory]
             )
-            segments[run.run_id] = [segment_identity(path) for path in paths]
+            segments[run.run_id] = [
+                segment_identity(path, run_dir.row_dir(row.row_id)) for path in paths
+            ]
         rejected.extend(analysis.rejected_runs)
         if analysis.frames_by_run:
             n_poses_with_data += 1

@@ -316,20 +316,18 @@ def test_between_run_spread_enters_the_interval() -> None:
         {"r0": high, "r1": low}, frame_interval_ns=0.01, independent_block_ns=10.0
     )
     assert result["occupancy"] == pytest.approx(0.5, abs=1e-9)
-    assert result["ci_lo"] is not None and result["ci_hi"] is not None
-    width = result["ci_hi"] - result["ci_lo"]
-    assert width > 0.5, f"run 間のばらつきが区間に入っていない（幅 {width:.3f}）"
-    # 両方の run の占有率を含むこと。
-    assert result["ci_lo"] <= 0.1 + 1e-6 and result["ci_hi"] >= 0.9 - 1e-6, (
-        f"[{result['ci_lo']}, {result['ci_hi']}]"
-    )
-    # **`core` に入らないこと**（下限 0.5 未満）。
-    assert result["ci_lo"] < 0.5
-    # **run 2 本では「run 間を含む区間」と称さない。** 独立 2 本では run 間の
-    # 精度を評価できないので（レビュー指摘 [P1]: 被覆率 2/4）、根拠は
-    # run 内の時間ブロックであることを `ci_basis` で言う。
+    # **run 2 本では「run 間を含む区間」と称さず、計算も run を固定する。**
+    #
+    # レビュー指摘 [P1]（5 巡目）: 表示は「run 内の時間ブロックに基づく区間」
+    # なのに、実際は run も復元抽出していた（計算と表示が一致していない）。
+    # いまは根拠を先に決め、run 内なら run を固定してブロックだけ振る。
     assert result["ci_basis"] == "within_run_time_blocks_insufficient_runs", result["ci_basis"]
+    # **run 間のばらつきは区間ではなくこちらで伝える。**
     assert result["occupancy_per_run"] == {"r0": 0.9, "r1": 0.1}
+    assert result["n_runs"] == 2
+    # **`core` に入らないこと**（下限 0.5 未満）。割れている接触を
+    # 「頼れる相互作用」として出さない。
+    assert result["ci_lo"] is not None and result["ci_lo"] < 0.5
 
 
 def test_the_between_run_basis_needs_enough_runs() -> None:

@@ -293,3 +293,38 @@ def test_the_submitted_pose_is_read_from_the_saved_conformer(tmp_path: Path) -> 
     assert result["measured"]["rmsd_reference"] == "submitted_pose", result["measured"]
     assert result["measured"]["ligand_rmsd_from_start_a"] == pytest.approx(12.0, abs=1e-4)
     assert result["passed"] is False
+
+
+def test_equivalent_atom_swaps_do_not_inflate_the_second_half_spread() -> None:
+    """**退行テスト。交換を補正する前に平均を取っていた。**
+
+    レビュー指摘 [P1] `analysis/pose_qc.py:66`: 後半の揺らぎで、等価原子の
+    交換を補正する**前に**フレーム平均を取っていたので、**後半の中で 2 原子が
+    入れ替わると両方が中点に置かれ**、どのフレームも中点から離れて見えた
+    （実測: 交換だけで 3 Å。レビューの例では 6 Å として棄却された）。
+
+    各フレームを代表配座へ割り当て直してから平均と揺らぎを計算する。
+    **本当に動いている分は検出できること**も同時に固定する（偽の合格にしない）。
+    """
+    base = np.array([[0.0, 0.0, 0.0], [6.0, 0.0, 0.0]])
+    swapped = np.array([[6.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    heavy = np.array([True, True])
+    classes = np.array([0, 0])
+
+    # (1) 後半の中で交換だけ → 0 Å。
+    only_swap = np.stack([base] * 20 + [base] * 10 + [swapped] * 10)
+    assert ligand_rmsd_second_half(only_swap, heavy=heavy, classes=classes) == pytest.approx(
+        0.0, abs=1e-9
+    ), "交換だけで揺らぎが出ている（偽の棄却になる）"
+
+    # (2) 後半の中で本当に動く → 検出すること。
+    shift = np.array([[0.0, 5.0, 0.0], [0.0, 5.0, 0.0]])
+    drift = np.stack([base] * 20 + [base] * 10 + [base + shift] * 10)
+    moved = ligand_rmsd_second_half(drift, heavy=heavy, classes=classes)
+    assert moved > 1.0, f"後半で 5 Å 動いているのに揺らぎ {moved} Å"
+
+    # (3) 交換と移動が同時 → 移動分だけ出ること。
+    both = np.stack([base] * 20 + [base] * 10 + [swapped + shift] * 10)
+    assert ligand_rmsd_second_half(both, heavy=heavy, classes=classes) == pytest.approx(
+        moved, abs=1e-6
+    ), "交換が移動分に上乗せされている"

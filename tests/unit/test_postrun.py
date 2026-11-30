@@ -64,10 +64,13 @@ def _frame_records(*run_ids: str, rows: list[dict[str, Any]] | None = None) -> l
     # フレームを数えるので（レビュー指摘 [P1]）、記録と行がずれていると
     # 「その座標では一度も成立していない」と判定されて点が消える。
     keys = (
-        [(189, "HBDonor", "c0", 0.0, 0.0, 0.0, "")]
+        [("A", 189, "HBDonor", "c0", 0.0, 0.0, 0.0, "")]
         if rows is None
         else [
             (
+                # **鎖も写す。** 共起の鍵に `protein_chain` が入っているので、
+                # 記録と行で違うと一致しない（レビュー指摘 [P1]）。
+                str(row.get("protein_chain") or ""),
                 int(row.get("protein_resseq") or 0),
                 str(row.get("interaction_type") or ""),
                 str(row.get("ligand_feature_id") or ""),
@@ -86,7 +89,7 @@ def _frame_records(*run_ids: str, rows: list[dict[str, Any]] | None = None) -> l
             "run_id": run_id,
             "frame": 0,
             "binding_mode_id": mode,
-            "protein_chain": "A",
+            "protein_chain": chain,
             "protein_resseq": resseq,
             "protein_resname": "ASP",
             "interaction_type": interaction,
@@ -102,7 +105,7 @@ def _frame_records(*run_ids: str, rows: list[dict[str, Any]] | None = None) -> l
             "z": z,
         }
         for run_id in run_ids
-        for resseq, interaction, feature, x, y, z, mode in keys
+        for chain, resseq, interaction, feature, x, y, z, mode in keys
     ]
 
 
@@ -1235,24 +1238,34 @@ def test_a_system_prepared_at_another_ph_is_not_reused(tmp_path: Path) -> None:
     from kagigata.config import Config
     from kagigata.prep.reference import ReferenceChanged, check_prep_conditions_unchanged
 
-    stored = {"ph": 7.4, "keep_waters": False}
+    # **実際に保存される形**（`system.json`）で渡す。レビュー指摘 [P1]:
+    # 呼び出し側が階層を崩していたので、照合側が鍵を見つけられず
+    # 黙って読み飛ばしていた。
+    meta = {
+        "n_atoms": 11535,
+        "prep": {"ph": 7.4, "keep_waters": False},
+        "provenance": {"solvation": {"padding_a": 10.0, "salt_molar": 0.15}},
+    }
+    stored = meta["prep"]
     # 同じ条件なら通る。
-    check_prep_conditions_unchanged(stored, Config(), row_id="p1")
+    check_prep_conditions_unchanged(None, Config(), row_id="p1", meta=meta)
 
     with pytest.raises(ReferenceChanged, match=r"prep\.ph") as caught:
         check_prep_conditions_unchanged(
-            stored,
+            None,
             Config(prep={"ph": 5.0}),  # type: ignore[arg-type]
             row_id="p1",
+            meta=meta,
         )
     assert "p1" in str(caught.value)
 
     # 結晶水の扱いも条件（軌道の中身が変わる）。
     with pytest.raises(ReferenceChanged, match="keep_waters"):
         check_prep_conditions_unchanged(
-            stored,
+            None,
             Config(prep={"keep_waters": True}),  # type: ignore[arg-type]
             row_id="p1",
+            meta=meta,
         )
 
     # **条件の記録が無い古い系は拒否する。** レビュー指摘 [P1]（4 巡目）:
@@ -1268,17 +1281,23 @@ def test_a_system_prepared_at_another_ph_is_not_reused(tmp_path: Path) -> None:
 
     # **塩濃度も照合する。** 0.15 M で溶媒化した系に 0.50 M を指定しても
     # 再利用されていた（静電遮蔽が変わるので塩橋の寿命に効く）。
+    # 保存先は `provenance.solvation.salt_molar` で、1 段浅く渡すと
+    # 照合側が鍵を見つけられず黙って読み飛ばす（レビュー指摘 [P1]）。
     with pytest.raises(ReferenceChanged, match="salt_molar"):
         check_prep_conditions_unchanged(
-            stored,
+            None,
             Config(md={"salt_molar": 0.50}),  # type: ignore[arg-type]
             row_id="p1",
-            solvation={"salt_molar": 0.15, "padding_a": 10.0},
+            meta=meta,
         )
-    # 同じなら通る。
-    check_prep_conditions_unchanged(
-        stored, Config(), row_id="p1", solvation={"salt_molar": 0.15, "padding_a": 10.0}
-    )
+    with pytest.raises(ReferenceChanged, match="padding_a"):
+        check_prep_conditions_unchanged(
+            None,
+            Config(md={"padding_a": 12.0}),  # type: ignore[arg-type]
+            row_id="p1",
+            meta=meta,
+        )
+    _ = stored
 
 
 def test_old_records_without_modes_mark_cooccurrence_unverified(tmp_path: Path) -> None:

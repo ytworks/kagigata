@@ -98,6 +98,7 @@ def _fdef_point(
     observation: Observation,
     features_by_atom: dict[int, dict[str, FdefFeature]],
     family: str,
+    match_observed_set: bool = False,
 ) -> tuple[np.ndarray, str] | None:
     """fdef のフィーチャから点を出す。合うフィーチャが無ければ None。
 
@@ -105,19 +106,39 @@ def _fdef_point(
     `Aromatic` と `Hydrophobe` の両方）。合わないものに広げると疎水の点が
     芳香環の重心になり、意味が変わる。
 
-    参加原子が複数のフィーチャにまたがるときは**最も原子数の多いもの**を採る。
-    2 つを混ぜて平均すると、どちらのフィーチャの位置でもない点になる。
+    ## どのフィーチャを採るかは、ProLIF が何を返すかで変わる
+
+    `match_observed_set=False`（既定）: **原子数の最も多いもの**を採る。
+    疎水・イオン性・アクセプタでは ProLIF が接触した 1〜2 原子を返すので、
+    官能基全体に広げるのが目的である（点が飛ばない。計画 §3.2）。
+
+    `match_observed_set=True`: **観測した原子集合に最も近いもの**を採る。
+    環の積み重なりでは ProLIF が**環の全原子**を返すので、原子数で選ぶと
+    縮環で誤る。実測 — インドールの 5 員環の接触（原子 3,4,5,6,7）に対し、
+    6 員環（0,1,2,3,7,8）のほうが原子数が多いので選ばれ、点が**5 員環の
+    中心から 2.15 Å**ずれていた（レビュー指摘 [P1]）。
     """
     wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
+    observed = {int(index) for index in observation.ligand_atoms}
     chosen: FdefFeature | None = None
     chosen_family = ""
+    chosen_score = -1.0
     for index in observation.ligand_atoms:
         by_family = features_by_atom.get(int(index)) or {}
         for name in wanted:
             found = by_family.get(name)
-            if found and (chosen is None or len(found[0]) > len(chosen[0])):
-                chosen, chosen_family = found, name
-                break
+            if not found:
+                continue
+            atoms = set(found[0])
+            if match_observed_set:
+                # 観測した集合との一致度（Jaccard）。環はこれで選ぶ。
+                union = observed | atoms
+                score = len(observed & atoms) / len(union) if union else 0.0
+            else:
+                score = float(len(atoms))
+            if score > chosen_score:
+                chosen, chosen_family, chosen_score = found, name, score
+            break
     if chosen is None:
         return None
     atoms, weights = chosen
@@ -195,7 +216,15 @@ def _point_for(
     # 0.61 Å ずれた**。fdef の `Acceptor` は O 単独なので、そちらから出せば
     # ずれない（kagiana が候補分子で得る位置と一致する）。
     if rule in (PointRule.HEAVY_ATOM, PointRule.RING_CENTROID) and features_by_atom:
-        found = _fdef_point(coordinates, observation, features_by_atom, family)
+        # **環は観測した原子集合で照合する。** ProLIF は積み重なった環の全原子を
+        # 返すので、原子数で選ぶと縮環で誤る（レビュー指摘 [P1]）。
+        found = _fdef_point(
+            coordinates,
+            observation,
+            features_by_atom,
+            family,
+            match_observed_set=rule is PointRule.RING_CENTROID,
+        )
         if found is not None:
             return found
     definitional = False

@@ -52,8 +52,8 @@ def check_reference_unchanged(frame: Any, pdb_path: str | Path, *, row_id: str, 
 
 #: 系を使い回す前に一致していなければならない設定。
 #:
-#: `(保存された鍵, 設定での場所, どこに保存されているか)` で、**系の組成を
-#: 決める設定を網羅する**。
+#: `(保存された鍵, 設定での場所, 保存先のパス)` で、**系の組成を決める設定を
+#: 網羅する**。保存先のパスは `system.json` の中の階層を点でつないだもの。
 #:
 #: レビュー指摘 [P1]: **pH 7.4 で調製した系が pH 5.0 指定で再利用された**。
 #: 2 巡目でそれを直したが、**0.15 M で溶媒化した系に `md.salt_molar=0.50` を
@@ -63,9 +63,12 @@ def check_reference_unchanged(frame: Any, pdb_path: str | Path, *, row_id: str, 
 SYSTEM_CONDITIONS: tuple[tuple[str, str, str], ...] = (
     ("ph", "prep.ph", "prep"),
     ("keep_waters", "prep.keep_waters", "prep"),
-    # 溶媒化の条件。`prep/system.py` が `provenance`（= `solvation`）に残す。
-    ("salt_molar", "md.salt_molar", "solvation"),
-    ("padding_a", "md.padding_a", "solvation"),
+    # **保存先は `provenance.solvation`。** レビュー指摘 [P1]: 1 段浅い
+    # `provenance` を渡していたので鍵が見つからず、照合が**黙って読み飛ばされ**
+    # ていた（0.15 M の系に 0.50 M を指定しても再利用された）。
+    # `prep/system.py` が `BuiltSystem.provenance["solvation"]` に入れる。
+    ("salt_molar", "md.salt_molar", "provenance.solvation"),
+    ("padding_a", "md.padding_a", "provenance.solvation"),
 )
 
 #: 後方互換のために残す（`prep` に入る鍵だけ）。
@@ -77,12 +80,23 @@ def _setting_value(config: Any, dotted: str) -> Any:
     return getattr(getattr(config, block), name)
 
 
+def _dig(meta: dict[str, Any], dotted: str) -> Any:
+    """`system.json` の中を点つなぎのパスで辿る。無ければ `None`。"""
+    node: Any = meta
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
 def check_prep_conditions_unchanged(
     stored: dict[str, Any] | None,
     config: Any,
     *,
     row_id: str,
     solvation: dict[str, Any] | None = None,
+    meta: dict[str, Any] | None = None,
     require_conditions: bool = True,
 ) -> None:
     """保存した系の設定が、いまの設定と同じであることを確かめる。
@@ -96,8 +110,15 @@ def check_prep_conditions_unchanged(
     ことを理由に止める（`require_conditions=False` で素通しにできるが、
     本番経路では使わない）。
     """
-    available = {"prep": stored or {}, "solvation": solvation or {}}
-    if require_conditions and not (stored or solvation):
+    # **実際に保存した辞書の階層で照合する。** `meta` を渡すのが本筋で、
+    # `stored` / `solvation` は後方互換のために残している。
+    source_meta: dict[str, Any] = dict(meta or {})
+    if stored is not None:
+        source_meta.setdefault("prep", stored)
+    if solvation is not None:
+        source_meta.setdefault("provenance", {}).setdefault("solvation", solvation)
+
+    if require_conditions and not _dig(source_meta, "prep"):
         raise ReferenceChanged(
             ErrorCode.MANIFEST_MISMATCH,
             f"{row_id}: 保存した系に調製条件の記録が無い"
@@ -106,9 +127,26 @@ def check_prep_conditions_unchanged(
             "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
             locus={"row": row_id},
         )
+    # **必要な条件が復元できなければ再調製する。** レビュー指摘 [P1]:
+    # 「欠けたキーを読み飛ばす」ので、記録に無い条件は照合されなかった。
+    missing: list[str] = []
     for key, dotted, where in SYSTEM_CONDITIONS:
-        source = available.get(where) or {}
-        if key not in source:
+        source = _dig(source_meta, where)
+        if not isinstance(source, dict) or key not in source:
+            missing.append(dotted)
+    if require_conditions and missing:
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 保存した系から条件 {', '.join(missing)} を復元できない"
+            "（この項目を残す前に作られた系）。"
+            "**いまの設定で作られたものか確認できない**ので使い回さない",
+            "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
+            locus={"row": row_id, "missing": missing},
+        )
+
+    for key, dotted, where in SYSTEM_CONDITIONS:
+        source = _dig(source_meta, where)
+        if not isinstance(source, dict) or key not in source:
             continue
         was = source[key]
         now = _setting_value(config, dotted)
