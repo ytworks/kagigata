@@ -41,6 +41,7 @@ from .gpu import resolve_pool
 from .inputs import validate_file
 from .inputs.rows import Mode
 from .runner import RunDir, build_plan
+from .runner.control import clear_cancel_request
 from .runner.plan import check_no_override_conflict
 
 
@@ -279,6 +280,11 @@ def run(
         directory.prepare()
         directory.write_resolved_config(config)
         atomic_write_json(directory.plan_path, plan.to_payload())
+
+        # **前回の中断要求を消す。** 残っていると、再開した run が投入ループの
+        # 最初でそれを見て即座に中断する（`runner/control.py`）。
+        if clear_cancel_request(directory.path):
+            jsonio.progress("cancel_request_cleared", run_dir=str(directory.path))
 
         from .runner.pipeline import run_pipeline
 

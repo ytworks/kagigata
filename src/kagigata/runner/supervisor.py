@@ -45,6 +45,14 @@ STOP_GRACE_SECONDS = 120
 #: ハートビートが古いと判断する秒数。これを超えて更新が無ければ見捨てられたとみなす。
 HEARTBEAT_STALE_SECONDS = 600
 
+#: `kagigata cancel` が run ディレクトリに置く中断要求の名前。
+#:
+#: **pid では中断できない。** ロックに書かれる pid はコンテナの名前空間のもので、
+#: 別のコンテナから見ると別のプロセスを指す（実測でスーパーバイザもクライアントも
+#: pid 1 だった）。GPU のインデックスと同型の問題なので、対処も同型 —
+#: 両者が共有しているもの（run ディレクトリ）を媒体にする。
+CANCEL_NAME = ".kagigata.cancel"
+
 
 #: `prctl(PR_SET_PDEATHSIG)` の番号（Linux）。
 _PR_SET_PDEATHSIG = 1
@@ -217,6 +225,21 @@ class Supervisor:
         self._killed_children = False
         #: MPS の到達性を確かめたか。1 回だけ確かめる。
         self._mps_checked = False
+        #: `kagigata cancel` が置く中断要求の目印。
+        self._cancel_path = run_dir / CANCEL_NAME
+
+    def _cancel_requested(self) -> bool:
+        """`kagigata cancel` が中断を要求しているか。
+
+        **ファイルで受けるのは pid が使えないため。** ロックに書かれる pid は
+        コンテナの名前空間のもので、別のコンテナから見ると別のプロセスを指す
+        （実測でスーパーバイザもクライアントも pid 1 だった）。run ディレクトリは
+        両者が共有しているので、そこを媒体にする。
+        """
+        try:
+            return self._cancel_path.exists()
+        except OSError:  # pragma: no cover - ファイルシステムが落ちている場合
+            return False
 
     # -- 実行 --------------------------------------------------------------
     def run(self, jobs: list[MDJob], made_from: dict[str, Any]) -> dict[str, Any]:
@@ -267,6 +290,14 @@ class Supervisor:
                     # 猶予を過ぎた分は**プロセスグループごと** SIGKILL する。
                     # グループで落とすのは孤児を残さないため。
                     self._kill_children(running)
+
+                # **run ディレクトリ経由の中断要求を見る。** pid では駄目だった:
+                # ロックに書かれる pid はコンテナの名前空間のもので、別コンテナから
+                # 見ると意味が無い（実測でスーパーバイザもクライアントも pid 1 だった）。
+                # GPU のインデックスと同じ問題で、対処も同じ — 共有できる識別子を使う。
+                if not self._stopping and self._cancel_requested():
+                    jsonio.progress("md_cancel_requested", run_dir=str(self._cancel_path.parent))
+                    self._stopping = True
 
                 finished = self._reap(running)
                 for entry, code in finished:

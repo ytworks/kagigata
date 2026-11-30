@@ -547,3 +547,87 @@ def test_mps_with_a_reachable_daemon_proceeds(tmp_path: Path) -> None:
         assert summary["n_done"] == 1, summary
     finally:
         os.environ.pop("CUDA_MPS_PIPE_DIRECTORY", None)
+
+
+# --------------------------------------------------------------------------
+# cancel — run ディレクトリ経由の中断要求
+# --------------------------------------------------------------------------
+def test_a_cancel_request_file_stops_the_supervisor(tmp_path: Path) -> None:
+    """**pid では中断できなかったので、run ディレクトリを媒体にする。**
+
+    最初はロック `.kagigata.lock` に書かれた pid へ SIGINT を送る実装にしたが、
+    実測で動かなかった:
+
+        走っている run のロック          pid 1
+        別コンテナから呼んだ cancel      os.getpid() == 1
+        → 「自分自身を中断しようとしている」と誤認して拒否
+
+    ロックが記録しているのは**コンテナの名前空間の pid** で、別のコンテナから
+    見ると別のプロセスを指す。計画が GPU について指摘した問題（インデックスは
+    ホストとコンテナで別の意味を持つ）と同型なので、対処も同型 —
+    両者が共有している run ディレクトリを媒体にする。
+
+    ここでは目印を先に置いておき、スーパーバイザが投入ループで見て
+    自分の停止手順に入ることを確かめる。
+    """
+    from kagigata.runner.supervisor import CANCEL_NAME
+
+    pool = [gpu("0")]
+    config = Config(resources={"gpu_ids": "0", "allow_busy_gpus": True})  # type: ignore[arg-type]
+    child = (
+        "import signal,sys,time;"
+        "signal.signal(signal.SIGTERM, lambda *a: sys.exit(130));"
+        "sys.stderr.write('ready\\n');sys.stderr.flush();"
+        "time.sleep(60)"
+    )
+    supervisor_under_test = Supervisor(
+        config, pool, run_dir=tmp_path, executable=[sys.executable, "-c", child, "--"]
+    )
+    job = MDJob(
+        row_id="row1",
+        pose=0,
+        replica=0,
+        target_ns=1.0,
+        seed=1,
+        job_dir=tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0",
+    )
+
+    # **目印を置いてから走らせる。** シグナルを一切使わない経路であることが要点。
+    (tmp_path / CANCEL_NAME).write_text('{"requested_at": 0}', encoding="utf-8")
+
+    started = time.monotonic()
+    summary = supervisor_under_test.run([job], made_from={})
+    elapsed = time.monotonic() - started
+
+    assert summary["stopped"] is True, "中断要求のファイルを見ていない"
+    assert elapsed < 20.0, f"中断に {elapsed:.1f} 秒かかった"
+
+
+def test_a_stale_cancel_request_is_cleared_before_resuming(tmp_path: Path) -> None:
+    """**残った目印を消さないと、再開した run が即座に中断される。**
+
+    目印は run ディレクトリに残るので、`run` が始まるときに消す必要がある。
+    """
+    from kagigata.runner.control import clear_cancel_request
+    from kagigata.runner.supervisor import CANCEL_NAME
+
+    marker = tmp_path / CANCEL_NAME
+    marker.write_text('{"requested_at": 0}', encoding="utf-8")
+    assert clear_cancel_request(tmp_path) is True
+    assert not marker.exists()
+    # 無いときに呼んでも落ちないこと（冪等）。
+    assert clear_cancel_request(tmp_path) is False
+
+
+def test_cancelling_a_run_that_is_not_running_leaves_no_marker(tmp_path: Path) -> None:
+    """**走っていない run に目印を置いてはいけない。**
+
+    置くと、次に同じディレクトリで再開したとき即座に中断される。
+    冪等にしておくのは、エージェントが二度呼ぶのが普通だから。
+    """
+    from kagigata.runner.control import cancel
+    from kagigata.runner.supervisor import CANCEL_NAME
+
+    result = cancel(tmp_path)
+    assert result["cancelled"] is False
+    assert not (tmp_path / CANCEL_NAME).exists()

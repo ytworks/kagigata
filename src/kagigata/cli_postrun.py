@@ -168,7 +168,26 @@ def gc_command(ctx: click.Context, output_dir: str, level: str, dry_run: bool) -
     jsonio.emit(jsonio.ok(collect_garbage(output_dir, level, dry_run=dry_run)), fmt=settings.fmt)
 
 
+@click.command(name="cancel")
+@click.option("--output", "output_dir", required=True, help="run ディレクトリ。")
+@click.pass_context
+def cancel_command(ctx: click.Context, output_dir: str) -> None:
+    """走っている run に中断を要求する。**SIGINT を送る。**
+
+    スーパーバイザ自身の作法で止まる（投入を止め、各ジョブが最終状態を書き、
+    exit 130）。**独自に kill しない** — SIGKILL だと会計外のフレームが残り、
+    再開が壊れたチェックポイントを完成品と誤認しうる。
+
+    待たないので、進み具合は `kagigata status --output DIR` で見る。
+    走っていなければ `cancelled: false` を返して正常終了する（冪等）。
+    """
+    from .runner.control import cancel
+
+    settings = settings_of(ctx)
+    jsonio.emit(jsonio.ok(cancel(output_dir)), fmt=settings.fmt)
+
+
 #: `cli.py` が登録するコマンド。**グループを import しない**（循環を避ける）。
-COMMANDS = (inspect_command, rank_command, report_command, gc_command)
+COMMANDS = (inspect_command, rank_command, report_command, gc_command, cancel_command)
 
 __all__ = ["COMMANDS"]
