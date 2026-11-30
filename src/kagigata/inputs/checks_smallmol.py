@@ -42,6 +42,9 @@ def build_row(
     if box is None:
         ok = False
 
+    if not _check_n_poses(overrides.get("N_POSES"), row_number, row_id, config, report):
+        ok = False
+
     chains = split_chains(record.get("CHAIN") or "")
     if (
         structure is not None
@@ -71,6 +74,37 @@ def build_row(
         n_poses=overrides.get("N_POSES"),
         notes=(record.get("NOTES") or "").strip(),
     )
+
+
+def _check_n_poses(
+    n_poses: int | None,
+    row_number: int,
+    row_id: str,
+    config: Config,
+    report: ValidationReport,
+) -> bool:
+    """行単位の `N_POSES` が、Vina が保持するポーズ数を超えていないか。
+
+    `Config` は `docking.top_n > docking.n_poses` を拒否するが、**行単位の上書きは
+    そこを通らない**。超えたまま走らせると選択は黙って少ない数に落ち、
+    `--dry-run` の見積り（`row.n_poses` を読む）と実行が食い違う。
+    ここで落とせば MD を 1 本も流す前に分かる。
+    """
+    if n_poses is None or n_poses <= config.docking.n_poses:
+        return True
+    report.add(
+        Issue(
+            ErrorCode.INPUT_ROW_INVALID,
+            f"N_POSES ({n_poses}) が docking.n_poses ({config.docking.n_poses}) より多い。"
+            "Vina が保持しないポーズは選べない",
+            f"N_POSES を {config.docking.n_poses} 以下にするか、"
+            "設定の docking.n_poses を増やすこと",
+            row=row_number,
+            column="N_POSES",
+            row_id=row_id,
+        )
+    )
+    return False
 
 
 def _check_smiles(smiles: str, row_number: int, row_id: str, report: ValidationReport) -> bool:

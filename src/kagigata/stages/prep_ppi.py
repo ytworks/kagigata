@@ -171,7 +171,7 @@ def _pose_for(
         row_id=row.row_id,
         pose_index=POSE_INDEX,
         receptor_chains=receptor_chains,
-        ligand=LigandSpec(kind="chain", chains=ligand_chains),
+        ligand=LigandSpec(kind="chain", chains=ligand_chains, resid_range=row.ligand_resid_range),
         system_dir=system_dir,
         frame_dir=system_dir,
         provenance={

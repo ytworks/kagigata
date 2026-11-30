@@ -32,6 +32,20 @@ COLUMNS = ("feature_type", "X", "Y", "Z")
 UNSUPPORTED: dict[str, str] = {}
 
 
+def _rank_of(row: dict[str, Any]) -> int:
+    """`rank` を整数にする。読めないものは末尾へ。
+
+    `run` の経路では int、`report` の経路では CSV 由来の文字列で来る。
+    **どちらでも同じ順序になる必要がある** — 文字列のまま並べると辞書順になり、
+    1〜13 位の表で上位 4 点が 1・10・11・12 位になった（レビュー指摘 [P2]）。
+    """
+    value = row.get("rank")
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 10**9
+
+
 def select_points(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
     """クエリに出す点を選ぶ。
 
@@ -41,7 +55,11 @@ def select_points(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]
     """
     chosen: list[dict[str, Any]] = []
     seen_features: set[tuple[Any, Any]] = set()
-    for row in sorted(rows, key=lambda item: item.get("rank") or 10**9):
+    # **順位は数値で並べる。** `report --query` は CSV から読み直すので
+    # `rank` が文字列になり、辞書順だと 1, 10, 11, 12 が上位に来る
+    # （実測: 1〜13 位の表を再出力すると上位 4 点が 1・10・11・12 位になった。
+    # レビュー指摘 [P2]）。
+    for row in sorted(rows, key=_rank_of):
         if row.get("x") in ("", None):
             continue
         if str(row.get("pharmacophore_type", "")) not in PHARMACOPHORE_TYPES:

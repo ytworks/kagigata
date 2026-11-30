@@ -356,6 +356,39 @@ def test_per_row_overrides_are_honoured() -> None:
     assert all(job.ns == 5.0 for job in plan.jobs)
 
 
+def test_the_plan_and_the_pose_selector_count_the_same_poses() -> None:
+    """**計画と実行が同じ数を数えること。**
+
+    レビュー指摘 [P2] `stages/prep_smallmol.py:78`: 計画は `row.n_poses or top_n` を
+    読むのに、実際の選択は全体設定 `docking.top_n` だけを見ていた。`N_POSES=1` と
+    `top_n=4` の組では**計画 1 ポーズ・実行 4 ポーズ**になり、`--dry-run` が出す
+    ディスクと実時間が 4 倍外れる。見積りを信じて踏み込むための口なので、
+    外れてはいけない。
+
+    ここでは両経路に同じ行を渡して、出る数が一致することだけを見る。
+    """
+    from kagigata.engines.poses import select_poses
+    from kagigata.engines.vina_engine import DockedPose
+
+    def pose(index: int, x: float) -> DockedPose:
+        # 互いに十分離れた 1 原子ポーズ（クラスタリングで畳まれない）。
+        line = f"ATOM      1  C   LIG A   1    {x:8.3f}{0.0:8.0f}{0.0:8.0f}  1.00  0.00    +0.000 C"
+        return DockedPose(pose_index=index, affinity=-9.0 + index, energies=(), pdbqt=line)
+
+    docked = [pose(index, index * 20.0) for index in range(4)]
+    config = Config(docking={"top_n": 4}, md={"replicas": 1})  # type: ignore[arg-type]
+    row = smallmol("L1", n_poses=1)
+
+    plan = build_plan([row], config, "small-molecule", ["GPU-a"])
+    selected = select_poses(docked, config, top_n=row.n_poses or config.docking.top_n)
+    assert len(selected) == len(plan.jobs) == 1
+
+    # 全体設定だけを見る呼び方（修正前の呼び出し側）では 4 本返る。
+    # **食い違いが実在することをここで固定する** — この行が 1 を返すように
+    # なったら、行単位の上書きを無視する実装に戻ったということ。
+    assert len(select_poses(docked, config)) == 4
+
+
 def test_the_estimate_warns_when_the_run_is_long() -> None:
     """**着手前にコストを知るための口。** 数字だけでなく、何を下げれば効くかも出す。
 

@@ -114,6 +114,21 @@ def test_count_all_combinations_is_on() -> None:
     assert Config().analysis.count_all_combinations is True
 
 
+def test_water_bridge_is_refused_rather_than_silently_accepted() -> None:
+    """**提供できない機能を受け取ってはいけない。**
+
+    レビュー指摘 [P2] `analysis/fingerprint.py:61`: `water_bridge=true` は ProLIF の
+    相互作用名を足すだけで、軌道には水が保存されず（`md.keep_*` はリガンド＋ポケット
+    残基のみ）、ProLIF に渡す水の選択も無い。つまり**設定は通るが水媒介は 1 件も
+    出ない**。それが分かるのは 100 ns の MD が終わったあと。
+
+    設定を読んだ時点で落とせば、計算を始める前に分かる。
+    """
+    assert Config().analysis.water_bridge is False
+    with pytest.raises(ValidationError, match="water_bridge"):
+        Config(analysis={"water_bridge": True})  # type: ignore[arg-type]
+
+
 def test_hmr_is_solute_only() -> None:
     """水に HMR をかけると再配向が約 1.5 倍遅くなり、水媒介の解析が壊れる。"""
     assert Config().md.hmr_solute_only is True

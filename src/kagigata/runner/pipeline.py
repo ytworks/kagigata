@@ -190,6 +190,8 @@ def trajectory_inputs(
                 ligand_chains=pose.ligand_chains,
                 protein_chains=pose.receptor_chains,
                 ligand_is_protein=pose.ligand.is_protein,
+                # **出力をペプチド断片に限る**（`LIGAND_RESID_RANGE`）。
+                ligand_resid_range=pose.ligand.resid_range,
                 input_frame=_frame_for_subset(frame, topology),
                 ligand_sdf=_ligand_sdf_for(pose),
                 # **低分子はアンカーを渡さないと参照座標が全 NaN になる。**

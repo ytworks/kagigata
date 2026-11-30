@@ -28,45 +28,8 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from .claims import CLAIMS
+from .versions import ANALYSIS_VERSION, RANKING_VERSION
 
-#: 解析の版。フレームから指標を作る過程が変わって数値が動いたら上げる。
-#:
-#: 7 — ポーズの品質管理を実際に適用するようにした（設定にあるのに読む経路が
-#: 無かった）。離脱した run が棄却されるので、残った run の占有率が変わる。
-#:
-#: 6 — レビュー指摘の統計 3 件を直した（strict を原子対とフレーム単位に、
-#: 寿命を run 内で打ち切り、信頼区間を run 等重みに。独立標本数を物理時間で
-#: 数える）。同じ軌道から出る占有率・寿命・区間がすべて変わる。
-#:
-#: 5 — 空だった 6 列を埋めるようにし、**π スタッキングを有効にした**
-#: （F2F / E2F がカットオフ表に無く、全 run で 1 件も検出されていなかった）。
-#: 同じ軌道から出る相互作用の種類と件数が変わる。
-#:
-#: 4 — `ligand_atom_names` を埋めるようにした（列だけあって空だった）。
-#: 併せて run をまたぐ原子名の合流を直した（2 本目以降の run でだけ関与した
-#: 原子が落ちていた。`protein_atoms` も同じ）。
-#:
-#: 3 — 定数列（全フレーム成立／不成立）の扱いを変えた。以前は τ = n として
-#: n_eff を 1 に落としていたため、**100% 成立する接触が CI を持てず `core` に
-#: 入れなかった**（99.83% のものより下になる）。ゼロ失敗の厳密な下限
-#: （Clopper-Pearson の片側）に替えたので、該当する行の CI とティアが変わる。
-#:
-#: 2 — 形式電荷を残基名の表から**化学ベースの規則**に替えた
-#: （`analysis/charges.py`）。核酸骨格・チオラート・リン酸エステル・スルホン酸・
-#: フェノラートに電荷が付くようになったので、**同じ軌道から出る `Anionic` /
-#: `Cationic` の件数が変わる**。実測で 1BNA の 1 本鎖が 0 → −11。
-ANALYSIS_VERSION: Final = "7"
-
-#: 順位付けの版。スコア式・重み・ティアの境界が変わったら上げる。
-#:
-#: 2 — `reproducibility` を測る軸が設定で変わるようになった
-#: （`md.replicas: 1` のとき時間ブロックで代用。`analysis/rank.py` の
-#: `replicate_axis`）。式と重みは同じだが**入力の意味が変わる**ので、
-#: 同じ軌道でも `reproducibility` と `sigma_between_run` と順位が動く。
-RANKING_VERSION: Final = "2"
-
-#: `coord_frame` 列に入る唯一の値。定数を列に持つのはコストがゼロで、
-#: 本プロダクト最大のリスク（座標系の取り違え）が成果物の中で自己文書化されるため。
 COORD_FRAME: Final = "input_pdb"
 
 DType = Literal["string", "int", "float", "bool", "json"]

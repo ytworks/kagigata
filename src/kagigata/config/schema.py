@@ -60,6 +60,21 @@ class Config(BaseModel):
 
     @model_validator(mode="after")
     def _check_consistency(self) -> Config:
+        if self.analysis.water_bridge:
+            # **提供できない機能を黙って受け取らない。**
+            #
+            # `water_bridge=true` は ProLIF の相互作用名を足すだけで、
+            # (a) XTC 保存時に水が除かれ、(b) ProLIF に渡す水選択が無く、
+            # (c) 仕様にある水媒介接触の別出力も無い（レビュー指摘 [P2]）。
+            # **長い MD の後に「水媒介が 1 件も出ない」と気づくのが最悪**なので、
+            # 設定を読んだ時点で落とす。
+            raise ValueError(
+                "analysis.water_bridge はこの版では提供できない。"
+                "軌道に水を保存しておらず（md.keep_water が無い）、ProLIF へ渡す"
+                "水の選択も水媒介接触の別出力も実装していない。"
+                "**長い MD の後に発覚させないため、ここで拒否する。**"
+                "有効にしたいなら、水を保存する経路と検出器の配線が先に要る"
+            )
         if self.resources.jobs_per_gpu > 1 and not self.resources.mps:
             raise ValueError(
                 "resources.jobs_per_gpu > 1 には resources.mps=true が要る。"

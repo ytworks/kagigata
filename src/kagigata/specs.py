@@ -36,6 +36,9 @@ class LigandSpec:
     net_charge: int | None = None
     #: 低分子のとき: 与えられた SMILES（プロトン化状態はこれが決める）。
     smiles: str = ""
+    #: 鎖のとき（PPI）: **設計対象をペプチド断片に限る**残基範囲（両端を含む）。
+    #: MD は鎖全体を流し、ここで絞るのは出力だけ（`stages/analyze.py` に理由）。
+    resid_range: tuple[int, int] | None = None
 
     @property
     def is_protein(self) -> bool:
@@ -48,17 +51,22 @@ class LigandSpec:
             "chains": list(self.chains),
             "net_charge": self.net_charge,
             "smiles": self.smiles,
+            "resid_range": list(self.resid_range) if self.resid_range else None,
         }
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> LigandSpec:
         sdf = payload.get("sdf")
+        # **残基範囲は往復させる。** `analyze --reanalyze` は `pose.json` だけから
+        # 復元するので、ここで落とすと**再解析では範囲外の残基が戻ってくる**。
+        resid_range = payload.get("resid_range") or None
         return cls(
             kind=payload["kind"],
             sdf=Path(sdf) if sdf else None,
             chains=tuple(payload.get("chains") or ()),
             net_charge=payload.get("net_charge"),
             smiles=str(payload.get("smiles", "")),
+            resid_range=(int(resid_range[0]), int(resid_range[1])) if resid_range else None,
         )
 
 

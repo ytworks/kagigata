@@ -75,7 +75,10 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
         receptor_path, centre, size, [(row.row_id, ligand_pdbqt)], config, seed=seed
     )
     docked = results[0]
-    selected = select_poses(docked.poses, config)
+    # **行単位の `N_POSES` を効かせる。** `runner/plan.py` の見積りは
+    # `row.n_poses or top_n` を読むので、ここで全体設定だけを見ると
+    # 計画と実行が食い違う（レビュー指摘 [P2]）。
+    selected = select_poses(docked.poses, config, top_n=row.n_poses or config.docking.top_n)
     if not selected:
         raise SmallMoleculePrepError(
             ErrorCode.NO_STABLE_POSE,

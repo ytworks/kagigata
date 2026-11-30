@@ -127,15 +127,23 @@ def symmetry_corrected_rmsd(left: Any, right: Any) -> tuple[float, bool]:
 _RMSD_NOTE = "CalcRMS（重ね合わせない）。GetBestRMS だと位置の違いが消える"
 
 
-def select_poses(poses: list[DockedPose], config: Config) -> list[SelectedPose]:
+def select_poses(
+    poses: list[DockedPose], config: Config, *, top_n: int | None = None
+) -> list[SelectedPose]:
     """スコア順に走査し、既に採ったポーズから離れているものだけを採る。
 
     **貪欲法で足りる。** スコア順に見て、採用済みのどれからも閾値以上離れていれば
     新しいクラスタの代表にする。k-means のような反復は要らない — ここで欲しいのは
     「互いに違う仮説を `top_n` 個」であって、最適なクラスタ分割ではない。
+
+    `top_n` は**行単位の上書き**（CSV の `N_POSES` 列）のために取る。
+    レビュー指摘 [P2]: `runner/plan.py` の見積りは `row.n_poses or top_n` を
+    読むのに、ここは全体設定しか見ていなかった。`N_POSES=1` と
+    `docking.top_n=4` の組では**計画が 1 ポーズ、実行が 4 ポーズ**になり、
+    ディスクと実時間の見積りが 4 倍外れ、`--dry-run` が嘘をつく。
     """
     threshold = config.docking.pose_rmsd_cluster_a
-    top_n = config.docking.top_n
+    top_n = config.docking.top_n if top_n is None else top_n
 
     ordered = sorted(poses, key=lambda pose: pose.affinity)
     # ポーズごとに 1 回だけ RDKit 分子にする（往復は安くない）。

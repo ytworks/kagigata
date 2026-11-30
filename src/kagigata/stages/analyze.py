@@ -22,7 +22,8 @@ import numpy as np
 from .. import jsonio
 from ..analysis.annotate import annotate, summarise_directions
 from ..analysis.charge_record import _charge_record
-from ..analysis.fingerprint import FingerprintResult, Observation, run_fingerprint
+from ..analysis.fingerprint import FingerprintResult, run_fingerprint
+from ..analysis.grouping import _group_observations
 from ..analysis.pose_qc import pose_qc_of
 from ..analysis.rank import GroupedObservations, RankedInteraction, rank_groups
 from ..analysis.residue_metrics import (
@@ -36,8 +37,6 @@ from ..analysis.residue_metrics import (
 from ..config.schema import Config
 from ..frame import RigidCore, rigid_core_from_reference, superpose
 from ..frame.diagnostics import summarise
-from ..pharm.mapping import DirectionKind, PointRule, mapping_for, residue_group
-from ..pharm.points import orient_towards, point_from_atoms, ring_normal
 from ..prep.membrane import is_lipid
 
 
@@ -68,6 +67,15 @@ class TrajectoryInput:
     #: 持たない**ので、これが無いと `Cationic` / `Aromatic` / `PosIonizable` が
     #: 原理的に検出されない（実測でベンザミジンが `NC(N)C1CCCCC1` になった）。
     ligand_sdf: Path | None = None
+    #: PPI で、リガンド側の**設計対象をペプチド断片に限る**残基範囲
+    #: （CSV の `LIGAND_RESID_RANGE`、両端を含む）。`None` なら鎖全体。
+    #:
+    #: **MD は鎖全体を流す。** 範囲外の残基はペプチドの立体配座を保つのに必要で、
+    #: 切り落とすと断片が解けてしまう。ここで絞るのは**出力**であって、系ではない。
+    #: レビュー指摘 [P2]: 以前は provenance に書くだけで、範囲外の残基の
+    #: ドナーが**断片の設計制約として出ていた**（19-26 を指定しても 18 や 27 の
+    #: 相互作用が出る）。
+    ligand_resid_range: tuple[int, int] | None = None
 
 
 @dataclass
@@ -182,7 +190,6 @@ def _fill_absent_runs(groups: Any, frames_by_run: dict[str, int]) -> None:
 
 def _lipid_indices(universe: Any) -> np.ndarray:
     """脂質の原子番号。剛直コアから外す。"""
-    from ..prep.membrane import is_lipid
 
     return np.array(
         [int(atom.index) for atom in universe.atoms if is_lipid(str(atom.resname))],
@@ -284,185 +291,14 @@ def analyze_trajectory(
     # **ポーズの品質管理の材料。** 設定にあるのに読む経路が無かった
     # （レビュー指摘 [P1]）。離脱した軌道が占有率を静かに引き下げていた。
     diagnostics["qc"] = pose_qc_of(inputs, config, fingerprint, restored, ligand_template)
-    groups = _group_observations(fingerprint, restored, universe, inputs, config, reference)
+    groups = _group_observations(
+        fingerprint, restored, universe, inputs, config, reference, ligand_template
+    )
     # **配位子フィーチャの局所環境。** 出力列 `ligand_feature_env_smiles`。
     # どの原子かは `ligand_atom_names` で分かるが、**その原子が何に付いているか**
     # は設計で別の情報である（芳香環上の窒素と脂肪鎖上の窒素は置き換えが違う）。
     _annotate_feature_environment(groups, ligand_template)
     return groups, diagnostics, fingerprint
-
-
-def _group_observations(
-    fingerprint: FingerprintResult,
-    restored: dict[int, np.ndarray],
-    universe: Any,
-    inputs: TrajectoryInput,
-    config: Config,
-    reference: np.ndarray,
-) -> list[GroupedObservations]:
-    """観測をグルーピングキーで束にし、点と方向を拾う。"""
-    is_hydrogen = np.array([_element_of(atom).upper() == "H" for atom in universe.atoms])
-    groups: dict[tuple[str, int, str, str], GroupedObservations] = {}
-
-    excluded_lipids = 0
-    for observation in fingerprint.observations:
-        try:
-            mapping = mapping_for(observation.interaction)
-        except KeyError:
-            continue  # 採用していない相互作用（理由は mapping.EXCLUDED が持つ）
-
-        # **脂質との接触を出力から除く**（`membrane.exclude_lipid_interactions`、
-        # 既定 true）。脂質はリガンドの周りに大量にあり、設計の制約にならない
-        # 接触で順位付けが埋まる（計画 §6.6）。
-        if config.membrane.exclude_lipid_interactions and is_lipid(observation.protein_resname):
-            excluded_lipids += 1
-            continue
-
-        coordinates = restored.get(observation.frame)
-        if coordinates is None:
-            continue
-
-        feature_id = _feature_id(observation, inputs)
-        key = (
-            observation.protein_chain,
-            observation.protein_resseq,
-            observation.interaction,
-            feature_id,
-        )
-        group = groups.get(key)
-        if group is None:
-            group = GroupedObservations(
-                protein_chain=observation.protein_chain,
-                protein_resseq=observation.protein_resseq,
-                protein_resname=observation.protein_resname,
-                interaction=observation.interaction,
-                ligand_feature_id=feature_id,
-                extra=_extra_for(observation, inputs),
-            )
-            groups[key] = group
-
-        series = group.series_by_run.setdefault(
-            inputs.run_id, np.zeros(fingerprint.n_frames, dtype=bool)
-        )
-        series[observation.frame] = True
-
-        point = _point_for(mapping.point_rule, coordinates, observation, is_hydrogen)
-        if point is not None:
-            group.points.append(point)
-            # run ごとにも持つ（`sigma_between_run` の分離に要る）。
-            group.points_by_run.setdefault(inputs.run_id, []).append(point)
-            # どのフレームの点かも持つ（`frames.parquet` に座標を書くため）。
-            group.frames_by_run.setdefault(inputs.run_id, []).append(int(observation.frame))
-            direction = _direction_for(mapping.direction, coordinates, observation, point)
-            if direction is not None:
-                group.directions.append(direction)
-
-        for index in observation.protein_atoms:
-            if 0 <= int(index) < len(universe.atoms):
-                group.protein_atom_names.add(str(universe.atoms[int(index)].name).strip())
-
-        # **リガンド側の原子名も集める。** `observation.ligand_atoms` は
-        # `metadata["parent_indices"]["ligand"]` をテンプレートの `parent_indices`
-        # で引き直した**部分集合トポロジでの番号**なので、タンパク質側と同じ
-        # `universe.atoms` で引ける（`analysis/fingerprint.py` に経緯）。
-        for index in observation.ligand_atoms:
-            if 0 <= int(index) < len(universe.atoms):
-                group.ligand_atom_names.add(str(universe.atoms[int(index)].name).strip())
-                group.ligand_atom_indices.add(int(index))
-
-        group.distances.append(observation.distance)
-        group.angles.append(observation.angle)
-        if observation.strict:
-            # **フレームを単位にする。** 同一フレームの別の原子対を二重に
-            # 数えると占有率が 1 を超える（レビュー指摘 [P1]）。
-            group.strict_frames.add((inputs.run_id, int(observation.frame)))
-
-    if excluded_lipids:
-        jsonio.progress(
-            "lipid_contacts_excluded",
-            n_observations=excluded_lipids,
-            note=(
-                "脂質との接触は設計の制約にならないので出力から除いた"
-                "（membrane.exclude_lipid_interactions）"
-            ),
-        )
-    return list(groups.values())
-
-
-def _feature_id(observation: Observation, inputs: TrajectoryInput) -> str:
-    """リガンド側フィーチャの識別子。
-
-    PPI ではリガンド側残基そのものが識別子になる（どの残基を模倣すべきかが分かる）。
-    低分子では原子番号から作る。**対称の畳み込みは RDKit の分子が要る**ので、
-    分子を持てる経路（`stages/pharmacophore.py`）で後から精緻化する。
-    """
-    if inputs.ligand_is_protein:
-        return f"{observation.ligand_resname}{observation.ligand_resseq}.{observation.ligand_chain}"
-    return "a" + "-".join(str(index) for index in sorted(observation.ligand_atoms))
-
-
-def _extra_for(observation: Observation, inputs: TrajectoryInput) -> dict[str, Any]:
-    """出力の補助列。PPI ではリガンド側残基の情報を入れる。"""
-    if not inputs.ligand_is_protein:
-        return {}
-    group, _family = residue_group(observation.ligand_resname)
-    return {
-        "ligand_chain": observation.ligand_chain,
-        "ligand_resseq": observation.ligand_resseq,
-        "ligand_resname": observation.ligand_resname,
-        "ligand_group": group,
-    }
-
-
-def _point_for(
-    rule: PointRule,
-    coordinates: np.ndarray,
-    observation: Observation,
-    is_hydrogen: np.ndarray,
-) -> np.ndarray | None:
-    try:
-        return point_from_atoms(
-            coordinates,
-            observation.ligand_atoms,
-            rule,
-            is_hydrogen=is_hydrogen,
-            feature_indices=observation.ligand_atoms,
-        )
-    except ValueError:
-        # 原子が足りないなどで点が作れない。黙って誤った点を作らない。
-        return None
-
-
-def _direction_for(
-    kind: DirectionKind,
-    coordinates: np.ndarray,
-    observation: Observation,
-    point: np.ndarray,
-) -> np.ndarray | None:
-    """1 フレームぶんの方向ベクトル。"""
-    if kind is DirectionKind.NONE:
-        return None
-
-    partner = (
-        coordinates[list(observation.protein_atoms)].mean(axis=0)
-        if observation.protein_atoms
-        else None
-    )
-    if kind is DirectionKind.POLAR:
-        if partner is None:
-            return None
-        vector = partner - point
-        norm = float(np.linalg.norm(vector))
-        return vector / norm if norm > 1e-9 else None
-
-    # AXIAL: 環の法線。符号は相手の方向に揃える（揃えないと平均が壊れる）。
-    if len(observation.ligand_atoms) < 3:
-        return None
-    try:
-        normal = ring_normal(coordinates, observation.ligand_atoms)
-    except ValueError:
-        return None
-    return orient_towards(normal, partner, point) if partner is not None else normal
 
 
 def analyze(

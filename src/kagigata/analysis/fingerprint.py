@@ -55,11 +55,16 @@ class FingerprintResult:
 
 
 def interaction_names(config: Config) -> list[str]:
-    """使う相互作用。`VdWContact` は入らない（対応表が持つ判断）。"""
-    names = [name for name in BY_INTERACTION if name in PRESENCE_CUTOFFS]
-    if config.analysis.water_bridge:
-        names.append("WaterBridge")
-    return names
+    """使う相互作用。`VdWContact` は入らない（対応表が持つ判断）。
+
+    `WaterBridge` は**ここでは足さない**。レビュー指摘 [P2]: 以前は
+    `config.analysis.water_bridge` で名前だけ足していたが、軌道に水が
+    保存されていない（`md.keep_*` はリガンドとポケット残基だけ）ので検出は
+    1 件も出なかった。名前を足すだけの分岐は「機能がある」ように読めるので
+    消し、設定検証側（`config/schema.py`）で `true` を拒否する。
+    """
+    del config  # 現状どの設定でも相互作用集合は変わらない
+    return [name for name in BY_INTERACTION if name in PRESENCE_CUTOFFS]
 
 
 def _angle_of(metadata: dict[str, Any]) -> float:

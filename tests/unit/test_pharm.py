@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -367,3 +369,116 @@ def test_anisotropy_detects_an_elongated_cloud() -> None:
 def test_position_statistics_refuses_a_bad_shape() -> None:
     with pytest.raises(ValueError, match=r"\(n, 3\)"):
         position_statistics(np.zeros((5, 2)))
+
+
+# --------------------------------------------------------------------------
+# 解析経路が畳み込みを実際に使っているか
+# --------------------------------------------------------------------------
+def test_the_analysis_path_folds_equivalent_atoms_into_one_feature() -> None:
+    """**退行テスト。`stages/analyze.py` が畳み込みを使っていなかった。**
+
+    レビュー指摘 [P1]: `_feature_id` は原子番号をそのまま並べていた。そのため
+    **等価な水素が入れ替わるだけで別フィーチャになる**。アミジンの 2 つの NH2 が
+    交互にドナーになると、占有率 1.0 の 1 行ではなく**占有率 0.5 の 2 行**になり、
+    core ティアの下限 0.5 に届かずにどちらも消える。
+
+    畳み込み自体（`pharm/symmetry.py`）は前から動いていた。壊れていたのは
+    **解析がそれを呼んでいなかった**こと。だから検査するのは解析側の入口。
+    """
+    from dataclasses import dataclass
+
+    import numpy as np
+    from rdkit import Chem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _feature_id, _symmetry_classes_by_atom
+    from kagigata.stages.analyze import TrajectoryInput
+
+    # ベンザミジン。2 つの NH2 は共鳴等価で、どちらがドナーになるかはフレームで変わる。
+    molecule = Chem.AddHs(Chem.MolFromSmiles("NC(=[NH2+])c1ccccc1"))
+
+    @dataclass
+    class _Template:
+        molecule: object
+        parent_indices: np.ndarray
+
+    # 部分集合トポロジでは番号がずれている（タンパク質が先に来る）ので、
+    # ずらした番号で渡して写像も検査する。
+    offset = 500
+    template = _Template(
+        molecule=molecule,
+        parent_indices=np.arange(molecule.GetNumAtoms()) + offset,
+    )
+    classes = _symmetry_classes_by_atom(template)
+    assert classes, "等価クラスの写像が作れていない"
+
+    nitrogens = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "N"]
+    assert len(nitrogens) == 2, "アミジンの窒素が 2 つ見えていない"
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology=Path("x.pdb"),
+        trajectory=Path("x.xtc"),
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=False,
+    )
+
+    def feature_for(nitrogen: int) -> str:
+        observation = Observation(
+            frame=0,
+            interaction="HBDonor",
+            protein_chain="A",
+            protein_resseq=189,
+            protein_resname="ASP",
+            ligand_atoms=(nitrogen + offset,),
+            protein_atoms=(1,),
+        )
+        return _feature_id(observation, inputs, classes)
+
+    left, right = feature_for(nitrogens[0]), feature_for(nitrogens[1])
+    assert left == right, (
+        f"等価な窒素が別フィーチャになっている（{left} と {right}）。"
+        "占有率が半分ずつの 2 行に割れ、どちらも core に届かない"
+    )
+    assert left.startswith("c"), "畳めたのに原子番号のキーに落ちている"
+
+    # 芳香環の炭素は窒素とは別フィーチャであること（畳みすぎていない）。
+    carbon = next(
+        atom.GetIdx()
+        for atom in molecule.GetAtoms()
+        if atom.GetSymbol() == "C" and atom.GetIsAromatic()
+    )
+    assert feature_for(carbon) != left, "窒素と芳香炭素が同じフィーチャになっている"
+
+
+def test_the_feature_id_falls_back_visibly_when_it_cannot_fold() -> None:
+    """**畳めないことを黙らない。** 接頭辞で区別が付くこと。
+
+    `c` は対称を畳んだキー、`a` は原子番号そのまま。混ざると「畳めている」と
+    「畳めていない」が出力から区別できなくなる。
+    """
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _feature_id
+    from kagigata.stages.analyze import TrajectoryInput
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology=Path("x.pdb"),
+        trajectory=Path("x.xtc"),
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=False,
+    )
+    observation = Observation(
+        frame=0,
+        interaction="HBDonor",
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        ligand_atoms=(7,),
+        protein_atoms=(1,),
+    )
+    assert _feature_id(observation, inputs, {}).startswith("a")
+    # 写像に無い原子が混ざっているときも落ちる（半分だけ畳むと嘘になる）。
+    assert _feature_id(observation, inputs, {9: 0}).startswith("a")

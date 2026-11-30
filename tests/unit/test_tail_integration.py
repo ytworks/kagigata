@@ -502,3 +502,64 @@ def test_strict_occupancy_never_exceeds_presence(rows: list[dict[str, Any]]) -> 
             f"strict={strict} presence={presence} "
             f"({row['protein_resname']}{row['protein_resseq']} {row['interaction_type']})"
         )
+
+
+def test_the_ligand_residue_range_limits_the_output() -> None:
+    """**`LIGAND_RESID_RANGE` を出力に効かせること。**
+
+    レビュー指摘 [P2] `stages/prep_ppi.py:174`: 範囲は provenance に書くだけで、
+    解析には鎖全体が渡っていた。「19-26 のペプチドを模倣したい」と指定しても
+    **範囲外の残基のドナーが断片の設計制約として出てくる** — 作れないものを
+    要求することになる。
+
+    この合成フィクスチャの B 鎖は残基 1〜30 を持ち、制限しないと 1・3・6・7・29
+    まで出る（実測 12 行）。19-26 を指定したら、出る残基がその中だけになること。
+
+    **MD は鎖全体で流す。** 範囲外の残基は断片の立体配座を保つのに要るので、
+    系から切り落としてはいけない。絞るのは出力だけ。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports import rows_for
+    from kagigata.stages.analyze import TrajectoryInput, analyze
+
+    low, high = 19, 26
+
+    def residues(resid_range: tuple[int, int] | None) -> set[int]:
+        runs = [
+            TrajectoryInput(
+                run_id="rep0",
+                topology=TOPOLOGY,
+                trajectory=TRAJECTORY,
+                ligand_chains=("B",),
+                protein_chains=("A",),
+                ligand_is_protein=True,
+                ligand_resid_range=resid_range,
+            )
+        ]
+        result = analyze(
+            runs,
+            Config(qc={"max_zero_contact_fraction": 1.0}),  # type: ignore[arg-type]
+            md_ns_per_run=20.0,
+        )
+        out = rows_for(
+            result.ranked,
+            source_mode="ppi",
+            reference_pdb=str(DATA / "complex_touching.pdb"),
+            n_poses=1,
+            n_replicas=1,
+            row_id="P1",
+        )
+        return {int(row["ligand_resseq"]) for row in out if row["ligand_resseq"] not in ("", None)}
+
+    unrestricted = residues(None)
+    restricted = residues((low, high))
+
+    # 前提: 制限しなければ範囲外の残基が実際に出る（出なければこの検査は空振り）。
+    assert unrestricted - set(range(low, high + 1)), (
+        f"フィクスチャが範囲外の残基を出していない（出たのは {sorted(unrestricted)}）。"
+        "この退行テストが何も守らなくなっている"
+    )
+    assert restricted, "範囲内の残基まで消えている（絞りすぎ）"
+    assert all(low <= resseq <= high for resseq in restricted), (
+        f"範囲 {low}-{high} の外の残基が出ている: {sorted(restricted)}"
+    )

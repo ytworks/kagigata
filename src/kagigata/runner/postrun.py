@@ -166,33 +166,45 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
             score, components = score_of(metrics, config)
             scored.append((row, components, score, tier_of(metrics, config)))
 
-        # **ティア順 → スコア順。同点は `occupancy_ci95_lo` で解く**（`rank.py` と同じ）。
-        scored.sort(
-            key=lambda item: (
-                TIER_ORDER.get(item[3], 9),
-                -item[2],
-                -(_number(item[0], "occupancy_ci95_lo") or -1.0),
-                int(_number(item[0], "protein_resseq") or 0),
-                item[0].get("interaction_type", ""),
-            )
-        )
+        # **結合モードごとに採番する。**
+        #
+        # 初回（`rank.py`）はモードごとに 1 から振るので、全行を一括で並べると
+        # **別ポーズが同じ順位表を競い**、重みを変えずに呼んでも順位が変わる
+        # （レビュー指摘 [P2]）。モードで分けてから並べる。
+        by_mode: dict[str, list[tuple[dict[str, Any], dict[str, Any], float, str]]] = {}
+        for entry in scored:
+            by_mode.setdefault(str(entry[0].get("binding_mode_id") or ""), []).append(entry)
 
-        by_type: dict[str, int] = {}
-        for position, (row, components, score, tier) in enumerate(scored, start=1):
-            interaction = row.get("interaction_type", "")
-            by_type[interaction] = by_type.get(interaction, 0) + 1
-            before = (row.get("tier"), row.get("score"), row.get("rank"))
-            row["tier"] = tier
-            row["score"] = f"{score:.6f}"
-            row["rank"] = str(position)
-            row["rank_within_type"] = str(by_type[interaction])
-            row["score_profile"] = config.ranking.profile
-            row["ranking_version"] = RANKING_VERSION
-            for name, value in components.items():
-                if name in row:
-                    row[name] = f"{value:.6f}"
-            if before != (row["tier"], row["score"], row["rank"]):
-                changed_rows += 1
+        for entries in by_mode.values():
+            # **ティア順 → スコア順。同点は `occupancy_ci95_lo` で解く**
+            # （`rank.py` と同じ）。
+            entries.sort(
+                key=lambda item: (
+                    TIER_ORDER.get(item[3], 9),
+                    -item[2],
+                    -(_number(item[0], "occupancy_ci95_lo") or -1.0),
+                    int(_number(item[0], "protein_resseq") or 0),
+                    item[0].get("interaction_type", ""),
+                )
+            )
+            by_type: dict[str, int] = {}
+            for position, (row, components, score, tier) in enumerate(entries, start=1):
+                interaction = row.get("interaction_type", "")
+                by_type[interaction] = by_type.get(interaction, 0) + 1
+                before = (row.get("tier"), row.get("score"), row.get("rank"))
+                row["tier"] = tier
+                row["score"] = f"{score:.6f}"
+                row["rank"] = str(position)
+                row["rank_within_type"] = str(by_type[interaction])
+                row["score_profile"] = config.ranking.profile
+                row["ranking_version"] = RANKING_VERSION
+                for name, value in components.items():
+                    if name in row:
+                        row[name] = f"{value:.6f}"
+                if before != (row["tier"], row["score"], row["rank"]):
+                    changed_rows += 1
+
+        scored = [entry for entries in by_mode.values() for entry in entries]
 
         write_csv(row_output.csv_path, [row for row, _c, _s, _t in scored])
         touched.append(row_output.row_id)

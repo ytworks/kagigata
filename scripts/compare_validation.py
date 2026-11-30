@@ -51,19 +51,85 @@ class Criterion:
     #: "protein" か "ligand"。
     side: str = "protein"
     resseq: int | None = None
+    #: 残基番号の**いずれか**（「Asp35 か Asp39」のような期待）。`resseq` と排他。
+    resseqs: tuple[int, ...] = ()
     resname: str | None = None
+    #: 鎖 ID。空なら問わない。
+    chain: str | None = None
+    #: この原子名が**全て** `{side}_atoms` に出ていること。
+    #: 「Asp と塩橋」と「Asp の主鎖 N と水素結合」は別の設計指示なので、
+    #: 原子名まで見ないと**どちらでも当たりになる**。
+    atoms: tuple[str, ...] = ()
+    #: 相手側（`side` の反対）の原子名が**全て**出ていること。
+    #: 水素結合はドナーとアクセプタの組で意味が決まるので、片側だけでは足りない。
+    counterpart_atoms: tuple[str, ...] = ()
     #: `interaction_type` のいずれか。空なら種を問わない。
     interactions: tuple[str, ...] = ()
     #: `pharmacophore_type` のいずれか。空なら問わない。
     pharmacophores: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        if self.resseq is not None and self.resseqs:
+            raise ValueError(f"{self.label}: resseq と resseqs は同時に指定できない")
+        # **条件が空の基準を作らせない。** これが今回の退行そのもので、
+        # 「Asp35 または Asp39 との接触」というラベルの基準が残基を 1 つも
+        # 検査しておらず、**SER7/ASN8 の HBDonor 1 件で通っていた**
+        # （レビュー指摘 [P2]）。ラベルは判定に効かないので、効く条件を要求する。
+        if not any(
+            (
+                self.resseq is not None,
+                self.resseqs,
+                self.resname,
+                self.atoms,
+                self.counterpart_atoms,
+            )
+        ):
+            raise ValueError(
+                f"{self.label}: 残基も原子名も指定していない。"
+                "相互作用種だけの基準は「どこでもいいから何か 1 件」と同じで、"
+                "検証にならない"
+            )
+
+    @staticmethod
+    def _atom_names(value: str) -> set[str]:
+        """原子名の列を集合にする。**区切りは `;`**（実データで確認）。
+
+        `io/schema.py` の説明は「カンマ区切り」と読めるが、実際に書かれるのは
+        `OD1;OD2` である。カンマだけで分けると `{"OD1;OD2"}` という 1 要素の
+        集合になり、どの原子名とも一致しない — **条件が静かに成立しなくなる**
+        ので両方で分ける。
+        """
+        text = str(value).replace(";", ",")
+        return {name.strip().upper() for name in text.split(",") if name.strip()}
+
     def matches(self, row: dict[str, str]) -> bool:
         prefix = "protein" if self.side == "protein" else "ligand"
+        other = "ligand" if self.side == "protein" else "protein"
         if self.resseq is not None and str(row.get(f"{prefix}_resseq", "")) != str(self.resseq):
+            return False
+        if self.resseqs and str(row.get(f"{prefix}_resseq", "")) not in {
+            str(value) for value in self.resseqs
+        }:
             return False
         if (
             self.resname is not None
             and str(row.get(f"{prefix}_resname", "")).upper() != self.resname.upper()
+        ):
+            return False
+        if (
+            self.chain is not None
+            and str(row.get(f"{prefix}_chain", "")).upper() != self.chain.upper()
+        ):
+            return False
+        # 原子名の列は側によって名前が違う（`protein_atoms` / `ligand_atom_names`）。
+        if self.atoms and not {name.upper() for name in self.atoms} <= self._atom_names(
+            row.get("protein_atoms" if prefix == "protein" else "ligand_atom_names", "")
+        ):
+            return False
+        if self.counterpart_atoms and not {
+            name.upper() for name in self.counterpart_atoms
+        } <= self._atom_names(
+            row.get("protein_atoms" if other == "protein" else "ligand_atom_names", "")
         ):
             return False
         if self.interactions and row.get("interaction_type", "") not in self.interactions:
@@ -95,16 +161,26 @@ EXPECTATIONS: dict[str, Expectation] = {
         run_name="trypsin",
         description="トリプシン + ベンザミジン。S1 の Asp189 塩橋が陽性対照",
         must=(
+            # **側鎖カルボキシラートの両方の酸素を要求する。** S1 の塩橋は
+            # ベンザミジンのアミジンが Asp189 の OD1/OD2 を挟む形で、
+            # 主鎖カルボニルとの水素結合とは別の設計指示である。
+            # 実データ（runs/trypsin_w）で `protein_atoms = OD1;OD2`、
+            # `pharmacophore_type = PosIonizable` を確認済み。
             Criterion(
-                label="Asp189 の塩橋（リガンド側が PosIonizable）",
+                label="Asp189 側鎖カルボキシラートの塩橋（リガンド側 PosIonizable）",
                 resseq=189,
                 resname="ASP",
+                atoms=("OD1", "OD2"),
                 interactions=("Cationic",),
+                pharmacophores=("PosIonizable",),
             ),
         ),
         watch=(
             Criterion(
-                label="Ser190 / Gly219 など S1 の H 結合", interactions=("HBDonor", "HBAcceptor")
+                label="Ser190 OG / Gly219 主鎖 O との H 結合（S1 ポケット）",
+                resseqs=(190, 219),
+                interactions=("HBDonor", "HBAcceptor"),
+                pharmacophores=("Donor", "Acceptor"),
             ),
         ),
         notes=("2 ns × 3 レプリカでは占有率 0.998 / CI 下限 0.995 だった",),
@@ -113,22 +189,39 @@ EXPECTATIONS: dict[str, Expectation] = {
         run_name="mdm2",
         description="MDM2 - p53 ペプチド。Phe19 / Trp23 / Leu26 が溝に入る",
         must=(
-            Criterion(label="p53 Trp23（疎水・芳香）", side="ligand", resseq=23, resname="TRP"),
-            Criterion(label="p53 Phe19（疎水・芳香）", side="ligand", resseq=19, resname="PHE"),
+            # 族を明示する。**溝に入る疎水・芳香**が正解なので、同じ残基の
+            # 主鎖水素結合で当たりにしてはいけない。
+            Criterion(
+                label="p53 Trp23 の疎水・芳香（溝に入る側鎖）",
+                side="ligand",
+                resseq=23,
+                resname="TRP",
+                pharmacophores=("Hydrophobe", "Aromatic"),
+            ),
+            Criterion(
+                label="p53 Phe19 の疎水・芳香（溝に入る側鎖）",
+                side="ligand",
+                resseq=19,
+                resname="PHE",
+                pharmacophores=("Hydrophobe", "Aromatic"),
+            ),
         ),
         watch=(
             # **2 ns では外した（0.19）。100 ns で入るかが見どころ。**
             Criterion(
-                label="p53 Leu26（2 ns では core に届かなかった）",
+                label="p53 Leu26 の疎水（2 ns では core に届かなかった）",
                 side="ligand",
                 resseq=26,
                 resname="LEU",
+                pharmacophores=("Hydrophobe",),
             ),
             Criterion(
-                label="Trp23 NH → Leu54 主鎖の Donor",
+                label="Trp23 NE1 → Leu54 主鎖カルボニル O の Donor",
                 resseq=54,
                 resname="LEU",
+                atoms=("O",),
                 interactions=("HBDonor",),
+                pharmacophores=("Donor",),
             ),
         ),
         notes=(
@@ -141,12 +234,27 @@ EXPECTATIONS: dict[str, Expectation] = {
         run_name="barnase",
         description="barnase - barstar。剛直な界面なので frame 機構の陽性対照",
         must=(
+            # **残基を名指しする。** 以前はラベルだけが Asp35/Asp39 で、条件は
+            # 相互作用種しか見ていなかった。そのため **SER7/ASN8 の HBDonor
+            # 1 件で通っていた**（レビュー指摘 [P2]）。barstar の Asp35 / Asp39 は
+            # この界面の既知のホットスポットで、側鎖カルボキシラート
+            # （OD1 / OD2）が barnase の触媒部位に入る。**側鎖の原子名まで見る** —
+            # 主鎖カルボニルとの水素結合は別の設計指示である。
             Criterion(
-                label="Asp35 または Asp39 との接触",
-                interactions=("Cationic", "HBDonor", "HBAcceptor"),
+                label="barstar Asp35 / Asp39 の側鎖カルボキシラート（OD1 または OD2）",
+                side="ligand",
+                resseqs=(35, 39),
+                resname="ASP",
+                interactions=("Cationic", "HBAcceptor"),
             ),
         ),
-        watch=(Criterion(label="Lys27 / Arg59 / Arg83（既知のホットスポット）", side="ligand"),),
+        watch=(
+            Criterion(
+                label="barnase Lys27 / Arg59 / Arg83（既知のホットスポット）",
+                resseqs=(27, 59, 83),
+                interactions=("Cationic", "HBDonor"),
+            ),
+        ),
         frame_verdicts=("GREEN",),
         notes=(
             "**frame_verdict が GREEN で出なければ frame 機構自体が壊れている**（計画 §14）",
@@ -165,21 +273,31 @@ EXPECTATIONS: dict[str, Expectation] = {
         description="CDK2 + スタウロスポリン。ATP 競合阻害剤",
         must=(
             Criterion(
-                label="ヒンジ Leu83 主鎖との H 結合",
+                label="ヒンジ Leu83 の主鎖（N または O）との H 結合",
                 resseq=83,
                 resname="LEU",
                 interactions=("HBDonor", "HBAcceptor"),
+                pharmacophores=("Donor", "Acceptor"),
             ),
         ),
         watch=(
             # **今日直した形式電荷の処理が効いているかが見える項目。**
             Criterion(
-                label="Asp86 とのイオン性接触（protonated アミン）",
+                label="Asp86 側鎖との イオン性接触（protonated アミン）",
                 resseq=86,
                 resname="ASP",
+                atoms=("OD1", "OD2"),
                 interactions=("Cationic",),
+                pharmacophores=("PosIonizable",),
             ),
-            Criterion(label="背面ポケットの疎水接触", interactions=("Hydrophobic",)),
+            # 背面ポケットを名指しする（CDK2 の gatekeeper 近傍）。
+            # 「どこかの疎水接触」では何も検証していない。
+            Criterion(
+                label="背面ポケット Ile10 / Leu134 / Ala144 の疎水接触",
+                resseqs=(10, 134, 144),
+                interactions=("Hydrophobic",),
+                pharmacophores=("Hydrophobe",),
+            ),
         ),
     ),
     "decoy": Expectation(
@@ -191,12 +309,14 @@ EXPECTATIONS: dict[str, Expectation] = {
                 resseq=189,
                 resname="ASP",
                 interactions=("Cationic",),
+                pharmacophores=("PosIonizable",),
             ),
         ),
         watch=(
             Criterion(
-                label="疎水・芳香の接触（骨格は同じなので出てよい）",
-                interactions=("Hydrophobic", "PiStacking"),
+                label="S1 の疎水・芳香の接触（骨格は同じなので出てよい）",
+                resseqs=(189, 190, 192, 215, 219, 220, 226),
+                interactions=("Hydrophobic", "PiStacking", "FaceToFace", "EdgeToFace"),
             ),
         ),
         notes=(
@@ -208,10 +328,33 @@ EXPECTATIONS: dict[str, Expectation] = {
     "hivpr": Expectation(
         run_name="hivpr",
         description="HIV-1 プロテアーゼ二量体 + ダルナビル",
-        must=(Criterion(label="Asp25 または Asp25' との H 結合", resseq=25, resname="ASP"),),
+        must=(
+            # 触媒 Asp の**側鎖カルボキシラート**との二座水素結合が正解。
+            # 主鎖との接触で当たりにしない。
+            Criterion(
+                label="Asp25 / Asp25' 側鎖カルボキシラートとの H 結合",
+                resseq=25,
+                resname="ASP",
+                atoms=("OD1", "OD2"),
+                interactions=("HBDonor", "HBAcceptor"),
+                pharmacophores=("Donor", "Acceptor"),
+            ),
+        ),
         watch=(
-            Criterion(label="Val82 の疎水接触", resseq=82, resname="VAL"),
-            Criterion(label="Ile84 の疎水接触", resseq=84, resname="ILE"),
+            Criterion(
+                label="Val82 の疎水接触",
+                resseq=82,
+                resname="VAL",
+                interactions=("Hydrophobic",),
+                pharmacophores=("Hydrophobe",),
+            ),
+            Criterion(
+                label="Ile84 の疎水接触",
+                resseq=84,
+                resname="ILE",
+                interactions=("Hydrophobic",),
+                pharmacophores=("Hydrophobe",),
+            ),
         ),
         notes=(
             "**触媒 Asp25/Asp25' は片方がプロトン化しているのが通説だが、PDBFixer は"
@@ -224,12 +367,23 @@ EXPECTATIONS: dict[str, Expectation] = {
         description="Bcl-xL - Bak BH3",
         must=(
             Criterion(
-                label="Bak の疎水残基（Leu78 / Ile81 / Ile85 のいずれか）",
+                # **残基を名指しする。** ラベルだけに書いて条件に入れないと
+                # 「Bak のどこかの疎水接触」で通ってしまう（barnase と同じ退行）。
+                label="Bak h1-h4 の疎水残基 Leu78 / Ile81 / Ile85",
                 side="ligand",
+                resseqs=(78, 81, 85),
                 interactions=("Hydrophobic",),
+                pharmacophores=("Hydrophobe",),
             ),
         ),
-        watch=(Criterion(label="Asp83 - Arg139 の塩橋", interactions=("Cationic", "Anionic")),),
+        watch=(
+            Criterion(
+                label="Bak Asp83 - Bcl-xL Arg139 の塩橋",
+                resseq=139,
+                resname="ARG",
+                interactions=("Cationic", "Anionic"),
+            ),
+        ),
         frame_verdicts=("GREEN", "AMBER"),
         notes=("剛直な界面なので frame_verdict の閾値の判断材料になる",),
     ),
