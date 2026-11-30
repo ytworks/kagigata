@@ -81,6 +81,29 @@ def prepare_protein(pdb_path: str | Path, config: Config) -> tuple[Any, Any, dic
     return fixer.topology, fixer.positions, provenance
 
 
+def effective_forcefields(config: Config) -> list[str]:
+    """この設定で**実際に読み込む力場**の一覧。
+
+    系を組むときと、**保存した系を使い回すときの照合**で同じものを使う。
+    1 か所にしておかないと、脂質力場を変えても古い系が再利用される
+    （レビュー指摘 [P1]: Lipid21 の系が Lipid17 指定で再利用された）。
+
+    **膜のときは束ねた力場を使わない。** `amber14-all.xml` は
+    `amber14/lipid17.xml` を内包するので、`amber19/lipid21.xml` を足すと
+    残基テンプレートが重複して
+    `ValueError: Residue template DLPC with the same override level 0 already exists`
+    になる（実測）。タンパク質力場（ff14SB）を明示して脂質だけを選ぶ。
+    タンパク質側は水系と同じ ff14SB のままで、変わるのは脂質の出所だけ。
+    """
+    if config.membrane.enabled:
+        return [
+            "amber14/protein.ff14SB.xml",
+            "amber14/tip3p.xml",
+            config.membrane.lipid_forcefield,
+        ]
+    return ["amber14-all.xml", "amber14/tip3p.xml"]
+
+
 def build_system(
     topology: Any,
     positions: Any,
@@ -96,20 +119,7 @@ def build_system(
     """
     from openmm import app, unit
 
-    # **膜のときは束ねた力場を使わない。** `amber14-all.xml` は
-    # `amber14/lipid17.xml` を内包するので、`amber19/lipid21.xml` を足すと
-    # 残基テンプレートが重複して
-    # `ValueError: Residue template DLPC with the same override level 0 already exists`
-    # になる（実測）。タンパク質力場（ff14SB）を明示して脂質だけを選ぶ。
-    # タンパク質側は水系と同じ ff14SB のままで、変わるのは脂質の出所だけ。
-    if config.membrane.enabled:
-        forcefields = [
-            "amber14/protein.ff14SB.xml",
-            "amber14/tip3p.xml",
-            config.membrane.lipid_forcefield,
-        ]
-    else:
-        forcefields = ["amber14-all.xml", "amber14/tip3p.xml"]
+    forcefields = effective_forcefields(config)
     forcefield = app.ForceField(*forcefields)
 
     ligand_note = "なし"
@@ -223,6 +233,10 @@ def build_system(
             "barostat": type(barostat).__name__,
             "backend": backend.name,
             "hmr_solute_only": config.md.hmr_solute_only,
+            # **バロスタットの温度は系に焼き込まれる。** 310 K 指定で 300 K の
+            # 系を使い回すと、バロスタットだけ 300 K のままで積分器が 310 K に
+            # なり、**狙ったアンサンブルで計算していない**。照合できるように残す。
+            "temperature_k": config.md.temperature_k,
             "ewald_error_tolerance": REQUIRED_EWALD_TOLERANCE,
             "n_atoms": system.getNumParticles(),
         },

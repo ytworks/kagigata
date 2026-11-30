@@ -1243,11 +1243,19 @@ def test_a_system_prepared_at_another_ph_is_not_reused(tmp_path: Path) -> None:
     # 黙って読み飛ばしていた。
     # `mode` と `has_membrane` も実際に保存される（`prep/system.py`）。水系と
     # 膜系では持っている鍵が違うので、種別は他の条件より先に照合される。
+    # 力場・HMR・温度・配位子力場も実際に保存される（系の物理を決めるので
+    # すべて照合する。`test_the_system_physics_must_match_before_a_system_is_reused`）。
     meta = {
         "n_atoms": 11535,
         "has_membrane": False,
         "prep": {"ph": 7.4, "keep_waters": False},
-        "provenance": {"solvation": {"mode": "water", "padding_a": 10.0, "salt_molar": 0.15}},
+        "provenance": {
+            "forcefields": ["amber14-all.xml", "amber14/tip3p.xml"],
+            "ligand_forcefield": "なし",
+            "solvation": {"mode": "water", "padding_a": 10.0, "salt_molar": 0.15},
+            "hmr_solute_only": True,
+            "temperature_k": 300.0,
+        },
     }
     stored = meta["prep"]
     # 同じ条件なら通る。
@@ -1447,3 +1455,150 @@ def test_gc_keeps_a_quarantined_attempt_that_no_analysis_covers(tmp_path: Path) 
     collect_garbage(run_dir, "results")
     assert not paths["trajectory"].exists(), "記録どおりの軌道は消えるべき"
     assert quarantined.exists(), "解析していない退避分を消している"
+
+
+def test_every_system_setting_is_either_checked_or_excused() -> None:
+    """**照合表が腐らないようにする。**
+
+    レビューで 2 度続けて「表に足し忘れた設定」で同じ壊れ方をした
+    （塩濃度・パディング、そのあと脂質力場・HMR）。だから足し忘れを
+    機械に捕まえさせる。
+
+    `prep/system.py` と `prep/membrane.py` が読む設定は、
+    **照合する**か、`NOT_SYSTEM_SETTINGS` に理由付きで載っているか、
+    力場の一覧で照合されるか（`COVERED_BY_FORCEFIELDS`）のどれかでなければ
+    ならない。新しい設定が系に入るようになったら、このテストが落ちる。
+    """
+    import re
+    from pathlib import Path as _Path
+
+    from kagigata.prep.reference import (
+        COVERED_BY_FORCEFIELDS,
+        MEMBRANE_CONDITIONS,
+        NOT_SYSTEM_SETTINGS,
+        SYSTEM_CONDITIONS,
+        WATER_CONDITIONS,
+    )
+
+    root = _Path(__file__).resolve().parents[2] / "src" / "kagigata" / "prep"
+    used: set[str] = set()
+    for name in ("system.py", "membrane.py"):
+        source = (root / name).read_text(encoding="utf-8")
+        used |= {
+            f"{block}.{field}"
+            for block, field in re.findall(r"config\.([a-z_]+)\.([a-z_]+)", source)
+        }
+    # 系を決めないもの（乱数の種、バックエンドの選択）は設定の読み取りではあるが
+    # 組成にも物理にも入らない。表に載せる代わりにここで明示する。
+    used -= {"md.backend"}
+
+    checked = {
+        dotted for _, dotted, _ in SYSTEM_CONDITIONS + WATER_CONDITIONS + MEMBRANE_CONDITIONS
+    }
+    excused = set(NOT_SYSTEM_SETTINGS) | set(COVERED_BY_FORCEFIELDS)
+    unhandled = sorted(used - checked - excused)
+    assert not unhandled, (
+        f"系を組むときに読む設定 {unhandled} が照合表にも除外理由にも無い。"
+        "系を使い回すときに黙って無視されるので、"
+        "`SYSTEM_CONDITIONS` に足すか `NOT_SYSTEM_SETTINGS` に理由を書くこと"
+    )
+    # 逆向きも見る: 表にあるのに誰も読まない設定は、名前が変わった跡である。
+    stale = sorted(checked - used)
+    assert not stale, f"照合表の {stale} は系を組むときに読まれていない（名前が変わった？）"
+
+
+def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
+    """**退行テスト。力場・HMR・温度・配向を照合していなかった。**
+
+    レビュー指摘 [P1]: 膜の脂質力場を Lipid21 から Lipid17 に変えても
+    Lipid21 の系が再利用され、水系で HMR を無効にしても**溶質水素は 4.0 amu
+    のまま**だった（同じ設定で新規調製すると 1.008 amu）。一般化して測ると
+    **温度・配位子力場・膜の配向**も同じように漏れていた。
+
+    `meta` は実際に OpenMM で組んだ来歴の形そのまま
+    （`provenance.forcefields` / `hmr_solute_only` / `temperature_k`）。
+    """
+    from kagigata.config import Config
+    from kagigata.prep.reference import ReferenceChanged, check_prep_conditions_unchanged
+
+    water = {
+        "n_atoms": 5887,
+        "has_membrane": False,
+        "prep": {"ph": 7.4, "keep_waters": False},
+        "provenance": {
+            "forcefields": ["amber14-all.xml", "amber14/tip3p.xml"],
+            "ligand_forcefield": "openff",
+            "solvation": {"mode": "water", "padding_a": 10.0, "salt_molar": 0.15},
+            "hmr_solute_only": True,
+            "temperature_k": 300.0,
+        },
+    }
+    membrane_settings = {
+        "enabled": True,
+        "lipid_forcefield": "amber19/lipid21.xml",
+        "orientation": "auto",
+    }
+    membrane = {
+        "n_atoms": 90000,
+        "has_membrane": True,
+        "prep": {"ph": 7.4, "keep_waters": False},
+        "provenance": {
+            "forcefields": [
+                "amber14/protein.ff14SB.xml",
+                "amber14/tip3p.xml",
+                "amber19/lipid21.xml",
+            ],
+            "ligand_forcefield": "openff",
+            "solvation": {
+                "mode": "membrane",
+                "lipid": "POPC",
+                "padding_nm": 1.5,
+                "salt_molar": 0.15,
+                "orientation": {"orientation": "auto"},
+            },
+            "hmr_solute_only": True,
+            "temperature_k": 300.0,
+        },
+    }
+
+    # 同じ設定なら通る（偽の拒否をしない）。
+    check_prep_conditions_unchanged(
+        None, Config(prep={"ligand_forcefield": "openff"}), row_id="p1", meta=water
+    )
+    check_prep_conditions_unchanged(
+        None,
+        Config(
+            membrane=membrane_settings,
+            md={"backend": "openmm"},
+            prep={"ligand_forcefield": "openff"},
+        ),
+        row_id="p1",
+        meta=membrane,
+    )
+
+    for pattern, config, meta in [
+        ("hmr_solute_only", Config(md={"hmr_solute_only": False}), water),
+        ("temperature_k", Config(md={"temperature_k": 310.0}), water),
+        ("ligand_forcefield", Config(prep={"ligand_forcefield": "gaff2"}), water),
+        (
+            "力場",
+            Config(
+                membrane=membrane_settings | {"lipid_forcefield": "amber14/lipid17.xml"},
+                md={"backend": "openmm"},
+            ),
+            membrane,
+        ),
+        (
+            "orientation",
+            Config(membrane=membrane_settings | {"orientation": "input"}, md={"backend": "openmm"}),
+            membrane,
+        ),
+    ]:
+        with pytest.raises(ReferenceChanged, match=pattern):
+            check_prep_conditions_unchanged(None, config, row_id="p1", meta=meta)
+
+    # **配位子の無い系（PPI）は「なし」が残る。** 既定の `openff` と素朴に
+    # 比べると、PPI の系が一切再利用できなくなるので照合しない。
+    ppi = dict(water)
+    ppi["provenance"] = dict(water["provenance"], ligand_forcefield="なし")
+    check_prep_conditions_unchanged(None, Config(), row_id="p1", meta=ppi)

@@ -66,6 +66,16 @@ def check_reference_unchanged(frame: Any, pdb_path: str | Path, *, row_id: str, 
 SYSTEM_CONDITIONS: tuple[tuple[str, str, str], ...] = (
     ("ph", "prep.ph", "prep"),
     ("keep_waters", "prep.keep_waters", "prep"),
+    # **水素質量再配分は系に入る。** レビュー指摘 [P1]: HMR を無効にしても
+    # 4.0 amu の系が再利用された（同じ設定で新規調製すると 1.008 amu）。
+    # 質量が違えば運動が違うので、同じ設定で計算したことにならない。
+    ("hmr_solute_only", "md.hmr_solute_only", "provenance"),
+    # **バロスタットの温度も系に焼き込まれる。** 310 K 指定で 300 K の系を
+    # 使い回すと、バロスタットだけ 300 K のままで積分器が 310 K になる。
+    ("temperature_k", "md.temperature_k", "provenance"),
+    # **配位子のパラメータは系の力。** OpenFF で作った系を GAFF2 指定で
+    # 使い回すと、設定したつもりの力場で計算していない。
+    ("ligand_forcefield", "prep.ligand_forcefield", "provenance"),
     # **保存先は `provenance.solvation`。** レビュー指摘 [P1]: 1 段浅い
     # `provenance` を渡していたので鍵が見つからず、照合が**黙って読み飛ばされ**
     # ていた（0.15 M の系に 0.50 M を指定しても再利用された）。
@@ -84,7 +94,32 @@ WATER_CONDITIONS: tuple[tuple[str, str, str], ...] = (
 MEMBRANE_CONDITIONS: tuple[tuple[str, str, str], ...] = (
     ("lipid", "membrane.lipid", "provenance.solvation"),
     ("padding_nm", "membrane.padding_nm", "provenance.solvation"),
+    # **配向は座標を回す。** 推定（auto / transfer / slab）と「入力が既に
+    # 配向済み」（input）では溶質の向きが違う系になるので、使い回せない。
+    ("orientation", "membrane.orientation", "provenance.solvation.orientation"),
 )
+
+#: **力場で照合する設定。** 個別の鍵では比べない（`provenance.forcefields` の
+#: 一覧そのものを比べるので、タンパク質・水・脂質のどれが変わっても落ちる）。
+COVERED_BY_FORCEFIELDS: tuple[str, ...] = ("membrane.lipid_forcefield",)
+
+#: この値が保存されていたら照合しない設定（と、その値）。
+#:
+#: 配位子の無い系（PPI）は `ligand_forcefield` に「なし」を残す。設定の既定は
+#: `openff` のままなので、素朴に比べると**PPI の系が一切再利用できなくなる**。
+SKIP_WHEN_STORED: dict[str, str] = {"prep.ligand_forcefield": "なし"}
+
+#: **系の組成にも物理にも入らない設定**と、その理由。
+#:
+#: 照合表が腐らないように、`prep/system.py` と `prep/membrane.py` が読む設定は
+#: 「照合する」か「ここに理由付きで載っている」かのどちらかでなければならない
+#: （単体テストが検査する）。2 度続けて「表に足し忘れた設定」で同じ壊れ方を
+#: したので、足し忘れを機械が捕まえるようにしてある。
+NOT_SYSTEM_SETTINGS: dict[str, str] = {
+    "membrane.enabled": "種別として先に照合する（mode / has_membrane）",
+    "membrane.equilibration_ns": "平衡化の長さ。系の組成ではなく、あとの段で使う",
+    "membrane.exclude_lipid_interactions": "解析時に接触を除くだけ。系には入らない",
+}
 
 #: 後方互換のために残す（`prep` に入る鍵だけ）。
 PREP_CONDITION_KEYS: tuple[str, ...] = ("ph", "keep_waters")
@@ -202,6 +237,34 @@ def check_prep_conditions_unchanged(
         MEMBRANE_CONDITIONS if wanted_mode == "membrane" else WATER_CONDITIONS
     )
 
+    # **力場の一覧をそのまま比べる。** 個別の鍵では足りない。レビュー指摘 [P1]:
+    # 膜の脂質力場を Lipid21 から Lipid17 に変えても Lipid21 の系が再利用された。
+    # 一覧で比べれば、タンパク質・水・脂質のどれが変わっても落ちる。
+    stored_forcefields = _dig(source_meta, "provenance.forcefields")
+    if require_conditions and stored_forcefields is None:
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 保存した系から力場の一覧を復元できない"
+            "（この項目を残す前に作られた系）。"
+            "**いまの設定で作られたものか確認できない**ので使い回さない",
+            "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
+            locus={"row": row_id},
+        )
+    if stored_forcefields is not None:
+        from .system import effective_forcefields
+
+        wanted_forcefields = effective_forcefields(config)
+        if [str(item) for item in stored_forcefields] != wanted_forcefields:
+            raise ReferenceChanged(
+                ErrorCode.MANIFEST_MISMATCH,
+                f"{row_id}: 保存した系は力場 {list(stored_forcefields)} で作られている"
+                f"（いまの設定は {wanted_forcefields}）。"
+                "**設定したつもりの力場で計算していない**ことになる",
+                "別の出力先を指定するか、設定を戻すこと。"
+                "意図して作り直すなら `--force-rerun prep` を使うこと",
+                locus={"row": row_id, "stored": list(stored_forcefields)},
+            )
+
     # **必要な条件が復元できなければ再調製する。** レビュー指摘 [P1]:
     # 「欠けたキーを読み飛ばす」ので、記録に無い条件は照合されなかった。
     missing: list[str] = []
@@ -224,6 +287,8 @@ def check_prep_conditions_unchanged(
         if not isinstance(source, dict) or key not in source:
             continue
         was = source[key]
+        if dotted in SKIP_WHEN_STORED and str(was) == SKIP_WHEN_STORED[dotted]:
+            continue
         now = _setting_value(config, dotted)
         # **型ごとに正しく比べる。** `bool()` に落として比べていたので、
         # **`bool("POPC") == bool("POPE")` が真**になり、脂質を変えても
@@ -243,8 +308,11 @@ def check_prep_conditions_unchanged(
 
 
 __all__ = [
+    "COVERED_BY_FORCEFIELDS",
     "MEMBRANE_CONDITIONS",
+    "NOT_SYSTEM_SETTINGS",
     "PREP_CONDITION_KEYS",
+    "SKIP_WHEN_STORED",
     "SYSTEM_CONDITIONS",
     "WATER_CONDITIONS",
     "ReferenceChanged",
