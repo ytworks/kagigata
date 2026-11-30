@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..config.schema import Config
+from ..errors import UsageError
 from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow
 from ..seeds import seed_for
 
@@ -212,6 +213,57 @@ class RunPlan:
             "advice": self.advice,
             "jobs": [job.to_payload() for job in self.jobs],
         }
+
+
+#: CLI のフラグと、それが衝突しうる行の列。
+#:
+#: 行の値（`MD_NS` など）は設定の既定より強い。そこに CLI のフラグが来ると
+#: どちらを採っても片方が黙って消えるので、**拒む**。
+ROW_OVERRIDE_CONFLICTS: tuple[tuple[str, str, str], ...] = (
+    ("ns", "md_ns", "MD_NS"),
+    ("replicas", "replicas", "REPLICAS"),
+    ("n_poses", "n_poses", "N_POSES"),
+)
+
+
+def check_no_override_conflict(
+    rows: list[Any], *, ns: float | None, replicas: int | None, n_poses: int | None
+) -> None:
+    """CLI のフラグと行の指定が衝突していたら拒む。
+
+    **黙って片方を選んではいけない。** 実測で踏んだ症状:
+
+        kagigata run --input examples/trypsin/input.csv --ns 100 --replicas 1
+        → 12 ジョブ / 24 ns（CSV の MD_NS=2.0, REPLICAS=3 が勝っていた）
+
+    利用者は 100 ns を頼んで 2 ns を得る。設定モデルを `extra="forbid"` に
+    しているのは「設定したつもりの値が効かないまま長い計算が走る」のを防ぐため
+    なので、同じ事故を別の入口から通してはいけない。
+
+    どちらが正しいかは**こちらには分からない**（行ごとに違う長さを指定したい人も、
+    一括で上げたい人も居る）。だから推測せず、名指しして対処法を言う。
+    """
+    given = {"ns": ns, "replicas": replicas, "n_poses": n_poses}
+    for flag, attribute, column in ROW_OVERRIDE_CONFLICTS:
+        value = given[flag]
+        if value is None:
+            continue
+        clashing = [
+            row
+            for row in rows
+            if getattr(row, attribute, None) is not None and getattr(row, attribute) != value
+        ]
+        if not clashing:
+            continue
+        first = clashing[0]
+        raise UsageError(
+            "row_override_conflict",
+            f"--{flag.replace('_', '-')} {value} を渡したが、"
+            f"{len(clashing)} 行が列 {column} で別の値を指定している"
+            f"（例: 行 {getattr(first, 'row_number', '?')} の {getattr(first, 'row_id', '?')} は "
+            f"{getattr(first, attribute)}）",
+            f"CSV の {column} 列を消すか、--{flag.replace('_', '-')} を渡さないこと",
+        )
 
 
 def disk_gb_for(jobs: list[MDJobPlan], config: Config) -> float:

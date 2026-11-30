@@ -41,6 +41,7 @@ from .gpu import resolve_pool
 from .inputs import validate_file
 from .inputs.rows import Mode
 from .runner import RunDir, build_plan
+from .runner.plan import check_no_override_conflict
 
 
 @click.group(context_settings=CONTEXT_SETTINGS)
@@ -254,6 +255,9 @@ def run(
         allow_busy=allow_busy_gpus or config.resources.allow_busy_gpus,
         mps_enabled=config.resources.mps,
     )
+    # **CLI のフラグと行の指定が衝突していたら、ここで拒む。** 黙って片方を
+    # 選ぶと、利用者は 100 ns を頼んで 2 ns を得る（実測で踏んだ）。
+    check_no_override_conflict(report.rows, ns=ns, replicas=replicas, n_poses=top_n)
     plan = build_plan(report.rows, config, typed_mode, [gpu.uuid for gpu in pool])
 
     directory = RunDir.create(output_dir)

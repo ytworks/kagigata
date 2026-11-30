@@ -392,6 +392,44 @@ def test_the_estimate_records_its_assumptions() -> None:
     assert payload["assumed_system_atoms"] > 0
 
 
+def test_a_cli_flag_that_clashes_with_a_row_is_refused() -> None:
+    """**退行テスト。黙って片方を選んではいけない。**
+
+    実測で踏んだ症状:
+
+        kagigata run --input examples/trypsin/input.csv --ns 100 --replicas 1
+        → 12 ジョブ / 24 ns（CSV の MD_NS=2.0, REPLICAS=3 が勝っていた）
+
+    利用者は 100 ns を頼んで 2 ns を得る。設定モデルを `extra="forbid"` に
+    しているのは「設定したつもりの値が効かないまま長い計算が走る」のを防ぐため
+    なので、同じ事故を別の入口から通してはいけない。
+
+    どちらが正しいかはこちらには分からないので、推測せず名指しして拒む。
+    """
+    from kagigata.errors import UsageError
+    from kagigata.runner.plan import check_no_override_conflict
+
+    rows = [smallmol("L1", md_ns=2.0)]
+    with pytest.raises(UsageError, match="MD_NS") as caught:
+        check_no_override_conflict(rows, ns=100.0, replicas=None, n_poses=None)
+    assert caught.value.hint, "対処法の 1 行が無い"
+    assert "L1" in caught.value.message, "どの行が衝突しているか名指ししていない"
+
+
+def test_a_cli_flag_that_agrees_with_the_row_is_not_a_conflict() -> None:
+    """同じ値なら衝突ではない（偽の拒否をしない）。"""
+    from kagigata.runner.plan import check_no_override_conflict
+
+    check_no_override_conflict([smallmol("L1", md_ns=2.0)], ns=2.0, replicas=None, n_poses=None)
+
+
+def test_a_flag_is_fine_when_no_row_pins_it() -> None:
+    """列を持たない CSV にフラグを渡すのは普通の使い方。通ること。"""
+    from kagigata.runner.plan import check_no_override_conflict
+
+    check_no_override_conflict([smallmol("L1")], ns=100.0, replicas=1, n_poses=4)
+
+
 def test_the_disk_estimate_scales_with_the_run_length() -> None:
     """**退行テスト。** ディスク見積りが `md.ns` に比例すること。
 
