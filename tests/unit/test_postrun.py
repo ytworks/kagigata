@@ -113,6 +113,7 @@ SAMPLE = [
         y="2.0",
         z="3.0",
         pharmacophore_type="Hydrophobe",
+        point_from_fdef="True",
     ),
     _row(
         ID="r1",
@@ -137,6 +138,7 @@ SAMPLE = [
         y="5.0",
         z="6.0",
         pharmacophore_type="Donor",
+        point_from_fdef="True",
     ),
     _row(
         ID="r1",
@@ -162,6 +164,7 @@ SAMPLE = [
         y="8.0",
         z="9.0",
         pharmacophore_type="Hydrophobe",
+        point_from_fdef="True",
     ),
 ]
 
@@ -785,6 +788,7 @@ def test_report_query_does_not_mix_binding_modes(tmp_path: Path) -> None:
             binding_mode_id="pose_0",
             protein_resseq="189",
             pharmacophore_type="Donor",
+            point_from_fdef="True",
             x="1.0",
             y="0.0",
             z="0.0",
@@ -796,6 +800,7 @@ def test_report_query_does_not_mix_binding_modes(tmp_path: Path) -> None:
             binding_mode_id="pose_1",
             protein_resseq="220",
             pharmacophore_type="Acceptor",
+            point_from_fdef="True",
             x="9.0",
             y="0.0",
             z="0.0",
@@ -833,6 +838,7 @@ def test_report_query_keeps_one_file_for_a_single_mode(tmp_path: Path) -> None:
             rank="1",
             binding_mode_id="pose_0",
             pharmacophore_type="Donor",
+            point_from_fdef="True",
             x="1.0",
             y="0.0",
             z="0.0",

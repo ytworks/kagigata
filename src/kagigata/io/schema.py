@@ -477,6 +477,15 @@ _HONESTY: Final[tuple[Column, ...]] = (
         core=True,
     ),
     _c("n_frames_analyzed", "int", "honesty", "この行の統計に使ったフレーム数"),
+    _c(
+        "point_from_fdef",
+        "bool",
+        "honesty",
+        "点の座標を fdef の定義（原子と重み）から出せたか。"
+        "false の行は接触としては実在するが、**検索クエリには出さない** — "
+        "kagiana は同じ fdef で候補分子のフィーチャを探すので、その族が fdef に"
+        "無い化学（例: フェノキシドの NegIonizable）には原理的に当たらない",
+    ),
     _c("flags", "json", "honesty", "品質上の注意（配列）", nullable=True),
     _c("notes", "string", "honesty", "人間向けの但し書き", nullable=True),
 )

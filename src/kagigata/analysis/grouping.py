@@ -46,6 +46,45 @@ def _group_observations(
     classes_by_atom = {} if ligand_template is None else _symmetry_classes_by_atom(ligand_template)
     # **fdef フィーチャも 1 回だけ作る**（`PointRule.FEATURE_CENTROID` 用）。
     features_by_atom = {} if ligand_template is None else _fdef_features_by_atom(ligand_template)
+
+    def names_of(indices: Any) -> list[str]:
+        """部分集合トポロジの番号 → 原子名。"""
+        return [
+            str(universe.atoms[int(index)].name).strip()
+            for index in indices
+            if 0 <= int(index) < len(universe.atoms)
+        ]
+
+    def _residue_key(index: int) -> tuple[Any, Any]:
+        atom = universe.atoms[int(index)]
+        return (getattr(atom, "segid", ""), getattr(atom, "resid", -1))
+
+    def equivalent_in_residue(indices: Any) -> list[int]:
+        """**同じ残基の中で**対称等価な原子に広げる。
+
+        fdef は `Acceptor` を原子 1 個として定義するので、Asp の OD1 と OD2 が
+        別フィーチャに割れる。畳みを残基の中に限るのは、鎖全体でやると別の
+        残基の等価な原子まで巻き込むため（すべての Leu の CD1 が 1 クラスに
+        なることがある）。
+        """
+        wanted = [int(index) for index in indices]
+        if not classes_by_atom:
+            return wanted
+        classes = {classes_by_atom[i] for i in wanted if i in classes_by_atom}
+        if not classes:
+            return wanted
+        residues = {_residue_key(i) for i in wanted}
+        return sorted(
+            {
+                index
+                for index, number in classes_by_atom.items()
+                if number in classes
+                and 0 <= index < len(universe.atoms)
+                and _residue_key(index) in residues
+            }
+            | set(wanted)
+        )
+
     groups: dict[tuple[str, int, str, str], GroupedObservations] = {}
 
     excluded_lipids = 0
@@ -77,7 +116,20 @@ def _group_observations(
         if coordinates is None:
             continue
 
-        feature_id = _feature_id(observation, inputs, classes_by_atom)
+        # PPI は残基のどの官能基かまで鍵に入れる（主鎖 N と側鎖 NZ を
+        # 1 つにしないため。レビュー指摘 [P1]）。
+        suffix = (
+            _residue_group_suffix(
+                observation,
+                names_of,
+                features_by_atom,
+                mapping.pharmacophore_type,
+                equivalent_in_residue,
+            )
+            if inputs.ligand_is_protein
+            else ""
+        )
+        feature_id = _feature_id(observation, inputs, classes_by_atom, suffix)
         key = (
             observation.protein_chain,
             observation.protein_resseq,
@@ -113,6 +165,10 @@ def _group_observations(
         if found is not None:
             point, geometry_family = found
             record_point = (float(point[0]), float(point[1]), float(point[2]))
+            # **点が fdef のフィーチャから出たか。** 出ていなければ検索用の
+            # 点にはしない（族が fdef に無い化学に、その族の点を出していた）。
+            if geometry_family:
+                group.point_from_fdef = True
             # 幾何に使った族を束に残す（出力する族名がこれになる）。
             if geometry_family and geometry_family != mapping.pharmacophore_type:
                 group.geometry_family = geometry_family
@@ -220,6 +276,59 @@ def _symmetry_classes_by_atom(ligand_template: Any) -> dict[int, int]:
     return {int(parent): int(classes[index]) for index, parent in enumerate(parents)}
 
 
+#: 主鎖の原子名。**残基内のどの官能基か**を区別するのに使う。
+BACKBONE_ATOM_NAMES = frozenset({"N", "CA", "C", "O", "OXT", "H", "HA", "H1", "H2", "H3"})
+
+
+def _residue_group_suffix(
+    observation: Observation,
+    names_of: Any,
+    features_by_atom: dict[int, dict[str, FdefFeature]] | None,
+    family: str,
+    equivalent_in_residue: Any = None,
+) -> str:
+    """PPI のリガンド側残基の**どの官能基か**を表す接尾辞。
+
+    レビュー指摘 [P1]: PPI の識別子は残基名・番号・鎖だけだったので、
+    **同じ Lys の主鎖 N と側鎖 NZ が同じ相手に供与すると単一のフィーチャに
+    なった**。設計上はまったく別の指示である（主鎖の水素結合は側鎖の改変では
+    消せない。出力列 `backbone_mediated` を別に持っているのは、その区別に
+    意味があるからこそ）。しかも 2 つを平均すると、**どちらの原子でもない点**が
+    出る（Lys の主鎖 N と NZ は 5 Å 以上離れている）。
+
+    官能基の切り方は fdef のフィーチャに合わせる（低分子側と同じ語彙）。
+    fdef に無ければ、関与した重原子の名前を使い、主鎖か側鎖かだけは必ず分ける。
+
+    **そのうえで、残基の中で対称等価な原子を畳む。** fdef は `Acceptor` を
+    原子 1 個として定義するので（実測: 酢酸イオンでは片方の酸素にしか付かない）、
+    フィーチャだけに頼ると **Asp の OD1 と OD2 が別フィーチャに割れる** —
+    低分子側で直したのと同じ退行を PPI 側で作ることになる。畳みは残基の中に
+    限る（鎖全体でやると、別の残基の等価な原子まで巻き込む）。
+    """
+    atoms: tuple[int, ...] | None = None
+    if features_by_atom:
+        wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
+        for index in observation.ligand_atoms:
+            by_family = features_by_atom.get(int(index)) or {}
+            for name in wanted:
+                found = by_family.get(name)
+                if found and (atoms is None or len(found[0]) > len(atoms)):
+                    atoms = found[0]
+                    break
+    chosen = atoms if atoms else tuple(observation.ligand_atoms)
+    if equivalent_in_residue is not None:
+        chosen = tuple(equivalent_in_residue(chosen))
+    names = sorted({name for name in names_of(chosen) if name})
+    if not names:
+        return "?"
+    # 主鎖だけで成り立っているフィーチャは `backbone` と呼ぶ（原子名を並べる
+    # より読みやすく、残基をまたいで同じ意味になる）。
+    if all(name.upper() in BACKBONE_ATOM_NAMES for name in names):
+        return "backbone"
+    side = [name for name in names if name.upper() not in BACKBONE_ATOM_NAMES]
+    return "+".join(side or names)
+
+
 def _feature_id(
     observation: Observation,
     # **`TrajectoryInput` は `stages/analyze.py` が持つ。** 型で参照すると
@@ -227,10 +336,12 @@ def _feature_id(
     # `run_id` / `ligand_is_protein` / `ligand_resid_range` の 3 つだけ。
     inputs: Any,
     classes_by_atom: dict[int, int] | None = None,
+    group_suffix: str = "",
 ) -> str:
     """リガンド側フィーチャの識別子。
 
-    PPI ではリガンド側残基そのものが識別子になる（どの残基を模倣すべきかが分かる）。
+    PPI ではリガンド側残基**と、その残基のどの官能基か**が識別子になる
+    （どの残基を模倣すべきか、という問いにはそこまで要る）。
 
     低分子では**対称等価クラスの多重集合**を使う。レビュー指摘 [P1]: 以前は
     原子番号をそのまま並べていたので、**回転するメチルや等価な水素が入れ替わる
@@ -243,7 +354,10 @@ def _feature_id(
     区別が付くようにしてある — 黙って畳めたふりをしない。
     """
     if inputs.ligand_is_protein:
-        return f"{observation.ligand_resname}{observation.ligand_resseq}.{observation.ligand_chain}"
+        residue = (
+            f"{observation.ligand_resname}{observation.ligand_resseq}.{observation.ligand_chain}"
+        )
+        return f"{residue}:{group_suffix}" if group_suffix else residue
     if classes_by_atom:
         numbers = [
             classes_by_atom[int(index)]
@@ -391,6 +505,13 @@ def _point_for(
         found = _fdef_point(coordinates, observation, features_by_atom, family)
         if found is not None:
             return found
+        # **fdef に合う族が無い。** 接触原子の重心に落ちるが、族名を返さない
+        # ことで「fdef の定義から出した点ではない」と伝える（呼び出し側が
+        # 検索用の点から外す）。
+    # `HEAVY_ATOM`（H 結合のドナー／アクセプタ重原子）と `RING_CENTROID`
+    # （ProLIF が返すスタック環の原子）は、fdef を引かなくても**定義そのもの**
+    # が一致する。これらは族名を返して「検索に使える点」と伝える。
+    definitional = rule in (PointRule.HEAVY_ATOM, PointRule.RING_CENTROID)
     try:
         return (
             point_from_atoms(
@@ -400,7 +521,7 @@ def _point_for(
                 is_hydrogen=is_hydrogen,
                 feature_indices=observation.ligand_atoms,
             ),
-            "",
+            family if definitional else "",
         )
     except ValueError:
         # 原子が足りないなどで点が作れない。黙って誤った点を作らない。

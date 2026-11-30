@@ -60,6 +60,7 @@ def rows_for(
                     # `LumpedHydrophobe`）。座標と族名が食い違うと、kagiana が
                     # 候補分子から拾うフィーチャが別物になり、距離の条件が
                     # 成立しない。
+                    "point_from_fdef": bool(getattr(item.group, "point_from_fdef", False)),
                     "pharmacophore_type": (
                         item.group.geometry_family or mapping.pharmacophore_type
                     ),

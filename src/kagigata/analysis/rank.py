@@ -123,6 +123,17 @@ class GroupedObservations:
     #: kagiana は同じ族名のフィーチャを候補分子に探し、点の**距離**で照合する
     #: ので、族が違えば比べる相手が違う（`analysis/grouping.py` に経緯）。
     geometry_family: str = ""
+    #: 点を **fdef のフィーチャから**出せたか。
+    #:
+    #: レビュー指摘 [P1]: 出せないときは接触原子の重心に落ちるが、そのとき
+    #: `pharmacophore_type` は対応表の族名（例 `NegIonizable`）のまま出ていた。
+    #: 実測 — **フェノキシドには `BaseFeatures.fdef` の `NegIonizable` が
+    #: 0 件**（あるのは `Aromatic` / `Hydrophobe` / `LumpedHydrophobe` だけ）。
+    #: kagiana は同じ fdef で候補分子のフィーチャを探すので、その族が無い
+    #: 化学には**原理的に当たらない点**を必須条件として出していたことになる。
+    #:
+    #: 接触そのものは実在するので行は残す。**検索用の点から外す**のが正しい。
+    point_from_fdef: bool = False
 
     @property
     def key(self) -> tuple[str, int, str, str]:

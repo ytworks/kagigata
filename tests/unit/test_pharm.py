@@ -735,3 +735,252 @@ def test_the_weighted_point_differs_from_the_plain_centroid() -> None:
     assert gap > 0.5, f"重みの効果が {gap:.3f} Å しかない（実測は 0.70 Å）"
     # 重みは正規化されていること（和が 1）。
     assert abs(sum(weights) - 1.0) < 1e-9
+
+
+def test_a_residues_backbone_and_side_chain_are_different_ppi_features() -> None:
+    """**退行テスト。PPI で同じ残基の主鎖と側鎖が 1 つのフィーチャになっていた。**
+
+    レビュー指摘 [P1] `analysis/grouping.py:216`: PPI の識別子は残基名・番号・
+    鎖だけだったので、**同じ Lys の主鎖 N と側鎖 NZ が同じ相手に供与すると
+    単一のフィーチャ**になった。設計上はまったく別の指示である（主鎖の
+    水素結合は側鎖の改変では消せない）。しかも 2 つを平均すると、**どちらの
+    原子でもない点**が出る — Lys の主鎖 N と NZ は 5 Å 以上離れている。
+    """
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _feature_id, _residue_group_suffix
+    from kagigata.stages.analyze import TrajectoryInput
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology=Path("x.pdb"),
+        trajectory=Path("x.xtc"),
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=True,
+    )
+
+    names = {10: "N", 11: "CA", 17: "NZ"}
+
+    def names_of(indices: object) -> list[str]:
+        return [names[int(i)] for i in indices]  # type: ignore[union-attr]
+
+    def feature(atom: int) -> str:
+        observation = Observation(
+            frame=0,
+            interaction="HBDonor",
+            protein_chain="A",
+            protein_resseq=54,
+            protein_resname="LEU",
+            ligand_atoms=(atom,),
+            protein_atoms=(1,),
+            ligand_chain="B",
+            ligand_resseq=8,
+            ligand_resname="LYS",
+        )
+        suffix = _residue_group_suffix(observation, names_of, None, "Donor")
+        return _feature_id(observation, inputs, None, suffix)
+
+    backbone, side_chain = feature(10), feature(17)
+    assert backbone != side_chain, (
+        f"Lys8 の主鎖と側鎖が同じフィーチャ（{backbone}）。平均するとどちらの原子でもない点が出る"
+    )
+    assert backbone.endswith(":backbone"), backbone
+    assert side_chain.endswith(":NZ"), side_chain
+    # 残基の同定は残っていること（どの残基を模倣すべきかが分かる、という価値）。
+    assert backbone.startswith("LYS8.B") and side_chain.startswith("LYS8.B")
+
+
+def test_symmetric_side_chain_atoms_stay_one_ppi_feature() -> None:
+    """**畳みすぎないこと。** Asp の OD1/OD2 は 1 つの官能基である。
+
+    官能基の切り方を fdef のフィーチャに合わせてあるので、対称等価な原子は
+    フィーチャが覆って自動的に畳まれる。原子名を素に並べると
+    `OD1` と `OD2` の 2 行に割れ、占有率が半分ずつになる（低分子側で直した
+    のと同じ退行を PPI 側で作ることになる）。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import (
+        _fdef_features_by_atom,
+        _residue_group_suffix,
+        _symmetry_classes_by_atom,
+    )
+
+    # 酢酸イオンをアスパラギン酸側鎖の代わりに使う（カルボキシラートの化学は同じ）。
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CC(=O)[O-]"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=7) == 0
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+
+    oxygens = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "O"]
+    assert len(oxygens) == 2
+    names = {oxygens[0]: "OD1", oxygens[1]: "OD2", 0: "CB", 1: "CG"}
+
+    def names_of(indices: object) -> list[str]:
+        return [names.get(int(i), "") for i in indices]  # type: ignore[union-attr]
+
+    # 残基内の対称畳み込み（`_group_observations` が渡すのと同じ役割）。
+    # ここでは分子全体が 1 残基なので、クラスが同じ原子をすべて集める。
+    classes = _symmetry_classes_by_atom(template)
+    assert classes, "対称クラスが作れていない"
+
+    def equivalent_in_residue(indices: object) -> list[int]:
+        wanted = [int(i) for i in indices]  # type: ignore[union-attr]
+        numbers = {classes[i] for i in wanted if i in classes}
+        return sorted({i for i, n in classes.items() if n in numbers} | set(wanted))
+
+    def suffix(atom: int) -> str:
+        observation = Observation(
+            frame=0,
+            interaction="HBAcceptor",
+            protein_chain="A",
+            protein_resseq=27,
+            protein_resname="LYS",
+            ligand_atoms=(atom,),
+            protein_atoms=(1,),
+            ligand_chain="B",
+            ligand_resseq=39,
+            ligand_resname="ASP",
+        )
+        return _residue_group_suffix(
+            observation, names_of, features, "Acceptor", equivalent_in_residue
+        )
+
+    first, second = suffix(oxygens[0]), suffix(oxygens[1])
+    assert first == second, (
+        f"カルボキシラートの 2 つの酸素が別フィーチャ（{first} と {second}）。"
+        "占有率が半分ずつの 2 行に割れる"
+    )
+
+
+def test_a_family_the_fdef_does_not_define_gets_no_query_point() -> None:
+    """**退行テスト。fdef に無い族の点を必須条件として出していた。**
+
+    レビュー指摘 [P1] `analysis/grouping.py:365`: fdef のフィーチャが引けない
+    ときは接触原子の重心に落ちるが、`pharmacophore_type` は対応表の族名の
+    まま出ていた。実測 — **フェノキシドには `BaseFeatures.fdef` の
+    `NegIonizable` が 0 件**（あるのは `Aromatic` / `Hydrophobe` /
+    `LumpedHydrophobe` だけ）。kagiana は同じ fdef で候補分子のフィーチャを
+    探すので、**その族が無い化学には原理的に当たらない点**になる。
+
+    接触そのものは実在するので CSV の行は残す。**検索用の点から外す**のが
+    正しい切り分け（レビューの完了条件もそう書いてある）。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _fdef_features_by_atom, _point_for
+    from kagigata.exports.kagiana_query import select_points
+    from kagigata.pharm.mapping import PointRule
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("[O-]c1ccccc1"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=3) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+
+    # 前提: フェノキシドに NegIonizable が無いこと。
+    assert not any("NegIonizable" in by_family for by_family in features.values()), (
+        "フェノキシドに NegIonizable がある（この退行テストの前提が崩れている）"
+    )
+
+    oxygen = next(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "O")
+    observation = Observation(
+        frame=0,
+        interaction="Anionic",
+        protein_chain="A",
+        protein_resseq=27,
+        protein_resname="LYS",
+        ligand_atoms=(oxygen,),
+        protein_atoms=(0,),
+    )
+    is_hydrogen = np.array([atom.GetSymbol() == "H" for atom in molecule.GetAtoms()])
+
+    found = _point_for(
+        PointRule.GROUP_CENTROID,
+        coordinates,
+        observation,
+        is_hydrogen,
+        features,
+        "NegIonizable",
+    )
+    assert found is not None, "接触の点そのものは出ること（行は残す）"
+    _point, used_family = found
+    assert used_family == "", (
+        f"fdef に無い族を使ったと報告している（{used_family}）。検索用の点から外す根拠が立たない"
+    )
+
+    # クエリの選択は `point_from_fdef` で外す。
+    rows = [
+        {
+            "rank": 1,
+            "pharmacophore_type": "NegIonizable",
+            "point_from_fdef": False,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": 27,
+            "ligand_feature_id": "a1",
+        },
+        {
+            "rank": 2,
+            "pharmacophore_type": "Aromatic",
+            "point_from_fdef": True,
+            "x": 1.0,
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": 56,
+            "ligand_feature_id": "c2",
+        },
+    ]
+    chosen = select_points(rows, top_k=4)
+    assert [row["pharmacophore_type"] for row in chosen] == ["Aromatic"], (
+        "fdef に無い族の点がクエリに入っている（どの分子も満たせない必須条件）"
+    )
+
+
+def test_the_query_reads_point_from_fdef_as_a_string_too() -> None:
+    """`report --query` は CSV から読み直すので bool が文字列になる。
+
+    文字列を落とすと、**再出力したクエリだけ点が消える**（`run` の経路とは
+    違う結果になる）。kagiana_query の `_rank_of` で同じ形の退行を踏んだので、
+    こちらも固定する。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(value: object) -> dict[str, object]:
+        return {
+            "rank": "1",
+            "pharmacophore_type": "Donor",
+            "point_from_fdef": value,
+            "x": "1.0",
+            "y": "0.0",
+            "z": "0.0",
+            "protein_resseq": "189",
+            "ligand_feature_id": "c0",
+        }
+
+    assert len(select_points([row("True")], top_k=4)) == 1
+    assert len(select_points([row("true")], top_k=4)) == 1
+    assert len(select_points([row(True)], top_k=4)) == 1
+    assert len(select_points([row("False")], top_k=4)) == 0
+    assert len(select_points([row("")], top_k=4)) == 0

@@ -128,6 +128,7 @@ FROZEN: tuple[str, ...] = (
     "rebuilt_region",
     "ambiguous_protonation_nearby",
     "n_frames_analyzed",
+    "point_from_fdef",
     "flags",
     "notes",
     # context

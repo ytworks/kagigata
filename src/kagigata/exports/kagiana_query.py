@@ -46,6 +46,13 @@ def _rank_of(row: dict[str, Any]) -> int:
         return 10**9
 
 
+def _is_true(value: Any) -> bool:
+    """CSV から読み直すと bool が文字列になる。`report --query` の経路。"""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "1", "yes")
+
+
 def select_points(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
     """クエリに出す点を選ぶ。
 
@@ -63,6 +70,16 @@ def select_points(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]
         if row.get("x") in ("", None):
             continue
         if str(row.get("pharmacophore_type", "")) not in PHARMACOPHORE_TYPES:
+            continue
+        # **fdef の定義から出せなかった点は出さない。**
+        #
+        # レビュー指摘 [P1]: 出せないときは接触原子の重心に落ちるのに、族名は
+        # 対応表のまま出ていた。実測 — フェノキシドには `BaseFeatures.fdef` の
+        # `NegIonizable` が 0 件。kagiana は同じ fdef で候補分子のフィーチャを
+        # 探すので、**その族が無い化学には原理的に当たらない点**を必須条件に
+        # していた。接触は CSV に残す（実在する観測である）。ここで外すのは
+        # 検索用の点だけ。
+        if not _is_true(row.get("point_from_fdef")):
             continue
         # 同じ (残基, リガンドフィーチャ) から 2 点出さない。
         key = (row.get("protein_resseq"), row.get("ligand_feature_id"))

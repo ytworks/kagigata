@@ -18,6 +18,14 @@ from typing import Final
 
 #: 解析の版。フレームから指標を作る過程が変わって数値が動いたら上げる。
 #:
+#: 10 — 再レビューの指摘を反映した。**束ね方と占有率が変わる。**
+#: (a) PPI の `ligand_feature_id` に**残基内の官能基**を入れた（主鎖 N と
+#: 側鎖 NZ が 1 つのフィーチャになっていて、平均するとどちらの原子でもない
+#: 点が出た）。(b) `occupancy_strict` を run 等重みにした（`occupancy` と
+#: 別の重み付けで並んでいた）。(c) run ごとに定数でも run 間で値が違う場合の
+#: 区間を分けた（全 ON と全 OFF で CI が点推定の外に出た）。(d) fdef に無い
+#: 族の点を検索クエリから外した（新列 `point_from_fdef`）。
+#:
 #: 9 — **点の座標を fdef の定義（原子と重み）から出すようにした。**
 #: `FEATURE_CENTROID` は「その原子が属する RDKit フィーチャ全体の重心」と
 #: 定義されているのに、渡していたのは ProLIF が報告した接触原子そのままで、
@@ -70,7 +78,7 @@ from typing import Final
 #: （`analysis/charges.py`）。核酸骨格・チオラート・リン酸エステル・スルホン酸・
 #: フェノラートに電荷が付くようになったので、**同じ軌道から出る `Anionic` /
 #: `Cationic` の件数が変わる**。実測で 1BNA の 1 本鎖が 0 → −11。
-ANALYSIS_VERSION: Final = "9"
+ANALYSIS_VERSION: Final = "10"
 
 #: 順位付けの版。スコア式・重み・ティアの境界が変わったら上げる。
 #:
