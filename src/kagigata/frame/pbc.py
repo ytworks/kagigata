@@ -172,28 +172,67 @@ def fix_frame(
     ligand_indices: np.ndarray,
     receptor_indices: np.ndarray,
 ) -> np.ndarray:
-    """1 フレームの後始末。分子を連結し、リガンドを受容体の隣に置く。
+    """1 フレームの後始末。分子を連結し、**両側を成分ごとに**置き直す。
 
-    **リガンドは成分ごとに置く。** まとめて動かすと、独立した 2 本の鎖が
-    別々の周期像にあるときに片方しか戻らない（`image_components_near`）。
+    **受容体も成分ごとに置く。** レビュー指摘 [P1]: リガンド側だけを成分ごとに
+    置いていたので、**受容体が独立した 2 鎖のとき**に同じ物理配置から違う界面が
+    出た。実測 — 3 鎖 A/B/C で A を受容体にすると C の周期像を変えても A–C は
+    2.68 Å のままだが、**B/C を受容体・A をリガンド**にすると A–C が
+    104.67 Å になった（レビューでは A–B が 3.05 → 81.90 Å）。受容体の成分が
+    別々の像にあると、リガンドはそのうち片方の界面にしか合わせられない。
+
+    順番は「受容体の最大成分を基準に受容体を揃える」→「その全体を基準に
+    リガンドを置く」。どちらも `image_components_near` で、置いた成分を次の
+    基準に加えるので、成分間の配置も再現される。
     """
     whole = make_whole(positions, box, molecules)
     if len(ligand_indices) == 0 or len(receptor_indices) == 0:
         return whole
-    wanted = {int(index) for index in ligand_indices}
-    # リガンド側を**共有結合でつながる成分**に割る。大きい順に置く（決定的）。
-    components = [
-        np.array(sorted(wanted & {int(index) for index in members}), dtype=int)
-        for members in molecules
-    ]
-    components = [members for members in components if len(members)]
-    assigned = {int(index) for members in components for index in members}
-    leftover = np.array(sorted(wanted - assigned), dtype=int)
-    if len(leftover):
+
+    def components_of(indices: np.ndarray) -> list[np.ndarray]:
+        """共有結合でつながる成分に割る。大きい順（決定的）。"""
+        wanted = {int(index) for index in indices}
+        found = [
+            np.array(sorted(wanted & {int(index) for index in members}), dtype=int)
+            for members in molecules
+        ]
+        found = [members for members in found if len(members)]
+        assigned = {int(index) for members in found for index in members}
+        leftover = sorted(wanted - assigned)
         # 分子の一覧に出てこない原子（単原子イオンなど）は 1 つずつ置く。
-        components.extend(np.array([index], dtype=int) for index in leftover)
-    components.sort(key=lambda members: (-len(members), int(members[0])))
-    return image_components_near(whole, box, components, np.asarray(receptor_indices, dtype=int))
+        found.extend(np.array([index], dtype=int) for index in leftover)
+        found.sort(key=lambda members: (-len(members), int(members[0])))
+        return found
+
+    receptor_parts = components_of(np.asarray(receptor_indices, dtype=int))
+    fixed = whole
+    if len(receptor_parts) > 1:
+        # 最大成分を基準に、残りの受容体成分を近いイメージへ。
+        fixed = image_components_near(fixed, box, receptor_parts[1:], receptor_parts[0])
+    return image_components_near(
+        fixed,
+        box,
+        components_of(np.asarray(ligand_indices, dtype=int)),
+        np.asarray(receptor_indices, dtype=int),
+    )
+
+
+def minimum_image_distances(left: np.ndarray, right: np.ndarray, box: np.ndarray) -> np.ndarray:
+    """`left` の各原子から `right` までの**最小像距離**（最短のもの）。
+
+    周期境界を考慮しない距離で近接を判定すると、**同じ物理配置でも鎖の
+    周期像を変えるだけで「近づいていない」**ことになる（レビュー指摘 [P1]:
+    保存範囲外の鎖が近づいた警告が、箱 1 個分動かすと消えた）。
+    """
+    if len(left) == 0 or len(right) == 0:
+        return np.full(len(left), np.inf)
+    inverse = np.linalg.inv(box)
+    delta = np.asarray(left, dtype=float)[:, None, :] - np.asarray(right, dtype=float)[None, :, :]
+    # 箱の基底に移して -0.5〜0.5 に畳み、戻してから距離を取る。
+    fractional = delta @ inverse
+    fractional -= np.round(fractional)
+    wrapped = fractional @ box
+    return np.min(np.linalg.norm(wrapped, axis=-1), axis=1)
 
 
 def box_matrix(vectors: Any) -> np.ndarray:
@@ -214,5 +253,6 @@ __all__ = [
     "image_components_near",
     "image_near",
     "make_whole",
+    "minimum_image_distances",
     "molecule_indices",
 ]

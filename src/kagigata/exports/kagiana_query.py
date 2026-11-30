@@ -124,6 +124,8 @@ def _frames_near(
 def _cooccurrence_report(
     cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]],
     chosen: list[dict[str, Any]],
+    records: list[dict[str, Any]] | None = None,
+    binding_mode_id: str = "",
 ) -> dict[str, Any]:
     """選んだ点が**どれだけ一緒に出たか**。run 別の共起率と支持 run 数。
 
@@ -141,15 +143,29 @@ def _cooccurrence_report(
         centre = (float(row["x"]), float(row["y"]), float(row["z"]))
         frames_per_point.append(_frames_near(entries, centre, _tolerance_of(row)))
     together = set.intersection(*frames_per_point) if frames_per_point else set()
-    runs = {run_id for run_id, _frame in set().union(*frames_per_point)} if frames_per_point else ()
+    any_point = set().union(*frames_per_point) if frames_per_point else set()
+    # **解析したフレーム数は記録から数える。** レビュー指摘: 分母が「少なくとも
+    # 1 点が出たフレーム」だったので、両点が同じ 500 フレームにだけ出る例が
+    # `fraction=1.0` になり、**どちらも出なかった run は表示から抜けた**。
+    # 条件付きの割合と、軌道全体でその配座が出た割合は別の量である。
+    analysed = _analysed_frames_by_run(records, binding_mode_id)
     per_run: dict[str, dict[str, Any]] = {}
-    for run_id in sorted(runs):
-        observed = {frame for name, frame in set().union(*frames_per_point) if name == run_id}
+    for run_id in sorted(set(analysed) | {name for name, _frame in any_point}):
+        observed = {frame for name, frame in any_point if name == run_id}
         both = {frame for name, frame in together if name == run_id}
+        total = len(analysed.get(run_id, set())) or len(observed)
         per_run[run_id] = {
+            # 解析したフレーム数（成立していないフレームも含む）。
+            "n_frames_analysed": total,
             "n_frames_any_point": len(observed),
             "n_frames_all_points": len(both),
-            "fraction": round(len(both) / len(observed), 6) if observed else 0.0,
+            # **全解析フレームに対する割合。** これが「その配座がどれだけ
+            # 出たか」。レビューの対照では 500/1,000 と 0/1,000。
+            "fraction_of_analysed": round(len(both) / total, 6) if total else 0.0,
+            # 少なくとも 1 点が出たフレームを分母にした**条件付き**の割合。
+            "fraction_of_frames_with_any_point": (
+                round(len(both) / len(observed), 6) if observed else 0.0
+            ),
         }
     return {
         "n_points": len(chosen),
@@ -159,8 +175,31 @@ def _cooccurrence_report(
             1 for entry in per_run.values() if entry["n_frames_all_points"] > 0
         ),
         "n_frames_all_points": len(together),
+        "n_frames_analysed": sum(entry["n_frames_analysed"] for entry in per_run.values()),
         "per_run": per_run,
     }
+
+
+def _analysed_frames_by_run(
+    records: list[dict[str, Any]] | None, binding_mode_id: str
+) -> dict[str, set[int]]:
+    """run ごとに**解析したフレーム番号**（成立していないフレームも含む）。
+
+    記録は成立・不成立の両方を書くので、そのポーズの行に出てくるフレーム番号が
+    「解析した範囲」になる。
+    """
+    found: dict[str, set[int]] = {}
+    for record in records or ():
+        if binding_mode_id:
+            mode = record.get("binding_mode_id")
+            if mode is None or str(mode) != binding_mode_id:
+                continue
+        run_id = str(record.get("run_id") or "")
+        try:
+            found.setdefault(run_id, set()).add(int(record.get("frame")))
+        except (TypeError, ValueError):
+            continue
+    return found
 
 
 def _records_have_modes(records: list[dict[str, Any]]) -> bool:
@@ -199,7 +238,20 @@ def _tolerance_of(row: dict[str, Any]) -> float:
 #: 同じフィーチャが同じ鍵になった**。A 鎖の Donor が前半だけ・Acceptor が
 #: 後半だけでも、B 鎖 189 番が後半に接触していると、A 鎖の 2 点が
 #: 「共起確認済み」になる。多量体の受容体では普通に起こる。
-_KEY_COLUMNS = ("protein_chain", "protein_resseq", "interaction_type", "ligand_feature_id")
+#: 共起の照合に使う列。**挿入コードを含める。**
+#:
+#: レビュー指摘 [P1]: 無かったので、同じ位置・同じ特徴の Donor が
+#: `R:113` に前半 50 フレーム、`R:113A` に後半 50 フレームあると、記録側で
+#: 両者が 1 つの鍵に混ざった。その結果、`R:120` の後半だけの Acceptor と
+#: 「50 フレーム共起」と表示され、**実際の共起が 0 の 2 点が必須条件**に
+#: なった（対応表は `R:113` と `R:120` を指す）。
+_KEY_COLUMNS = (
+    "protein_chain",
+    "protein_resseq",
+    "protein_icode",
+    "interaction_type",
+    "ligand_feature_id",
+)
 
 
 def _record_key(record: dict[str, Any]) -> tuple[str, ...]:
@@ -333,6 +385,9 @@ MAP_COLUMNS: Final[tuple[str, ...]] = (
     "ligand_atom_names",
     "ligand_chain",
     "ligand_resseq",
+    # **リガンド側の挿入コードも出す。** PPI で `L:LEU505A` と `L:LEU505` を
+    # 対応表から区別できるようにする（レビュー指摘 [P1]）。
+    "ligand_icode",
     "ligand_resname",
 )
 
@@ -471,7 +526,10 @@ def write_queries_per_mode(
                 # 見えていた。希少な配座と繰り返し出た配座を区別できるように、
                 # 組み合わせの run 別共起率と支持する独立 run 数を併記する。
                 "cooccurrence": _cooccurrence_report(
-                    cooccurrence, select_points(rows, top_k, cooccurrence)
+                    cooccurrence,
+                    select_points(rows, top_k, cooccurrence),
+                    records,
+                    f"pose_{pose_index}",
                 )
                 if verified
                 else None,

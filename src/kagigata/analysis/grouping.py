@@ -397,8 +397,12 @@ def _feature_id(
     区別が付くようにしてある — 黙って畳めたふりをしない。
     """
     if inputs.ligand_is_protein:
+        # **挿入コードを入れる。** レビュー指摘 [P1]: 入れていなかったので
+        # 検出済みの `L:LEU505A` が `LEU505.L` になり、挿入コードの違う 2 残基が
+        # 同じリガンドフィーチャになった（受容体側と同じ壊れ方）。
         residue = (
-            f"{observation.ligand_resname}{observation.ligand_resseq}.{observation.ligand_chain}"
+            f"{observation.ligand_resname}{observation.ligand_resseq}"
+            f"{observation.ligand_icode}.{observation.ligand_chain}"
         )
         return f"{residue}:{group_suffix}" if group_suffix else residue
     # 水素を外す。外した結果が空になる種は無い（水素だけの相互作用はあり得ない）。
@@ -424,6 +428,8 @@ def _extra_for(observation: Observation, inputs: Any) -> dict[str, Any]:
     return {
         "ligand_chain": observation.ligand_chain,
         "ligand_resseq": observation.ligand_resseq,
+        # **挿入コードも出す。** 対応表から入力 PDB の残基へ戻れるようにする。
+        "ligand_icode": observation.ligand_icode,
         "ligand_resname": observation.ligand_resname,
         "ligand_group": group,
     }

@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 
 from .. import jsonio
-from .pbc import box_matrix, fix_frame, molecule_indices
+from .pbc import box_matrix, fix_frame, minimum_image_distances, molecule_indices
 
 #: 軌道に保存しない残基（水とイオン）。
 NON_SOLUTE_RESIDUES = frozenset({"HOH", "WAT", "TIP3", "NA", "CL", "K"})
@@ -213,12 +213,20 @@ class _PbcCorrectedXTCReporter:
         box = box_matrix(state.getPeriodicBoxVectors())
         fixed = fix_frame(positions, box, self._molecules, self._ligand, self._receptor)
         if len(self._outside) and len(self._ligand):
-            # nm → Å で比べる（座標は nm）。
+            # nm → Å で比べる（座標は nm）。**最小像距離**で測る。
+            #
+            # レビュー指摘 [P1]: 素の距離で数えていたので、同じ物理配置でも
+            # 保存範囲外の鎖が別の周期像にあると警告が消えた（実測: 通常像では
+            # 1 フレーム・9 原子、同じ鎖を箱 1 個分動かすと 0 フレーム・0 原子）。
+            # ここで数えるのは `fix_frame` が戻す対象の外にある原子なので、
+            # 周期境界を考慮しないと「近づいていない」ことになる。
             cutoff_nm = self._near_cutoff_a / 10.0
-            distances = np.linalg.norm(
-                fixed[self._outside][:, None, :] - fixed[self._ligand][None, :, :], axis=-1
+            near = int(
+                np.count_nonzero(
+                    minimum_image_distances(fixed[self._outside], fixed[self._ligand], box)
+                    <= cutoff_nm
+                )
             )
-            near = int(np.count_nonzero(np.min(distances, axis=1) <= cutoff_nm))
             if near:
                 self.unsaved_near_frames += 1
                 self.unsaved_near_max = max(self.unsaved_near_max, near)

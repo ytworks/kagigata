@@ -220,7 +220,7 @@ def _analysis_covers(job_dir: Path, planned: int) -> bool:
     3. その中に**この run ID のフレームが予定ぶん**あり、フレーム番号が
        0〜予定-1 の範囲を覆っている（別試行の記録や部分記録を弾く）
     """
-    from ..io.frames import COVERAGE_NAME, FRAMES_NAME, read_frames
+    from ..io.frames import COVERAGE_NAME, analysed_frames
 
     try:
         row_dir = job_dir.parents[2]
@@ -236,21 +236,14 @@ def _analysis_covers(job_dir: Path, planned: int) -> bool:
         return False
 
     # **成果物そのものを見る。** 読めなければ「無い」と同じに扱う。
-    try:
-        records = read_frames(row_dir / "exports" / FRAMES_NAME)
-    except (OSError, ValueError, KeyError):
-        return False
-    frames: set[int] = set()
-    for record in records:
-        if str(record.get("run_id") or "") != run_id:
-            continue
-        try:
-            frames.add(int(record.get("frame")))
-        except (TypeError, ValueError):
-            continue
-    # フレーム番号は 0 から始まる。予定ぶんの異なるフレームがあり、
-    # かつ最後のフレームまで届いていること（部分記録を弾く）。
-    return len(frames) >= planned and max(frames, default=-1) >= planned - 1
+    # parquet と CSV フォールバックの読み分けは `gc` と共通（`analysed_frames`）。
+    frames = analysed_frames(row_dir / "exports", run_id)
+    # **フレーム集合が `0..planned-1` を覆っていること。**
+    #
+    # レビュー指摘 [P1]: 「異なるフレームの個数」と「最大番号」だけを見ていたので、
+    # **250 番を落として 500 番を足した 500 件**が `done / 5.0 ns` になった。
+    # 個数と端だけでは、途中の欠落を埋める別のフレームと区別できない。
+    return frames.issuperset(range(planned))
 
 
 def _completion_evidence(job_dir: Path, target_ns: float, save_interval_ps: float) -> str:

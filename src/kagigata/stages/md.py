@@ -33,7 +33,7 @@ from .. import jsonio
 from ..config.schema import Config
 from ..engines.backend import Backend, resolve_backend
 from ..errors import KagigataError
-from ..files import atomic_write_json, quarantine_attempt
+from ..files import atomic_write_json, quarantine_attempt, read_json
 from ..frame.subset import (
     SUBSET_ATOMS_JSON,
     _PbcCorrectedXTCReporter,
@@ -92,6 +92,20 @@ class MDOutput:
         }
 
 
+def _recorded_subset(path: Path) -> list[int] | None:
+    """前回の試行が記録した「XTC 内番号 → 全系の原子番号」。無ければ `None`。
+
+    選択が変わっていないかの照合に使う（`SUBSET_ATOMS_JSON`）。
+    """
+    if not path.exists():
+        return None
+    try:
+        payload = read_json(path)
+        return [int(value) for value in (payload.get("system_indices") or [])]
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def run_md(
     job_dir: Path,
     built: Any,
@@ -143,6 +157,37 @@ def run_md(
     checkpoint = job_dir / "state.xml.gz"
     started = time.perf_counter()
 
+    # **軌道に残す原子を先に決める。** 再開の判断より前に決めるのは、
+    # 既存のセグメントが**同じ選択**で書かれているかを照合するため。
+    subset = subset_selection(
+        built.topology,
+        ligand_indices,
+        config.md.keep_cutoff_a,
+        built.positions,
+        config.md.keep_all_solute,
+    )
+
+    # **選択が変わったら続けない。** レビュー指摘 [P1]: 同じ出力先で
+    # `keep_all_solute: true` に切り替えて再計算すると、XTC と対応表は
+    # 642 原子・PDB は 325 原子になり、ジョブは `done` なのに解析が
+    # mdtraj のトポロジ不一致で落ちた。既存のセグメントは古い選択で
+    # 書かれているので、混ぜることはできない。
+    recorded_subset = _recorded_subset(job_dir / SUBSET_ATOMS_JSON)
+    if recorded_subset is not None and recorded_subset != [int(i) for i in subset]:
+        quarantined = quarantine_attempt(job_dir)
+        jsonio.progress(
+            "md_subset_changed",
+            n_atoms_before=len(recorded_subset),
+            n_atoms_after=len(subset),
+            quarantined=str(quarantined) if quarantined else None,
+            note=(
+                "軌道に残す原子の選択が前回と違う（`md.keep_cutoff_a` か "
+                "`md.keep_all_solute` を変えた）。既存のセグメントは古い選択で"
+                "書かれているので混ぜられない。退避して全長を計算し直す"
+            ),
+        )
+        resume_from_ns = 0.0
+
     # **進捗があるのに再開点が無いなら、進捗を 0 に戻してやり直す。**
     #
     # レビュー指摘 [P1]: `completed_ns > 0` と `state.xml.gz` が無いの組では、
@@ -179,14 +224,7 @@ def run_md(
         simulation.minimizeEnergy(maxIterations=5000)
         _equilibrate(simulation, built, config, seed, restraint)
 
-    # 部分集合のトポロジを書く。**解析はこれを読む。**
-    subset = subset_selection(
-        built.topology,
-        ligand_indices,
-        config.md.keep_cutoff_a,
-        built.positions,
-        config.md.keep_all_solute,
-    )
+    # 部分集合のトポロジを書く。**解析はこれを読む。**（`subset` は上で決めた）
     # **保存しない溶質**（あとからポケットに入り得るもの）を数える対象にする。
     outside_solute = np.setdiff1d(solute_indices(built.topology), subset, assume_unique=False)
     subset_topology = job_dir / "subset_topology.pdb"

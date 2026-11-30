@@ -148,10 +148,18 @@ class GroupedObservations:
     point_fdef_flags: list[bool] = field(default_factory=list)
 
     @property
-    def key(self) -> tuple[str, int, str, str]:
+    def key(self) -> tuple[str, int, str, str, str]:
+        """run をまたいで束ねる鍵。**検出時のグルーピング鍵と同じ列で作る。**
+
+        レビュー指摘 [P1]: `protein_icode` が無かったので、検出直後は別群
+        だった `R:LEU113 CB` と `R:TYR113A CE2` が**順位付けの直前に再統合**
+        された（12 行が 11 行になり、検索対応表に `LEU113, CB;CE2` が出た。
+        1 本の run でも起きる）。検出・run 統合・最終クエリで同じ識別子を使う。
+        """
         return (
             self.protein_chain,
             self.protein_resseq,
+            self.protein_icode,
             self.interaction,
             self.ligand_feature_id,
         )

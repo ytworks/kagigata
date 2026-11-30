@@ -458,6 +458,7 @@ def test_every_output_column_is_either_filled_or_structurally_empty(
     """
     structurally_empty = {
         "protein_icode",  # 挿入コードを持つ残基が無い
+        "ligand_icode",  # 同じ（リガンド側）
         "interaction_subtype",  # F2F / E2F が成立していない（有効にはしてある）
         "ligand_group",  # 残基グループの表に無い残基
         "binding_mode_id",  # ポーズが 1 つ

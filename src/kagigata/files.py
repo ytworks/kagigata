@@ -131,7 +131,20 @@ def quarantine_attempt(job_dir: str | Path) -> Path | None:
     directory = Path(job_dir)
     movable = sorted(directory.glob("traj.*.xtc")) + [
         path
-        for name in ("state.xml.gz", "checkpoint.chk", ".traj.000.xtc_offsets.npz")
+        for name in (
+            "state.xml.gz",
+            "checkpoint.chk",
+            ".traj.000.xtc_offsets.npz",
+            # **部分集合のトポロジと対応表も一緒に退避する。**
+            #
+            # レビュー指摘 [P1]: 軌道だけを退避していたので、同じ出力先で
+            # `keep_all_solute: true` に変えて再計算すると、**XTC と対応表は
+            # 642 原子、PDB は 325 原子**のままになった。ジョブは `done` だが
+            # 解析は mdtraj のトポロジ不一致で落ちる。選択が変わるなら
+            # 3 つとも新しい選択から作り直す。
+            "subset_topology.pdb",
+            "subset_atoms.json",
+        )
         if (path := directory / name).exists()
     ]
     if not movable:

@@ -177,6 +177,14 @@ _PHARMACOPHORE: Final[tuple[Column, ...]] = (
     _c("ligand_chain", "string", "pharmacophore", "PPI: リガンド側の鎖", nullable=True),
     _c("ligand_resseq", "int", "pharmacophore", "PPI: リガンド側の残基番号", nullable=True),
     _c(
+        "ligand_icode",
+        "string",
+        "pharmacophore",
+        "PPI: リガンド側の挿入コード。無ければ空。**これが無いと `505` と "
+        "`505A` が同じリガンドフィーチャになる**",
+        nullable=True,
+    ),
+    _c(
         "ligand_resname",
         "string",
         "pharmacophore",

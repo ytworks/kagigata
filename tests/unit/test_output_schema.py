@@ -57,6 +57,8 @@ FROZEN: tuple[str, ...] = (
     "ligand_atom_names",
     "ligand_chain",
     "ligand_resseq",
+    # PPI のリガンド側の挿入コード。無いと `505` と `505A` が同じフィーチャになる。
+    "ligand_icode",
     "ligand_resname",
     "ligand_group",
     "backbone_mediated",
@@ -448,3 +450,99 @@ def test_an_insertion_code_keeps_two_residues_apart_everywhere(tmp_path: Path) -
         "PyMOL が `resi 113` で 113 と 113A の両方を選んでいる"
     )
     assert any(line.rstrip().endswith("resi 113 and chain R") for line in partners)
+
+
+def test_an_insertion_code_is_the_same_key_from_detection_to_the_query(tmp_path: Path) -> None:
+    """**退行テスト。挿入コードで分けた接触が集計と共起で再統合されていた。**
+
+    レビュー指摘 [P1]（9 巡目）: 検出直後は `R:LEU113 CB` と `R:TYR113A CE2` が
+    別群になるのに、
+
+    1. run をまたぐ統合の鍵に `protein_icode` が無かったので**順位付けの直前に
+       再統合**され（12 行が 11 行、対応表に `LEU113, CB;CE2`）、
+    2. 共起の照合列にも無かったので、`R:113` 前半 50 フレームと `R:113A` 後半
+       50 フレームの Donor が 1 つの鍵に混ざり、`R:120` の後半だけの Acceptor と
+       **実際の共起が 0 なのに「50 フレーム共起・2 必須点」**になった。
+
+    検出・統合・共起・対応表で同じ鍵を使うことを検査する。
+    """
+    import csv
+
+    from kagigata.analysis.groups import GroupedObservations
+    from kagigata.exports.kagiana_query import map_path_for, write_queries_per_mode
+
+    # 1) run 統合の鍵に挿入コードが入っていること。
+    def group(icode: str, resname: str) -> GroupedObservations:
+        return GroupedObservations(
+            protein_chain="R",
+            protein_resseq=113,
+            protein_resname=resname,
+            protein_icode=icode,
+            interaction="Hydrophobic",
+            ligand_feature_id="c0",
+        )
+
+    assert group("", "LEU").key != group("A", "TYR").key, (
+        "113 と 113A が同じ鍵なので、run 統合で再統合される"
+    )
+
+    # 2) 共起が挿入コードを見分けること。
+    def record(frame: int, resseq: int, icode: str, interaction: str, feature: str, x: float):
+        return {
+            "run_id": "rep0",
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "R",
+            "protein_resseq": resseq,
+            "protein_icode": icode,
+            "protein_resname": "LEU" if icode == "" else "TYR",
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": True,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "CB",
+            "ligand_atoms": "N1",
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    def row(rank: int, kind: str, interaction: str, feature: str, resseq: int, x: float):
+        return {
+            "pharmacophore_type": kind,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "rank": rank,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": f"R{resseq}-{interaction}-{feature}-s0",
+            "interaction_type": interaction,
+            "protein_chain": "R",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "LEU" if resseq == 113 else "ASP",
+            "protein_atoms": "CB",
+            "ligand_feature_id": feature,
+            "ligand_atom_names": "N1",
+        }
+
+    records = [record(f, 113, "", "HBDonor", "c0", 0.0) for f in range(50)]
+    records += [record(f, 113, "A", "HBDonor", "c0", 0.0) for f in range(50, 100)]
+    records += [record(f, 120, "", "HBAcceptor", "c1", 5.0) for f in range(50, 100)]
+    rows = [
+        row(1, "Donor", "HBDonor", "c0", 113, 0.0),
+        row(2, "Acceptor", "HBAcceptor", "c1", 120, 5.0),
+    ]
+    written = write_queries_per_mode(tmp_path, {0: rows}, top_k=4, records=records)[0]
+    assert written["n_points"] == 1, (
+        "実際には同時に出ない 2 点を必須条件にしている"
+        "（`R:113A` の観測が `R:113` の鍵に混ざっている）"
+    )
+    with map_path_for(Path(written["path"])).open(encoding="utf-8") as handle:
+        table = list(csv.DictReader(handle))
+    assert [entry["protein_resseq"] for entry in table] == ["113"]

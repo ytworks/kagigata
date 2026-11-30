@@ -2194,7 +2194,96 @@ def test_the_cooccurrence_report_separates_rare_from_repeated(tmp_path: Path) ->
     assert rare["cooccurrence_verified"] and repeated["cooccurrence_verified"]
     assert rare["cooccurrence"]["n_frames_all_points"] == 1
     assert repeated["cooccurrence"]["n_frames_all_points"] == 500
-    assert rare["cooccurrence"]["per_run"]["rep0"]["fraction"] < 0.01
-    assert repeated["cooccurrence"]["per_run"]["rep0"]["fraction"] == 0.5
+    # 分母は**全解析フレーム**（1,000）。条件付きの割合とは別に出す
+    # （`test_the_cooccurrence_fractions_have_the_right_denominators`）。
+    assert rare["cooccurrence"]["per_run"]["rep0"]["fraction_of_analysed"] < 0.01
+    assert repeated["cooccurrence"]["per_run"]["rep0"]["fraction_of_analysed"] == 0.5
     # 支持する独立 run の数も出る（どちらも 1 本）。
     assert rare["cooccurrence"]["n_runs_supporting"] == 1
+
+
+def test_the_cooccurrence_fractions_have_the_right_denominators(tmp_path: Path) -> None:
+    """**共起率の分母を分ける。条件付きと全解析フレームに対する割合。**
+
+    レビュー指摘（9 巡目）: `fraction` の分母が「少なくとも 1 点が出た
+    フレーム」だったので、**両点が同じ 500 フレームにだけ出る例が 1.0** に
+    なり、どちらも出なかった解析済み run は**表示から抜けた**。条件付きの
+    割合と「軌道全体でその配座が出た割合」は別の量である。
+
+    対照での期待値は 500/1,000 と 0/1,000。
+    """
+    from kagigata.exports.kagiana_query import write_queries_per_mode
+
+    n_frames = 1000
+
+    def record(
+        run_id: str, frame: int, feature: str, interaction: str, x: float, present: bool
+    ) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "A",
+            "protein_resseq": 189,
+            "protein_icode": "",
+            "protein_resname": "ASP",
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": present,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "OD1",
+            "ligand_atoms": "N1",
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    def row(rank: int, kind: str, interaction: str, feature: str, x: float) -> dict[str, Any]:
+        return {
+            "pharmacophore_type": kind,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "rank": rank,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": f"A189-{interaction}-{feature}-s0",
+            "interaction_type": interaction,
+            "protein_chain": "A",
+            "protein_resseq": 189,
+            "protein_icode": "",
+            "protein_resname": "ASP",
+            "protein_atoms": "OD1",
+            "ligand_feature_id": feature,
+            "ligand_atom_names": "N1",
+        }
+
+    # rep0 は両点が同じ 500 フレームだけ成立。rep1 は 1,000 フレーム解析したが
+    # 両点とも一度も成立しない（**表示から抜けてはいけない**）。
+    records: list[dict[str, Any]] = []
+    for frame in range(n_frames):
+        both = frame < 500
+        records.append(record("rep0", frame, "c0", "HBDonor", 0.0, both))
+        records.append(record("rep0", frame, "c1", "HBAcceptor", 5.0, both))
+        records.append(record("rep1", frame, "c0", "HBDonor", 0.0, False))
+        records.append(record("rep1", frame, "c1", "HBAcceptor", 5.0, False))
+
+    rows = [row(1, "Donor", "HBDonor", "c0", 0.0), row(2, "Acceptor", "HBAcceptor", "c1", 5.0)]
+    written = write_queries_per_mode(tmp_path, {0: rows}, top_k=4, records=records)[0]
+    report = written["cooccurrence"]
+    assert report["n_frames_all_points"] == 500
+    first = report["per_run"]["rep0"]
+    assert first["n_frames_analysed"] == n_frames
+    assert first["fraction_of_analysed"] == pytest.approx(0.5), (
+        "全体に対する割合が 1.0 になっている"
+    )
+    assert first["fraction_of_frames_with_any_point"] == pytest.approx(1.0)
+    # 両点とも出なかった run も出ること。
+    second = report["per_run"]["rep1"]
+    assert second["n_frames_analysed"] == n_frames
+    assert second["n_frames_all_points"] == 0
+    assert second["fraction_of_analysed"] == 0.0

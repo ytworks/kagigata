@@ -73,6 +73,7 @@ COVERAGE_NAME = "frames_coverage.json"
 #: `gc` が「古い形式で原子対・幾何の列が足りない記録」や「セグメントの一覧を
 #: 持たない網羅性の記録」を受け取らないようにするための番号（レビュー指摘 [P1]）。
 #:
+#: 7 — 出力 CSV に `ligand_icode` を足した（PPI の `505` と `505A`）。
 #: 6 — フレーム記録に `protein_icode` を足した。無かったので、記録から
 #: 入力 PDB の残基へ戻れなかった（`113` と `113A` が同じ行に見えた）。
 #: 5 — セグメントの同定に SHA-256 と相対パスを足した。**同名・同サイズで
@@ -81,7 +82,7 @@ COVERAGE_NAME = "frames_coverage.json"
 #: 4 — フレーム記録に `binding_mode_id` を足した（共起の照合をポーズに絞る）。
 #: 3 — 網羅性の記録に `segments`（解析したセグメントの名前と大きさ）を足した。
 #: 2 — フレーム記録に原子対と幾何の列を足した。
-FRAMES_FORMAT = 6
+FRAMES_FORMAT = 7
 
 #: この列が無い記録は使えない。**再解析に必須の列だけ**を挙げる。
 #: 統計を再計算するには (run, frame) と成立・幾何・関与原子が要る。
@@ -271,6 +272,44 @@ def _finite(value: Any) -> float | None:
     return None if number != number else number
 
 
+def frame_records_path(exports_dir: str | Path) -> Path | None:
+    """フレーム単位の記録の場所。parquet が無ければ CSV フォールバック。
+
+    **読み分けを 1 か所にする。** レビュー指摘 [P1]: `gc` は CSV
+    フォールバックも読むのに、完了判定は parquet しか見ていなかったので、
+    **正しい 0〜499 の CSV があるのに再計算へ戻された**。
+    """
+    exports = Path(exports_dir)
+    parquet = exports / FRAMES_NAME
+    if parquet.exists():
+        return parquet
+    fallback = parquet.with_suffix(".csv")
+    return fallback if fallback.exists() else None
+
+
+def analysed_frames(exports_dir: str | Path, run_id: str) -> set[int]:
+    """その run について**記録に実在するフレーム番号**。読めなければ空。
+
+    完了判定（`runner/md_job.py`）と `gc` が同じ読み方をするための入口。
+    """
+    path = frame_records_path(exports_dir)
+    if path is None:
+        return set()
+    try:
+        records = read_frames(path)
+    except (OSError, ValueError, KeyError):
+        return set()
+    found: set[int] = set()
+    for record in records:
+        if str(record.get("run_id") or "") != run_id:
+            continue
+        try:
+            found.add(int(record.get("frame")))
+        except (TypeError, ValueError):
+            continue
+    return found
+
+
 def write_frames(path: str | Path, rows: list[dict[str, Any]]) -> Path:
     """`frames.parquet` を書く。pyarrow が無ければ CSV に落とす。
 
@@ -330,6 +369,8 @@ __all__ = [
     "FRAMES_NAME",
     "FRAME_COLUMNS",
     "REQUIRED_FRAME_COLUMNS",
+    "analysed_frames",
+    "frame_records_path",
     "frame_rows",
     "read_coverage",
     "read_frames",

@@ -174,3 +174,36 @@ def test_frame_records_are_published_atomically(tmp_path: Path) -> None:
     from kagigata.io.frames import read_frames
 
     assert len(read_frames(again)) == 3
+
+
+def test_quarantine_moves_the_subset_topology_and_the_atom_table(tmp_path: Path) -> None:
+    """**退行テスト。軌道だけ退避して、古い部分集合 PDB が残っていた。**
+
+    レビュー指摘 [P1]（9 巡目）: 同じ出力先で `keep_all_solute: true` に
+    切り替えて再計算すると、**XTC と対応表は 642 原子・PDB は 325 原子**の
+    ままになり、ジョブは `done` なのに解析が mdtraj のトポロジ不一致で落ちた。
+
+    選択が変わるなら 3 つ（軌道・部分集合 PDB・原子対応表）とも新しい選択から
+    作り直す必要があるので、退避も 3 つまとめて行う。
+    """
+    from kagigata.files import quarantine_attempt
+
+    job = tmp_path / "job"
+    job.mkdir()
+    names = (
+        "traj.000.xtc",
+        "state.xml.gz",
+        "subset_topology.pdb",
+        "subset_atoms.json",
+    )
+    for name in names:
+        (job / name).write_text("x", encoding="utf-8")
+    # 退避の対象ではないもの（記録とログ）は残ること。
+    (job / "job.json").write_text("{}", encoding="utf-8")
+
+    destination = quarantine_attempt(job)
+    assert destination is not None
+    for name in names:
+        assert not (job / name).exists(), f"{name} を退避していない"
+        assert (destination / name).exists(), f"{name} が退避先に無い"
+    assert (job / "job.json").exists(), "ジョブ記録まで退避している"

@@ -887,3 +887,83 @@ def test_a_partner_outside_the_saved_range_is_counted(tmp_path: Path) -> None:
         assert reporter.unsaved_near_max == 3
     finally:
         reporter.close()
+
+
+def test_completion_needs_every_planned_frame(tmp_path: Path) -> None:
+    """**退行テスト。フレームの個数と最大番号だけで完了にしていた。**
+
+    レビュー指摘 [P1]（9 巡目）: 5 ns・500 フレームの失敗ジョブで、
+    **250 番を落として 500 番を足した 500 件**の記録が `done / 5.0 ns` に
+    なった。個数と端だけでは、途中の欠落を埋める別のフレームと区別できない。
+    併せて、**正しい 0〜499 の CSV フォールバック**が再計算へ戻されていた
+    （`gc` は CSV も読むのに、完了判定は parquet しか見ていなかった）。
+
+    `0..planned-1` をすべて含むことを要求し、読み分けは `gc` と共通にする。
+    """
+    import json
+
+    from kagigata.io.frames import (
+        COVERAGE_NAME,
+        FRAMES_NAME,
+        _write_csv_fallback,
+        write_coverage,
+        write_frames,
+    )
+    from kagigata.runner.md_job import _completion_evidence
+
+    target_ns, save_ps, planned = 5.0, 10.0, 500
+    run_id = "r1/pose_0/rep_0"
+
+    def record(frame: int) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "A",
+            "protein_resseq": 189,
+            "protein_icode": "",
+            "protein_resname": "ASP",
+            "interaction_type": "HBDonor",
+            "ligand_feature_id": "c0",
+            "present": True,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "OD1",
+            "ligand_atoms": "N1",
+            "x": 1.0,
+            "y": 2.0,
+            "z": 3.0,
+        }
+
+    def build(name: str, frames: list[int], *, as_csv: bool) -> Path:
+        root = tmp_path / name
+        job_dir = root / "rows" / "r1" / "md" / "pose_0" / "rep_0"
+        job_dir.mkdir(parents=True)
+        (job_dir / "md_result.json").write_text(
+            json.dumps({"interrupted": False, "n_frames": planned, "completed_ns": target_ns}),
+            encoding="utf-8",
+        )
+        exports = root / "rows" / "r1" / "exports"
+        exports.mkdir(parents=True)
+        write_coverage(exports / COVERAGE_NAME, {run_id: planned}, {run_id: []})
+        rows = [record(frame) for frame in frames]
+        if as_csv:
+            _write_csv_fallback(exports / "frames.csv", rows)
+        else:
+            write_frames(exports / FRAMES_NAME, rows)
+        return job_dir
+
+    complete = list(range(planned))
+    # 250 番を落として 500 番を足す（個数も最大番号も「足りている」）。
+    swapped = [frame for frame in complete if frame != 250] + [500]
+
+    assert _completion_evidence(build("ok", complete, as_csv=False), target_ns, save_ps)
+    assert not _completion_evidence(build("gap", swapped, as_csv=False), target_ns, save_ps), (
+        "途中が欠けた記録を完了にしている"
+    )
+    # CSV フォールバックも同じに扱うこと。
+    assert _completion_evidence(build("csv", complete, as_csv=True), target_ns, save_ps), (
+        "正しい CSV の記録を再計算へ戻している"
+    )
+    assert not _completion_evidence(build("csvgap", swapped, as_csv=True), target_ns, save_ps)

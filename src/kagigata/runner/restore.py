@@ -245,23 +245,43 @@ def _frame_for_subset(frame: Any, subset_topology: Path) -> Any:
                 atom_map[subset_index] = int(found)
         how = "subset_atoms.json と調製時の対応を継いだ"
     else:
-        # 入力 PDB 側の鍵 → 入力 PDB の原子番号。**衝突した鍵は捨てる。**
+        # **挿入コードを無視して候補を数える。** 部分集合 PDB には挿入コードが
+        # 無いので、入力側も `(鎖, 整数番号, 原子名)` で引く。
+        #
+        # レビュー指摘 [P1]: 挿入コードを**空として**照合していたので、
+        # `Cys11` と `Ser11A` のうち **11A だけが保存範囲に入った**配座で、
+        # 11A の 9 原子が入力の `11`（Cys）に当たった。剛体運動だけの
+        # 40 フレームでも既知の環中心が **0.49677 Å** ずれ、判定は GREEN で
+        # その点が必須クエリに入った（対応表があれば 0.00292 Å）。
+        #
+        # 候補が 2 つ以上あるなら**一意とみなさない**（対応を作らない）。
         input_keys, _ = _atoms_of_pdb(frame.input_pdb)
-        by_key: dict[tuple[str, int, str, str], int] = {}
-        collided: set[tuple[str, int, str, str]] = set()
-        for index, key in enumerate(input_keys):
-            if key in by_key:
-                collided.add(key)
-                continue
-            by_key[key] = index
+        candidates: dict[tuple[str, int, str], list[int]] = {}
+        for index, (chain, resseq, _icode, name) in enumerate(input_keys):
+            candidates.setdefault((chain, resseq, name), []).append(index)
+        ambiguous = 0
         for subset_index, key in enumerate(subset_keys):
-            wanted = _key_of(*key)
-            if wanted in collided:
-                continue
-            found = by_key.get(wanted)
-            if found is not None:
-                atom_map[subset_index] = found
-        how = "記録が無いので鍵で引き直した（衝突した鍵は捨てた）"
+            chain, resseq, _icode, name = _key_of(*key)
+            found = candidates.get((chain, resseq, name)) or []
+            if len(found) == 1:
+                atom_map[subset_index] = found[0]
+            elif len(found) > 1:
+                # 挿入コードの違う候補が複数ある。どれかは決まらない。
+                ambiguous += 1
+        how = "記録が無いので鍵で引き直した"
+        if ambiguous:
+            how += f"（挿入コードで一意に決まらない {ambiguous} 原子は対応させていない）"
+            jsonio.progress(
+                "frame_subset_ambiguous",
+                n_atoms=int(ambiguous),
+                subset_topology=str(subset_topology),
+                note=(
+                    "この run には原子対応表（subset_atoms.json）が無く、部分集合 PDB は"
+                    "挿入コードを持たないので、挿入コードの違う残基を区別できない。"
+                    "**座標を確定できない原子があるので、対応表付きで作り直すこと**"
+                    "（`--force-rerun md`）"
+                ),
+            )
 
     # **同じ入力原子に 2 つ以上が当たったら、その対応は使わない。**
     seen: dict[int, int] = {}

@@ -28,6 +28,7 @@ from ..io.frames import (
     FRAMES_FORMAT,
     FRAMES_NAME,
     REQUIRED_FRAME_COLUMNS,
+    frame_records_path,
     read_coverage,
     read_frames,
     segment_identity,
@@ -264,10 +265,10 @@ def _frame_record_problems(root: Path, only: str | None = None) -> list[str]:
         if only is not None and row_dir.name != only:
             continue
         exports = row_dir / EXPORTS_DIRNAME
-        path = exports / FRAMES_NAME
-        if not path.exists():
-            path = path.with_suffix(".csv")
-        if not path.exists():
+        # **読み分けは完了判定と共通**（`io/frames.frame_records_path`）。
+        # 別々に書くと、片方が CSV フォールバックを見落として判断が食い違う。
+        path = frame_records_path(exports)
+        if path is None:
             problems.append(f"{row_dir.name}: {FRAMES_NAME} が無い")
             continue
         try:

@@ -216,3 +216,68 @@ def test_each_ligand_chain_is_imaged_independently() -> None:
             assert got == pytest.approx(expected, abs=1e-6), (
                 f"鎖 {members} を軸 {axis} に 1 箱分動かすと接触距離が変わる: {got}"
             )
+
+
+def test_both_sides_are_imaged_whatever_the_roles_are() -> None:
+    """**退行テスト。受容体が独立 2 鎖だと、同じ配置から違う界面が出た。**
+
+    レビュー指摘 [P1]（9 巡目）: リガンド側だけを成分ごとに置いていたので、
+    3 鎖 A/B/C で A を受容体にすると C の像を変えても A–C は保たれるのに、
+    **B/C を受容体・A をリガンド**にすると A–C が 2.68 → 104.67 Å になった
+    （レビューでは A–B が 3.05 → 81.90 Å）。受容体の成分が別々の像にあると、
+    リガンドはそのうち片方の界面にしか合わせられない。
+
+    **鎖の役割と周期像を独立に変えた対照**で、接触距離が不変であること。
+    """
+    box = np.diag([120.0, 120.0, 120.0])
+    first = np.random.default_rng(0).normal(scale=2.0, size=(10, 3))
+    second = first[:5] + np.array([8.0, 0.0, 0.0])
+    third = first[:5] - np.array([8.0, 0.0, 0.0])
+    positions = np.vstack([first, second, third])
+    molecules = [np.arange(10), np.arange(10, 15), np.arange(15, 20)]
+    chain_a, chain_b, chain_c = np.arange(10), np.arange(10, 15), np.arange(15, 20)
+
+    def contacts(coordinates: np.ndarray, ligand: np.ndarray, receptor: np.ndarray):
+        fixed = fix_frame(coordinates, box, molecules, ligand, receptor)
+
+        def closest(left: np.ndarray, right: np.ndarray) -> float:
+            return float(
+                np.min(np.linalg.norm(fixed[left][:, None, :] - fixed[right][None, :, :], axis=-1))
+            )
+
+        return closest(chain_a, chain_b), closest(chain_a, chain_c)
+
+    roles = [
+        ("A が受容体", np.concatenate([chain_b, chain_c]), chain_a),
+        ("B/C が受容体", chain_a, np.concatenate([chain_b, chain_c])),
+    ]
+    for label, ligand, receptor in roles:
+        expected = contacts(positions, ligand, receptor)
+        assert max(expected) < 5.0, f"{label}: この検査の前提（どちらも接触）が崩れている"
+        for members in (slice(10, 15), slice(15, 20), slice(0, 10)):
+            for axis in range(3):
+                moved = positions.copy()
+                moved[members] += box[axis]
+                got = contacts(moved, ligand, receptor)
+                assert got == pytest.approx(expected, abs=1e-6), (
+                    f"{label}: 鎖 {members} を軸 {axis} に動かすと接触が変わる: {got}"
+                )
+
+
+def test_the_minimum_image_distance_ignores_which_image_an_atom_sits_in() -> None:
+    """未保存相手の距離は**最小像距離**で測ること。
+
+    レビュー指摘 [P1]: 素の距離で数えていたので、同じ物理配置でも保存範囲外の
+    鎖が別の周期像にあると警告が消えた（通常像で 1 フレーム・9 原子 →
+    箱 1 個分動かすと 0 フレーム・0 原子）。
+    """
+    from kagigata.frame.pbc import minimum_image_distances
+
+    box = np.diag([12.0, 12.0, 12.0])
+    ligand = np.array([[0.0, 0.0, 0.0]])
+    partner = np.array([[0.3, 0.0, 0.0]])
+    assert minimum_image_distances(partner, ligand, box)[0] == pytest.approx(0.3)
+    # 箱 1 個分ずらしても同じ距離になること。
+    for axis in range(3):
+        moved = partner + box[axis]
+        assert minimum_image_distances(moved, ligand, box)[0] == pytest.approx(0.3)

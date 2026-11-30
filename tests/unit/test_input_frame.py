@@ -350,3 +350,75 @@ def test_the_residue_identity_comes_from_the_input_pdb(tmp_path: Path) -> None:
     # 表が無い／当たらないときは渡されたラベルに倒す（挿入コードは空）。
     assert identified_residue(None, (2,), ("A", 113, "LEU")) == ("A", 113, "", "LEU")
     assert identified_residue(identities, (7,), ("A", 113, "LEU")) == ("A", 113, "", "LEU")
+
+
+def test_an_old_run_does_not_match_an_insertion_residue_to_the_plain_number(
+    tmp_path: Path,
+) -> None:
+    """**退行テスト。対応表の無い旧 run で、挿入残基を通常番号へ誤対応させた。**
+
+    レビュー指摘 [P1]（9 巡目）: 挿入コードを**空として**照合していたので、
+    入力に `Cys11` と `Ser11A` があり **11A だけが保存範囲に入った**配座で、
+    11A の原子が入力の `11`（Cys）に当たった。剛体運動だけの 40 フレームでも
+    既知の環中心が **0.49677 Å** ずれ、判定は GREEN でその点が必須クエリに
+    入った（対応表があれば 0.00292 Å）。
+
+    部分集合 PDB は挿入コードを持たないので、入力側も
+    `(鎖, 整数番号, 原子名)` で引き、**候補が 2 つ以上あるなら対応させない**。
+    """
+    import mdtraj
+
+    from kagigata.frame.inputframe import InputFrame, _atoms_of_pdb
+    from kagigata.runner.restore import _frame_for_subset
+
+    atoms = [
+        ("A", 10, " ", "GLY", "N", 0.0),
+        ("A", 10, " ", "GLY", "CA", 1.0),
+        ("A", 11, " ", "CYS", "N", 2.0),
+        ("A", 11, " ", "CYS", "CA", 3.0),
+        ("A", 11, " ", "CYS", "SG", 4.0),
+        ("A", 11, "A", "SER", "N", 30.0),
+        ("A", 11, "A", "SER", "CA", 31.0),
+        ("A", 11, "A", "SER", "OG", 32.0),
+    ]
+    input_pdb = tmp_path / "input.pdb"
+    input_pdb.write_text(
+        "\n".join(
+            "ATOM  {:5d} {:<4s} {:3s} {:1s}{:4d}{:1s}   {:8.3f}{:8.3f}{:8.3f}"
+            "  1.00  0.00           C".format(
+                serial, (" " + name)[:4], resname, chain, resseq, icode, x, 0.0, 0.0
+            )
+            for serial, (chain, resseq, icode, resname, name, x) in enumerate(atoms, start=1)
+        )
+        + "\nEND\n",
+        encoding="utf-8",
+    )
+    full = InputFrame(
+        input_pdb=str(input_pdb),
+        input_pdb_sha256="",
+        atom_map={index: index for index in range(len(atoms))},
+        input_positions=_atoms_of_pdb(input_pdb)[1],
+        n_topology_atoms=len(atoms),
+    )
+
+    # 部分集合 = Ser11A の 3 原子だけ。**対応表は置かない**（旧 run）。
+    job = tmp_path / "job"
+    job.mkdir()
+    topology = mdtraj.Topology()
+    chain = topology.add_chain()
+    residue = topology.add_residue("SER", chain, resSeq=11)
+    for name in ("N", "CA", "OG"):
+        topology.add_atom(name, mdtraj.element.carbon, residue)
+    mdtraj.Trajectory(np.zeros((1, 3, 3)), topology).save_pdb(str(job / "subset_topology.pdb"))
+
+    got = _frame_for_subset(full, job / "subset_topology.pdb")
+    wanted = [5, 6, 7]
+    wrong = {
+        subset_index: input_index
+        for subset_index, input_index in got.atom_map.items()
+        if input_index != wanted[subset_index]
+    }
+    assert not wrong, f"挿入残基を別残基に対応させている: {wrong}"
+    # `OG` は 11A にしか無いので対応し、`N` / `CA` は決まらないので対応しない。
+    assert set(got.atom_map) == {2}
+    assert got.provenance["n_subset_mapped"] == 1
