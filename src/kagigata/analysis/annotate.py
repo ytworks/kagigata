@@ -398,6 +398,56 @@ def _residue_key_in_residue(
     return residue_key(chain_of(atom), int(getattr(atom, "resid", 0)))
 
 
+def _prep_identities_of(run: Any) -> dict[int, tuple[str, int, str, str, str]]:
+    """その run の調製時の残基 ID（`subset_atoms.json` の `prep_residues`）。
+
+    **判定対象のレプリカ自身の記録を読む。** 番号は部分集合（XTC）内の原子
+    番号なので、別の run の記録を当てると別の原子を指す。
+    """
+    from ..frame.subset import prep_identities
+
+    topology = getattr(run, "topology", None)
+    if not topology:
+        return {}
+    return prep_identities(Path(str(topology)).parent)
+
+
+def _rebuilt_atom_key(
+    atom: Any,
+    recorded: dict[int, tuple[str, int, str, str, str]],
+    identity_of: dict[int, tuple[str, int, str, str, str]] | None,
+    chain_of: Callable[[Any], str],
+) -> str | None:
+    """補われた原子が属する入力残基の鍵。決められなければ `None`。
+
+    **補われた原子自身のローカル番号で調製記録を引く。**
+
+    レビュー指摘 [P2]: 残基内の「最初に対応が付いた原子」から引いていたので、
+    部分集合 PDB で挿入コードが落ちて統合された 106 / 106A では常に 106 が
+    選ばれた。実測 — 補ったのは `R:CYS106A` の SG 1 個だけ（記録にもそう
+    入っている）なのに、CSV は **CYS106=True・CYS106A=False** と逆に出た。
+    """
+    index = int(getattr(atom, "index", -1))
+    found = recorded.get(index)
+    if found is not None:
+        return residue_key(found[0], found[1], found[2])
+    # **記録が無い旧形式では、残基内の候補が一意のときだけ確定できる。**
+    # 複数の入力残基を指す原子が同じ残基にあるなら、どちらに補ったのかは
+    # 決まらない（印を付けない）。
+    if identity_of:
+        candidates = {
+            (value[0], value[1], value[2])
+            for sibling in getattr(getattr(atom, "residue", None), "atoms", ()) or ()
+            if (value := identity_of.get(int(getattr(sibling, "index", -1)))) is not None
+        }
+        if len(candidates) == 1:
+            chain, resseq, icode = next(iter(candidates))
+            return residue_key(chain, resseq, icode)
+        if candidates:
+            return None
+    return residue_key(chain_of(atom), int(getattr(atom, "resid", 0)))
+
+
 def _rebuilt_residues(
     run: Any,
     chain_of: Callable[[Any], str],
@@ -419,15 +469,26 @@ def _rebuilt_residues(
         universe = mda.Universe(str(run.topology))
     except Exception:  # pragma: no cover - トポロジが読めないなら印は付けない
         return set()
+    # **同定もこの run 自身の対応で引く。** 渡された表は先頭レプリカの
+    # ローカル番号で引かれているので、別のレプリカでは別の原子を指す。
+    own = identity_of
+    if getattr(frame, "atom_map", None):
+        from ..frame.inputframe import identities_by_topology_atom
+
+        try:
+            own = identities_by_topology_atom(frame) or identity_of
+        except (OSError, ValueError):
+            own = identity_of
+    recorded = _prep_identities_of(run)
     rebuilt: set[str] = set()
     for atom in universe.atoms:
         if element_of(atom).upper() == "H":
             continue
         if int(atom.index) in frame.atom_map:
             continue
-        # **同じ残基の対応が付いた原子から鍵を作る。** その原子自身は対応が
-        # 無い（だからここに来た）ので、残基内の他の原子で引く。
-        rebuilt.add(_residue_key_in_residue(atom, identity_of, chain_of))
+        key = _rebuilt_atom_key(atom, recorded, own, chain_of)
+        if key is not None:
+            rebuilt.add(key)
     return rebuilt
 
 

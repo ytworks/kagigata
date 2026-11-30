@@ -87,6 +87,18 @@ def input_atoms_of(
     return found or None
 
 
+def _is_hydrogen_name(name: str, resname: str) -> bool:
+    """その原子名が水素か。PDB の綴り（`H`, `HA`, `1HB`, `HD21`）で判断する。
+
+    **残基名と同じ綴りは水素にしない。** 単独の金属イオンは原子名が残基名と
+    同じなので（`HG` = 水銀、`HO` = ホルミウム）、そこで取り違えない。
+    """
+    stripped = name.strip().upper().lstrip("0123456789")
+    if not stripped.startswith("H"):
+        return False
+    return name.strip().upper() != resname.strip().upper()
+
+
 def _side_exists_in_input(
     input_atoms: dict[tuple[str, int, str], tuple[str, set[str]]],
     chain: Any,
@@ -94,34 +106,69 @@ def _side_exists_in_input(
     icode: Any,
     resname: Any,
     atom_names: Any,
+    *,
+    icode_known: bool = True,
 ) -> bool:
-    """片側（受容体またはリガンド）の残基と構成原子が入力 PDB に実在するか。"""
+    """片側（受容体またはリガンド）の残基と構成原子が入力 PDB に実在するか。
+
+    `icode_known` が偽のとき、空の挿入コードは「無い」ではなく **「不明」**
+    として扱う。レビュー指摘 [P1]: 挿入コードを記録しない旧成果物
+    （解析版 18・フレーム形式 v6）の `L:PHE524, H;N` を空欄として引くと、
+    同名・同構成の `L:524` で照合が通った。点から入力 PDB の N までの距離は
+    表示した **524 で 3.6612 Å**、**524A で 0.0024 Å**（実測）。同じ鎖・番号の
+    候補を残基名と重原子で絞り、**一意に決まるときだけ**認める。
+    """
     try:
         number = int(str(resseq or "0"))
     except (TypeError, ValueError):
         return True  # 番号が無い（低分子側など）。この関数の対象ではない。
-    key = (str(chain or "").strip() or "A", number, str(icode or "").strip())
-    entry = input_atoms.get(key)
-    if entry is None:
-        return False  # その残基が入力に無い
-    present_resname, present = entry
+    chain_id = str(chain or "").strip() or "A"
     wanted_resname = str(resname or "").strip().upper()
-    if wanted_resname and wanted_resname != present_resname:
-        return False  # 残基の種類が違う（`L:521` は GLU、点は ARG と言っている）
-    names = [name.strip().upper() for name in str(atom_names or "").split(";") if name.strip()]
-    return all(name in present for name in names)
+    # **水素は入力 PDB に実在することを要求しない。**
+    #
+    # レビュー指摘 [P1]: `ligand_atom_names=H;N` の全原子名を要求していたので、
+    # 重原子のみの入力 PDB では調製で付けた H が照合を落とし、同じ位置・同じ
+    # 順位（全体 3 位・同種 1 位・GREEN）の有効な Donor が検索から消えた。
+    # 点を定めるのは重原子で（`pharm/mapping.py`）、水素の所属は調製記録と
+    # 結合先で決まる。入力の水素の記載有無で結果を変えてはいけない。
+    names = [
+        name.strip().upper()
+        for name in str(atom_names or "").split(";")
+        if name.strip() and not _is_hydrogen_name(name, wanted_resname)
+    ]
+    if icode_known:
+        keys = [(chain_id, number, str(icode or "").strip())]
+    else:
+        keys = [key for key in input_atoms if key[0] == chain_id and key[1] == number]
+
+    def matches(key: tuple[str, int, str]) -> bool:
+        entry = input_atoms.get(key)
+        if entry is None:
+            return False  # その残基が入力に無い
+        present_resname, present = entry
+        if wanted_resname and wanted_resname != present_resname:
+            return False  # 残基の種類が違う（`L:521` は GLU、点は ARG と言っている）
+        return all(name in present for name in names)
+
+    # 候補が 2 つ以上通るのは「どちらか決まらない」ことで、実在の証明ではない。
+    return sum(1 for key in keys if matches(key)) == 1
 
 
 def _atoms_exist_in_input(
     row: dict[str, Any],
     input_atoms: dict[tuple[str, int, str], tuple[str, set[str]]] | None,
+    *,
+    icode_trusted: bool = True,
 ) -> bool:
-    """その行の**受容体側の構成原子が入力 PDB に実在する**か。
+    """その行の**両側の構成原子が入力 PDB に実在する**か。
 
     レビュー指摘 [P1]: 旧成果物（帰属を直す前の版）から作った対応表の行が
     `R:LEU113, protein_atoms=CB;CE2` のままだった。入力の LEU113 に CB は
     あるが **CE2 は隣の TYR113A の原子**である。点を 1 つに減らしても、
     その由来は確定していない。照合できない行は必須点にも対応表にも出さない。
+
+    `icode_trusted` が偽（帰属を直す前の解析版の成果物）なら、挿入コードの
+    値を信用しない。列が無い記録も同じ扱いにする。
 
     照合そのものができない（入力 PDB が読めない）ときは True に倒す
     — 「入力が手元に無い」ことを「原子が存在しない」と同じに扱わない。
@@ -135,6 +182,7 @@ def _atoms_exist_in_input(
         row.get("protein_icode"),
         row.get("protein_resname"),
         row.get("protein_atoms"),
+        icode_known=icode_trusted and "protein_icode" in row,
     ):
         return False
     # **PPI ではリガンド側も照合する**（リガンド側残基が出ている行だけ）。
@@ -146,6 +194,7 @@ def _atoms_exist_in_input(
             row.get("ligand_icode"),
             row.get("ligand_resname"),
             row.get("ligand_atom_names"),
+            icode_known=icode_trusted and "ligand_icode" in row,
         )
     return True
 
@@ -157,6 +206,7 @@ def select_points(
     | None = None,
     min_cooccurring_frames: int = 1,
     input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
+    icode_trusted: bool = True,
 ) -> list[dict[str, Any]]:
     """クエリに出す点を選ぶ。
 
@@ -205,7 +255,7 @@ def select_points(
         if "identity_unresolved" in str(row.get("flags") or ""):
             continue
         # **構成原子が入力 PDB に実在すること。** 旧成果物の誤統合を弾く。
-        if not _atoms_exist_in_input(row, input_atoms):
+        if not _atoms_exist_in_input(row, input_atoms, icode_trusted=icode_trusted):
             continue
         if str(row.get("frame_verdict", "")).upper() == "RED":
             continue
@@ -311,6 +361,7 @@ def write_query(
     cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]
     | None = None,
     input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
+    icode_trusted: bool = True,
 ) -> tuple[Path, int]:
     """クエリ CSV と**対応表**を書く。返すのは (パス, 書いた点の数)。
 
@@ -318,7 +369,9 @@ def write_query(
     4 列の検索 CSV は kagiana の既存形式なので変えない。
     """
     target = Path(path)
-    chosen = select_points(rows, top_k, cooccurrence, input_atoms=input_atoms)
+    chosen = select_points(
+        rows, top_k, cooccurrence, input_atoms=input_atoms, icode_trusted=icode_trusted
+    )
     with atomic_write(target, newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(COLUMNS)
@@ -438,6 +491,8 @@ def write_queries_per_mode(
             top_k=top_k if verified else 1,
             cooccurrence=cooccurrence,
             input_atoms=input_atoms,
+            # **帰属を直す前の版の挿入コードは信用しない**（レビュー指摘 [P1]）。
+            icode_trusted=recent,
         )
         written.append(
             {
@@ -465,6 +520,19 @@ def write_queries_per_mode(
                         )
                         if unverifiable_old
                         else (
+                            # **旧成果物では挿入コードが記録されていない。**
+                            # 同じ鎖・番号に同名の候補が複数あると、どちらに
+                            # 帰属するか確定できない（レビュー指摘 [P1]:
+                            # 旧版の `L:PHE524, H;N` は入力の 524 と 524A の
+                            # どちらとも照合が通る）。
+                            "帰属を直す前の解析版の成果物なので、挿入コードの違う"
+                            "同名残基（例 524 と 524A）のどちらに帰属するかを"
+                            "確定できない。"
+                            "`kagigata analyze --output <dir> --reanalyze` で"
+                            "記録を作り直すこと"
+                        )
+                        if not recent
+                        else (
                             "入力 PDB の残基・原子に帰属できる点が無い。"
                             "`kagigata analyze --output <dir> --reanalyze` で"
                             "記録を作り直すこと"
@@ -490,7 +558,13 @@ def write_queries_per_mode(
                 # 組み合わせの run 別共起率と支持する独立 run 数を併記する。
                 "cooccurrence": _cooccurrence_report(
                     cooccurrence,
-                    select_points(rows, top_k, cooccurrence, input_atoms=input_atoms),
+                    select_points(
+                        rows,
+                        top_k,
+                        cooccurrence,
+                        input_atoms=input_atoms,
+                        icode_trusted=recent,
+                    ),
                     records,
                     f"pose_{pose_index}",
                 )

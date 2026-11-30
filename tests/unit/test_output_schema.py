@@ -1266,3 +1266,244 @@ def test_the_polymer_terminus_ignores_crystal_water(tmp_path: Path) -> None:
     assert _input_chain_terminals(run_for(watered)) == expected, (
         "結晶水がポリマーの C 末端を上書きしている"
     )
+
+
+def _pdb_lines(atoms: list[tuple[str, int, str, str, str]]) -> str:
+    """固定幅の ATOM 行。`atoms` は `(鎖, 番号, 挿入コード, 残基名, 原子名)`。"""
+    return (
+        "\n".join(
+            "ATOM  {:5d} {:<4s} {:3s} {:1s}{:4d}{:1s}   {:8.3f}{:8.3f}{:8.3f}"
+            "  1.00  0.00          {:>2s}".format(
+                serial,
+                (" " + name)[:4],
+                resname,
+                chain,
+                resseq,
+                icode,
+                float(serial),
+                0.0,
+                0.0,
+                name.strip()[:1],
+            )
+            for serial, (chain, resseq, icode, resname, name) in enumerate(atoms, start=1)
+        )
+        + "\nEND\n"
+    )
+
+
+def test_an_old_record_without_icodes_does_not_pick_the_same_numbered_neighbour(
+    tmp_path: Path,
+) -> None:
+    """**退行テスト。旧版の点が挿入コード違いの同名残基に帰属した。**
+
+    レビュー指摘 [P1]（14 巡目）: 挿入コードを記録しない旧成果物（解析版 18・
+    フレーム形式 v6）の `L:PHE524, H;N` を**空の挿入コード**として引くと、
+    同名・同構成の `L:524` で照合が通った。実測 — 点から入力 PDB の N までの
+    距離は、表示した **524 で 3.6612 Å**、**524A で 0.0024 Å**。
+
+    旧形式では挿入コードは「無い」ではなく**「不明」**である。同じ鎖・番号の
+    候補を残基名と重原子で絞り、**一意に決まるときだけ**認める。決まらなければ
+    検索・対応表とも 0 行にして再解析を案内する。
+    """
+    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+
+    input_pdb = tmp_path / "ppi.pdb"
+    input_pdb.write_text(
+        _pdb_lines(
+            [
+                ("R", 119, " ", "TYR", "OH"),
+                # **対照の入力には水素も書く**（旧成果物の原子名が `H;N` で、
+                # 水素が無い入力では別の理由で照合に落ちてしまう）。
+                ("L", 524, " ", "PHE", "N"),
+                ("L", 524, " ", "PHE", "H"),
+                ("L", 524, " ", "PHE", "CA"),
+                ("L", 524, "A", "PHE", "N"),
+                ("L", 524, "A", "PHE", "H"),
+                ("L", 524, "A", "PHE", "CA"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    table = input_atoms_of(str(input_pdb))
+    assert table is not None
+
+    old = {
+        # 旧形式の CSV には挿入コードの列が無い。
+        "protein_chain": "R",
+        "protein_resseq": 119,
+        "protein_resname": "TYR",
+        "protein_atoms": "OH",
+        "ligand_chain": "L",
+        "ligand_resseq": 524,
+        "ligand_resname": "PHE",
+        "ligand_atom_names": "H;N",
+    }
+    # **旧成果物は帰属を確定できない**（524 と 524A のどちらとも照合が通る）。
+    # 挿入コードの列が無い記録は、それだけで「不明」と分かる。
+    assert not _atoms_exist_in_input(old, table)
+    # 列はあっても帰属を直す前の版なら、値を信用しない。
+    assert not _atoms_exist_in_input(
+        {**old, "protein_icode": "", "ligand_icode": ""}, table, icode_trusted=False
+    )
+
+    # 同じ番号に候補が 1 つだけなら、旧成果物でも確定できる。
+    single = tmp_path / "single.pdb"
+    single.write_text(
+        _pdb_lines(
+            [
+                ("R", 119, " ", "TYR", "OH"),
+                ("L", 524, "A", "PHE", "N"),
+                ("L", 524, "A", "PHE", "H"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    only = input_atoms_of(str(single))
+    assert only is not None
+    assert _atoms_exist_in_input(old, only)
+
+    # 挿入コードを記録する現行版では、列の値をそのまま使う（絞り込みに落ちない）。
+    new = {**old, "protein_icode": "", "ligand_icode": "A"}
+    assert _atoms_exist_in_input(new, table, icode_trusted=True)
+
+
+def test_a_heavy_atom_only_input_still_verifies_a_hydrogen_bond_donor(tmp_path: Path) -> None:
+    """**退行テスト。重原子のみの入力 PDB で有効な Donor が検索から消えた。**
+
+    レビュー指摘 [P1]（14 巡目）: `ligand_atom_names=H;N` の**全**原子名を
+    入力 PDB に要求していたので、水素を書かない入力では調製で付けた H が
+    照合を落とした。実測 — 同じ系・同じ 10 フレームで入力に水素を書くかだけを
+    変えると、全体 3 位・同種 1 位・GREEN の `R:CYS106(O)–L:LEU506(N)` が
+    検索 4 点から外れ、別の Hydrophobe が入った。
+
+    点を定めるのは**重原子**（`pharm/mapping.py`）で、水素の所属は調製記録と
+    結合先で決まる。入力の水素の記載有無で結果を変えてはいけない。
+    """
+    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+
+    heavy_only = tmp_path / "heavy.pdb"
+    heavy_only.write_text(
+        _pdb_lines(
+            [
+                ("R", 106, " ", "CYS", "O"),
+                ("L", 506, " ", "LEU", "N"),
+                ("L", 506, " ", "LEU", "CA"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    table = input_atoms_of(str(heavy_only))
+    assert table is not None
+
+    row = {
+        "protein_chain": "R",
+        "protein_resseq": 106,
+        "protein_icode": "",
+        "protein_resname": "CYS",
+        "protein_atoms": "O",
+        "ligand_chain": "L",
+        "ligand_resseq": 506,
+        "ligand_icode": "",
+        "ligand_resname": "LEU",
+        "ligand_atom_names": "H;N",
+    }
+    assert _atoms_exist_in_input(row, table), "入力の水素の記載有無で結果が変わっている"
+    # 重原子が無いことは、いまも照合の失敗として扱う（12・13 巡目の退行）。
+    assert not _atoms_exist_in_input({**row, "ligand_atom_names": "H;NE"}, table)
+
+    # 水素の綴りの判定。**単独の金属イオンは原子名が残基名と同じ**なので外す。
+    from kagigata.exports.kagiana_query import _is_hydrogen_name
+
+    assert _is_hydrogen_name("H", "LEU") and _is_hydrogen_name("1HB", "LEU")
+    assert _is_hydrogen_name("HD21", "LEU") and not _is_hydrogen_name("N", "LEU")
+    assert not _is_hydrogen_name("HG", "HG"), "水銀イオンを水素と見なしている"
+
+
+def test_the_rebuilt_flag_follows_the_prep_record_of_the_judged_replica(tmp_path: Path) -> None:
+    """**退行テスト。補完の印が挿入コード違いの隣の残基に付いた。**
+
+    レビュー指摘 [P2]（14 巡目）: 調製記録には正しく `R:CYS106A` の SG が
+    入っているのに、最終 CSV は **CYS106=True・CYS106A=False** と逆に出た。
+    判定が残基内の「最初に対応が付いた原子」から鍵を作っていたので、部分集合
+    PDB で挿入コードが落ちて統合された 106 / 106A では常に 106 が選ばれる。
+
+    補われた原子**自身**のローカル番号で、判定対象レプリカの `prep_residues`
+    を引く。記録が無い旧形式では、残基候補が一意のときだけ確定する。
+    """
+    import numpy as np
+
+    from kagigata.analysis.annotate import _rebuilt_residues
+    from kagigata.analysis.residue_metrics import residue_key
+    from kagigata.frame.inputframe import InputFrame
+    from kagigata.frame.subset import SUBSET_ATOMS_JSON, _write_subset_atoms
+
+    # 入力 PDB: 106A の SG だけが無い（調製で補われる原子）。
+    input_pdb = tmp_path / "input.pdb"
+    input_pdb.write_text(
+        _pdb_lines(
+            [
+                ("R", 106, " ", "CYS", "CA"),
+                ("R", 106, " ", "CYS", "SG"),
+                ("R", 106, "A", "CYS", "CA"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    # 部分集合トポロジ: **挿入コードが落ちる**ので 4 原子が 1 残基に見える。
+    job = tmp_path / "job"
+    job.mkdir()
+    topology_pdb = job / "subset.pdb"
+    topology_pdb.write_text(
+        _pdb_lines(
+            [
+                ("R", 106, " ", "CYS", "CA"),
+                ("R", 106, " ", "CYS", "SG"),
+                ("R", 106, " ", "CYS", "CA"),
+                ("R", 106, " ", "CYS", "SG"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    class _Topology:
+        """調製時のトポロジ（挿入コードを持つ）の最小の形。"""
+
+        def __init__(self) -> None:
+            chain = type("C", (), {"id": "R"})()
+            plain = type(
+                "R", (), {"chain": chain, "id": "106", "insertionCode": " ", "name": "CYS"}
+            )()
+            inserted = type(
+                "R", (), {"chain": chain, "id": "106", "insertionCode": "A", "name": "CYS"}
+            )()
+            self._atoms = [
+                type("A", (), {"residue": plain, "name": "CA"})(),
+                type("A", (), {"residue": plain, "name": "SG"})(),
+                type("A", (), {"residue": inserted, "name": "CA"})(),
+                type("A", (), {"residue": inserted, "name": "SG"})(),
+            ]
+
+        def atoms(self) -> list[Any]:
+            return self._atoms
+
+    _write_subset_atoms(job / SUBSET_ATOMS_JSON, np.arange(4), _Topology())
+
+    frame = InputFrame(
+        input_pdb=str(input_pdb),
+        input_pdb_sha256="",
+        # 局所 3（106A の SG）は入力に対応が無い。
+        atom_map={0: 0, 1: 1, 2: 2},
+        input_positions=np.zeros((3, 3)),
+        n_topology_atoms=4,
+    )
+    run = type("R", (), {"run_id": "rep0", "input_frame": frame, "topology": str(topology_pdb)})()
+
+    rebuilt = _rebuilt_residues(
+        run,
+        chain_of=lambda atom: "R",
+        element_of=lambda atom: str(getattr(atom, "name", ""))[:1],
+    )
+    assert rebuilt == {residue_key("R", 106, "A")}, (
+        f"補完の印が隣の残基に付いている: {sorted(rebuilt)}"
+    )
+    assert residue_key("R", 106) not in rebuilt
