@@ -212,3 +212,48 @@ def test_cli_status_emits_one_json_object(tmp_path: Path, capsys: pytest.Capture
     payload = json.loads(captured.out)  # 1 個だけなのでこれが通る
     assert payload["ok"] is True
     assert payload["n_jobs"] == 1
+
+
+def test_locked_is_true_while_a_run_holds_the_directory(tmp_path: Path) -> None:
+    """**退行テスト。** `locked` が走行中に true になること。
+
+    実測で踏んだ: `status` は `.lock` の存在を見ていたが、ロックの名前は
+    `.kagigata.lock` なので**常に false だった**（2 ジョブが走っている run で
+    `locked: false` と報告された）。
+
+    ファイルの存在でも足りない — `kill -9` のあとも残るので、`flock` の
+    持ち主が居るかを見る必要がある。
+    """
+    from kagigata.runner.rundir import RunDir
+    from kagigata.runner.status import status_report
+
+    directory = RunDir.create(tmp_path / "out")
+    directory.prepare()
+    assert status_report(directory.path)["locked"] is False, "誰も持っていないのに true"
+
+    with directory:
+        assert status_report(directory.path)["locked"] is True, "持っているのに false"
+
+    # 外したら false に戻る。ロックファイル自体は残っていてよい。
+    assert status_report(directory.path)["locked"] is False
+
+
+def test_status_surfaces_a_pending_cancel_request(tmp_path: Path) -> None:
+    """**中断が要求されていることを出す。**
+
+    要求してから実際に止まるまでには猶予 120 秒かかる。その間 `status` が
+    何も言わないと、呼び側は「効いていない」と判断して SIGKILL に走りうる —
+    それは会計外のフレームを残す経路である。
+    """
+    from kagigata.runner.rundir import RunDir
+    from kagigata.runner.status import status_report
+    from kagigata.runner.supervisor import CANCEL_NAME
+
+    directory = RunDir.create(tmp_path / "out")
+    directory.prepare()
+    assert "cancel_requested_seconds_ago" not in status_report(directory.path)
+
+    (directory.path / CANCEL_NAME).write_text('{"requested_at": 0}', encoding="utf-8")
+    report = status_report(directory.path)
+    assert report["cancel_requested_seconds_ago"] > 0
+    assert "kill -9" in report["cancel_note"], "何をしてはいけないかを言っていない"

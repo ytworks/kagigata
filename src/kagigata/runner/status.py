@@ -23,6 +23,7 @@ from typing import Any
 
 from ..config.schema import Config
 from ..files import free_disk_gb, read_json
+from .control import cancel_request_age_seconds, is_running
 from .manifest import Manifest
 from .plan import DEFAULT_SYSTEM_ATOMS, EQUILIBRATION_NS, ns_per_day_for
 from .rundir import RunDir
@@ -164,7 +165,11 @@ def status_report(output_dir: str | Path) -> dict[str, Any]:
     report: dict[str, Any] = {
         "run_dir": str(run_dir.path),
         "exists": True,
-        "locked": (run_dir.path / ".lock").exists(),
+        # **`flock` が取れるかで見る。** 以前は `.lock` の存在を見ていたが、
+        # ロックの名前は `.kagigata.lock` なので**常に false だった**（実測:
+        # 2 ジョブが走っている run で `locked: false`）。ファイルの存在でも
+        # 足りない — `kill -9` のあとも残るので、持ち主が居るかを見る必要がある。
+        "locked": is_running(run_dir.path),
         "mode": manifest.mode if manifest else None,
         "kagigata_version": manifest.kagigata_version if manifest else None,
         "stages": manifest.progress(manifest.mode) if manifest else [],
@@ -175,6 +180,18 @@ def status_report(output_dir: str | Path) -> dict[str, Any]:
         "gpu_uuids_seen": gpu_uuids,
         "disk_free_gb": round(free_disk_gb(run_dir.path), 1),
     }
+    # **中断が要求されているかを出す。** 要求してから実際に止まるまでには、
+    # 走っているジョブが最終状態を書く時間がかかる（猶予 120 秒）。その間
+    # `status` が何も言わないと、呼び側は「効いていない」と判断して
+    # SIGKILL に走りうる — それは会計外のフレームを残す経路である。
+    age = cancel_request_age_seconds(run_dir.path)
+    if age is not None:
+        report["cancel_requested_seconds_ago"] = round(age, 1)
+        report["cancel_note"] = (
+            "中断が要求されている。走っているジョブが最終状態を書いて exit 130 で"
+            "終わるのを待つこと（猶予 120 秒）。kill -9 すると会計外のフレームが残る"
+        )
+
     if config is not None:
         report["eta"] = estimate_remaining(rows, config, len(gpu_uuids))
         report["disk_min_free_gb"] = config.retention.min_free_gb
