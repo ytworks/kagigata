@@ -1204,14 +1204,19 @@ def test_points_that_never_co_occur_do_not_share_a_query() -> None:
     from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
 
     def record(interaction: str, feature: str, frames: range) -> list[dict[str, object]]:
+        # **座標とモードを入れる**（本番の記録と同じ形。共起は座標で見る）。
         return [
             {
                 "run_id": "rep0",
                 "frame": frame,
+                "binding_mode_id": "pose_0",
                 "protein_resseq": 189 if interaction == "HBDonor" else 220,
                 "interaction_type": interaction,
                 "ligand_feature_id": feature,
                 "present": True,
+                "x": 1.0 if interaction == "HBDonor" else 2.0,
+                "y": 0.0,
+                "z": 0.0,
             }
             for frame in frames
         ]
@@ -1224,9 +1229,10 @@ def test_points_that_never_co_occur_do_not_share_a_query() -> None:
             "rank": rank,
             "pharmacophore_type": "Donor" if interaction == "HBDonor" else "Acceptor",
             "point_from_fdef": True,
-            "x": float(rank),
+            "x": 1.0 if interaction == "HBDonor" else 2.0,
             "y": 0.0,
             "z": 0.0,
+            "r68": 0.5,
             "protein_resseq": resseq,
             "interaction_type": interaction,
             "ligand_feature_id": feature,
@@ -1259,15 +1265,19 @@ def test_points_that_do_co_occur_are_kept_together() -> None:
         {
             "run_id": "rep0",
             "frame": frame,
+            "binding_mode_id": "pose_0",
             "protein_resseq": resseq,
             "interaction_type": interaction,
             "ligand_feature_id": feature,
             "present": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
         }
         for frame in range(100)
-        for resseq, interaction, feature in (
-            (189, "HBDonor", "c0"),
-            (220, "HBAcceptor", "c1"),
+        for resseq, interaction, feature, x in (
+            (189, "HBDonor", "c0", 1.0),
+            (220, "HBAcceptor", "c1", 2.0),
         )
     ]
     cooccurrence = cooccurrence_from_records(records)
@@ -1277,17 +1287,22 @@ def test_points_that_do_co_occur_are_kept_together() -> None:
             "rank": rank,
             "pharmacophore_type": family,
             "point_from_fdef": True,
-            "x": float(rank),
+            "x": x,
             "y": 0.0,
             "z": 0.0,
+            "r68": 0.5,
             "protein_resseq": resseq,
             "interaction_type": interaction,
             "ligand_feature_id": feature,
             "frame_verdict": "GREEN",
             "localized": True,
         }
-        for rank, (resseq, interaction, feature, family) in enumerate(
-            ((189, "HBDonor", "c0", "Donor"), (220, "HBAcceptor", "c1", "Acceptor")), start=1
+        for rank, (resseq, interaction, feature, family, x) in enumerate(
+            (
+                (189, "HBDonor", "c0", "Donor", 1.0),
+                (220, "HBAcceptor", "c1", "Acceptor", 2.0),
+            ),
+            start=1,
         )
     ]
     chosen = select_points(rows, top_k=4, cooccurrence=cooccurrence)
@@ -1319,3 +1334,252 @@ def test_a_point_absent_from_the_records_is_not_queried() -> None:
     assert select_points(rows, top_k=4, cooccurrence={}) == []
     # 共起の表を渡さなければ従来どおり（記録を書く前の run）。
     assert len(select_points(rows, top_k=4)) == 1
+
+
+def test_a_subsite_without_fdef_backing_is_not_queried() -> None:
+    """**退行テスト。束のフラグが一致しないサブサイトに複写されていた。**
+
+    レビュー指摘 [P1] `analysis/fdef_points.py:197`: `point_from_fdef` を束に
+    1 つだけ持っていたので、**1 つの観測が fdef に一致すれば、一致しなかった
+    観測から作られたサブサイトまで `true`** になった。
+
+    実測 — 酢酸イオンの 2 つの酸素は両方 ProLIF の `HBAcceptor` に一致するが、
+    RDKit の fdef で `Acceptor` を持つ酸素は **1 つだけ**。交互に接触させると、
+    もう一方のサブサイトの中心は真の Acceptor から **2.31 Å** 離れていた。
+    それでも検索に採用されていた。
+    """
+    import numpy as np
+
+    from kagigata.analysis.rank import GroupedObservations, rank_groups
+    from kagigata.config import Config
+    from kagigata.exports import rows_for
+    from kagigata.exports.kagiana_query import select_points
+
+    group = GroupedObservations("A", 83, "ARG", "HBAcceptor", "c0")
+    group.series_by_run = {"r0": np.ones(100, dtype=bool)}
+    for frame in range(100):
+        backed = frame % 2 == 0
+        point = np.array([0.0 if backed else 2.31, 0.0, 0.0])
+        group.points.append(point)
+        group.point_fdef_flags.append(backed)
+        group.points_by_run.setdefault("r0", []).append(point)
+        group.frames_by_run.setdefault("r0", []).append(frame)
+    # 束のフラグは「どれかが一致した」で真になる（これが複写されていた）。
+    group.point_from_fdef = True
+
+    ranked = rank_groups([group], Config(), frame_interval_ns=0.01, md_ns_per_run=1.0)[0]
+    rows = rows_for(
+        [ranked], source_mode="ppi", reference_pdb="x.pdb", n_poses=1, n_replicas=1, row_id="P1"
+    )
+    assert len(rows) == 2, f"2 つのサブサイトに分かれていない（{len(rows)} 行）"
+    by_x = {row["x"]: row["point_from_fdef"] for row in rows}
+    assert by_x[0.0] is True, "fdef 由来のサブサイトが外れている"
+    assert by_x[2.31] is False, (
+        "fdef に一致しないサブサイトに点が立っている（真の Acceptor から 2.31 Å）"
+    )
+    # 占有率は全観測から出ること（接触は実在する）。
+    assert float(rows[0]["occupancy"]) == pytest.approx(1.0)
+    # クエリには fdef 由来の点だけが入る。
+    assert [row["x"] for row in select_points(rows, top_k=4)] == [0.0]
+
+
+def test_the_query_point_comes_from_the_matched_fdef_feature() -> None:
+    """**退行テスト。ProLIF が返す隣接原子を平均して点がずれていた。**
+
+    レビュー指摘 [P1]: `HEAVY_ATOM` は参加重原子の重心を取るが、ProLIF は
+    角度の計測用に**隣接原子も返す**。実測 — アセトンの `XBAcceptor` では
+    (O, 隣接 C) が返るので、重心が真の Acceptor から **0.61 Å** ずれた。
+
+    fdef が一致するなら、その**構成原子と重み**から点を出す。
+    """
+    import os
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.fdef_points import _fdef_features_by_atom, _point_for
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.pharm.mapping import PointRule
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CC(C)=O"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=3) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+
+    oxygen = next(a.GetIdx() for a in molecule.GetAtoms() if a.GetSymbol() == "O")
+    carbon = next(n.GetIdx() for n in molecule.GetAtomWithIdx(oxygen).GetNeighbors())
+    # ProLIF は角度計測用に (O, 隣接 C) を返す。
+    observation = Observation(
+        frame=0,
+        interaction="XBAcceptor",
+        protein_chain="A",
+        protein_resseq=1,
+        protein_resname="SER",
+        ligand_atoms=(oxygen, carbon),
+        protein_atoms=(0,),
+    )
+    is_hydrogen = np.array([a.GetSymbol() == "H" for a in molecule.GetAtoms()])
+    found = _point_for(
+        PointRule.HEAVY_ATOM, coordinates, observation, is_hydrogen, features, "Acceptor"
+    )
+    assert found is not None
+    point, family = found
+    assert family == "Acceptor"
+
+    truth = np.array(
+        list(
+            next(
+                f for f in factory.GetFeaturesForMol(molecule) if f.GetFamily() == "Acceptor"
+            ).GetPos()
+        )
+    )
+    gap = float(np.linalg.norm(np.asarray(point) - truth))
+    assert gap < 1e-6, f"RDKit の Acceptor 位置から {gap:.2f} Å ずれている"
+
+
+def test_cooccurrence_is_judged_at_the_point_coordinate() -> None:
+    """**退行テスト。別サブサイトのフレームを混ぜて共起と誤認していた。**
+
+    レビュー指摘 [P1] `exports/kagiana_query.py:224`: 照合の鍵が
+    (残基, 相互作用種, フィーチャ) だけだったので、**同じフィーチャの 2 つの
+    サブサイトが同じフレーム集合を共有**していた。
+
+    実測の反例 — Donor が前半 60 フレームは x=0、後半 40 は x=6、Acceptor が
+    前半だけ x=12 のとき、**同時に存在しない x=6 と x=12 が選ばれた**
+    （鍵の上では Donor は 0〜99 フレームに「ある」ので、Acceptor の 0〜59 と
+    重なってしまう）。
+
+    出力座標の許容幅の中で成立したフレームだけを数えれば、x=6 と x=12 は
+    一度も共起しない。
+    """
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+
+    def records(resseq: int, interaction: str, feature: str, frames: range, x: float) -> list:
+        return [
+            {
+                "run_id": "r",
+                "frame": frame,
+                "binding_mode_id": "pose_0",
+                "protein_resseq": resseq,
+                "interaction_type": interaction,
+                "ligand_feature_id": feature,
+                "present": True,
+                "x": x,
+                "y": 0.0,
+                "z": 0.0,
+            }
+            for frame in frames
+        ]
+
+    all_records = (
+        records(189, "HBDonor", "c0", range(60), 0.0)
+        + records(189, "HBDonor", "c0", range(60, 100), 6.0)
+        + records(220, "HBAcceptor", "c1", range(60), 12.0)
+    )
+    cooccurrence = cooccurrence_from_records(all_records, "pose_0")
+
+    def row(rank: int, resseq: int, interaction: str, feature: str, x: float) -> dict:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor" if interaction == "HBDonor" else "Acceptor",
+            "point_from_fdef": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "r68": 0.5,
+            "protein_resseq": resseq,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+
+    # 後半の Donor（x=6）と前半だけの Acceptor（x=12）。
+    chosen = select_points(
+        [row(1, 189, "HBDonor", "c0", 6.0), row(2, 220, "HBAcceptor", "c1", 12.0)],
+        top_k=4,
+        cooccurrence=cooccurrence,
+    )
+    assert [item["x"] for item in chosen] == [6.0], (
+        f"同時に存在しない座標の組を選んでいる（{[item['x'] for item in chosen]}）"
+    )
+
+    # 前半の Donor（x=0）なら Acceptor（x=12）と共起する。
+    both = select_points(
+        [row(1, 189, "HBDonor", "c0", 0.0), row(2, 220, "HBAcceptor", "c1", 12.0)],
+        top_k=4,
+        cooccurrence=cooccurrence,
+    )
+    assert [item["x"] for item in both] == [0.0, 12.0], "共起している組を落としている"
+
+
+def test_cooccurrence_does_not_leak_across_poses() -> None:
+    """**退行テスト。ポーズ間で照合表が流用されていた。**
+
+    レビュー指摘 [P1]: `pose_0` で共起 0 回の 2 点は 1 点に絞られたが、
+    **同じフィーチャの 2 点が共起する `pose_1` を加えると `pose_0` にも
+    2 点が出た**。記録に `binding_mode_id` を持たせ、ポーズごとに表を作る。
+    """
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+
+    def records(mode: str, interaction: str, feature: str, frames: range, x: float) -> list:
+        return [
+            {
+                "run_id": "r",
+                "frame": frame,
+                "binding_mode_id": mode,
+                "protein_resseq": 189 if interaction == "HBDonor" else 220,
+                "interaction_type": interaction,
+                "ligand_feature_id": feature,
+                "present": True,
+                "x": x,
+                "y": 0.0,
+                "z": 0.0,
+            }
+            for frame in frames
+        ]
+
+    # pose_0: 排他的（前半と後半）。pose_1: 共起する。
+    everything = (
+        records("pose_0", "HBDonor", "c0", range(50), 0.0)
+        + records("pose_0", "HBAcceptor", "c1", range(50, 100), 3.0)
+        + records("pose_1", "HBDonor", "c0", range(100), 0.0)
+        + records("pose_1", "HBAcceptor", "c1", range(100), 3.0)
+    )
+
+    def row(rank: int, resseq: int, interaction: str, feature: str, x: float) -> dict:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor" if interaction == "HBDonor" else "Acceptor",
+            "point_from_fdef": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "r68": 0.5,
+            "protein_resseq": resseq,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+
+    rows = [row(1, 189, "HBDonor", "c0", 0.0), row(2, 220, "HBAcceptor", "c1", 3.0)]
+
+    # pose_0 の表では 1 点（排他的）。
+    assert len(select_points(rows, 4, cooccurrence_from_records(everything, "pose_0"))) == 1, (
+        "pose_1 の共起が pose_0 に流用されている"
+    )
+    # pose_1 の表では 2 点（共起する）。
+    assert len(select_points(rows, 4, cooccurrence_from_records(everything, "pose_1"))) == 2

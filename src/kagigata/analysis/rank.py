@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -21,142 +20,11 @@ from ..io.schema import RANKING_VERSION
 from ..stats.bootstrap import occupancy_with_ci_by_run
 from ..stats.cluster import ClusterResult, split_point_cloud
 from ..stats.lifetimes import lifetimes_across_runs
-
-
-@dataclass(frozen=True)
-class FrameRecord:
-    """**1 観測**ぶんの生記録。`frames.parquet` の 1 行になる。
-
-    レビュー指摘 [P1]: 以前は `(run, frame)` を鍵にした辞書から書いていたので、
-    (a) 距離と角度が常に空で、(b) **同一 run・同一フレームに 2 つの原子対が
-    あると最後の 1 件だけが残った**。`gc --level results` はファイルの存在だけで
-    XTC を消すので、消えたあとに幾何統計を再現できない — 「統計は全てここから
-    再計算できる」（計画 §1.3）が嘘になっていた。
-
-    だから**観測を単位にする**。同じフレームに何件あっても全部残る。
-    """
-
-    run_id: str
-    frame: int
-    distance_a: float
-    angle_deg: float
-    strict: bool
-    #: 参照座標系に戻した点。定義できない観測では None。
-    point: tuple[float, float, float] | None
-    #: 関与した原子名（部分集合トポロジ）。別のカットオフでの再解析に要る。
-    protein_atoms: str = ""
-    ligand_atoms: str = ""
-
-
-@dataclass
-class GroupedObservations:
-    """同じグルーピングキーに属する観測の束。
-
-    キーは (鎖, 残基番号, 相互作用種, リガンドフィーチャ)。**リガンドフィーチャを
-    入れるのが要点** — 入れないと、1 つの残基を叩く 2 つの別の基が平均され、
-    その間の何も無い点が出る。
-    """
-
-    protein_chain: str
-    protein_resseq: int
-    protein_resname: str
-    interaction: str
-    ligand_feature_id: str
-    #: run ごとの成立／不成立の列。**run を混ぜない**（run 等重みにするため）。
-    series_by_run: dict[str, np.ndarray] = field(default_factory=dict)
-    #: 参照座標系に戻した点。
-    points: list[np.ndarray] = field(default_factory=list)
-    #: run ごとの点。**`sigma_between_run` を出すために分けて持つ。**
-    #: run 内のばらつきだけを位置の不確かさとして報告すると 2–3 倍過小評価する
-    #: （計画 §1.3）。混ぜてしまうと分離できないので、ここで分けておく。
-    points_by_run: dict[str, list[np.ndarray]] = field(default_factory=dict)
-    #: 方向ベクトル（定義できる種のみ）。
-    directions: list[np.ndarray] = field(default_factory=list)
-    distances: list[float] = field(default_factory=list)
-    angles: list[float] = field(default_factory=list)
-    #: **観測単位の生記録。** `frames.parquet` の素。`distances` / `angles` と
-    #: 重複するが、あちらは集計用の平坦な列で、こちらは (run, frame) に紐づく。
-    #: 紐づけが無いと「どのフレームのどの原子対が何 Å だったか」が復元できず、
-    #: 軌道を消したあとで別のカットオフを当てられない。
-    records: list[FrameRecord] = field(default_factory=list)
-    #: strict でも成立したフレーム数。
-    #: strict でも成立した **(run, frame)** の集合。
-    #:
-    #: **件数ではなく集合で持つ。** 以前は組み合わせごとに `+= 1` していたので、
-    #: 同一フレームに strict な原子対が 2 組あると `occupancy_strict` が 2.0 に
-    #: なった（占有率が 1 を超えるという不可能な値。レビュー指摘 [P1]）。
-    #: フレームを単位にすれば `0 <= strict <= presence <= 1` が構造的に保たれる。
-    strict_frames: set[tuple[str, int]] = field(default_factory=set)
-
-    @property
-    def n_strict(self) -> int:
-        """strict でも成立したフレーム数（組み合わせ数ではない）。"""
-        return len(self.strict_frames)
-
-    #: タンパク質側で関与した原子名。`backbone_mediated` の判定に使う
-    #: （主鎖が媒介する H 結合は側鎖の改変では消せないので、設計上の意味が違う）。
-    protein_atom_names: set[str] = field(default_factory=set)
-    #: リガンド側で関与した原子名。**低分子モードの出力列 `ligand_atom_names`。**
-    #:
-    #: どの原子がそのファーマコフォアを作っているかは、設計上そのまま使う情報で
-    #: ある（「この窒素を外せるか」の答えが変わる）。タンパク質側は
-    #: `protein_atom_names` で出していたのに、リガンド側は列だけあって
-    #: 空のままだった。
-    ligand_atom_names: set[str] = field(default_factory=set)
-    #: `points_by_run` の各点がどのフレームのものか。
-    #:
-    #: **`frames.parquet` に座標を書くのに要る**（点は観測の順に積むだけなので、
-    #: 点の本数から成立フレームを逆算すると合わない。点が定義できない観測が
-    #: あるため）。一度「消費者が無い」として外したが、フレーム単位の生記録を
-    #: 書くようになって消費者ができた。
-    frames_by_run: dict[str, list[int]] = field(default_factory=dict)
-    #: リガンド側で関与した原子の番号（部分集合トポロジ）。
-    #: `ligand_feature_env_smiles` を作るのに要る（名前では分子の中の位置が決まらない）。
-    ligand_atom_indices: set[int] = field(default_factory=set)
-    #: 補助情報（PPI のリガンド側残基など）。
-    extra: dict[str, Any] = field(default_factory=dict)
-    #: 点の座標を**実際に計算した** fdef の族。対応表の族と違うことがある。
-    #:
-    #: 疎水接触がそれで、fdef は `Hydrophobe` を**原子 1 個**、環や脂肪鎖の
-    #: 全体を `LumpedHydrophobe` として定義している。点が飛ばないよう後者を
-    #: 使うので、**出力する族名もそちらにしないとクエリが成立しない** —
-    #: kagiana は同じ族名のフィーチャを候補分子に探し、点の**距離**で照合する
-    #: ので、族が違えば比べる相手が違う（`analysis/grouping.py` に経緯）。
-    geometry_family: str = ""
-    #: 点を **fdef のフィーチャから**出せたか。
-    #:
-    #: レビュー指摘 [P1]: 出せないときは接触原子の重心に落ちるが、そのとき
-    #: `pharmacophore_type` は対応表の族名（例 `NegIonizable`）のまま出ていた。
-    #: 実測 — **フェノキシドには `BaseFeatures.fdef` の `NegIonizable` が
-    #: 0 件**（あるのは `Aromatic` / `Hydrophobe` / `LumpedHydrophobe` だけ）。
-    #: kagiana は同じ fdef で候補分子のフィーチャを探すので、その族が無い
-    #: 化学には**原理的に当たらない点**を必須条件として出していたことになる。
-    #:
-    #: 接触そのものは実在するので行は残す。**検索用の点から外す**のが正しい。
-    point_from_fdef: bool = False
-
-    @property
-    def key(self) -> tuple[str, int, str, str]:
-        return (
-            self.protein_chain,
-            self.protein_resseq,
-            self.interaction,
-            self.ligand_feature_id,
-        )
-
-
-@dataclass
-class RankedInteraction:
-    """順位付けが終わった 1 件。出力 CSV の 1 行に対応する。"""
-
-    group: GroupedObservations
-    metrics: dict[str, Any]
-    cluster: ClusterResult
-    tier: str = "marginal"
-    score: float = 0.0
-    rank: int = 0
-    rank_within_type: int = 0
-    rank_occupancy_only: int = 0
+from .groups import (
+    FrameRecord,
+    GroupedObservations,
+    RankedInteraction,
+)
 
 
 def pooled_occupancy(series_by_run: dict[str, np.ndarray]) -> tuple[float, np.ndarray]:
@@ -440,6 +308,7 @@ def rank_groups(
             n_resamples=config.analysis.bootstrap_resamples,
             min_n_eff=config.analysis.min_n_eff_for_ci,
             seed=config.seed,
+            min_runs_for_between_run=config.analysis.min_runs_for_between_run_ci,
         )
         # **寿命は run ごとに出してから合わせる。** 連結した列に掛けると、
         # 独立な軌道の境界をまたいだ 1 イベントとして数える（レビュー指摘 [P1]:
@@ -474,6 +343,10 @@ def rank_groups(
             # **実 run 数と物理時間ブロック数を別に出す。** 1 本の軌道に
             # `n_runs_qc_pass=3` と出す誤解を避ける（レビュー指摘 [P1]）。
             "n_time_blocks": ci.get("n_time_blocks", ""),
+            # **区間の根拠を出す。** 空の区間を見たときに「なぜ出ていないか」が
+            # 分かるようにする（レビュー指摘 [P1]）。
+            "ci_basis": ci.get("ci_basis", ""),
+            "occupancy_per_run": ci.get("occupancy_per_run", {}),
             "n_frames_analyzed": len(joined),
             "geom_quality": geometric_quality(group, n_present),
             "mean_distance_a": float(np.mean(group.distances)) if group.distances else float("nan"),
@@ -574,6 +447,10 @@ def _assign_ranks(ranked: list[RankedInteraction]) -> None:
 
 __all__ = [
     "TIER_ORDER",
+    # **データ構造は `analysis/groups.py` が持つ。** ここから再公開するのは、
+    # 呼び出し側がどちらを import しても同じ型を指すようにするため
+    # （型が分かれると `isinstance` と `except` が片方を取り落とす）。
+    "FrameRecord",
     "GroupedObservations",
     "RankedInteraction",
     "convergence",

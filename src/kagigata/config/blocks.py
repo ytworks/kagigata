@@ -386,6 +386,18 @@ class Analysis(_Block):
             "厳しくしたいなら大きくする（区間が広くなる）"
         ),
     )
+    min_runs_for_between_run_ci: int = Field(
+        default=5,
+        ge=2,
+        description=(
+            "**run 間のばらつきを含む区間**と称するのに要る独立 run の数。"
+            "これ未満では run 内の時間ブロックに基づく区間として出し、"
+            "`ci_basis` 列でそう言う。独立 2 本では run 間の精度を評価できない"
+            "（実測: 各 run が等確率で 90% か 10% を取るモデルで被覆率 2/4）。"
+            "区間自体を消さないのは、`core` ティアが区間の下限を要求するため —"
+            "消すと**レプリカを増やした人だけ core が出ない**という逆転が起きる"
+        ),
+    )
     min_n_eff_for_ci: float = Field(
         default=10.0,
         gt=0,

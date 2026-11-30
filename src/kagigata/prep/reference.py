@@ -50,48 +50,91 @@ def check_reference_unchanged(frame: Any, pdb_path: str | Path, *, row_id: str, 
     )
 
 
-#: 系を使い回す前に一致していなければならない調製条件。
+#: 系を使い回す前に一致していなければならない設定。
+#:
+#: `(保存された鍵, 設定での場所, どこに保存されているか)` で、**系の組成を
+#: 決める設定を網羅する**。
 #:
 #: レビュー指摘 [P1]: **pH 7.4 で調製した系が pH 5.0 指定で再利用された**。
-#: プロトン化は「結果ではなく仮定」であり、His の誤りは Donor と Acceptor を
-#: 反転させる（`config/blocks.py` の `prep.ph` の説明）。設定を変えたのに
-#: 古い系を使い回すと、**設定したつもりの条件で計算していない**。
+#: 2 巡目でそれを直したが、**0.15 M で溶媒化した系に `md.salt_molar=0.50` を
+#: 指定しても再利用された** — 照合していたのは `prep` の 2 つだけで、
+#: 溶媒化の条件（塩濃度・パディング）を見ていなかった。どちらも
+#: 「設定したつもりの条件で計算していない」という同じ壊れ方である。
+SYSTEM_CONDITIONS: tuple[tuple[str, str, str], ...] = (
+    ("ph", "prep.ph", "prep"),
+    ("keep_waters", "prep.keep_waters", "prep"),
+    # 溶媒化の条件。`prep/system.py` が `provenance`（= `solvation`）に残す。
+    ("salt_molar", "md.salt_molar", "solvation"),
+    ("padding_a", "md.padding_a", "solvation"),
+)
+
+#: 後方互換のために残す（`prep` に入る鍵だけ）。
 PREP_CONDITION_KEYS: tuple[str, ...] = ("ph", "keep_waters")
 
 
-def check_prep_conditions_unchanged(
-    stored: dict[str, Any] | None, config: Any, *, row_id: str
-) -> None:
-    """保存した系の調製条件が、いまの設定と同じであることを確かめる。
+def _setting_value(config: Any, dotted: str) -> Any:
+    block, _, name = dotted.partition(".")
+    return getattr(getattr(config, block), name)
 
-    `stored` は `prep/store.py` が残した `meta["prep"]`。条件を残す前に
-    作られた系は素通しする（古い run を壊さない）。
+
+def check_prep_conditions_unchanged(
+    stored: dict[str, Any] | None,
+    config: Any,
+    *,
+    row_id: str,
+    solvation: dict[str, Any] | None = None,
+    require_conditions: bool = True,
+) -> None:
+    """保存した系の設定が、いまの設定と同じであることを確かめる。
+
+    `stored` は `prep/store.py` が残した `meta["prep"]`、`solvation` は
+    `meta["provenance"]`（溶媒化の来歴）。
+
+    **条件が残っていない古い系は、既定で拒否する。** レビュー指摘 [P1]:
+    旧 `system.json` に `prep` が無い場合、pH を変えても受理されていた。
+    「確認できなければ再調製してください」が完了条件なので、確認できない
+    ことを理由に止める（`require_conditions=False` で素通しにできるが、
+    本番経路では使わない）。
     """
-    if not stored:
-        return
-    current = {"ph": float(config.prep.ph), "keep_waters": bool(config.prep.keep_waters)}
-    for key in PREP_CONDITION_KEYS:
-        if key not in stored:
+    available = {"prep": stored or {}, "solvation": solvation or {}}
+    if require_conditions and not (stored or solvation):
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 保存した系に調製条件の記録が無い"
+            "（この仕組みより前に作られた系）。"
+            "**いまの設定で作られたものか確認できない**ので使い回さない",
+            "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
+            locus={"row": row_id},
+        )
+    for key, dotted, where in SYSTEM_CONDITIONS:
+        source = available.get(where) or {}
+        if key not in source:
             continue
-        was, now = stored[key], current[key]
+        was = source[key]
+        now = _setting_value(config, dotted)
         if isinstance(now, float):
-            if abs(float(was) - now) < 1e-9:
-                continue
-        elif bool(was) == now:
+            try:
+                if abs(float(was) - float(now)) < 1e-9:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        elif bool(was) == bool(now):
             continue
         raise ReferenceChanged(
             ErrorCode.MANIFEST_MISMATCH,
-            f"{row_id}: 保存した系は prep.{key}={was} で作られている（いまの設定は {now}）。"
+            f"{row_id}: 保存した系は {dotted}={was} で作られている（いまの設定は {now}）。"
             "**設定したつもりの条件で計算していない**ことになる"
-            "（プロトン化は仮定であり、His の誤りは Donor と Acceptor を反転させる）",
+            "（プロトン化は仮定であり、His の誤りは Donor と Acceptor を反転させる。"
+            "塩濃度は静電遮蔽を変えるので塩橋の寿命に効く）",
             "別の出力先を指定するか、設定を戻すこと。"
             "意図して作り直すなら `--force-rerun prep` を使うこと",
-            locus={"row": row_id, "setting": f"prep.{key}", "stored": was, "config": now},
+            locus={"row": row_id, "setting": dotted, "stored": was, "config": now},
         )
 
 
 __all__ = [
     "PREP_CONDITION_KEYS",
+    "SYSTEM_CONDITIONS",
     "ReferenceChanged",
     "check_prep_conditions_unchanged",
     "check_reference_unchanged",

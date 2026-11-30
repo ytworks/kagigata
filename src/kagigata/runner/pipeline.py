@@ -278,13 +278,14 @@ def analyse_and_export(
     並べて比べることになるので付けない（`rank` は各モード内の値）。
     """
     from ..exports.csv_out import rows_for, write_csv
-    from ..exports.kagiana_query import cooccurrence_from_records, write_queries_per_mode
+    from ..exports.kagiana_query import write_queries_per_mode
     from ..exports.pymol_out import write_pymol
     from ..exports.sidecar import build_provenance, write_provenance
     from ..io.frames import (
         COVERAGE_NAME,
         FRAMES_NAME,
         frame_rows,
+        segment_identity,
         write_coverage,
         write_frames,
     )
@@ -302,8 +303,10 @@ def analyse_and_export(
     frame_records: list[dict[str, Any]] = []
     diagnostics: dict[str, Any] = {}
     versions: dict[str, str] = {}
-    # run ごとに解析したフレーム数。 に書く。
+    # run ごとに解析したフレーム数と、解析したセグメントの一覧。
+    # どちらも `frames_coverage.json` に書き、`gc` が突き合わせる。
     coverage: dict[str, int] = {}
+    segments: dict[str, list[dict[str, Any]]] = {}
     # QC で棄却された run と、データが残ったポーズの数。**全棄却を
     # 「結果 0 件の成功」として扱わない**ため（レビュー指摘 [P1]）。
     rejected: list[dict[str, Any]] = []
@@ -331,8 +334,19 @@ def analyse_and_export(
         )
         rows_by_pose[pose_index] = pose_rows
         rows.extend(pose_rows)
-        frame_records.extend(frame_rows([item.group for item in analysis.ranked]))
+        frame_records.extend(
+            frame_rows([item.group for item in analysis.ranked], f"pose_{pose_index}")
+        )
         coverage.update(analysis.frames_by_run)
+        # **解析したセグメントを記録する。** あとからセグメントが増えた run の
+        # 軌道を `gc` が消さないため（レビュー指摘 [P1]）。
+        for run in runs:
+            if run.run_id not in analysis.frames_by_run:
+                continue  # 棄却された run は解析していない
+            paths = (
+                run.trajectory if isinstance(run.trajectory, (list, tuple)) else [run.trajectory]
+            )
+            segments[run.run_id] = [segment_identity(path) for path in paths]
         rejected.extend(analysis.rejected_runs)
         if analysis.frames_by_run:
             n_poses_with_data += 1
@@ -349,7 +363,7 @@ def analyse_and_export(
     # 突き合わせてから軌道を消す（レビュー指摘 [P1]: 記録に run ID があるか
     # だけを見ていたので、40 フレームの軌道にフレーム 0 だけの記録でも
     # 消せた）。棄却された run は入らない（記録にも出ない）。
-    write_coverage(exports / COVERAGE_NAME, coverage)
+    write_coverage(exports / COVERAGE_NAME, coverage, segments)
 
     # **kagiana のクエリは結合モードごとに出す。** 1 つにまとめると、
     # ポーズごとに 1 から振り直した順位が混ざり、**実際には共存しなかった点が
@@ -361,7 +375,7 @@ def analyse_and_export(
         exports,
         rows_by_pose,
         top_k=config.output.kagiana_top_k,
-        cooccurrence=cooccurrence_from_records(frame_records),
+        records=frame_records,
     )
     query_path = queries[0]["path"] if queries else ""
     n_points = sum(int(entry["n_points"]) for entry in queries)

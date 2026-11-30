@@ -33,7 +33,7 @@ from typing import Any
 from ..analysis.rank import TIER_ORDER, score_of, tier_of
 from ..config.schema import Config
 from ..exports import write_csv, write_pymol
-from ..exports.kagiana_query import cooccurrence_from_records, write_queries_per_mode
+from ..exports.kagiana_query import write_queries_per_mode
 from ..io.schema import RANKING_VERSION
 from ..prep.reference import check_reference_unchanged
 
@@ -287,7 +287,7 @@ def report(
                 row_output.exports_dir,
                 _rows_by_mode(rows),
                 top_k=top_k,
-                cooccurrence=_cooccurrence_of(row_output.exports_dir),
+                records=_frame_records_of(row_output.exports_dir),
             )
             entry["query"] = {
                 "path": written_queries[0]["path"] if written_queries else "",
@@ -314,12 +314,15 @@ class _FrameSha:
     input_pdb_sha256: str
 
 
-def _cooccurrence_of(exports_dir: Path) -> dict[tuple[str, str, str], set[tuple[str, int]]] | None:
-    """その行のフレーム記録から共起の表を作る。無ければ `None`。
+def _frame_records_of(exports_dir: Path) -> list[dict[str, Any]] | None:
+    """その行のフレーム記録。無ければ `None`（共起は未検証になる）。
 
     `None` のときは `select_points` が共起を確かめずに選ぶ（記録を書く前に
     作られた run のため）。記録があるのに読めないときも `None` に倒すが、
     その場合は `gc` が軌道を消さないので再解析で作り直せる。
+
+    **ポーズごとの絞り込みは `write_queries_per_mode` が行う**（記録の
+    `binding_mode_id` を見る）。ここで表に畳むとポーズ間で流用される。
     """
     from ..io.frames import FRAMES_NAME, read_frames
 
@@ -329,7 +332,7 @@ def _cooccurrence_of(exports_dir: Path) -> dict[tuple[str, str, str], set[tuple[
     if not path.exists():
         return None
     try:
-        return cooccurrence_from_records(read_frames(path))
+        return read_frames(path)
     except Exception:  # pragma: no cover - 読めない記録は使わない
         return None
 

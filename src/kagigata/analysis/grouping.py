@@ -186,6 +186,10 @@ def _group_observations(
             if geometry_family and geometry_family != mapping.pharmacophore_type:
                 group.geometry_family = geometry_family
             group.points.append(point)
+            # **点ごとに fdef 由来かを残す。** サブサイトごとに判定するため
+            # （レビュー指摘 [P1]: 束のフラグが一致しなかったサブサイトにも
+            # 複写されていた）。
+            group.point_fdef_flags.append(bool(geometry_family))
             # run ごとにも持つ（`sigma_between_run` の分離に要る）。
             group.points_by_run.setdefault(inputs.run_id, []).append(point)
             # どのフレームの点かも持つ（`frames.parquet` に座標を書くため）。

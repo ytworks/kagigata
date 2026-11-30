@@ -60,7 +60,11 @@ def rows_for(
                     # `LumpedHydrophobe`）。座標と族名が食い違うと、kagiana が
                     # 候補分子から拾うフィーチャが別物になり、距離の条件が
                     # 成立しない。
-                    "point_from_fdef": bool(getattr(item.group, "point_from_fdef", False)),
+                    # **サブサイトごとに判定する。** 束に 1 つのフラグを持たせると、
+                    # 一致しなかった観測から作られたサブサイトにも複写される
+                    # （レビュー指摘 [P1]: 酢酸イオンで真の Acceptor から
+                    # 2.31 Å 離れた点が検索に採用された）。
+                    "point_from_fdef": _subsite_from_fdef(item, subsite),
                     "pharmacophore_type": (
                         item.group.geometry_family or mapping.pharmacophore_type
                     ),
@@ -93,6 +97,25 @@ def rows_for(
             _apply_extra(row, item.group.extra)
             rows.append(row)
     return rows
+
+
+def _subsite_from_fdef(item: RankedInteraction, subsite: Any) -> bool:
+    """そのサブサイトの点が **fdef 由来か**。
+
+    `subsite.members` はこの塊に属する点の添字なので、束が点ごとに持つ
+    フラグを引ける。**全ての点が fdef 由来のときだけ真**にする — 一部でも
+    一致しない観測が混ざっていれば、中心は fdef の位置とずれる。
+
+    サブサイトが無い（点が 1 つの塊）ときは束のフラグに落ちる。
+    """
+    flags = getattr(item.group, "point_fdef_flags", None)
+    if not flags:
+        return bool(getattr(item.group, "point_from_fdef", False))
+    members = getattr(subsite, "members", None)
+    if members is None:
+        return all(flags)
+    chosen = [flags[int(index)] for index in members if 0 <= int(index) < len(flags)]
+    return bool(chosen) and all(chosen)
 
 
 def _interaction_id(item: RankedInteraction, subsite: int) -> str:

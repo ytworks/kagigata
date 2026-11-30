@@ -53,18 +53,40 @@ def _is_true(value: Any) -> bool:
     return str(value).strip().lower() in ("true", "1", "yes")
 
 
+#: 共起を判定するときの座標の許容幅（Å）。`r68` が空の行に使う既定。
+DEFAULT_COORD_TOLERANCE_A = 1.5
+
+
 def cooccurrence_from_records(
     records: list[dict[str, Any]],
-) -> dict[tuple[str, str, str], set[tuple[str, int]]]:
-    """フレーム単位の記録から「どの点がどの (run, frame) で成立したか」を作る。
+    binding_mode_id: str = "",
+) -> dict[tuple[str, str, str], list[tuple[str, int, tuple[float, float, float]]]]:
+    """記録から「どの点がどの (run, frame) で、どこに成立したか」を作る。
 
-    鍵は出力 CSV と同じ (残基番号, 相互作用種, リガンドフィーチャ)。
-    成立したフレームだけを集める（`present=False` は入れない）。
+    鍵は出力 CSV と同じ (残基番号, 相互作用種, リガンドフィーチャ)。値は
+    `(run_id, frame, 座標)` の列で、**座標まで持つのが要点**である。
+
+    レビュー指摘 [P1]: 鍵だけで照合していたので、**同じフィーチャの 2 つの
+    サブサイトが同じフレーム集合を共有**していた。実測の反例 — Donor が前半
+    60 フレームは x=0、後半 40 は x=6、Acceptor が前半だけ x=12 のとき、
+    **同時に存在しない x=6 と x=12 が選ばれた**（鍵の上では Donor は
+    0〜99 フレームに「ある」ので、Acceptor の 0〜59 と重なってしまう）。
+
+    `binding_mode_id` を渡すと**そのポーズの記録だけ**を使う。渡さないと
+    ポーズ間で照合表が流用され、`pose_1` で共起する 2 点があると `pose_0`
+    にも 2 点が出る（同じ指摘の前半）。
     """
-    occupied: dict[tuple[str, str, str], set[tuple[str, int]]] = {}
+    occupied: dict[tuple[str, str, str], list[tuple[str, int, tuple[float, float, float]]]] = {}
     for record in records:
         if not _is_true(record.get("present")):
             continue
+        if binding_mode_id:
+            # **`None` を文字にしない。** parquet / CSV は欠けた列を `None` で
+            # 埋めるので、`str(None)` = `"None"` が比較に乗ると全部外れ、
+            # **点が黙って消える**。
+            mode = record.get("binding_mode_id")
+            if mode is None or str(mode) != binding_mode_id:
+                continue
         key = (
             str(record.get("protein_resseq", "")),
             str(record.get("interaction_type", "")),
@@ -72,10 +94,65 @@ def cooccurrence_from_records(
         )
         try:
             frame = int(record.get("frame"))
+            point = (
+                float(record.get("x")),
+                float(record.get("y")),
+                float(record.get("z")),
+            )
         except (TypeError, ValueError):
             continue
-        occupied.setdefault(key, set()).add((str(record.get("run_id", "")), frame))
+        occupied.setdefault(key, []).append((str(record.get("run_id", "")), frame, point))
     return occupied
+
+
+def _frames_near(
+    entries: list[tuple[str, int, tuple[float, float, float]]],
+    centre: tuple[float, float, float],
+    tolerance: float,
+) -> set[tuple[str, int]]:
+    """その座標の**許容幅の中で**成立していた (run, frame)。
+
+    出力行の座標はサブサイトの中心なので、その近くで成立した観測だけを
+    「この点が存在したフレーム」と数える。別のサブサイトのフレームを
+    混ぜると、同時に存在しない点の組を共起と誤認する。
+    """
+    limit = tolerance * tolerance
+    found: set[tuple[str, int]] = set()
+    for run_id, frame, point in entries:
+        gap = sum((point[axis] - centre[axis]) ** 2 for axis in range(3))
+        if gap <= limit:
+            found.add((run_id, frame))
+    return found
+
+
+def _records_have_modes(records: list[dict[str, Any]]) -> bool:
+    """記録が `binding_mode_id` を持っているか。
+
+    この列より前に作られた run では空になる。そのときはポーズに絞れないので
+    共起を未検証として扱う（流用も「全部消す」もしない）。
+
+    **`None` を文字にしてはいけない。** parquet / CSV は欠けた列を `None` で
+    埋めるので、`str(None)` = `"None"` が「モードがある」と読まれ、
+    照合で全部外れて**点が黙って消える**。
+    """
+    for record in records:
+        value = record.get("binding_mode_id")
+        if value is not None and str(value).strip():
+            return True
+    return False
+
+
+def _tolerance_of(row: dict[str, Any]) -> float:
+    """その点の座標の許容幅。`r68` があれば使う（出力が宣言している半径）。"""
+    for name in ("r68", "r90"):
+        value = row.get(name)
+        try:
+            radius = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if radius > 0.0:
+            return radius
+    return DEFAULT_COORD_TOLERANCE_A
 
 
 def _row_key(row: dict[str, Any]) -> tuple[str, str, str]:
@@ -89,7 +166,8 @@ def _row_key(row: dict[str, Any]) -> tuple[str, str, str]:
 def select_points(
     rows: list[dict[str, Any]],
     top_k: int,
-    cooccurrence: dict[tuple[str, str, str], set[tuple[str, int]]] | None = None,
+    cooccurrence: dict[tuple[str, str, str], list[tuple[str, int, tuple[float, float, float]]]]
+    | None = None,
     min_cooccurring_frames: int = 1,
 ) -> list[dict[str, Any]]:
     """クエリに出す点を選ぶ。
@@ -152,9 +230,19 @@ def select_points(
             continue
         # **既に選んだ全ての点と同時に成立したフレームがあること。**
         if cooccurrence is not None:
-            frames = cooccurrence.get(_row_key(row))
-            if frames is None:
+            entries = cooccurrence.get(_row_key(row))
+            if entries is None:
                 continue  # 記録に無い点は共起を確かめられないので出さない
+            # **その座標の許容幅の中で**成立していたフレームだけを数える
+            # （別のサブサイトのフレームを混ぜない。レビュー指摘 [P1]）。
+            try:
+                centre = (float(row["x"]), float(row["y"]), float(row["z"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            tolerance = _tolerance_of(row)
+            frames = _frames_near(entries, centre, tolerance)
+            if not frames:
+                continue  # その座標では一度も成立していない
             if shared is not None and len(shared & frames) < min_cooccurring_frames:
                 continue
             shared = frames if shared is None else (shared & frames)
@@ -189,7 +277,13 @@ def write_query(
     return target, len(chosen)
 
 
-__all__ = ["COLUMNS", "cooccurrence_from_records", "select_points", "write_query"]
+__all__ = [
+    "COLUMNS",
+    "DEFAULT_COORD_TOLERANCE_A",
+    "cooccurrence_from_records",
+    "select_points",
+    "write_query",
+]
 
 
 def write_queries_per_mode(
@@ -197,7 +291,7 @@ def write_queries_per_mode(
     rows_by_pose: dict[int, list[dict[str, Any]]],
     *,
     top_k: int,
-    cooccurrence: dict[tuple[str, str, str], set[tuple[str, int]]] | None = None,
+    records: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """**結合モードごとに** kagiana のクエリを出す。
 
@@ -221,6 +315,17 @@ def write_queries_per_mode(
         if not rows:
             continue
         name = "kagiana_query.csv" if len(poses) == 1 else f"kagiana_query.pose_{pose_index}.csv"
+        # **照合表はポーズごとに作る。** 共用すると `pose_1` で共起する 2 点が
+        # あると `pose_0` にも 2 点が出る（レビュー指摘 [P1]）。
+        #
+        # 記録に `binding_mode_id` が無い（この列より前に作られた run）ときは
+        # ポーズに絞れないので、**共起は未検証**として扱う（`None`）。
+        # 黙って全ポーズの記録で照合すると流用になり、黙って空にすると
+        # 点が全部消える。どちらでもなく「確かめていない」と言う。
+        cooccurrence = None
+        if records is not None and _records_have_modes(records):
+            cooccurrence = cooccurrence_from_records(records, f"pose_{pose_index}")
+        verified = cooccurrence is not None
         path, n_points = write_query(directory / name, rows, top_k=top_k, cooccurrence=cooccurrence)
         written.append(
             {
@@ -228,6 +333,9 @@ def write_queries_per_mode(
                 "binding_mode_id": f"pose_{pose_index}",
                 "n_points": n_points,
                 "top_k": top_k,
+                # **共起を確かめたかを明示する。** 確かめていないクエリを
+                # 確かめたものと同じに扱えない（レビュー指摘 [P1]）。
+                "cooccurrence_verified": verified,
             }
         )
     return written

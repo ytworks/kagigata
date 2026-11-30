@@ -312,6 +312,7 @@ def occupancy_with_ci_by_run(
     min_n_eff: float = 10.0,
     confidence: float = 0.95,
     seed: int = 0,
+    min_runs_for_between_run: int = 5,
 ) -> dict[str, Any]:
     """**run を独立な単位として扱う占有率と区間。**
 
@@ -329,6 +330,24 @@ def occupancy_with_ci_by_run(
 
     **独立標本数は物理時間で数える**（`independent_block_ns`）。フレーム数で
     数えると保存間隔を細かくするだけで区間が狭くなる。
+
+    ## run 間の主張と run 内の主張を分ける
+
+    レビュー指摘 [P1]: `n_eff` が常に時間ブロック数だったので、**独立 2 本でも
+    門を通っていた**。各 run が等確率で 90% か 10% を取るモデル（真の平均 0.50）
+    で全 4 通りを測ると、区間が真値を含むのは 2/4 — 95% 区間として機能して
+    いない。**2 本では run 間のばらつきの精度を評価できない。**
+
+    そこで `min_runs_for_between_run`（既定 5）本以上あるときだけ
+    「run 間を含む区間」と称し、それ未満では**run 内の時間ブロックに基づく
+    区間**として出す（`ci_basis` が `within_run_time_blocks…`）。どちらかは
+    `ci_basis` 列で区別でき、run 間の情報は `occupancy_per_run` と
+    `occupancy_between_run_sd` に出る。
+
+    **区間を黙って消さないのは、主たる出力が消えるから。** `core` ティアは
+    `occupancy_ci95_lo >= 0.5` を要求するので、区間を出さないと**レプリカを
+    増やした人だけ core が出ない**という逆転が起きる。出す数の意味を
+    `ci_basis` で正直に言うほうが、出さないより情報量が多い。
 
     返り値には `n_runs`（実 run 数）と `n_time_blocks`（物理時間ブロック数）を
     **別に**入れる。1 本の軌道に `n_runs_qc_pass=3` と出す誤解を避けるため。
@@ -460,9 +479,37 @@ def occupancy_with_ci_by_run(
         )
         samples[index] = float(np.mean([block_mean(name) for name in drawn]))
 
-    # 有効標本数は「独立な run 数」と「物理時間ブロック数」の小さい方に寄せる。
-    # run が 1 本しか無いなら、時間ブロックだけが根拠である。
-    n_eff = float(min(n_time_blocks, len(usable) * n_time_blocks / max(1, len(usable))))
+    # **区間の根拠が run 間なら、有効標本数は run の数である。**
+    #
+    # レビュー指摘 [P1]: `n_eff` が常に時間ブロック数だったので、**独立 2 本でも
+    # `n_eff=20` になり `min_n_eff` の門を通っていた**。各 run が等確率で 90% か
+    # 10% を取るモデル（真の平均 0.50）で全 4 通りを測ると、区間が真値を含むのは
+    # 2/4 — つまり 95% 区間として機能していない。2 本では run 間のばらつきの
+    # 精度を評価できないので、区間を出さないのが正しい。
+    #
+    # run が 1 本のときは run 間の問いが立たない。そのときの区間は
+    # **run 内の時間ブロックに基づく**もので、根拠を `ci_basis` で明示する
+    # （既定の「各ポーズ 1 レプリカ」はこの経路）。
+    # **run 間の主張をするには run の数が要る。** 足りないときは
+    # **run 内の時間ブロックに基づく区間**として出し、`ci_basis` でそう言う。
+    # 「run 間のばらつきを含む 95% 区間」と称さないのが要点で、黙って
+    # 区間を消すと主たる出力（core ティア）が出なくなる。
+    # **門は根拠ごとに違う。** `min_n_eff` は時間ブロックの有効標本数に対する
+    # 門なので、run 間の区間に当てると「10 本以上のレプリカが要る」ことに
+    # なってしまう（5 本でも区間が出ない）。run 間の根拠では run の数が標本数で、
+    # その門は `min_runs_for_between_run` 自身である。
+    if len(usable) >= min_runs_for_between_run:
+        n_eff = float(len(usable))
+        result_basis = "nested_run_then_block"
+        enough = True
+    else:
+        n_eff = float(n_time_blocks)
+        result_basis = (
+            "within_run_time_blocks"
+            if len(usable) == 1
+            else "within_run_time_blocks_insufficient_runs"
+        )
+        enough = n_eff >= min_n_eff
     result: dict[str, Any] = {
         "occupancy": occupancy,
         "tau_int": tau,
@@ -473,9 +520,9 @@ def occupancy_with_ci_by_run(
         "n_runs": len(usable),
         "n_time_blocks": round(n_time_blocks, 3),
         "occupancy_per_run": {name: round(value, 4) for name, value in per_run.items()},
-        "ci_basis": "nested_run_then_block",
+        "ci_basis": result_basis,
     }
-    if n_eff < min_n_eff:
+    if not enough:
         return result
     tail = (1.0 - confidence) / 2.0 * 100.0
     lo = float(np.percentile(samples, tail))

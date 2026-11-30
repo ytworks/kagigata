@@ -30,6 +30,7 @@ from ..io.frames import (
     REQUIRED_FRAME_COLUMNS,
     read_coverage,
     read_frames,
+    segment_identity,
 )
 
 #: `gc --level` が消すもの。**軽い方へ向かって消す。**
@@ -104,6 +105,51 @@ def collect_garbage_for_rows(
             "チェックポイントは残してある（修正後の再解析に要る）"
         ),
     }
+
+
+def _trajectories_to_delete(row_dir: Path) -> list[tuple[str, Path]]:
+    """**これから消す**軌道を `(run_id, パス)` で返す。
+
+    成果物が確定していないジョブのものは含めない（そもそも消さない）。
+    """
+    protected = _unfinished_job_dirs(row_dir)
+    found: list[tuple[str, Path]] = []
+    for path in sorted(row_dir.rglob("traj.*.xtc")):
+        if any(path.is_relative_to(job_dir) for job_dir in protected):
+            continue
+        parts = path.relative_to(row_dir).parts
+        if len(parts) >= 4 and parts[0] == "md":
+            found.append((f"{row_dir.name}/{parts[1]}/{parts[2]}", path))
+    return found
+
+
+def _unanalysed_segments(row_dir: Path, coverage: dict[str, Any]) -> list[str]:
+    """**解析していないセグメント**の一覧（消してはいけないもの）。
+
+    レビュー指摘 [P1]: 40 フレームを解析して記録も 40 フレームある run に、
+    あとから `traj.001.xtc` を足すと、記録同士は 40/40 で合うのに**実軌道は
+    80 フレーム**になる。それでも `gc --level results` が両方消していた。
+
+    セグメントは追記しない設計なので、(名前, バイト数) で同一性を見る。
+    """
+    declared = coverage.get("segments") or {}
+    problems: list[str] = []
+    for run_id, path in _trajectories_to_delete(row_dir):
+        known = declared.get(run_id)
+        if not known:
+            problems.append(f"{run_id}/{path.name}: このセグメントは解析していない")
+            continue
+        identity = segment_identity(path)
+        if not any(
+            str(item.get("name")) == identity["name"]
+            and int(item.get("size", -1)) == identity["size"]
+            for item in known
+        ):
+            problems.append(
+                f"{run_id}/{path.name}: 解析したセグメントと一致しない"
+                f"（解析済み: {', '.join(str(item.get('name')) for item in known)}）"
+            )
+    return problems
 
 
 def _runs_with_trajectories(row_dir: Path) -> set[str]:
@@ -221,6 +267,13 @@ def _frame_record_problems(root: Path, only: str | None = None) -> list[str]:
         ]
         if short:
             problems.append(f"{row_dir.name}: 記録が解析したフレームを覆っていない（{short[0]}）")
+            continue
+
+        # **削除対象のセグメントが解析済みか。** フレーム数が合っていても、
+        # あとから増えたセグメントは未解析である（レビュー指摘 [P1]）。
+        unanalysed = _unanalysed_segments(row_dir, coverage)
+        if unanalysed:
+            problems.append(f"{row_dir.name}: {unanalysed[0]}")
     return problems
 
 

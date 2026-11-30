@@ -115,6 +115,36 @@ def atomic_write_json(path: str | Path, payload: dict[str, Any]) -> None:
         handle.write(text)
 
 
+def quarantine_attempt(job_dir: str | Path) -> Path | None:
+    """ジョブディレクトリの軌道とチェックポイントを `previous.<n>/` へ退避する。
+
+    **消さない。** 強制再計算のときと、**進捗があるのに再開点が無いとき**に
+    呼ぶ。消さずに移すのは「何が起きたか後から追えるようにする」ため
+    （旧軌道に新しい来歴が付いた、という事故を検出できる形で残す）。
+
+    **最下層に置いてある。** `stages/md.py`（投入時の判定）と
+    `runner/jobs.py`（強制再計算）の両方が使うので、どちらの層にも
+    置けない（`stages/*` は `runner` を import しない規約。CLAUDE.md）。
+
+    返すのは退避先。移すものが無ければ `None`。
+    """
+    directory = Path(job_dir)
+    movable = sorted(directory.glob("traj.*.xtc")) + [
+        path
+        for name in ("state.xml.gz", "checkpoint.chk", ".traj.000.xtc_offsets.npz")
+        if (path := directory / name).exists()
+    ]
+    if not movable:
+        return None
+    index = 0
+    while (destination := directory / f"previous.{index}").exists():
+        index += 1
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in movable:
+        path.rename(destination / path.name)
+    return destination
+
+
 def read_json(path: str | Path) -> dict[str, Any]:
     """JSON を読む。中身が dict でなければ呼び出し側の前提が崩れているので例外。"""
     with Path(path).open(encoding="utf-8") as handle:
@@ -148,6 +178,7 @@ __all__ = [
     "atomic_write_bytes",
     "atomic_write_json",
     "free_disk_gb",
+    "quarantine_attempt",
     "read_json",
     "sha256_of",
 ]

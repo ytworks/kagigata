@@ -325,7 +325,41 @@ def test_between_run_spread_enters_the_interval() -> None:
     )
     # **`core` に入らないこと**（下限 0.5 未満）。
     assert result["ci_lo"] < 0.5
-    assert result["ci_basis"] == "nested_run_then_block", result["ci_basis"]
+    # **run 2 本では「run 間を含む区間」と称さない。** 独立 2 本では run 間の
+    # 精度を評価できないので（レビュー指摘 [P1]: 被覆率 2/4）、根拠は
+    # run 内の時間ブロックであることを `ci_basis` で言う。
+    assert result["ci_basis"] == "within_run_time_blocks_insufficient_runs", result["ci_basis"]
+    assert result["occupancy_per_run"] == {"r0": 0.9, "r1": 0.1}
+
+
+def test_the_between_run_basis_needs_enough_runs() -> None:
+    """**run 間を含む区間と称するには run の数が要る。**
+
+    レビュー指摘 [P1]: `n_eff` が常に時間ブロック数だったので独立 2 本でも
+    門を通っていた。各 run が等確率で 90% か 10% を取るモデル（真の平均 0.50）
+    で全 4 通りを測ると被覆率は 2/4 — 95% 区間として機能していない。
+
+    **区間自体は消さない。** `core` ティアは区間の下限を要求するので、消すと
+    「レプリカを増やした人だけ core が出ない」という逆転が起きる。出す数の
+    意味を `ci_basis` で正直に言う。
+    """
+    import numpy as np
+
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
+
+    high = np.tile(np.array([True] * 9 + [False]), 1000)
+    low = np.tile(np.array([True] + [False] * 9), 1000)
+
+    def basis_for(n_runs: int) -> str:
+        series = {f"r{i}": (high if i % 2 == 0 else low) for i in range(n_runs)}
+        result = occupancy_with_ci_by_run(series, frame_interval_ns=0.01, independent_block_ns=10.0)
+        assert result["ci_lo"] is not None, f"run {n_runs} 本で区間が消えている"
+        return str(result["ci_basis"])
+
+    assert basis_for(2).startswith("within_run_time_blocks")
+    assert basis_for(3).startswith("within_run_time_blocks")
+    # 既定の閾値（5 本）以上なら run 間の根拠になる。
+    assert basis_for(5) == "nested_run_then_block"
 
 
 def test_a_zero_width_interval_is_never_reported() -> None:
@@ -374,10 +408,11 @@ def test_a_realistic_correlated_series_uses_the_block_bootstrap() -> None:
         return out
 
     result = occupancy_with_ci_by_run(
-        {"r0": correlated(0.9), "r1": correlated(0.8), "r2": correlated(0.85)},
+        {f"r{i}": correlated(0.9 - 0.02 * i) for i in range(5)},
         frame_interval_ns=0.01,
         independent_block_ns=10.0,
     )
+    # 5 本あるので run 間の根拠になる。
     assert result["ci_basis"] == "nested_run_then_block", result["ci_basis"]
     assert result["ci_lo"] < result["occupancy"] < result["ci_hi"]
     assert 0.0 < result["ci_hi"] - result["ci_lo"] < 0.5

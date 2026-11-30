@@ -32,6 +32,12 @@ from ..files import atomic_write
 FRAME_COLUMNS: tuple[str, ...] = (
     "run_id",
     "frame",
+    # **どの結合モード（ポーズ）の観測か。**
+    #
+    # レビュー指摘 [P1]: 共起の照合表をポーズ間で共用していたので、
+    # `pose_1` で共起する 2 点があると `report --query` が `pose_0` にも
+    # 2 点を出した。モードを記録に持てば、照合を対象ポーズに絞れる。
+    "binding_mode_id",
     "protein_chain",
     "protein_resseq",
     "protein_resname",
@@ -60,15 +66,26 @@ FRAMES_NAME = "frames.parquet"
 #: 網羅性の記録。`frames.parquet` の隣に置く。
 COVERAGE_NAME = "frames_coverage.json"
 
-#: 記録の形式。**列を増やしたら上げる。** `gc` が「古い形式で原子対・幾何の
-#: 列が足りない記録」を受け取らないようにするための番号（レビュー指摘 [P1]）。
-FRAMES_FORMAT = 2
+#: 記録の形式。**列を増やしたら、または網羅性の記録に項目を足したら上げる。**
+#: `gc` が「古い形式で原子対・幾何の列が足りない記録」や「セグメントの一覧を
+#: 持たない網羅性の記録」を受け取らないようにするための番号（レビュー指摘 [P1]）。
+#:
+#: 4 — フレーム記録に `binding_mode_id` を足した（共起の照合をポーズに絞る）。
+#: 3 — 網羅性の記録に `segments`（解析したセグメントの名前と大きさ）を足した。
+#: 2 — フレーム記録に原子対と幾何の列を足した。
+FRAMES_FORMAT = 4
 
 #: この列が無い記録は使えない。**再解析に必須の列だけ**を挙げる。
 #: 統計を再計算するには (run, frame) と成立・幾何・関与原子が要る。
 REQUIRED_FRAME_COLUMNS: tuple[str, ...] = (
     "run_id",
     "frame",
+    # **どの結合モード（ポーズ）の観測か。**
+    #
+    # レビュー指摘 [P1]: 共起の照合表をポーズ間で共用していたので、
+    # `pose_1` で共起する 2 点があると `report --query` が `pose_0` にも
+    # 2 点を出した。モードを記録に持てば、照合を対象ポーズに絞れる。
+    "binding_mode_id",
     "present",
     "strict",
     "distance_a",
@@ -78,13 +95,39 @@ REQUIRED_FRAME_COLUMNS: tuple[str, ...] = (
 )
 
 
-def write_coverage(path: str | Path, frames_by_run: dict[str, int]) -> Path:
+def segment_identity(path: str | Path) -> dict[str, Any]:
+    """軌道セグメントの同定情報。**名前と大きさ**で十分である。
+
+    セグメントは**追記しない**設計（`traj.000.xtc`, `traj.001.xtc` と番号を
+    振る。計画 §7）なので、一度書かれたファイルの中身は変わらない。
+    したがって (名前, バイト数) が同一性の十分な証拠になる。
+    中身のハッシュは 17 MB × ポーズ数ぶん読むことになるので取らない。
+    """
+    target = Path(path)
+    try:
+        size = int(target.stat().st_size)
+    except OSError:
+        size = -1
+    return {"name": target.name, "size": size}
+
+
+def write_coverage(
+    path: str | Path,
+    frames_by_run: dict[str, int],
+    segments_by_run: dict[str, list[dict[str, Any]]] | None = None,
+) -> Path:
     """**何を解析したか**を書く。`gc` がこれと記録を突き合わせる。
 
     レビュー指摘 [P1]: 記録に run ID があるかだけを見ていたので、
     **40 フレームの軌道に対してフレーム 0 だけを記録しても軌道を消せた**。
     「どれだけ解析したか」は記録からは分からない（接触 0 のフレームも書くが、
     書き漏らしと区別が付かない）ので、解析した側が宣言する。
+
+    **セグメントの一覧も要る。** レビュー指摘 [P1]（2 巡目）: 40 フレームを
+    解析して記録も 40 フレームある run に、あとから `traj.001.xtc` を足すと、
+    記録同士は 40/40 で合うのに**実軌道は 80 フレーム**になる。それでも
+    `gc --level results` が両方消していた。どのセグメントを解析したのかを
+    残しておけば、未解析のセグメントを残せる。
     """
     from ..files import atomic_write_json
 
@@ -96,6 +139,8 @@ def write_coverage(path: str | Path, frames_by_run: dict[str, int]) -> Path:
             "format": FRAMES_FORMAT,
             "columns": list(FRAME_COLUMNS),
             "runs": {str(name): int(count) for name, count in frames_by_run.items()},
+            # run ごとに解析したセグメント（名前と大きさ）。
+            "segments": {str(name): list(items) for name, items in (segments_by_run or {}).items()},
         },
     )
     return target
@@ -114,7 +159,7 @@ def read_coverage(path: str | Path) -> dict[str, Any]:
         return {}
 
 
-def frame_rows(groups: list[Any]) -> list[dict[str, Any]]:
+def frame_rows(groups: list[Any], binding_mode_id: str = "") -> list[dict[str, Any]]:
     """束から**観測単位**の行を作る。
 
     **1 行 = 1 観測**である。レビュー指摘 [P1]: 以前は `(run, frame)` を鍵に
@@ -130,6 +175,7 @@ def frame_rows(groups: list[Any]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for group in groups:
         base = {
+            "binding_mode_id": binding_mode_id,
             "protein_chain": group.protein_chain,
             "protein_resseq": int(group.protein_resseq),
             "protein_resname": group.protein_resname,
@@ -252,6 +298,7 @@ __all__ = [
     "frame_rows",
     "read_coverage",
     "read_frames",
+    "segment_identity",
     "write_coverage",
     "write_frames",
 ]

@@ -33,7 +33,7 @@ from .. import jsonio
 from ..config.schema import Config
 from ..engines.backend import Backend, resolve_backend
 from ..errors import KagigataError
-from ..files import atomic_write_json
+from ..files import atomic_write_json, quarantine_attempt
 from ..frame.pbc import box_matrix, fix_frame, molecule_indices
 
 #: 位置拘束を入れる力の群。他の力と混ざらないようにする（検査できるように）。
@@ -284,6 +284,31 @@ def run_md(
 
     checkpoint = job_dir / "state.xml.gz"
     started = time.perf_counter()
+
+    # **進捗があるのに再開点が無いなら、進捗を 0 に戻してやり直す。**
+    #
+    # レビュー指摘 [P1]: `completed_ns > 0` と `state.xml.gz` が無いの組では、
+    # 新しい座標から平衡化して `target_ns - resume_from_ns` だけ積分し、
+    # **やっていない分を完了として計上していた**。実測 — 進捗 5 ns・目標
+    # 5.00004 ns・再開状態なしで走らせると、新規座標から 1 フレーム書いて
+    # 「5.00004 ns 完了」と報告した。
+    #
+    # 旧版の `gc` がチェックポイントを消した run がこの状態になる。黙って
+    # 続けると**軌道の 5 ns ぶんが存在しないまま結果が出る**ので、古い試行を
+    # 退避して全長を計算し直す。
+    if resume_from_ns > 0 and not checkpoint.exists():
+        quarantined = quarantine_attempt(job_dir)
+        jsonio.progress(
+            "md_progress_without_resume_point",
+            completed_ns=resume_from_ns,
+            quarantined=str(quarantined) if quarantined else None,
+            note=(
+                "completed_ns は記録されているが state.xml.gz が無い。"
+                "新しい座標から続けると、やっていない区間を完了として"
+                "計上することになるので、進捗を 0 に戻して全長を計算し直す"
+            ),
+        )
+        resume_from_ns = 0.0
 
     if resume_from_ns > 0 and checkpoint.exists():
         simulation.loadState(str(checkpoint))

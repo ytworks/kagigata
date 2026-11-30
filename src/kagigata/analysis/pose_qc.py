@@ -44,18 +44,41 @@ class RunVerdict:
         }
 
 
-def ligand_rmsd_second_half(positions: np.ndarray) -> float:
+def ligand_rmsd_second_half(
+    positions: np.ndarray,
+    *,
+    heavy: np.ndarray | None = None,
+    classes: np.ndarray | None = None,
+) -> float:
     """後半 50% の平均リガンド RMSD（Å）。参照は**後半の平均位置**。
 
     **全体の平均を参照にしてはいけない。** 前半で抜けた run では参照そのものが
     中間に寄り、RMSD が小さく出る（抜けたのに通ってしまう）。
+
+    **重原子・対称性の扱いは `ligand_rmsd_from_start` と同じにする。**
+    レビュー指摘 [P1]: こちらだけ対称性を補正していなかったので、**等価原子の
+    交換だけで投入配座基準 0 Å・後半 6 Å として棄却された**（偽の棄却）。
+    2 つの判定が同じ量の別の側面を見ているのだから、原子の扱いは揃っていな
+    ければならない。
     """
     if positions.ndim != 3 or positions.shape[0] < 2:
         return 0.0
-    half = positions[positions.shape[0] // 2 :]
+    chosen = positions
+    if heavy is not None and heavy.size == positions.shape[1] and heavy.any():
+        chosen = positions[:, heavy, :]
+        classes = None if classes is None else classes[heavy]
+    half = chosen[chosen.shape[0] // 2 :]
     reference = half.mean(axis=0)
-    per_frame = np.sqrt(np.mean(np.sum((half - reference) ** 2, axis=2), axis=1))
-    return float(per_frame.mean())
+    naive = np.sqrt(np.mean(np.sum((half - reference) ** 2, axis=2), axis=1))
+    if classes is None or len(set(classes.tolist())) == classes.size:
+        return float(naive.mean())
+    corrected = np.array(
+        [
+            _symmetry_corrected_rmsd(frame, reference, classes, value)
+            for frame, value in zip(half, naive, strict=True)
+        ]
+    )
+    return float(corrected.mean())
 
 
 def ligand_rmsd_from_start(
@@ -204,7 +227,7 @@ def judge_run(
             )
         # (2) **後半で落ち着いているか。** 別の量なので両方出す（投入ポーズの
         # 近くで暴れている run と、別の場所で静止している run は違う）。
-        rmsd = ligand_rmsd_second_half(ligand_positions)
+        rmsd = ligand_rmsd_second_half(ligand_positions, heavy=heavy, classes=symmetry_classes)
         measured["ligand_rmsd_second_half_a"] = round(rmsd, 4)
         if rmsd > config.qc.max_ligand_rmsd_a:
             reasons.append(
@@ -284,6 +307,9 @@ def pose_qc_of(
     box_centre = getattr(inputs, "box_centre", None)
     box_edges = getattr(inputs, "box_edges", None)
     heavy, symmetry_classes = _ligand_atom_properties(ligand_template)
+    if heavy is not None and heavy.size != indices.size:
+        # テンプレートと部分集合の原子数が合わないなら使わない。
+        heavy, symmetry_classes = None, None
     # **投入ポーズの座標を基準にする。** 有限でない（低分子で入力 PDB に
     # リガンドが無い）ときは None に落ち、`judge_run` が最初の保存フレームを
     # 使う — そのときは「平衡化中の移動は見えない」と記録に残す。
@@ -293,8 +319,19 @@ def pose_qc_of(
             candidate = np.asarray(reference_positions, dtype=float)[indices]
         except (IndexError, ValueError):
             candidate = None
-        if candidate is not None and np.isfinite(candidate).all():
-            submitted = candidate
+        # **有限性は「対応する重原子」で判定する。**
+        #
+        # レビュー指摘 [P1]: 全原子で `isfinite().all()` を見ていたので、
+        # **PPI で調製時に追加された水素 1 個の参照座標が NaN だと、対応済みの
+        # 重原子まで捨てていた**。基準が最初の保存フレームに落ち、重原子が
+        # 12 Å 移動した run が RMSD 0 Å で合格した。水素は RMSD に使わない
+        # （`heavy` で外す）ので、水素の NaN は基準を捨てる理由にならない。
+        if candidate is not None:
+            mask = heavy if (heavy is not None and heavy.size == candidate.shape[0]) else None
+            checked = candidate if mask is None else candidate[mask]
+            if checked.size and np.isfinite(checked).all():
+                # 水素の NaN は使わないので 0 に潰す（`heavy` で外れる）。
+                submitted = np.nan_to_num(candidate, nan=0.0)
     if submitted is None:
         submitted = _submitted_from_conformer(inputs, indices.size)
 

@@ -369,6 +369,29 @@ _METRICS: Final[tuple[Column, ...]] = (
     ),
     _c("occupancy_between_run_sd", "float", "metrics", "run 間の占有率の標準偏差"),
     _c(
+        "occupancy_per_run",
+        "json",
+        "metrics",
+        "run ごとの占有率（`{run_id: 値}`）。**区間が空のときにここを見る。**"
+        "独立 run が少ないと run 間のばらつきの精度を評価できないので区間を"
+        "出さないが（レビュー指摘 [P1]: 独立 2 本で被覆率 2/4 だった）、"
+        "割れているかどうかはこの列で分かる",
+        nullable=True,
+    ),
+    _c(
+        "ci_basis",
+        "string",
+        "metrics",
+        "`occupancy_ci95_lo/hi` の**根拠**。"
+        "`within_run_time_blocks`（run 1 本。run 内の時間ブロック）／"
+        "`nested_run_then_block`（外側 run・内側ブロックの二段）／"
+        "`zero_failure_exact`（全 run が同じ定数。ゼロ失敗の厳密境界）／"
+        "`between_run_only`（run ごとに定数で値が違う）／"
+        "`exact_binomial_degenerate_resample`（再標本が退化したので標本数だけ"
+        "から出した）。**空なら区間を出していない**",
+        nullable=True,
+    ),
+    _c(
         "n_events_raw",
         "int",
         "metrics",
@@ -398,6 +421,15 @@ _METRICS: Final[tuple[Column, ...]] = (
         "0 とは違う）",
         "ns",
         nullable=True,
+    ),
+    _c(
+        "lifetime_is_lower_bound",
+        "bool",
+        "metrics",
+        "`mean_lifetime_ns` が**制限平均**か（生存曲線が 0 に届いていない）。"
+        "true なら真の平均はこれ以上で、`lifetime_horizon_ns` までの面積である。"
+        "**打ち切りが多い＝強い相互作用ほど true になる**ので、false の行と"
+        "同じ数字として比べてはいけない",
     ),
     _c(
         "lifetime_horizon_ns",

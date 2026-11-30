@@ -543,3 +543,72 @@ def test_a_saved_state_can_be_loaded_into_a_fresh_simulation(tmp_path: Path) -> 
     state = second.context.getState(getPositions=True, getEnergy=True)
     energy = float(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
     assert np.isfinite(energy), f"再開後のエネルギーが有限でない: {energy}"
+
+
+def test_progress_without_a_resume_point_recomputes_the_full_length(tmp_path: Path) -> None:
+    """**退行テスト。やっていない区間を完了として計上していた。**
+
+    レビュー指摘 [P1] `stages/md.py:288`: `completed_ns > 0` と
+    `state.xml.gz` が無いの組では、**新しい座標から平衡化して
+    `target_ns - resume_from_ns` だけ積分し、やっていない分を完了として
+    計上していた**。実測 — 進捗 5 ns・目標 5.00004 ns・再開状態なしで走らせると、
+    新規座標から 1 フレーム書いて「5.00004 ns 完了」と報告した。
+
+    旧版の `gc` がチェックポイントを消した run がこの状態になる。黙って続けると
+    **軌道の 5 ns ぶんが存在しないまま結果が出る**。
+    """
+    import json
+
+    from openmm import unit
+
+    from kagigata.prep.system import BuiltSystem
+    from kagigata.stages import md as md_module
+
+    system, topology, positions = _vacuum_system()
+    built = BuiltSystem(
+        system=system, topology=topology, positions=positions, n_atoms=system.getNumParticles()
+    )
+    config = Config.model_validate(
+        {
+            "md": {
+                "save_interval_ps": 0.04,
+                "timestep_fs": 4.0,
+                "ns": 0.00012,
+                "equilibration_ns": 0.0004,
+            }
+        }
+    )
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    # 「5 ns 進んだ」ことになっているが、再開状態は無い。
+    # 代わりに古い軌道だけが残っている状況を作る。
+    (job_dir / "traj.000.xtc").write_bytes(b"old")
+    assert not (job_dir / "state.xml.gz").exists()
+
+    from kagigata.engines.backend import StockOpenMM
+
+    output = md_module.run_md(
+        job_dir,
+        built,
+        config,
+        target_ns=0.00012,
+        seed=7,
+        ligand_indices=np.arange(10),
+        resume_from_ns=0.00008,  # 「ここまで進んだ」という記録だけがある
+        backend=StockOpenMM(),
+    )
+
+    # **全長を計算し直すこと。** 残り 1 フレームではなく 3 フレーム。
+    expected_frames = round(0.00012 * 1e6 / (config.md.save_interval_ps * 1000.0))
+    assert output.n_frames == expected_frames, (
+        f"全長 {expected_frames} フレームのはずが {output.n_frames} フレームしか走っていない"
+        "（やっていない区間を完了として計上している）"
+    )
+    recorded = json.loads((job_dir / "md_result.json").read_text(encoding="utf-8"))
+    assert recorded["completed_ns"] == pytest.approx(0.00012), recorded["completed_ns"]
+
+    # **古い試行は消さずに退避する**（何が起きたか後から追えるように）。
+    previous = sorted(job_dir.glob("previous.*"))
+    assert previous, "古い軌道を退避していない"
+    assert (previous[0] / "traj.000.xtc").exists()
+    _ = unit

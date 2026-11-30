@@ -53,14 +53,30 @@ def _frame_records(*run_ids: str, rows: list[dict[str, Any]] | None = None) -> l
     記録を引くので、鍵が合っていないと「記録に無い点」として全部落ちる
     （本番では必ず合っているので、フィクスチャも合わせる）。
     """
+
+    def _float(value: Any, fallback: float = 0.0) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return fallback
+
+    # **座標とモードも写す。** 共起の判定は出力行の座標の許容幅の中で成立した
+    # フレームを数えるので（レビュー指摘 [P1]）、記録と行がずれていると
+    # 「その座標では一度も成立していない」と判定されて点が消える。
     keys = (
-        [(189, "HBDonor", "c0")]
+        [(189, "HBDonor", "c0", 0.0, 0.0, 0.0, "")]
         if rows is None
         else [
             (
                 int(row.get("protein_resseq") or 0),
                 str(row.get("interaction_type") or ""),
                 str(row.get("ligand_feature_id") or ""),
+                _float(row.get("x")),
+                _float(row.get("y")),
+                _float(row.get("z")),
+                # 本番は必ずモードを書く。空の行は `_rows_by_mode` が
+                # `pose_0` に寄せるので、記録も同じにする。
+                str(row.get("binding_mode_id") or "pose_0"),
             )
             for row in rows
         ]
@@ -69,6 +85,7 @@ def _frame_records(*run_ids: str, rows: list[dict[str, Any]] | None = None) -> l
         {
             "run_id": run_id,
             "frame": 0,
+            "binding_mode_id": mode,
             "protein_chain": "A",
             "protein_resseq": resseq,
             "protein_resname": "ASP",
@@ -80,13 +97,32 @@ def _frame_records(*run_ids: str, rows: list[dict[str, Any]] | None = None) -> l
             "angle_deg": 160.0,
             "protein_atoms": "OD1",
             "ligand_atoms": "N1",
-            "x": 1.0,
-            "y": 2.0,
-            "z": 3.0,
+            "x": x,
+            "y": y,
+            "z": z,
         }
         for run_id in run_ids
-        for resseq, interaction, feature in keys
+        for resseq, interaction, feature, x, y, z, mode in keys
     ]
+
+
+def _coverage_for(run_dir: Path, run_id: str, n_frames: int = 1) -> None:
+    """網羅性の記録を書く。**実在する軌道セグメントを一覧に入れる。**
+
+    `gc` は「削除対象のセグメントが解析済みか」も見るので、一覧が実物と
+    合っていないと拒否される（レビュー指摘 [P1]: あとから増えたセグメントを
+    消していた）。
+    """
+    from kagigata.io.frames import COVERAGE_NAME, segment_identity, write_coverage
+
+    row_id = run_id.split("/")[0]
+    job = run_dir / "rows" / row_id / "md" / "/".join(run_id.split("/")[1:])
+    found = sorted(job.glob("traj.*.xtc")) if job.is_dir() else []
+    write_coverage(
+        run_dir / "rows" / row_id / "exports" / COVERAGE_NAME,
+        {run_id: n_frames},
+        {run_id: [segment_identity(path) for path in found]},
+    )
 
 
 def _run_dir(tmp_path: Path, rows: list[dict[str, Any]], *, with_frames: bool = True) -> Path:
@@ -95,7 +131,7 @@ def _run_dir(tmp_path: Path, rows: list[dict[str, Any]], *, with_frames: bool = 
     `with_frames` は `frames.parquet` を置くかどうか。**`gc --level results` は
     これが無いと軌道を消さない**（消すと統計が復元不能になるため）。
     """
-    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.io.frames import FRAMES_NAME, write_frames
 
     run_dir = tmp_path / "out"
     exports = run_dir / "rows" / "r1" / "exports"
@@ -103,9 +139,6 @@ def _run_dir(tmp_path: Path, rows: list[dict[str, Any]], *, with_frames: bool = 
     write_csv(exports / "pharmacophores.csv", rows)
     if with_frames:
         write_frames(exports / FRAMES_NAME, _frame_records("r1/pose_0/rep_0", rows=rows))
-        # **何フレーム解析したかの宣言も要る。** `gc` は記録のフレーム数を
-        # これと突き合わせる（レビュー指摘 [P1]）。
-        write_coverage(exports / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
     return run_dir
 
 
@@ -342,7 +375,13 @@ def test_report_without_flags_writes_nothing(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # gc
 # --------------------------------------------------------------------------
-def _with_artifacts(run_dir: Path, *, state: str = "done") -> dict[str, Path]:
+def _with_artifacts(
+    run_dir: Path,
+    *,
+    state: str = "done",
+    with_coverage: bool = True,
+    n_frames: int = 1,
+) -> dict[str, Path]:
     """中間生成物を置く。`gc` が何を消して何を残すかを測るため。
 
     `job.json` は**本物の JSON** にする。`gc` はジョブの状態を読んで
@@ -369,6 +408,10 @@ def _with_artifacts(run_dir: Path, *, state: str = "done") -> dict[str, Path]:
             )
         else:
             path.write_bytes(b"x" * 1024)
+    # **軌道を作ったあとに網羅性を宣言する**（本番と同じ順序。解析は MD の
+    # あとに走り、「どのセグメントを解析したか」を書く）。
+    if with_coverage:
+        _coverage_for(run_dir, "r1/pose_0/rep_0", n_frames=n_frames)
     return paths
 
 
@@ -590,7 +633,7 @@ def test_reanalysis_refuses_a_run_whose_trajectories_were_collected(tmp_path: Pa
     「掃除したら再解析できない」は仕様であり、`gc` の `note` にも書いてある。
     """
     pytest.importorskip("prolif")
-    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.io.frames import FRAMES_NAME, write_frames
     from kagigata.runner.postrun import collect_garbage, reanalyze
 
     directory, row_id = _synthetic_run(tmp_path / "out")
@@ -598,9 +641,7 @@ def test_reanalysis_refuses_a_run_whose_trajectories_were_collected(tmp_path: Pa
         directory.row_dir(row_id) / "exports" / FRAMES_NAME,
         _frame_records(f"{row_id}/pose_0/rep_0"),
     )
-    write_coverage(
-        directory.row_dir(row_id) / "exports" / COVERAGE_NAME, {f"{row_id}/pose_0/rep_0": 1}
-    )
+    _coverage_for(tmp_path / "out", f"{row_id}/pose_0/rep_0")
     collect_garbage(tmp_path / "out", "results")
     with pytest.raises(PostRunError, match="軌道"):
         reanalyze(tmp_path / "out")
@@ -643,7 +684,7 @@ def test_keep_does_not_delete_trajectories_of_failed_rows(tmp_path: Path) -> Non
 
     成果物が確定した行だけを掃除する。
     """
-    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.io.frames import FRAMES_NAME, write_frames
     from kagigata.runner.postrun import collect_garbage_for_rows
 
     run_dir = _run_dir(tmp_path, SAMPLE, with_frames=True)
@@ -660,7 +701,7 @@ def test_keep_does_not_delete_trajectories_of_failed_rows(tmp_path: Path) -> Non
     write_frames(
         run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, _frame_records("r1/pose_0/rep_0")
     )
-    write_coverage(run_dir / "rows" / "r1" / "exports" / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
+    _coverage_for(run_dir, "r1/pose_0/rep_0")
 
     collect_garbage_for_rows(run_dir, "results", row_ids=["r1"])
 
@@ -689,7 +730,7 @@ def test_gc_refuses_when_the_records_do_not_cover_every_trajectory(tmp_path: Pat
 
     記録が覆っていない run の軌道があるなら、消してはいけない。
     """
-    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.io.frames import FRAMES_NAME, write_frames
 
     run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
     covered = _with_artifacts(run_dir)
@@ -705,7 +746,7 @@ def test_gc_refuses_when_the_records_do_not_cover_every_trajectory(tmp_path: Pat
     write_frames(
         run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, _frame_records("r1/pose_0/rep_0")
     )
-    write_coverage(run_dir / "rows" / "r1" / "exports" / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
+    _coverage_for(run_dir, "r1/pose_0/rep_0")
 
     with pytest.raises(PostRunError, match="解析していない run"):
         collect_garbage(run_dir, "results")
@@ -717,9 +758,17 @@ def test_gc_refuses_when_the_records_do_not_cover_every_trajectory(tmp_path: Pat
         run_dir / "rows" / "r1" / "exports" / FRAMES_NAME,
         _frame_records("r1/pose_0/rep_0", "r1/pose_0/rep_1"),
     )
-    write_coverage(
-        run_dir / "rows" / "r1" / "exports" / COVERAGE_NAME,
+    from kagigata.io.frames import COVERAGE_NAME as _CN
+    from kagigata.io.frames import segment_identity as _si
+    from kagigata.io.frames import write_coverage as _wc
+
+    _wc(
+        run_dir / "rows" / "r1" / "exports" / _CN,
         {"r1/pose_0/rep_0": 1, "r1/pose_0/rep_1": 1},
+        {
+            "r1/pose_0/rep_0": [_si(covered["trajectory"])],
+            "r1/pose_0/rep_1": [_si(uncovered)],
+        },
     )
     collect_garbage(run_dir, "results")
     assert not covered["trajectory"].exists()
@@ -772,14 +821,14 @@ def test_gc_keeps_an_interrupted_replica_in_an_otherwise_done_row(tmp_path: Path
         encoding="utf-8",
     )
 
-    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.io.frames import FRAMES_NAME, write_frames
 
     write_frames(
         run_dir / "rows" / "r1" / "exports" / FRAMES_NAME,
         _frame_records("r1/pose_0/rep_0"),
     )
     # 中断レプリカは解析していないので宣言に入らない（入れてはいけない）。
-    write_coverage(run_dir / "rows" / "r1" / "exports" / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
+    _coverage_for(run_dir, "r1/pose_0/rep_0")
 
     collect_garbage_for_rows(run_dir, "results", row_ids=["r1"])
 
@@ -800,12 +849,12 @@ def test_gc_protects_a_job_record_it_cannot_read(tmp_path: Path) -> None:
     paths = _with_artifacts(run_dir, state="done")
     paths["job_record"].write_bytes(b"\x00 not json")
 
-    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.io.frames import FRAMES_NAME, write_frames
 
     write_frames(
         run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, _frame_records("r1/pose_0/rep_0")
     )
-    write_coverage(run_dir / "rows" / "r1" / "exports" / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
+    _coverage_for(run_dir, "r1/pose_0/rep_0")
     collect_garbage(run_dir, "results")
     assert paths["trajectory"].exists(), "状態が読めないジョブの軌道を消した"
 
@@ -998,7 +1047,7 @@ def test_gc_counts_the_frames_not_just_the_run_ids(tmp_path: Path) -> None:
     フレームも 1 行書く設計なので）。だから**解析した側が
     `frames_coverage.json` に宣言**し、`gc` が突き合わせる。
     """
-    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.io.frames import FRAMES_NAME, write_frames
 
     run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
     paths = _with_artifacts(run_dir)
@@ -1006,14 +1055,14 @@ def test_gc_counts_the_frames_not_just_the_run_ids(tmp_path: Path) -> None:
 
     # 40 フレーム解析したと宣言しつつ、記録は 1 フレームだけ。
     write_frames(exports / FRAMES_NAME, _frame_records("r1/pose_0/rep_0"))
-    write_coverage(exports / COVERAGE_NAME, {"r1/pose_0/rep_0": 40})
+    _coverage_for(run_dir, "r1/pose_0/rep_0", n_frames=40)  # 宣言 40 / 記録 1
 
     with pytest.raises(PostRunError, match="覆っていない"):
         collect_garbage(run_dir, "results")
     assert paths["trajectory"].exists(), "拒否したのに軌道を消している"
 
     # 宣言と一致すれば通る（偽の拒否をしない）。
-    write_coverage(exports / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
+    _coverage_for(run_dir, "r1/pose_0/rep_0", n_frames=1)
     collect_garbage(run_dir, "results")
     assert not paths["trajectory"].exists()
 
@@ -1024,7 +1073,7 @@ def test_gc_refuses_a_record_in_the_old_format(tmp_path: Path) -> None:
     レビュー指摘 [P1]: 「旧形式で原子対・幾何の列が足りない場合も通ります」。
     別のカットオフで再解析するには、どの原子対が何 Å だったかが要る。
     """
-    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.io.frames import FRAMES_NAME, write_frames
 
     run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
     paths = _with_artifacts(run_dir)
@@ -1046,7 +1095,7 @@ def test_gc_refuses_a_record_in_the_old_format(tmp_path: Path) -> None:
         writer = _csv.DictWriter(handle, fieldnames=list(old[0]))
         writer.writeheader()
         writer.writerows(old)
-    write_coverage(exports / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
+    _coverage_for(run_dir, "r1/pose_0/rep_0")
 
     with pytest.raises(PostRunError, match="列が足りない"):
         collect_garbage(run_dir, "results")
@@ -1206,5 +1255,95 @@ def test_a_system_prepared_at_another_ph_is_not_reused(tmp_path: Path) -> None:
             row_id="p1",
         )
 
-    # 条件を残す前に作られた系は素通しする（古い run を壊さない）。
-    check_prep_conditions_unchanged(None, Config(prep={"ph": 5.0}), row_id="p1")  # type: ignore[arg-type]
+    # **条件の記録が無い古い系は拒否する。** レビュー指摘 [P1]（4 巡目）:
+    # 旧 `system.json` に `prep` が無い場合、pH を変えても受理されていた。
+    # 「確認できなければ再調製してください」が完了条件なので、確認できない
+    # ことを理由に止める。
+    with pytest.raises(ReferenceChanged, match="記録が無い"):
+        check_prep_conditions_unchanged(
+            None,
+            Config(prep={"ph": 5.0}),  # type: ignore[arg-type]
+            row_id="p1",
+        )
+
+    # **塩濃度も照合する。** 0.15 M で溶媒化した系に 0.50 M を指定しても
+    # 再利用されていた（静電遮蔽が変わるので塩橋の寿命に効く）。
+    with pytest.raises(ReferenceChanged, match="salt_molar"):
+        check_prep_conditions_unchanged(
+            stored,
+            Config(md={"salt_molar": 0.50}),  # type: ignore[arg-type]
+            row_id="p1",
+            solvation={"salt_molar": 0.15, "padding_a": 10.0},
+        )
+    # 同じなら通る。
+    check_prep_conditions_unchanged(
+        stored, Config(), row_id="p1", solvation={"salt_molar": 0.15, "padding_a": 10.0}
+    )
+
+
+def test_old_records_without_modes_mark_cooccurrence_unverified(tmp_path: Path) -> None:
+    """**記録にモードが無いときは「共起を確かめていない」と言う。**
+
+    レビュー指摘 [P1]: 「フレーム記録が欠損・破損した場合は共起を未検証と
+    明示してください」。`binding_mode_id` 列より前に作られた run では
+    ポーズに絞れない。**黙って全ポーズの記録で照合すると流用**になり、
+    **黙って空にすると点が全部消える**。どちらでもなく明示する。
+    """
+    from kagigata.io.frames import FRAMES_NAME, write_frames
+    from kagigata.runner.postrun import report
+
+    rows = [
+        _row(
+            ID="r1",
+            rank="1",
+            binding_mode_id="pose_0",
+            protein_resseq="189",
+            interaction_type="HBDonor",
+            ligand_feature_id="c0",
+            pharmacophore_type="Donor",
+            point_from_fdef="True",
+            x="1.0",
+            y="0.0",
+            z="0.0",
+        )
+    ]
+    run_dir = _run_dir(tmp_path, rows, with_frames=False)
+    # モードを持たない古い形式の記録。
+    old = [
+        {key: value for key, value in record.items() if key != "binding_mode_id"}
+        for record in _frame_records("r1/pose_0/rep_0", rows=rows)
+    ]
+    write_frames(run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, old)
+
+    result = report(run_dir, query=True, top_k=4)
+    entry = result["rows"][0]["query"]
+    assert entry["n_points"] == 1, "点が黙って消えている"
+    assert entry["per_mode"][0]["cooccurrence_verified"] is False, (
+        "共起を確かめていないのに確かめたと言っている"
+    )
+
+
+def test_current_records_mark_cooccurrence_verified(tmp_path: Path) -> None:
+    """現行の記録なら「確かめた」と出ること（偽の未検証にしない）。"""
+    from kagigata.runner.postrun import report
+
+    rows = [
+        _row(
+            ID="r1",
+            rank="1",
+            binding_mode_id="pose_0",
+            protein_resseq="189",
+            interaction_type="HBDonor",
+            ligand_feature_id="c0",
+            pharmacophore_type="Donor",
+            point_from_fdef="True",
+            x="1.0",
+            y="0.0",
+            z="0.0",
+        )
+    ]
+    run_dir = _run_dir(tmp_path, rows, with_frames=True)
+    result = report(run_dir, query=True, top_k=4)
+    entry = result["rows"][0]["query"]
+    assert entry["per_mode"][0]["cooccurrence_verified"] is True
+    assert entry["n_points"] == 1

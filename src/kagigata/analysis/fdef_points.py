@@ -187,9 +187,18 @@ def _point_for(
     # `PosIonizable`）。kagiana は同じ fdef で候補分子を探すので、
     # **その族が無い化学には原理的に当たらない点**を必須条件にしていた。
     # 接触は実在するので行は残し、検索用の点から外す。
-    definitional = rule in (PointRule.HEAVY_ATOM, PointRule.RING_CENTROID) and _family_present(
-        observation, features_by_atom, family
-    )
+    # **fdef が一致するなら、その重み付き位置をそのまま使う。**
+    #
+    # レビュー指摘 [P1]: `HEAVY_ATOM` は参加重原子の重心を取るが、ProLIF は
+    # 角度の計測用に**隣接原子も返す**ことがある。実測 — アセトンの
+    # `XBAcceptor` では (O, 隣接 C) が返るので、重心が**真の Acceptor から
+    # 0.61 Å ずれた**。fdef の `Acceptor` は O 単独なので、そちらから出せば
+    # ずれない（kagiana が候補分子で得る位置と一致する）。
+    if rule in (PointRule.HEAVY_ATOM, PointRule.RING_CENTROID) and features_by_atom:
+        found = _fdef_point(coordinates, observation, features_by_atom, family)
+        if found is not None:
+            return found
+    definitional = False
     try:
         return (
             point_from_atoms(

@@ -118,7 +118,16 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
         # **調製条件も照合する。** レビュー指摘 [P1]: pH 7.4 で調製した系が
         # pH 5.0 指定で再利用された。プロトン化は仮定であり、設定を変えたのに
         # 古い系を使うと**設定したつもりの条件で計算していない**。
-        check_prep_conditions_unchanged((meta or {}).get("prep"), config, row_id=row.row_id)
+        # **溶媒化の条件も照合する。** レビュー指摘 [P1]: 0.15 M で溶媒化した
+        # 系に `md.salt_molar=0.50` を指定しても再利用されていた（塩濃度は
+        # 静電遮蔽を変えるので塩橋の寿命に効く）。条件の記録が無い古い系は
+        # 「確認できない」ので拒否する。
+        check_prep_conditions_unchanged(
+            (meta or {}).get("prep"),
+            config,
+            row_id=row.row_id,
+            solvation=(meta or {}).get("provenance"),
+        )
         ligand_chains, receptor_chains = resolve_chains(built.topology, row)
         jsonio.progress(
             "prep_ppi_reuse",
