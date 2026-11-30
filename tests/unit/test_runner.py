@@ -885,3 +885,38 @@ def test_completed_jobs_without_trajectories_are_a_scientific_result(tmp_path: P
     error = _no_inputs_error(ppi("x"), summary)
     assert error.code == ErrorCode.NO_STABLE_POSE
     assert "完走した" in error.message
+
+
+def test_a_changed_input_with_the_same_path_is_refused(tmp_path: Path) -> None:
+    """**退行テスト。同じパスの入力の中身を差し替えても通っていた。**
+
+    レビュー指摘 [P1]: sha が変わっても `check_compatible` が通った。同じ行 ID で
+    SMILES や参照 PDB を更新すると、**以前の系・軌道を再利用したまま、新しい
+    入力の manifest で結果を説明し得る**。どの行がどの入力から来たのか追えなく
+    なるという、まさに避けたい状態である。
+    """
+    from kagigata.runner.manifest import Manifest
+    from kagigata.runner.rundir import RunDir, RunDirConflict
+
+    csv_path = tmp_path / "in.csv"
+    csv_path.write_text("ID,PDB,LIGAND_CHAINS\nx,a.pdb,B\n", encoding="utf-8")
+    directory = RunDir.create(tmp_path / "out")
+    Manifest.for_run(mode="ppi", input_path=csv_path, config={}).save(directory.path)
+
+    # 同じパス・同じ行 ID で中身だけ差し替える。
+    csv_path.write_text("ID,PDB,LIGAND_CHAINS\nx,b.pdb,B\n", encoding="utf-8")
+    with pytest.raises(RunDirConflict, match="中身が変わっている") as caught:
+        directory.check_compatible("ppi", csv_path)
+    assert "force-rerun" in caught.value.hint, "意図した作り直しの道を示していない"
+
+
+def test_an_unchanged_input_still_passes(tmp_path: Path) -> None:
+    """中身が同じなら通ること（偽の拒否をしない。再開の経路が死ぬ）。"""
+    from kagigata.runner.manifest import Manifest
+    from kagigata.runner.rundir import RunDir
+
+    csv_path = tmp_path / "in.csv"
+    csv_path.write_text("ID,PDB,LIGAND_CHAINS\nx,a.pdb,B\n", encoding="utf-8")
+    directory = RunDir.create(tmp_path / "out")
+    Manifest.for_run(mode="ppi", input_path=csv_path, config={}).save(directory.path)
+    assert directory.check_compatible("ppi", csv_path) is not None

@@ -729,3 +729,76 @@ def test_a_single_gpu_does_not_retry(tmp_path: Path) -> None:
     summary = supervisor_under_test.run([job], made_from={})
     assert summary["n_failed"] == 1
     assert supervisor_under_test._retried == set(), "1 枚なのにやり直した"
+
+
+def test_a_changed_setting_quarantines_the_previous_attempt(tmp_path: Path) -> None:
+    """**退行テスト。強制再計算が古い進捗を再開位置に使っていた。**
+
+    レビュー指摘 [P1]: 完了した 10 ns のジョブで seed を替えると、
+    `needs_running` は再投入を指示するのに、子は旧 `completed_ns=10` を読んで
+    **積分を一度もせず DONE を返した**。`--force-rerun md` でも同じ経路に入り、
+    **旧軌道に新しい seed の来歴が付く**。
+
+    `made_from` が変わっていて進捗があるなら、旧セグメントとチェックポイントを
+    **退避**して 0 から走らせる。消さずに退避するのは、何が起きたか後から
+    追えるようにするため。
+    """
+    pool = [gpu("0")]
+    config = Config(resources={"gpu_ids": "0", "allow_busy_gpus": True})  # type: ignore[arg-type]
+    supervisor_under_test = Supervisor(
+        config,
+        pool,
+        run_dir=tmp_path,
+        executable=[sys.executable, "-c", "import sys;sys.exit(0)", "--"],
+    )
+    job = MDJob(
+        row_id="row1",
+        pose=0,
+        replica=0,
+        target_ns=10.0,
+        seed=1,
+        job_dir=tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0",
+    )
+    job.job_dir.mkdir(parents=True)
+    trajectory = job.job_dir / "traj.000.xtc"
+    trajectory.write_bytes(b"old")
+    (job.job_dir / "state.xml.gz").write_bytes(b"old")
+    job.write_state(state=str(JobState.DONE), completed_ns=10.0, made_from={"md": {"seed": 1}})
+
+    # 設定が変わった状態で走らせる。
+    supervisor_under_test.run([job], made_from={"md": {"seed": 2}})
+
+    assert not trajectory.exists(), "旧軌道が残っている（新しい来歴が付く）"
+    moved = list(job.job_dir.glob("previous.*/traj.000.xtc"))
+    assert moved, "旧軌道を退避していない（消すだけでは何が起きたか追えない）"
+    assert float(job.read_state().get("completed_ns") or 0.0) == 0.0, "再開位置が 0 に戻っていない"
+
+
+def test_an_unchanged_setting_keeps_the_previous_progress(tmp_path: Path) -> None:
+    """**条件が一致した中断再開では退避しない**（偽の再計算をしない）。"""
+    pool = [gpu("0")]
+    config = Config(resources={"gpu_ids": "0", "allow_busy_gpus": True})  # type: ignore[arg-type]
+    supervisor_under_test = Supervisor(
+        config,
+        pool,
+        run_dir=tmp_path,
+        executable=[sys.executable, "-c", "import sys;sys.exit(0)", "--"],
+    )
+    job = MDJob(
+        row_id="row1",
+        pose=0,
+        replica=0,
+        target_ns=20.0,
+        seed=1,
+        job_dir=tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0",
+    )
+    job.job_dir.mkdir(parents=True)
+    trajectory = job.job_dir / "traj.000.xtc"
+    trajectory.write_bytes(b"partial")
+    made_from = {"md": {"seed": 1}}
+    job.write_state(state=str(JobState.INTERRUPTED), completed_ns=5.0, made_from=made_from)
+
+    supervisor_under_test.run([job], made_from=made_from)
+
+    assert trajectory.exists(), "中断再開なのに軌道を退避した"
+    assert not list(job.job_dir.glob("previous.*")), "退避ディレクトリができている"

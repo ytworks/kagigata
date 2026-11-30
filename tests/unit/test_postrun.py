@@ -548,3 +548,43 @@ def test_gc_deletes_trajectories_once_frame_records_exist(tmp_path: Path) -> Non
     collect_garbage(run_dir, "results")
     assert not paths["trajectory"].exists()
     assert paths["csv"].exists()
+
+
+def test_keep_does_not_delete_trajectories_of_failed_rows(tmp_path: Path) -> None:
+    """**退行テスト。`--keep` が失敗した行の軌道まで消していた。**
+
+    レビュー指摘 [P1]: `run_pipeline` が部分失敗を返しても、`--keep` の掃除を
+    run ディレクトリ全体に掛けていた。**MD が完了して解析だけ失敗した行で
+    `--keep results` を指定すると、修正後の再解析に必要な XTC まで消えた。**
+
+    成果物が確定した行だけを掃除する。
+    """
+    from kagigata.io.frames import FRAMES_NAME, write_frames
+    from kagigata.runner.postrun import collect_garbage_for_rows
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=True)
+    done = _with_artifacts(run_dir)
+
+    # 失敗した行を作る（軌道はあるが成果物は無い）。
+    failed_job = run_dir / "rows" / "r2" / "md" / "pose_0" / "rep_0"
+    failed_job.mkdir(parents=True)
+    failed_trajectory = failed_job / "traj.000.xtc"
+    failed_trajectory.write_bytes(b"x" * 1024)
+    write_frames(run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, [])
+
+    collect_garbage_for_rows(run_dir, "results", row_ids=["r1"])
+
+    assert not done["trajectory"].exists(), "成功した行の軌道が残っている"
+    assert failed_trajectory.exists(), "**失敗した行の軌道を消した**（再解析できない）"
+
+
+def test_keep_deletes_nothing_when_every_row_failed(tmp_path: Path) -> None:
+    """**全部失敗した run で全部消すのが最悪の挙動**なので、空は「何もしない」に倒す。"""
+    from kagigata.runner.postrun import collect_garbage_for_rows
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=True)
+    paths = _with_artifacts(run_dir)
+    result = collect_garbage_for_rows(run_dir, "results", row_ids=[])
+    assert result["n_files"] == 0
+    assert paths["trajectory"].exists()
+    assert paths["checkpoint"].exists()

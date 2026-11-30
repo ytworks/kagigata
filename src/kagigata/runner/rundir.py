@@ -123,6 +123,34 @@ class RunDir:
                 "別の出力先を指定すること（入力を混ぜると行の出自が追えなくなる）",
                 locus={"dir": str(self.path)},
             )
+
+        # **パスが同じでも中身が変わっていたら拒否する。**
+        #
+        # レビュー指摘 [P1]: 同じパスの CSV の内容を差し替えて sha が変わっても
+        # 通っていた。同じ行 ID で SMILES や参照 PDB を更新すると、**以前の系・
+        # 軌道を再利用したまま、新しい入力の manifest で結果を説明し得る**。
+        # どの行がどの入力から来たのか追えなくなるという、まさに避けたい状態。
+        #
+        # 行単位で何が変わったかはここでは分からないので、別の出力先を要求する
+        # （部分的な再計算は `--force-rerun` が担う）。
+        if manifest.input_sha256:
+            from ..files import sha256_of
+
+            try:
+                actual = sha256_of(input_path)
+            except OSError:
+                actual = ""
+            if actual and actual != manifest.input_sha256:
+                raise RunDirConflict(
+                    ErrorCode.MANIFEST_MISMATCH,
+                    f"入力 {wanted} の中身が変わっている"
+                    f"（記録 {manifest.input_sha256[:12]}… / 現在 {actual[:12]}…）。"
+                    "以前の系と軌道を再利用したまま新しい入力の結果として"
+                    "説明することになる",
+                    "別の出力先を指定するか、入力を元に戻すこと。"
+                    "意図して作り直すなら `--force-rerun md` を使うこと",
+                    locus={"dir": str(self.path), "input": wanted},
+                )
         return manifest
 
     def write_resolved_config(self, config: Config) -> Path:

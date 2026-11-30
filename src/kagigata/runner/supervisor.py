@@ -45,6 +45,7 @@ from .jobs import (  # 従来どおりここから import できるよう再公�
     _die_with_parent,
     build_slots,
     needs_running,
+    quarantine_previous_attempt,
 )
 
 #: 中断時に子プロセスへ猶予を与える秒数。チェックポイントを書く時間。
@@ -212,6 +213,31 @@ class Supervisor:
     def _launch(self, job: MDJob, slot: Slot, made_from: dict[str, Any]) -> Running:
         job.job_dir.mkdir(parents=True, exist_ok=True)
         state = job.read_state()
+
+        # **強制再計算と、条件が一致した中断再開を区別する。**
+        #
+        # レビュー指摘 [P1]: 完了した 10 ns のジョブで seed を替えると、
+        # `needs_running` は再投入を指示するのに、子は旧 `completed_ns=10` を
+        # 読んで**積分を一度もせず DONE を返した**。`--force-rerun md` でも
+        # 同じ経路に入り、**旧軌道に新しい seed の来歴が付く**。
+        #
+        # 比較はここでしかできない（この直後に `made_from` を上書きするので、
+        # 子が読むときには既に新しい値になっている）。一致しないなら旧
+        # セグメントとチェックポイントを**退避**して 0 から走らせる。
+        # 消さずに退避するのは、何が起きたか後から追えるようにするため。
+        stored = state.get("made_from")
+        progressed = float(state.get("completed_ns") or 0.0) > 0.0
+        if stored is not None and stored != made_from and progressed:
+            moved = quarantine_previous_attempt(job)
+            jsonio.progress(
+                "md_force_rerun",
+                job=job.job_id,
+                quarantined=str(moved) if moved else None,
+                had_completed_ns=float(state.get("completed_ns") or 0.0),
+            )
+            job.write_state(completed_ns=0.0, quarantined=str(moved or ""))
+            state = job.read_state()
+
         job.write_state(
             state=str(JobState.CLAIMED),
             pid=None,

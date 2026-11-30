@@ -378,9 +378,16 @@ def run(
         # **`--keep` の掃除は最後に。** 解析が終わってから捨てる
         # （先に捨てると解析できない。`gc` と同じ実装を呼ぶ）。
         if keep is not None:
-            from .runner.postrun import collect_garbage
+            from .runner.postrun import collect_garbage_for_rows
 
-            payload["gc"] = collect_garbage(directory.path, keep)
+            # **成果物が確定した行だけを掃除する。**
+            #
+            # 以前は run ディレクトリ全体に掛けていたので、MD が完了して解析
+            # だけ失敗した行で `--keep results` を指定すると、**修正後の再解析に
+            # 必要な XTC まで消えた**（レビュー指摘 [P1]）。中断・失敗した行の
+            # 軌道とチェックポイントは残す。
+            done_rows = [str(entry.get("row_id")) for entry in payload.get("rows") or []]
+            payload["gc"] = collect_garbage_for_rows(directory.path, keep, row_ids=done_rows)
         jsonio.emit(jsonio.ok(payload), fmt=settings.fmt)
         if code != ExitCode.OK:
             raise SystemExit(code)

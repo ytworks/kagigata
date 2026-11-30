@@ -377,7 +377,57 @@ def collect(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]
     return {"rows": out}
 
 
-def _rows_without_frame_records(root: Path) -> list[str]:
+def collect_garbage_for_rows(
+    run_dir: str | Path, level: str, *, row_ids: list[str], dry_run: bool = False
+) -> dict[str, Any]:
+    """**指定した行だけ**を掃除する。`--keep` が使う。
+
+    run ディレクトリ全体に掛けると、MD が完了して解析だけ失敗した行の軌道まで
+    消える（レビュー指摘 [P1]）。**中断・失敗した行は触らない** — 修正して
+    再解析するのに軌道が要る。
+
+    行を 1 つも渡されなければ何もしない（全部失敗した run で全部消すのが
+    最悪の挙動なので、空は「何もしない」に倒す）。
+    """
+    root = Path(run_dir)
+    if not row_ids:
+        return {
+            "level": level,
+            "dry_run": dry_run,
+            "n_files": 0,
+            "freed_bytes": 0,
+            "freed_gb": 0.0,
+            "files": [],
+            "n_files_listed": 0,
+            "skipped_rows": "成果物が確定した行が無いので何も消していない",
+            "note": "中断・失敗した行の軌道とチェックポイントは残す",
+        }
+    summaries = [
+        collect_garbage(
+            root / ROWS_DIRNAME / row_id,
+            level,
+            dry_run=dry_run,
+            _root=root,
+            _only_row=row_id,
+        )
+        for row_id in row_ids
+        if (root / ROWS_DIRNAME / row_id).is_dir()
+    ]
+    return {
+        "level": level,
+        "dry_run": dry_run,
+        "rows": row_ids,
+        "n_files": sum(int(entry["n_files"]) for entry in summaries),
+        "freed_bytes": sum(int(entry["freed_bytes"]) for entry in summaries),
+        "freed_gb": round(sum(float(entry["freed_gb"]) for entry in summaries), 4),
+        "note": (
+            "成果物が確定した行だけを掃除した。中断・失敗した行の軌道と"
+            "チェックポイントは残してある（修正後の再解析に要る）"
+        ),
+    }
+
+
+def _rows_without_frame_records(root: Path, only: str | None = None) -> list[str]:
     """フレーム単位の記録が無い行の ID。`gc --level results` の番として使う。
 
     parquet が無い環境では CSV に落としているので、どちらかがあればよい。
@@ -385,6 +435,9 @@ def _rows_without_frame_records(root: Path) -> list[str]:
     missing: list[str] = []
     for row_dir in sorted((root / ROWS_DIRNAME).glob("*")):
         if not row_dir.is_dir():
+            continue
+        # 行を指定されたときはその行だけを見る（`--keep` は行単位で掃除する）。
+        if only is not None and row_dir.name != only:
             continue
         exports = row_dir / EXPORTS_DIRNAME
         if (
@@ -402,7 +455,14 @@ def _matching(root: Path, patterns: tuple[str, ...]) -> list[Path]:
     return found
 
 
-def collect_garbage(run_dir: str | Path, level: str, *, dry_run: bool = False) -> dict[str, Any]:
+def collect_garbage(
+    run_dir: str | Path,
+    level: str,
+    *,
+    dry_run: bool = False,
+    _root: Path | None = None,
+    _only_row: str | None = None,
+) -> dict[str, Any]:
     """保持レベルに応じて消す。**`--dry-run` なら数えるだけ。**
 
     消すのは中間生成物だけで、**出力 CSV と副産物には触らない**。
@@ -433,7 +493,7 @@ def collect_garbage(run_dir: str | Path, level: str, *, dry_run: bool = False) -
         # **共起・寿命・別のブロック長での信頼区間が復元不能になる**
         # （レビュー指摘 [P1]: 書き出す経路自体が無かった）。前提が成り立って
         # いないときに前提つきの操作をしてはいけない。
-        missing = _rows_without_frame_records(root)
+        missing = _rows_without_frame_records(_root or root, only=_only_row)
         if missing:
             raise PostRunError(
                 "frame_records_missing",

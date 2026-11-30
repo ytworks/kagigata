@@ -170,3 +170,28 @@ def _pid_alive(pid: int) -> bool:
     except PermissionError:
         return True  # 別ユーザのプロセスだが生きている
     return True
+
+
+def quarantine_previous_attempt(job: MDJob) -> Path | None:
+    """前回の試行の軌道とチェックポイントを退避する。**消さない。**
+
+    強制再計算のときに呼ぶ。消さずに `previous.<n>/` へ移すのは、
+    **何が起きたか後から追えるようにする**ため（「旧軌道に新しい来歴が付いた」
+    という事故を、後から検出できる形で残す）。
+
+    返すのは退避先。移すものが無ければ `None`。
+    """
+    movable = sorted(job.job_dir.glob("traj.*.xtc")) + [
+        path
+        for name in ("state.xml.gz", "checkpoint.chk", ".traj.000.xtc_offsets.npz")
+        if (path := job.job_dir / name).exists()
+    ]
+    if not movable:
+        return None
+    index = 0
+    while (destination := job.job_dir / f"previous.{index}").exists():
+        index += 1
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in movable:
+        path.rename(destination / path.name)
+    return destination
