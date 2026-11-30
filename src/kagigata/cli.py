@@ -254,9 +254,9 @@ def run(
     `--dry-run` は全ジョブ（ポーズ × レプリカ）、GPU の割り当て、所要ディスク、
     そして実時間の見積りを出す。**踏み込む前に数字を見ること。**
 
-    実測（2 GPU、既定の top_n=5 × replicas=3 × 20 ns）では、cuPotential で
-    低分子 1 行が約 1.2 時間、10 行で約 0.5 日。stock OpenMM では 3.5 時間 /
-    1.4 日。見積りは仮定したバックエンド・原子数・ns/day を併記するので検算できる。
+    実測（2 GPU、既定の top_n=4 × replicas=1 × 100 ns）では、cuPotential で
+    低分子 1 行（= リガンド 1 個）が約 1.5 時間、ディスク 0.22 GB。stock OpenMM では
+    約 4.4 時間。見積りは仮定したバックエンド・原子数・ns/day を併記するので検算できる。
     """
     settings = _settings(ctx)
     config = load_config(

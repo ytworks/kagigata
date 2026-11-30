@@ -45,18 +45,23 @@ tryp1,receptor.pdb,NC(=[NH2+])c1ccccc1,-1.76,14.46,16.92,20,20,20
 ```bash
 # 着手前にコストを見る。書くのは plan.json だけ
 scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
-  --input examples/trypsin/input.csv --output runs/tryp --gpu-ids 0,1 --dry-run
+  --input my_input.csv --output runs/tryp --gpu-ids 0,1 --dry-run
+#   → 4 ジョブ / 400 ns / 1.5 h / ディスク 0.22 GB
+#     （既定は上位4ポーズ × 各1レプリカ × 100 ns。stock OpenMM なら 4.4 h）
 
-# 流す。既定は上位4ポーズ × 各1レプリカ × 100 ns（2 GPU で約1.5時間）
+# 流す
 scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
-  --input examples/trypsin/input.csv --output runs/tryp --gpu-ids 0,1
+  --input my_input.csv --output runs/tryp --gpu-ids 0,1
 
 kagigata status --output runs/tryp     # 副作用なし。進捗と ETA
 ```
 
-`runs/tryp/exports/` に `pharmacophores.csv`（相互作用1件＝1行）、`pharmacophores.pml`、
-`kagiana_query.csv` が出る。**座標は入力 PDB の座標系**なので、`.pml` を入力 PDB に
-重ねれば10秒で目視確認できる。
+成果物は**行ごと**に `runs/tryp/rows/<ID>/exports/` へ出る:
+`pharmacophores.csv`（相互作用1件＝1行）、`pharmacophores.pml`、`kagiana_query.csv`。
+**座標は入力 PDB の座標系**なので、`.pml` を入力 PDB に重ねれば10秒で目視確認できる。
+
+`examples/` の CSV は `MD_NS` と `REPLICAS` を上書きして短くしてある（検証を速く
+回すため）。そのまま流すと既定より小さい計算になるので、`--dry-run` の数字で確かめること。
 
 **SMILES は pH 7.4 のプロトン化形で渡すこと。** 上の例の `[NH2+]` を中性形にすると、
 Asp189 との塩橋が塩橋ではなく H 結合として出る（プロトン化状態は結果ではなく仮定である。

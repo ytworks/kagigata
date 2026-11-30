@@ -46,18 +46,23 @@ tryp1,receptor.pdb,NC(=[NH2+])c1ccccc1,-1.76,14.46,16.92,20,20,20
 ```bash
 # See the cost before committing to it. Writes only plan.json
 scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
-  --input examples/trypsin/input.csv --output runs/tryp --gpu-ids 0,1 --dry-run
+  --input my_input.csv --output runs/tryp --gpu-ids 0,1 --dry-run
+#   -> 4 jobs / 400 ns / 1.5 h / 0.22 GB of disk
+#      (defaults: top 4 poses x 1 replica each x 100 ns; 4.4 h on stock OpenMM)
 
-# Run it. Defaults: top 4 poses x 1 replica each x 100 ns (about 1.5 h on 2 GPUs)
+# Run it
 scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
-  --input examples/trypsin/input.csv --output runs/tryp --gpu-ids 0,1
+  --input my_input.csv --output runs/tryp --gpu-ids 0,1
 
 kagigata status --output runs/tryp     # side-effect free; progress and ETA
 ```
 
-`runs/tryp/exports/` gets `pharmacophores.csv` (one row per interaction),
-`pharmacophores.pml` and `kagiana_query.csv`. **Coordinates are in the input PDB's frame**, so
-loading the `.pml` over the input PDB confirms them visually in ten seconds.
+Results land **per row** in `runs/tryp/rows/<ID>/exports/`: `pharmacophores.csv` (one row per
+interaction), `pharmacophores.pml` and `kagiana_query.csv`. **Coordinates are in the input PDB's
+frame**, so loading the `.pml` over the input PDB confirms them visually in ten seconds.
+
+The CSVs under `examples/` override `MD_NS` and `REPLICAS` to keep validation runs short, so
+running one as-is computes less than the defaults — check the `--dry-run` numbers.
 
 **Give SMILES in its pH 7.4 protonation state.** Make the `[NH2+]` above neutral and the Asp189
 salt bridge is reported as a hydrogen bond instead (protonation is an assumption, not a result —
