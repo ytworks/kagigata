@@ -545,7 +545,9 @@ def test_the_hydrophobic_point_is_the_whole_feature_not_the_contacting_atom() ->
             "Hydrophobe",
         )
         assert result is not None
-        return result
+        # 環の疎水は `LumpedHydrophobe` で計算される（点が飛ばないため）。
+        assert result[1] == "LumpedHydrophobe", result[1]
+        return result[0]
 
     # 環の反対側の炭素が接触した 2 フレーム。環全体の重心なら同じ点になる。
     near, far = point(carbons[0]), point(carbons[3])
@@ -555,7 +557,7 @@ def test_the_hydrophobic_point_is_the_whole_feature_not_the_contacting_atom() ->
     )
 
     # **広げないとどうなるか**を同時に固定する（この差が退行の中身）。
-    without = _point_for(
+    without_pair = _point_for(
         PointRule.FEATURE_CENTROID,
         coordinates,
         Observation(
@@ -571,7 +573,8 @@ def test_the_hydrophobic_point_is_the_whole_feature_not_the_contacting_atom() ->
         None,
         "Hydrophobe",
     )
-    assert without is not None
+    assert without_pair is not None
+    without = without_pair[0]
     assert not np.allclose(without, near, atol=1e-6), (
         "フィーチャに広げても結果が変わらない。この検査が何も守っていない"
     )
@@ -617,10 +620,118 @@ def test_the_feature_centroid_does_not_cross_families() -> None:
         protein_atoms=(0,),
     )
     # ベンゼンに `ZnBinder` のフィーチャは無いので、広がらずに接触原子のまま。
-    unchanged = _point_for(
+    unchanged_pair = _point_for(
         PointRule.FEATURE_CENTROID, coordinates, observation, is_hydrogen, features, "ZnBinder"
     )
-    assert unchanged is not None
+    assert unchanged_pair is not None
+    unchanged, used_family = unchanged_pair
+    assert used_family == "", "合わない族のフィーチャを使っている"
     assert np.allclose(unchanged, coordinates[carbon], atol=1e-6), (
         "族が合わないフィーチャに広げている"
     )
+
+
+def test_the_point_matches_what_the_fdef_defines_weights_included() -> None:
+    """**kagiana と同じ座標を出すこと。** レビュー指摘 [P1] の検算。
+
+    kagiana（鍵穴）は同じ fdef からファーマコフォア点を置く。族名が合っていても
+    **座標が違えば全点一致のクエリは当たらない** — 出力が設計制約として使えない。
+
+    fdef のフィーチャは原子ごとに**重み**を持ち、RDKit の `GetPos()` は
+    重み付き重心を返す。素の重心で代用できるかを実測で確かめた結果、
+    **酢酸イオンの `ZnBinder5` は 0.70 Å ずれる**（4 原子のうち酸素 2 つだけに
+    重み 0.5）。だから重みを使う。
+
+    ここでは RDKit 自身の `GetPos()` を真値として突き合わせる。
+    """
+    import os
+    from dataclasses import dataclass
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _fdef_features_by_atom, _fdef_point
+
+    @dataclass
+    class _Template:
+        molecule: object
+        parent_indices: np.ndarray
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+
+    checked = 0
+    for smiles, family in (
+        ("CC(=O)[O-]", "ZnBinder"),  # 重みが一様でない唯一の実例
+        ("CC(=O)[O-]", "NegIonizable"),
+        ("NC(=[NH2+])c1ccccc1", "PosIonizable"),
+        # `Hydrophobe` は意図して `LumpedHydrophobe` に寄せるので、ここでは
+        # その族名で突き合わせる（寄せ先の座標が fdef と一致すること）。
+        ("c1ccccc1", "LumpedHydrophobe"),
+    ):
+        molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        assert AllChem.EmbedMolecule(molecule, randomSeed=7) == 0
+        coordinates = molecule.GetConformer().GetPositions()
+        features = _fdef_features_by_atom(
+            _Template(molecule=molecule, parent_indices=np.arange(molecule.GetNumAtoms()))
+        )
+
+        # 真値は RDKit の `GetPos()`。同族が複数あるときは原子数の多い方
+        # （`_fdef_point` の選び方と同じ）。
+        candidates = [f for f in factory.GetFeaturesForMol(molecule) if f.GetFamily() == family]
+        if not candidates:
+            continue
+        truth_feature = max(candidates, key=lambda f: len(f.GetAtomIds()))
+        truth = np.array(list(truth_feature.GetPos()))
+        member = int(truth_feature.GetAtomIds()[0])
+
+        observation = Observation(
+            frame=0,
+            interaction="Cationic",
+            protein_chain="A",
+            protein_resseq=1,
+            protein_resname="ASP",
+            ligand_atoms=(member,),
+            protein_atoms=(0,),
+        )
+        found = _fdef_point(coordinates, observation, features, family)
+        assert found is not None, f"{smiles} の {family} で点が出ない"
+        ours, used_family = found
+        assert used_family == family, f"{family} を頼んだのに {used_family} を使っている"
+        assert np.allclose(ours, truth, atol=1e-6), (
+            f"{smiles} の {family}: fdef の点と {float(np.linalg.norm(ours - truth)):.3f} Å ずれた"
+        )
+        checked += 1
+    assert checked >= 3, f"検算できた族が {checked} 件しかない"
+
+
+def test_the_weighted_point_differs_from_the_plain_centroid() -> None:
+    """**重みを無視できないことを固定する。**
+
+    差がゼロなら上のテストは「素の重心でも通る」ことしか示していない。
+    実測した 0.70 Å の差をここで固定し、**重みを落とす退行**を捕まえる。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.pharm.features import fdef_feature_weights
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CC(=O)[O-]"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=7) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+    features = fdef_feature_weights(molecule)
+    found = next(
+        by_family["ZnBinder"] for by_family in features.values() if "ZnBinder" in by_family
+    )
+    atoms, weights = found
+
+    weighted = np.asarray(weights) @ coordinates[list(atoms)]
+    plain = coordinates[list(atoms)].mean(axis=0)
+    gap = float(np.linalg.norm(weighted - plain))
+    assert gap > 0.5, f"重みの効果が {gap:.3f} Å しかない（実測は 0.70 Å）"
+    # 重みは正規化されていること（和が 1）。
+    assert abs(sum(weights) - 1.0) < 1e-9

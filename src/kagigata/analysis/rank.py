@@ -85,6 +85,14 @@ class GroupedObservations:
     ligand_atom_indices: set[int] = field(default_factory=set)
     #: 補助情報（PPI のリガンド側残基など）。
     extra: dict[str, Any] = field(default_factory=dict)
+    #: 点の座標を**実際に計算した** fdef の族。対応表の族と違うことがある。
+    #:
+    #: 疎水接触がそれで、fdef は `Hydrophobe` を**原子 1 個**、環や脂肪鎖の
+    #: 全体を `LumpedHydrophobe` として定義している。点が飛ばないよう後者を
+    #: 使うので、**出力する族名もそちらにしないとクエリが成立しない** —
+    #: kagiana は同じ族名のフィーチャを候補分子に探し、点の**距離**で照合する
+    #: ので、族が違えば比べる相手が違う（`analysis/grouping.py` に経緯）。
+    geometry_family: str = ""
 
     @property
     def key(self) -> tuple[str, int, str, str]:

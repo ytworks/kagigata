@@ -101,7 +101,7 @@ def _group_observations(
         )
         series[observation.frame] = True
 
-        point = _point_for(
+        found = _point_for(
             mapping.point_rule,
             coordinates,
             observation,
@@ -109,7 +109,11 @@ def _group_observations(
             features_by_atom,
             mapping.pharmacophore_type,
         )
-        if point is not None:
+        if found is not None:
+            point, geometry_family = found
+            # 幾何に使った族を束に残す（出力する族名がこれになる）。
+            if geometry_family and geometry_family != mapping.pharmacophore_type:
+                group.geometry_family = geometry_family
             group.points.append(point)
             # run ごとにも持つ（`sigma_between_run` の分離に要る）。
             group.points_by_run.setdefault(inputs.run_id, []).append(point)
@@ -234,31 +238,44 @@ def _extra_for(observation: Observation, inputs: Any) -> dict[str, Any]:
     }
 
 
-def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, tuple[int, ...]]]:
-    """リガンドの原子番号（部分集合トポロジ）→ {feature family: その全原子}。
+#: fdef のフィーチャ 1 つ: (原子, 正規化した重み)。
+FdefFeature = tuple[tuple[int, ...], tuple[float, ...]]
 
-    **`PointRule.FEATURE_CENTROID` に渡すためのもの。** レビュー指摘 [P1]:
-    その規則は「その原子が属する RDKit フィーチャ全体の重心」と定義されているのに、
-    渡していたのは **ProLIF が報告した接触原子そのまま**だった。つまり規則が
-    何もしておらず、参加原子の重心（= `GROUP_CENTROID`）と同じだった。
 
-    害は点が飛ぶこと。フェニル環の疎水接触では、フレームごとに近づいた炭素が
-    違う（ProLIF は接触した 1〜2 原子を返す）。環全体の重心なら動かないが、
-    接触原子の重心は**環の縁を回る**。`r68` が広がり、出てくるのは
-    「環がどこかにある」という弱い制約になる。`pharm/features.rdkit_features`
-    の docstring が最初からそう書いていた — 呼ばれていなかっただけ。
+def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, FdefFeature]]:
+    """リガンドの原子番号（部分集合トポロジ）→ {feature family: (原子, 重み)}。
+
+    **点の座標を kagiana と一致させるためのもの。** レビュー指摘 [P1]:
+    `PointRule.FEATURE_CENTROID` は「その原子が属する RDKit フィーチャ全体の
+    重心」と定義されているのに、渡していたのは **ProLIF が報告した接触原子
+    そのまま**だった。つまり規則が何もしておらず、参加原子の重心（=
+    `GROUP_CENTROID`）と同じだった。多原子の荷電基でも、ProLIF が返した
+    1 原子が点になっていた。
+
+    害は 2 つ。
+
+    1. **点が飛ぶ。** フェニル環の疎水接触ではフレームごとに近づいた炭素が
+       違う（ProLIF は接触した 1〜2 原子を返す）。接触原子の重心は環の縁を
+       回るので `r68` が広がり、出てくるのは「環がどこかにある」という弱い
+       制約になる。
+    2. **kagiana と座標が合わない。** あちらは fdef の定義（原子と**重み**）
+       から点を置く。族名が同じでも座標が違えば、全点一致を要求するクエリは
+       当たらない。
+
+    重みを無視できないことは実測で確かめた: 酢酸イオンの `ZnBinder5` は
+    4 原子のうち酸素 2 つにだけ重み 0.5 を持ち、素の重心とは **0.70 Å** ずれる。
 
     fdef は RDKit 同梱の `BaseFeatures.fdef`（kagiana と同じ）。
-    **1 本の軌道につき 1 回だけ作る**（`GetFeaturesForMol` は安くない）。
+    **1 本の軌道につき 1 回だけ作る**（フィーチャ探索と重みの復元は安くない）。
     """
     molecule = getattr(ligand_template, "molecule", None)
     parents = getattr(ligand_template, "parent_indices", None)
     if molecule is None or parents is None:
         return {}
     try:
-        from ..pharm.features import rdkit_features
+        from ..pharm.features import fdef_feature_weights
 
-        local = rdkit_features(molecule)
+        local = fdef_feature_weights(molecule)
     except Exception:  # pragma: no cover - フィーチャが引けないことは致命ではない
         return {}
     if molecule.GetNumAtoms() != len(parents):
@@ -266,8 +283,8 @@ def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, tuple[in
     to_parent = [int(value) for value in parents]
     return {
         to_parent[index]: {
-            family: tuple(to_parent[atom] for atom in atoms)
-            for family, atoms in by_family.items()
+            family: (tuple(to_parent[atom] for atom in atoms), weights)
+            for family, (atoms, weights) in by_family.items()
             if all(atom < len(to_parent) for atom in atoms)
         }
         for index, by_family in local.items()
@@ -286,42 +303,74 @@ GEOMETRY_FAMILIES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _fdef_point(
+    coordinates: np.ndarray,
+    observation: Observation,
+    features_by_atom: dict[int, dict[str, FdefFeature]],
+    family: str,
+) -> tuple[np.ndarray, str] | None:
+    """fdef のフィーチャから点を出す。合うフィーチャが無ければ None。
+
+    族を照合するのは、1 原子が複数のフィーチャに属するため（芳香環の炭素は
+    `Aromatic` と `Hydrophobe` の両方）。合わないものに広げると疎水の点が
+    芳香環の重心になり、意味が変わる。
+
+    参加原子が複数のフィーチャにまたがるときは**最も原子数の多いもの**を採る。
+    2 つを混ぜて平均すると、どちらのフィーチャの位置でもない点になる。
+    """
+    wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
+    chosen: FdefFeature | None = None
+    chosen_family = ""
+    for index in observation.ligand_atoms:
+        by_family = features_by_atom.get(int(index)) or {}
+        for name in wanted:
+            found = by_family.get(name)
+            if found and (chosen is None or len(found[0]) > len(chosen[0])):
+                chosen, chosen_family = found, name
+                break
+    if chosen is None:
+        return None
+    atoms, weights = chosen
+    if not atoms or len(atoms) != len(weights):
+        return None
+    points = np.asarray(coordinates, dtype=float)[list(atoms)]
+    return np.asarray(weights, dtype=float) @ points, chosen_family
+
+
 def _point_for(
     rule: PointRule,
     coordinates: np.ndarray,
     observation: Observation,
     is_hydrogen: np.ndarray,
-    features_by_atom: dict[int, dict[str, tuple[int, ...]]] | None = None,
+    features_by_atom: dict[int, dict[str, FdefFeature]] | None = None,
     family: str = "",
-) -> np.ndarray | None:
-    feature_indices: tuple[int, ...] = tuple(observation.ligand_atoms)
-    if rule is PointRule.FEATURE_CENTROID and features_by_atom:
-        # 参加原子のどれかが属する、**その族の**フィーチャ全体に広げる。
-        # 族を照合するのは、1 原子が複数のフィーチャに属するため（芳香環の
-        # 炭素は Aromatic と Hydrophobe の両方）。合わないものに広げると
-        # 疎水の点が芳香環の重心になり、意味が変わる。
-        wanted = GEOMETRY_FAMILIES.get(family, (family,) if family else ())
-        expanded: set[int] = set()
-        for index in observation.ligand_atoms:
-            by_family = features_by_atom.get(int(index)) or {}
-            atoms: tuple[int, ...] | None = None
-            for name in wanted:
-                atoms = by_family.get(name)
-                if atoms:
-                    break
-            if not atoms and not wanted:
-                atoms = next(iter(by_family.values()), None)
-            if atoms:
-                expanded.update(atoms)
-        if expanded:
-            feature_indices = tuple(sorted(expanded))
+) -> tuple[np.ndarray, str] | None:
+    """1 フレームぶんの点と、**その座標を計算した fdef の族**。
+
+    族を返すのは、対応表の族と違うことがあるため（疎水は
+    `LumpedHydrophobe`）。**座標と族名が食い違うとクエリが成立しない**ので、
+    出力にはこちらを載せる。`""` は対応表の族をそのまま使う意味。
+    """
+    # **fdef を使うのは「基そのものの点」を出す 2 つの規則だけ。**
+    #
+    # `HEAVY_ATOM`（水素結合）はドナー重原子そのものが点で、これは意図した
+    # 定義である（計画 §3.2。H の位置ではない）。`RING_CENTROID` は ProLIF が
+    # **スタックした環の原子**を返すので既に環重心であり、fdef に寄せると
+    # 縮環（インドールなど）で 2 つの環が混ざって別の点になる。
+    if rule in (PointRule.FEATURE_CENTROID, PointRule.GROUP_CENTROID) and features_by_atom:
+        found = _fdef_point(coordinates, observation, features_by_atom, family)
+        if found is not None:
+            return found
     try:
-        return point_from_atoms(
-            coordinates,
-            observation.ligand_atoms,
-            rule,
-            is_hydrogen=is_hydrogen,
-            feature_indices=feature_indices,
+        return (
+            point_from_atoms(
+                coordinates,
+                observation.ligand_atoms,
+                rule,
+                is_hydrogen=is_hydrogen,
+                feature_indices=observation.ligand_atoms,
+            ),
+            "",
         )
     except ValueError:
         # 原子が足りないなどで点が作れない。黙って誤った点を作らない。
@@ -361,9 +410,11 @@ def _direction_for(
 
 
 __all__ = [
+    "FdefFeature",
     "_direction_for",
     "_extra_for",
     "_fdef_features_by_atom",
+    "_fdef_point",
     "_feature_id",
     "_group_observations",
     "_point_for",

@@ -123,6 +123,85 @@ def rdkit_features(mol: Any) -> dict[int, dict[str, tuple[int, ...]]]:
     return assigned
 
 
+def fdef_feature_weights(
+    mol: Any,
+) -> dict[int, dict[str, tuple[tuple[int, ...], tuple[float, ...]]]]:
+    """原子番号 → {feature family: (そのフィーチャの原子, **正規化した重み**)}。
+
+    **重みが要るのは kagiana と座標を一致させるため。** fdef のフィーチャは
+    原子ごとに重みを持ち、RDKit の `GetPos()` は重み付き重心を返す。kagiana は
+    同じ fdef を使うので、こちらが素の重心を出すと**同じ分子の同じ配座で点が
+    ずれる**（レビュー指摘 [P1]）。
+
+    実測した差: 酢酸イオンの `ZnBinder5` は 4 原子のうちカルボキシラートの
+    酸素 2 つだけに重み 0.5 を持ち、素の重心とは **0.70 Å** ずれる。
+    他の族（`Donor` / `Acceptor` / `Aromatic` / `PosIonizable` /
+    `NegIonizable` / `Hydrophobe` / `LumpedHydrophobe`）は一様だった。
+    一様でない族が 1 つでもある以上、重みを無視してはいけない。
+
+    **重みは Python に出ていない**（`MolChemicalFeature` に `GetWeights` が無い）。
+    そこで探りを入れて復元する: 対象の原子だけを (1,0,0) に、他を原点に置いた
+    配座で `GetPos()` を呼ぶと、x 成分がその原子の正規化重みになる。
+    復元した重みでの重心は RDKit の `GetPos()` と**完全に一致**した（差 0.0）。
+
+    同じ族のフィーチャが複数当たるときは**原子数の多い方**を採る。
+    ベンザミジンのアミジンは `PosIonizable` として `PosN (3,)` と
+    `Guanidine (0,1,3,2)` の両方に当たるが、欲しいのは荷電基全体の点である
+    （片方の窒素を使うとフレームごとに点が飛ぶ。計画 §3.2）。
+    """
+    import os
+
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import ChemicalFeatures
+
+    path = os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    factory = ChemicalFeatures.BuildFeatureFactory(path)
+    features = list(factory.GetFeaturesForMol(mol))
+    if not features:
+        return {}
+
+    # 探り用の配座を 1 つ足す（既存の配座には触らない）。
+    probe_id = mol.AddConformer(Chem.Conformer(mol.GetNumAtoms()), assignId=True)
+    probe = mol.GetConformer(probe_id)
+    origin = (0.0, 0.0, 0.0)
+    try:
+        best: dict[tuple[int, str], Any] = {}
+        for feature in features:
+            family = str(feature.GetFamily())
+            atoms = tuple(int(index) for index in feature.GetAtomIds())
+            for index in atoms:
+                key = (index, family)
+                if key not in best or len(atoms) > len(best[key][0]):
+                    best[key] = (atoms, feature)
+
+        weights_of: dict[int, tuple[float, ...]] = {}
+        for atoms, feature in best.values():
+            if id(feature) in weights_of:
+                continue
+            recovered: list[float] = []
+            for target in atoms:
+                for index in range(mol.GetNumAtoms()):
+                    probe.SetAtomPosition(index, origin)
+                probe.SetAtomPosition(target, (1.0, 0.0, 0.0))
+                # **キャッシュを消す。** 消さないと最初の配座の点が返る。
+                feature.ClearCache()
+                recovered.append(float(feature.GetPos(probe_id).x))
+            total = sum(recovered)
+            weights_of[id(feature)] = (
+                tuple(value / total for value in recovered)
+                if total > 1e-9
+                else tuple(1.0 / len(atoms) for _ in atoms)
+            )
+            feature.ClearCache()
+    finally:
+        mol.RemoveConformer(probe_id)
+
+    assigned: dict[int, dict[str, tuple[tuple[int, ...], tuple[float, ...]]]] = {}
+    for (index, family), (atoms, feature) in best.items():
+        assigned.setdefault(index, {})[family] = (atoms, weights_of[id(feature)])
+    return assigned
+
+
 def feature_atoms_for(mol: Any, atom_index: int, wanted_family: str) -> tuple[int, ...]:
     """その原子が属する、指定 family のフィーチャの全原子。
 
@@ -148,6 +227,7 @@ __all__ = [
     "LigandFeature",
     "build_feature",
     "environment_smiles",
+    "fdef_feature_weights",
     "feature_atoms_for",
     "feature_key",
     "fold_symmetry",

@@ -56,7 +56,13 @@ def rows_for(
                     "interaction_type": item.group.interaction,
                     "interaction_subtype": mapping.subtype,
                     "interaction_direction": mapping.role,
-                    "pharmacophore_type": mapping.pharmacophore_type,
+                    # **点を計算した族を出す。** 対応表の族と違うことがある（疎水の
+                    # `LumpedHydrophobe`）。座標と族名が食い違うと、kagiana が
+                    # 候補分子から拾うフィーチャが別物になり、距離の条件が
+                    # 成立しない。
+                    "pharmacophore_type": (
+                        item.group.geometry_family or mapping.pharmacophore_type
+                    ),
                     "ligand_feature_id": item.group.ligand_feature_id,
                     "coord_frame": COORD_FRAME,
                     "dir_kind": str(mapping.direction),

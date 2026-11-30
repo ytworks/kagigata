@@ -333,8 +333,14 @@ Donor,-2.106,12.554,15.087
 （kagiana は綴り違いを「ヒット 0 件」ではなく入力エラーにする）。実測:
 
 - kagigata が出すのは RDKit の `BaseFeatures.fdef` の family 名
-  （`Donor` / `Acceptor` / `Aromatic` / `Hydrophobe` / `PosIonizable` /
-  `NegIonizable` / `ZnBinder`）
+  （`Donor` / `Acceptor` / `Aromatic` / `Hydrophobe` / `LumpedHydrophobe` /
+  `PosIonizable` / `NegIonizable` / `ZnBinder`）
+- **疎水接触は `LumpedHydrophobe` で出す。** fdef は `Hydrophobe` を原子 1 個、
+  環や脂肪鎖の全体を `LumpedHydrophobe` として定義している。点を基全体の
+  重心にするには後者が要り、**kagiana は同じ族名のフィーチャを候補分子に
+  探して点の距離で照合する**ので、座標と族名は揃っていなければならない
+  （`Hydrophobe` と書いて環重心の座標を出すと、あちらが拾うのは原子 1 個に
+  なり、距離の条件が最大 1.4 Å ずれる）
 - 上の確認では **RDKit の `BaseFeatures.fdef` をそのまま渡した**ので通った
 - kagiana のテスト用 fdef（`tests/data/test.fdef`）は `Hydrophobe` を定義して
   いないので、そちらを渡すと `Hydrophobe` の点が入力エラーになる

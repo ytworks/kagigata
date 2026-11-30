@@ -76,8 +76,11 @@ One row per important interaction, ordered by tier and then score:
 - the interaction type, and its sub-type where that changes the geometry (face-to-face versus
   edge-to-face stacking imply different ring placement)
 - **the pharmacophore the ligand must provide** — named with RDKit feature families (`Donor`,
-  `Acceptor`, `Aromatic`, `Hydrophobe`, `PosIonizable`, `NegIonizable`, `ZnBinder`) so the row
-  drops straight into kagiana
+  `Acceptor`, `Aromatic`, `Hydrophobe`, `LumpedHydrophobe`, `PosIonizable`, `NegIonizable`,
+  `ZnBinder`) so the row drops straight into kagiana. A hydrophobic contact with a ring or a
+  chain is reported as `LumpedHydrophobe`, the family the fdef uses for the group as a whole:
+  the point is then the group's own centre and does not wander between the atoms that
+  happened to touch in a given frame
 - **where it must sit**: `x, y, z` in the input PDB frame, a tolerance radius, a spread, and a
   direction vector where one is defined (a ring normal, an H-bond vector)
 - **every metric the ranking used**: occupancy with a block-bootstrap confidence interval,

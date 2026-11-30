@@ -79,6 +79,10 @@ PHARMACOPHORE_TYPES: Final[tuple[str, ...]] = (
     "Acceptor",
     "Aromatic",
     "Hydrophobe",
+    # fdef が環や脂肪鎖**全体**として定義する疎水フィーチャ。`Hydrophobe` は
+    # 原子 1 個なので、環の疎水接触で使うと点がフレームごとに縁を回る。
+    # kagiana も同じ fdef を使うので、この族名のまま読める。
+    "LumpedHydrophobe",
     "PosIonizable",
     "NegIonizable",
     "ZnBinder",

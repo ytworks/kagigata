@@ -215,10 +215,31 @@ def test_pharmacophore_types_are_rdkit_feature_families() -> None:
         "Acceptor",
         "Aromatic",
         "Hydrophobe",
+        # fdef が環や脂肪鎖**全体**として定義する疎水フィーチャ。疎水接触の点は
+        # これで出す（`Hydrophobe` は原子 1 個なので、環では点がフレームごとに
+        # 縁を回る）。**座標と族名は揃っていなければならない** — kagiana は
+        # 同じ族名のフィーチャを候補分子に探して点の距離で照合するので、
+        # 族が違えば比べる相手が違う。
+        "LumpedHydrophobe",
         "PosIonizable",
         "NegIonizable",
         "ZnBinder",
     )
+
+    # **凍結リストだけでは契約を検査していない。** kagiana は「fdef が定義する
+    # family か」で入力を弾く（綴り違いはヒット 0 件ではなく入力エラー）。
+    # だから fdef 自身に当てる。
+    import os
+
+    from rdkit import RDConfig
+    from rdkit.Chem import ChemicalFeatures
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    defined = set(factory.GetFeatureFamilies())
+    unknown = sorted(set(PHARMACOPHORE_TYPES) - defined)
+    assert not unknown, f"fdef が定義しない族を出そうとしている: {unknown}"
 
 
 def test_vdw_contact_is_excluded() -> None:

@@ -75,8 +75,10 @@ Asp189 との塩橋が塩橋ではなく H 結合として出る（プロトン�
 - 相互作用の種類と、幾何が変わる場合はその下位種（face-to-face と edge-to-face の
   スタッキングは環の置き方が違うので、潰すと設計指示が失われる）
 - **リガンドが提供すべきファーマコフォア** — RDKit の feature family 名
-  （`Donor`, `Acceptor`, `Aromatic`, `Hydrophobe`, `PosIonizable`, `NegIonizable`,
-  `ZnBinder`）で表すので、行がそのまま kagiana に渡る
+  （`Donor`, `Acceptor`, `Aromatic`, `Hydrophobe`, `LumpedHydrophobe`, `PosIonizable`,
+  `NegIonizable`, `ZnBinder`）で表すので、行がそのまま kagiana に渡る。環や脂肪鎖との
+  疎水接触は、fdef が基全体に与える族 `LumpedHydrophobe` で出す — 点が基そのものの
+  中心になり、そのフレームで偶然触れた原子の間を移動しない
 - **どこにあるべきか**: 入力 PDB 座標系での `x, y, z`、許容半径、ばらつき、そして定義できる
   場合は方向ベクトル（環の法線、H 結合のベクトル）
 - **順位付けに使った全指標**: ブロックブートストラップの信頼区間付き占有率、ポーズ間・
