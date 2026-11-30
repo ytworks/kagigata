@@ -612,3 +612,122 @@ def test_progress_without_a_resume_point_recomputes_the_full_length(tmp_path: Pa
     assert previous, "古い軌道を退避していない"
     assert (previous[0] / "traj.000.xtc").exists()
     _ = unit
+
+
+def _job_with_segments(
+    root: Path,
+    segments: list[tuple[str, float, int]],
+    *,
+    save_interval_ps: float = 10.0,
+) -> Path:
+    """`(名前, 開始 ps, フレーム数)` の軌道を**時刻付きで**書いたジョブを作る。
+
+    時刻を入れるのが要点。XTC は絶対時刻を持つ（実測: 100 ns の run は
+    1110.0 → 101100.0 ps、間隔 10.0 ps）ので、完了判定はそれで測る。
+    """
+    import mdtraj
+
+    job_dir = root / "rows" / "r1" / "md" / "pose_0" / "rep_0"
+    job_dir.mkdir(parents=True)
+    topology = mdtraj.Topology()
+    chain = topology.add_chain()
+    residue = topology.add_residue("ALA", chain)
+    for name in ("N", "CA"):
+        topology.add_atom(name, mdtraj.element.carbon, residue)
+    mdtraj.Trajectory(np.zeros((1, 2, 3)), topology).save_pdb(str(job_dir / "subset_topology.pdb"))
+    for name, start_ps, n_frames in segments:
+        times = start_ps + save_interval_ps * np.arange(n_frames)
+        mdtraj.Trajectory(
+            np.zeros((n_frames, 2, 3), dtype=np.float32), topology, time=times
+        ).save_xtc(str(job_dir / name))
+    return job_dir
+
+
+def test_duplicated_and_gapped_segments_are_not_completion_evidence(tmp_path: Path) -> None:
+    """**退行テスト。フレーム数の合計で完了を判定し、別名複製を見逃した。**
+
+    レビュー指摘 [P1]: 10〜2,500 ps の 250 フレームを**別名で複製**すると、
+    合計 500 フレームで予定ぶん揃って見え、`done / 5.0 ns (500/500)` を返した。
+    実際は**同じ期間を二重に数えている**だけで、後半 2.5 ns は計算されていない。
+    一般化して測ると、**間に穴があるセグメント**も同じように通っていた。
+
+    要件は「本番開始時刻と保存間隔を基準に、各区間が重複せず目標まで連続して
+    いること」。だから時刻軸で測る。
+    """
+    from kagigata.runner.md_job import _completion_evidence
+
+    target_ns, save_ps = 5.0, 10.0
+    start = 1110.0  # 平衡化のぶん（実測と同じ形）
+
+    # 1 本で連続、および再開で 2 本に分かれて連続 → 裏づけになる。
+    one = _job_with_segments(tmp_path / "one", [("traj.000.xtc", start, 500)])
+    assert _completion_evidence(one, target_ns, save_ps)
+    two = _job_with_segments(
+        tmp_path / "two",
+        [("traj.000.xtc", start, 250), ("traj.001.xtc", start + 2500, 250)],
+    )
+    assert _completion_evidence(two, target_ns, save_ps)
+
+    # **同じ期間を二重に数える**（別名複製）→ 裏づけにならない。
+    duplicated = _job_with_segments(
+        tmp_path / "dup", [("traj.000.xtc", start, 250), ("traj.001.xtc", start, 250)]
+    )
+    assert not _completion_evidence(duplicated, target_ns, save_ps)
+
+    # 間に穴がある → 裏づけにならない。
+    gapped = _job_with_segments(
+        tmp_path / "gap",
+        [("traj.000.xtc", start, 250), ("traj.001.xtc", start + 5000, 250)],
+    )
+    assert not _completion_evidence(gapped, target_ns, save_ps)
+
+
+def test_the_md_result_alone_is_not_completion_evidence(tmp_path: Path) -> None:
+    """**退行テスト。`md_result.json` 単独で完了に戻していた。**
+
+    レビュー指摘 [P1]: `md_result.json` は**解析の前に**書かれるので、
+    単独では解析完了を裏づけない。実測の反例 — 軌道も解析成果も無いのに
+    `interrupted=false, n_frames=500, completed_ns=0.4` だけで 5 ns 完了に
+    なっていた（フレーム数は予定ぶんあるが、記録自身が 0.4 ns と言っている）。
+
+    軌道を捨てたあと（`gc --level results`）に完了へ戻すには、記録自身が
+    目標到達を言っていることと、**確定した解析記録が覆っていること**の両方。
+    """
+    import json
+
+    from kagigata.io.frames import COVERAGE_NAME
+    from kagigata.runner.md_job import _completion_evidence
+
+    target_ns, save_ps, planned = 5.0, 10.0, 500
+
+    def job_with_result(name: str, record: dict[str, object], covered: int | None) -> Path:
+        root = tmp_path / name
+        job_dir = root / "rows" / "r1" / "md" / "pose_0" / "rep_0"
+        job_dir.mkdir(parents=True)
+        (job_dir / "md_result.json").write_text(json.dumps(record), encoding="utf-8")
+        if covered is not None:
+            exports = root / "rows" / "r1" / "exports"
+            exports.mkdir(parents=True)
+            (exports / COVERAGE_NAME).write_text(
+                json.dumps({"runs": {"r1/pose_0/rep_0": covered}, "segments": {}}),
+                encoding="utf-8",
+            )
+        return job_dir
+
+    # 記録が自分と矛盾している（n_frames は予定ぶん、completed_ns は 0.4 ns）。
+    inconsistent = job_with_result(
+        "bad", {"interrupted": False, "n_frames": planned, "completed_ns": 0.4}, planned
+    )
+    assert not _completion_evidence(inconsistent, target_ns, save_ps)
+
+    # 整合しているが解析記録が無い。
+    lonely = job_with_result(
+        "lonely", {"interrupted": False, "n_frames": planned, "completed_ns": target_ns}, None
+    )
+    assert not _completion_evidence(lonely, target_ns, save_ps)
+
+    # 整合していて解析記録も覆う（軌道を捨てたあとの正当な復元）。
+    restored = job_with_result(
+        "good", {"interrupted": False, "n_frames": planned, "completed_ns": target_ns}, planned
+    )
+    assert _completion_evidence(restored, target_ns, save_ps)

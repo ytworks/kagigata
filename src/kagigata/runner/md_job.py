@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import itertools
 import signal
 import time
 from collections.abc import Callable
@@ -128,34 +129,97 @@ def _install_sigterm_handler() -> None:
     signal.signal(signal.SIGTERM, handler)
 
 
-def _trajectory_frames(job_dir: Path) -> int:
-    """この試行の軌道に**実際に入っているフレーム数**。読めなければ 0。
+def _trajectory_time_span(job_dir: Path, save_interval_ps: float) -> tuple[float, str]:
+    """この試行の軌道が**連続して覆っている時間**（ns）と、その説明。
 
-    ファイルがあるかではなく**中身を数える**。レビュー指摘 [P1]: 目標 5 ns・
-    保存間隔 10 ps（予定 500 フレーム）の失敗ジョブで、**実在する 40 フレームの
-    XTC しかなくても `done / 5.0 ns`** を返していた。0 バイトの XTC だけでも
-    同じだった。
+    読めない・連続していないときは `(0.0, 理由)` を返す。
 
-    `previous.<n>/` は数えない（退避した別の試行なので、今回の目標の裏づけに
+    ## フレーム数の合計では駄目で、時刻軸で測らなければならない
+
+    レビュー指摘 [P1]: 10〜2,500 ps の 250 フレームを**別名で複製**すると、
+    合計は 500 フレームになり予定ぶん揃っているように見える。実際には
+    **同じ期間を二重に数えている**だけで、後半 2.5 ns は計算されていない。
+    一般化して測ると、**間に穴があるセグメント**も同じように通っていた。
+
+    だから「本番開始時刻と保存間隔を基準に、各区間が重複せず目標まで連続して
+    いること」を見る。XTC は絶対時刻を持っている（実測: 100 ns の run は
+    1110.0 → 101100.0 ps、間隔 10.0 ps）ので、記録に頼らずに判定できる。
+
+    **解析と同じ名前順**で読み、各セグメントの先頭が前のセグメントの末尾の
+    1 保存間隔後であることを要求する。これで重複・穴・順序の食い違いが
+    1 つの規則で落ちる。
+
+    `previous.<n>/` は見ない（退避した別の試行なので、今回の目標の裏づけに
     ならない）。
     """
     segments = sorted(path for path in job_dir.glob("traj.*.xtc") if path.is_file())
     if not segments:
-        return 0
-    try:
-        import mdtraj
+        return 0.0, "軌道が無い"
+    if save_interval_ps <= 0:
+        return 0.0, "保存間隔が不明"
+    topology = job_dir / "subset_topology.pdb"
+    if not topology.exists():
+        return 0.0, "部分集合のトポロジが無い"
 
-        topology = job_dir / "subset_topology.pdb"
-        if not topology.exists():
-            return 0
-        total = 0
-        for path in segments:
-            if path.stat().st_size == 0:
-                continue
-            total += int(mdtraj.load(str(path), top=str(topology)).n_frames)
-        return total
-    except Exception:
-        return 0
+    tolerance = save_interval_ps / 2.0
+    first_time: float | None = None
+    last_time: float | None = None
+    total_frames = 0
+    for path in segments:
+        if path.stat().st_size == 0:
+            return 0.0, f"{path.name} が空"
+        # **読み取りだけを `try` で囲む。** 判定の論理まで囲むと、こちらの
+        # 誤りが「軌道が読めない」に化けて、未完了として黙って通り過ぎる。
+        try:
+            import mdtraj
+
+            times = [float(value) for value in mdtraj.load(str(path), top=str(topology)).time]
+        except (OSError, ValueError, ImportError, RuntimeError) as error:
+            return 0.0, f"{path.name} が読めない（{type(error).__name__}）"
+        if not times:
+            return 0.0, f"{path.name} にフレームが無い"
+        # 隣り合うフレームの間隔。
+        steps = [b - a for a, b in itertools.pairwise(times)]
+        if any(abs(step - save_interval_ps) > tolerance for step in steps):
+            return 0.0, f"{path.name} の保存間隔が {save_interval_ps} ps と違う"
+        if last_time is not None and abs(times[0] - (last_time + save_interval_ps)) > tolerance:
+            # 重複（前の区間に戻る）・穴（飛ぶ）・順序の食い違いがここで落ちる。
+            return 0.0, (
+                f"{path.name} が {times[0]:.1f} ps から始まる"
+                f"（前の区間は {last_time:.1f} ps で終わっている）"
+            )
+        if first_time is None:
+            first_time = times[0]
+        last_time = times[-1]
+        total_frames += len(times)
+
+    if first_time is None or last_time is None:
+        return 0.0, "軌道が読めない"
+    covered_ns = (last_time - first_time + save_interval_ps) / 1000.0
+    return covered_ns, (
+        f"traj.*.xtc（{total_frames} フレーム、{first_time:.1f}〜{last_time:.1f} ps で連続）"
+    )
+
+
+def _analysis_covers(job_dir: Path, planned: int) -> bool:
+    """**確定した解析記録**がこの run の予定フレーム数を覆っているか。
+
+    軌道を捨てたあと（`gc --level results`）に完了へ戻す唯一の根拠。
+    `md_result.json` は**解析の前に**書かれるので、単独では解析完了を
+    裏づけない（レビュー指摘）。
+    """
+    from ..io.frames import COVERAGE_NAME
+
+    try:
+        row_dir = job_dir.parents[2]
+        run_id = f"{row_dir.name}/{job_dir.parent.name}/{job_dir.name}"
+        coverage = read_json(row_dir / "exports" / COVERAGE_NAME)
+    except (OSError, ValueError, IndexError):
+        return False
+    try:
+        return int((coverage.get("runs") or {}).get(run_id) or 0) >= planned
+    except (TypeError, ValueError):
+        return False
 
 
 def _completion_evidence(job_dir: Path, target_ns: float, save_interval_ps: float) -> str:
@@ -169,9 +233,15 @@ def _completion_evidence(job_dir: Path, target_ns: float, save_interval_ps: floa
 
     裏づけとして認めるのは:
 
-    1. **今回の試行の軌道が目標時刻まで読める**（フレーム数が予定に足りる）
-    2. 軌道を捨てたあとなら、**確定した解析記録が目標までを覆っている**
-       （`md_result.json` が中断でなく、目標ぶんのフレーム数を記録している）
+    1. **今回の試行の軌道が、重複も穴も無く目標時刻まで連続している**
+       （`_trajectory_time_span`。フレーム数の合計では別名複製を見逃す）
+    2. 軌道を捨てたあとなら、**確定した解析記録が目標までを覆っている**。
+       `md_result.json` はそれ自身が目標到達を言っていること（中断でなく、
+       `completed_ns` が目標以上）に加えて、**解析記録の裏づけ**を要る。
+       レビュー指摘: `md_result.json` は解析の前に書かれるので単独では
+       解析完了を裏づけない。実測の反例 — 軌道も解析成果も無いのに
+       `interrupted=false, n_frames=500, completed_ns=0.4` だけで 5 ns 完了に
+       なっていた（`n_frames` は予定ぶんあるが、自分で 0.4 ns と言っている）。
 
     `state.xml.gz` は裏づけにしない。**中断した時点の状態**であって、
     目標に達した証拠ではない（検証した時点からの再開には使える）。
@@ -180,9 +250,10 @@ def _completion_evidence(job_dir: Path, target_ns: float, save_interval_ps: floa
     if planned <= 0:
         return ""
 
-    frames = _trajectory_frames(job_dir)
-    if frames >= planned:
-        return f"traj.*.xtc（{frames} / {planned} フレーム）"
+    tolerance_ns = save_interval_ps / 2000.0
+    covered_ns, note = _trajectory_time_span(job_dir, save_interval_ps)
+    if covered_ns + tolerance_ns >= target_ns:
+        return note
 
     # 軌道を捨てたあと（`gc --level results`）は、確定した解析記録で代える。
     result = job_dir / "md_result.json"
@@ -192,9 +263,23 @@ def _completion_evidence(job_dir: Path, target_ns: float, save_interval_ps: floa
         except (OSError, ValueError):
             record = {}
         interrupted = bool(record.get("interrupted"))
-        recorded = int(record.get("n_frames") or 0)
-        if not interrupted and recorded >= planned:
-            return f"md_result.json（{recorded} / {planned} フレーム）"
+        try:
+            recorded = int(record.get("n_frames") or 0)
+            completed_ns = float(record.get("completed_ns") or 0.0)
+        except (TypeError, ValueError):
+            return ""
+        if (
+            not interrupted
+            and recorded >= planned
+            # **記録自身が目標到達を言っていること。** フレーム数だけを見ると、
+            # `completed_ns=0.4` と矛盾する記録が通る。
+            and completed_ns + tolerance_ns >= target_ns
+            and _analysis_covers(job_dir, planned)
+        ):
+            return (
+                f"md_result.json（{recorded} / {planned} フレーム、"
+                f"{completed_ns:.3f} ns、解析記録が覆っている）"
+            )
     return ""
 
 
