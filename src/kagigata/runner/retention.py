@@ -118,79 +118,103 @@ def _trajectories_to_delete(row_dir: Path) -> list[tuple[str, Path]]:
         if any(path.is_relative_to(job_dir) for job_dir in protected):
             continue
         parts = path.relative_to(row_dir).parts
-        if len(parts) >= 4 and parts[0] == "md":
+        # **ジョブディレクトリ直下だけ。** 解析はそこを `glob`（再帰しない）で
+        # 連結するので、`previous.<n>/` に退避した旧試行は**解析していない**。
+        # 記録に無いものは消さない（レビュー指摘: 未記録のセグメントは保持する）。
+        if len(parts) == 4 and parts[0] == "md":
             found.append((f"{row_dir.name}/{parts[1]}/{parts[2]}", path))
     return found
 
 
-def _match_index(identity: dict[str, Any], known: list[dict[str, Any]], used: set[int]) -> int:
-    """解析済みの記録のうち、**このファイルに対応する 1 件**の添字。無ければ -1。
+def _segment_label(record: dict[str, Any]) -> str:
+    """記録・現物のセグメントを 1 行で表す（相対パスと内容の先頭）。"""
+    path = str(record.get("path") or record.get("name") or "?")
+    digest = str(record.get("sha256") or "")
+    return f"{path}（{digest[:12]}…）" if digest else f"{path}（内容不明）"
 
-    **一対一で対応させる。** レビュー指摘 [P1]: ハッシュが 1 件一致すれば
-    複数の削除対象が通っていた。実測 — 解析記録にある 40 フレームの
-    `traj.000.xtc` を**別名の `traj.001.xtc` としてコピー**すると（内容が
-    同じなのでハッシュも同じ）、記録 1 件で 2 本とも消えた。軌道を読む側は
-    延べ 80 フレームなのに、解析したのは 40 フレームである。
 
-    照合は (相対パス, SHA-256) の両方で見て、**消費した記録は再利用しない**:
+def _same_segment(record: dict[str, Any], identity: dict[str, Any]) -> bool:
+    """記録のセグメントと現物が**同一のファイル**か。
 
-    1. パスと内容がともに一致（本来の対応）
-    2. 内容だけ一致（名前が変わったが同じファイル。まだ使われていない記録）
+    内容（SHA-256）は必ず見る。名前は、記録に相対パスがあればそれで、
+    無ければ（この項目より前に書かれた記録）ファイル名で比べる。
 
-    記録にハッシュが無い（この項目より前の run）ときは照合できないので
-    一致とみなさない — **消す側に倒さない**。
+    **名前を見るのは、解析が名前順に連結するから。** 内容が同じでも名前が
+    変われば連結の順が変わり、記録のフレーム k は現物のフレーム k ではなくなる。
     """
-    digest = str(identity.get("sha256") or "")
-    if not digest:
-        return -1  # 現物が読めない。消さない。
-    path = str(identity.get("path") or identity.get("name") or "")
-    for index, item in enumerate(known):
-        if index in used:
-            continue
-        if (
-            str(item.get("sha256") or "") == digest
-            and str(item.get("path") or item.get("name") or "") == path
-        ):
-            return index
-    for index, item in enumerate(known):
-        if index in used:
-            continue
-        if str(item.get("sha256") or "") == digest:
-            return index
-    return -1
+    want_sha = str(record.get("sha256") or "")
+    got_sha = str(identity.get("sha256") or "")
+    if not want_sha or want_sha != got_sha:
+        return False
+    want_path = str(record.get("path") or "")
+    got_path = str(identity.get("path") or "")
+    if want_path and got_path:
+        return want_path == got_path
+    return str(record.get("name") or "") == str(identity.get("name") or "")
 
 
 def _unanalysed_segments(row_dir: Path, coverage: dict[str, Any]) -> list[str]:
-    """**解析していないセグメント**の一覧（消してはいけないもの）。
+    """**解析した連結を現物が再現できない**理由の一覧（消してはいけないもの）。
 
-    レビュー指摘 [P1]: 40 フレームを解析して記録も 40 フレームある run に、
-    あとから `traj.001.xtc` を足すと、記録同士は 40/40 で合うのに**実軌道は
-    80 フレーム**になる。それでも `gc --level results` が両方消していた。
+    ## 要件は「今回解析したファイルだけを削除候補にする」
 
-    セグメントは追記しない設計なので、(名前, バイト数) で同一性を見る。
+    消してよいのは、**解析が読んだものと同じ軌道**だけである。解析は
+    `sorted(job_dir.glob("traj.*.xtc"))` で**名前順に論理連結**する
+    （`runner/pipeline.py`）。記録 `segments` はその並びのまま残る。
+    だから照合は「集合として一致するか」ではなく
+    **「相対パス・内容・並びが記録と同一か」**でなければならない。
+
+    ## 集合で照合すると何が起きるか（実測の反例 3 つ）
+
+    1. 40 フレームを解析した run に `traj.001.xtc` を足すと、記録同士は
+       40/40 で合うのに**実軌道は 80 フレーム**。→ 本数で落とす。
+    2. 旧試行を `previous.0/` へ退避し、同名・同サイズ・別内容を置くと、
+       名前と大きさでは一致する。→ SHA-256 で落とす（2 本とも 122,152 バイト）。
+    3. **ハッシュが一致すれば改名を受け入れていた。** 20 フレームずつの
+       `traj.000.xtc` と `traj.001.xtc` を記録した後 `.000` を `.002` に
+       改名すると、名前順の連結で**前後が入れ替わる**。記録のフレーム k は
+       もう現物のフレーム k ではない（実測: 先頭フレームの同じ原子対が
+       記録 6.95 Å に対し現物 14.96 Å）。それでも両方消えていた。
+       → **並びまで含めて同一**を要求する。
+
+    改名を受け入れるなら「記録とフレームの並びが一致すること」を別に検証する
+    必要がある。セグメントは追記しない設計で名前が変わる正当な経路は無いので、
+    **検証できる形（同一）だけを通す**。
     """
     declared = coverage.get("segments") or {}
     problems: list[str] = []
-    # **記録は一度しか使えない。** run ごとに「使った記録の添字」を持ち、
-    # 同じ記録で 2 本目を通さない（レビュー指摘 [P1]: 同内容の別名コピーで
-    # 延べ 80 フレームの軌道が 40 フレームの記録 1 件で消えた）。
-    used_by_run: dict[str, set[int]] = {}
+    current: dict[str, list[Path]] = {}
     for run_id, path in _trajectories_to_delete(row_dir):
-        known = declared.get(run_id)
+        current.setdefault(run_id, []).append(path)
+
+    for run_id, paths in sorted(current.items()):
+        known = [item for item in (declared.get(run_id) or []) if isinstance(item, dict)]
         if not known:
-            problems.append(f"{run_id}/{path.name}: このセグメントは解析していない")
+            problems.append(f"{run_id}: このセグメントは解析していない")
             continue
-        identity = segment_identity(path, row_dir)
-        used = used_by_run.setdefault(run_id, set())
-        index = _match_index(identity, known, used)
-        if index < 0:
+        # **解析と同じ並び**（名前順）にしてから、位置ごとに照合する。
+        ordered = sorted(paths, key=lambda path: path.name)
+        if len(ordered) != len(known):
             problems.append(
-                f"{run_id}/{identity.get('path', path.name)}: 解析した"
-                "セグメントと一対一で対応しない"
-                "（内容が同じでも、記録 1 件で 2 本を消すことはできない）"
+                f"{run_id}: 解析したのは {len(known)} 本だが現物は {len(ordered)} 本"
+                "（増えた分は解析していない）"
             )
             continue
-        used.add(index)
+        for position, (path, record) in enumerate(zip(ordered, known, strict=True)):
+            identity = segment_identity(path, row_dir)
+            want, got = _segment_label(record), _segment_label(identity)
+            if not str(record.get("sha256") or "") or not str(identity.get("sha256") or ""):
+                # 内容を照合できない（この項目より前の run、または読めない）。
+                # **消す側に倒さない。**
+                problems.append(f"{run_id}: {position + 1} 本目の内容を照合できない（{got}）")
+                break
+            if not _same_segment(record, identity):
+                problems.append(
+                    f"{run_id}: {position + 1} 本目が解析したセグメントと違う"
+                    f"（記録 {want} / 現物 {got}）。"
+                    "名前が変わると連結の順が変わり、記録のフレームと現物が対応しない"
+                )
+                break
     return problems
 
 
@@ -405,7 +429,14 @@ def resume_point_problems(root: Path) -> list[str]:
 
 
 def _matching(root: Path, patterns: tuple[str, ...]) -> list[Path]:
-    """掃除の対象。**成果物が確定していないジョブのディレクトリは外す。**"""
+    """掃除の対象。**成果物が確定していないジョブのディレクトリは外す。**
+
+    軌道は**退避した旧試行（`previous.<n>/`）も外す**。解析はジョブ
+    ディレクトリ直下だけを連結するので、退避分はどの解析記録にも覆われて
+    いない（要件: 未記録のセグメントは保持する）。`results` の前提は
+    「統計は parquet から再計算できる」だが、退避分についてはその parquet が
+    無いので、前提が成り立たない。
+    """
     protected = _unfinished_job_dirs(root)
     found: list[Path] = []
     for pattern in patterns:
@@ -413,6 +444,10 @@ def _matching(root: Path, patterns: tuple[str, ...]) -> list[Path]:
             if not path.is_file():
                 continue
             if any(path.is_relative_to(job_dir) for job_dir in protected):
+                continue
+            if pattern.startswith(("traj.", ".traj.")) and any(
+                part.startswith("previous.") for part in path.parts
+            ):
                 continue
             found.append(path)
     return found

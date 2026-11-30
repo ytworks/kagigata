@@ -1369,3 +1369,81 @@ def test_current_records_mark_cooccurrence_verified(tmp_path: Path) -> None:
     entry = result["rows"][0]["query"]
     assert entry["per_mode"][0]["cooccurrence_verified"] is True
     assert entry["n_points"] == 1
+
+
+def test_gc_refuses_a_renamed_segment_because_the_order_changes(tmp_path: Path) -> None:
+    """**退行テスト。改名を内容一致だけで受け入れ、連結の順が入れ替わった。**
+
+    レビュー指摘 [P1]: 解析は `sorted(job_dir.glob("traj.*.xtc"))` で
+    **名前順に論理連結**する。20 フレームずつの `traj.000.xtc` と
+    `traj.001.xtc` を解析したあと `.000` を `.002` に改名すると、名前順では
+    `001, 002` になり**前後が入れ替わる**。記録のフレーム k はもう現物の
+    フレーム k ではない（レビューの実測: 先頭フレームの同じ原子対が
+    記録 6.95 Å に対し現物 14.96 Å）。それでも両方消えていた。
+
+    ハッシュが一致すれば改名を受け入れていたのが原因。セグメントは追記しない
+    設計で名前が変わる正当な経路は無いので、**相対パス・内容・並びが記録と
+    同一のときだけ**消す。
+    """
+    from kagigata.io.frames import (
+        COVERAGE_NAME,
+        FRAMES_NAME,
+        segment_identity,
+        write_coverage,
+        write_frames,
+    )
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
+    job = run_dir / "rows" / "r1" / "md" / "pose_0" / "rep_0"
+    job.mkdir(parents=True)
+    (job / "job.json").write_text(
+        json.dumps({"state": "done", "completed_ns": 100.0}), encoding="utf-8"
+    )
+    # セグメントごとに違う内容（順が変わったことが測れるように）。
+    first, second = job / "traj.000.xtc", job / "traj.001.xtc"
+    first.write_bytes(b"A" * 2048)
+    second.write_bytes(b"B" * 2048)
+    row_dir = run_dir / "rows" / "r1"
+    write_frames(row_dir / "exports" / FRAMES_NAME, _frame_records("r1/pose_0/rep_0"))
+    write_coverage(
+        row_dir / "exports" / COVERAGE_NAME,
+        {"r1/pose_0/rep_0": 1},
+        {"r1/pose_0/rep_0": [segment_identity(first, row_dir), segment_identity(second, row_dir)]},
+    )
+
+    # 記録どおりなら消せる、を先に確かめる（偽の拒否をしない）。
+    import shutil
+
+    keep = tmp_path / "keep"
+    shutil.copytree(run_dir, keep)
+    collect_garbage(keep, "results")
+    assert not (keep / "rows/r1/md/pose_0/rep_0/traj.000.xtc").exists()
+
+    # `.000` を `.002` に改名 → 名前順で前後が入れ替わる。
+    renamed = job / "traj.002.xtc"
+    first.rename(renamed)
+    with pytest.raises(PostRunError, match="解析したセグメントと違う"):
+        collect_garbage(run_dir, "results")
+    assert renamed.exists() and second.exists(), "拒否したのに軌道を消している"
+
+
+def test_gc_keeps_a_quarantined_attempt_that_no_analysis_covers(tmp_path: Path) -> None:
+    """**退避した旧試行は消さない**（どの解析記録も覆っていない）。
+
+    `--force-rerun` は旧試行を `previous.<n>/` へ退避する。解析はジョブ
+    ディレクトリ直下だけを連結するので、退避分は解析されていない。
+    `results` の前提は「統計は parquet から再計算できる」だが、退避分の
+    parquet は無いので前提が成り立たない。
+
+    同時に、**退避分があるだけで正当な掃除が止まらない**ことも固定する
+    （記録どおりの現物は消える）。
+    """
+    run_dir = _run_dir(tmp_path, SAMPLE)
+    paths = _with_artifacts(run_dir)
+    quarantined = paths["trajectory"].parent / "previous.0" / "traj.000.xtc"
+    quarantined.parent.mkdir()
+    quarantined.write_bytes(b"old" * 64)
+
+    collect_garbage(run_dir, "results")
+    assert not paths["trajectory"].exists(), "記録どおりの軌道は消えるべき"
+    assert quarantined.exists(), "解析していない退避分を消している"
