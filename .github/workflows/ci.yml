@@ -74,7 +74,9 @@ jobs:
         # GPU の無いランナーなので --require-cuda は付けない。ここで見るのは
         # 「報告の形が崩れていないこと」と「必須モジュールが揃っていること」。
         run: |
-          kagigata doctor --min-free-gb 0 --format json > doctor.json
+          # **グローバルオプションはサブコマンドの前。** 後ろに置くと click が
+          # usage エラー（exit 2）にする。実際に CI がそれで落ちた。
+          kagigata --format json doctor --min-free-gb 0 > doctor.json
           python - <<'PY'
           import json, sys
           report = json.load(open("doctor.json"))
