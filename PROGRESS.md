@@ -922,8 +922,9 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
    100 ns 1 本なら `n_eff` は増えるが、`reproducibility_basis` が `time_blocks` に
    なるので、**ティアの意味が変わったうえでの比較**になることに注意。
 
-   **2026-11-30 に一度走らせて、途中で止まっている**（成果物は `validation100/`、
-   run は `runs/val100_*`。どちらも追跡しない）。到達点:
+   **2026-11-30 に一度走らせたが、オーナーの指示で止めた**（成果物は
+   `validation100/`、run は `runs/val100_*`。どちらも追跡しない）。
+   **未完了なのは止めたからで、調べるものは無い。** 到達点:
 
    | 系 | 到達点 |
    |---|---|
@@ -932,7 +933,8 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
    | mdm2 | MD は 100 ns 完走（1490 フレーム・2 セグメント）。**解析の途中で中断**（`mdm2.json` が 0 バイト） |
    | negative | 未実行 |
 
-   **barnase の MD が落ちる理由は分かっていない。** `OpenMMException: Specified a
+   **barnase の MD が落ちる理由は分かっていない。これは中断とは別の事実**
+   （落ちたのは 02:31:46 で、中断の 9 時間半前）。`OpenMMException: Specified a
    Platform for a Context which does not support all required kernels`
    （`runs/val100_barnase/rows/bb1/md/pose_0/rep_0/job.log`、系は 37,266 原子、
    バックエンドは cuPotential）。16,992 原子の mdm2 は同じ既定で完走しているので、
