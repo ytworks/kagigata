@@ -92,6 +92,12 @@ def annotate(
     # 原子番号表だけの旧形式 v1 を先に読むと、v2 が確定している補完 SG の印が
     # 消えた（実測: `R:CYS106A–L:CYS507` の行が v2→v1 で True、v1→v2 で
     # False。後者は `rebuilt_region=True` が 0 行）。
+    #
+    # **run を選ばず、確定分だけを足す。** 同指摘（16 巡目）: 所属を記録した
+    # run を優先したので、保存範囲の狭い v2 が 1 本あると、v1 だけが保存して
+    # いる `R:LEU113` の補完が消えた（v1 単独では True）。保存範囲は run ごとに
+    # 違ってよく、**保存していないことは観測の根拠ではない**。各 run で
+    # 確定できた分（v2 は調製記録、v1 は所属が一意な重原子だけ）を足す。
     rebuilt: set[str] = set()
     for trusted in _runs_with_trusted_map(runs if runs is not None else [first_run]):
         rebuilt |= _rebuilt_residues(trusted, chain_of, element_of, identity_of)
@@ -370,10 +376,16 @@ def _runs_with_trusted_map(runs: list[Any]) -> list[Any]:
     （`subset_atoms.json`）を継いだ run は全原子が一意に対応する。鍵で
     引き直した run は曖昧な原子があり得るので、補完の証拠には使わない。
 
-    **調製時の所属を記録した run（`prep_residues`）を優先する。**
-    レビュー指摘 [P2]: 原子番号表だけの旧形式 v1 も「裏づけのある run」なので、
-    v1 を先に読むと、所属まで記録した v2 の確定内容が使われなかった。
-    所属の記録は、番号表だけでは決まらない補完原子の帰属を決められる。
+    **どの run も捨てない。** 証拠の束ね方は `annotate` 側で、run ごとに
+    「その run の記録で確定できた分」を論理和にする（`_rebuilt_residues`）。
+
+    レビュー指摘 [P2]（16 巡目）: 所属を記録した run（`prep_residues`）を
+    優先する実装にしたので、**v2 が 1 本あると v1 を丸ごと除いた**。保存範囲は
+    run ごとに違ってよいので（10 Å の v1 は 782 原子で `R:LEU113` を含み、
+    2.5 Å の v2 は 626 原子で含まない）、v2 がその残基を保存していないことは
+    「v1 の CD1 が入力 PDB で観測された」根拠にならない。実測 — v1 単独では
+    `R:LEU113–L:PHE501` が `rebuilt_region=True` なのに、統合すると両順序で
+    False になった。優先ではなく**各 run の確定分の論理和**にする。
     """
     found: list[Any] = []
     for run in runs:
@@ -385,8 +397,7 @@ def _runs_with_trusted_map(runs: list[Any]) -> list[Any]:
             continue
         if "subset_atoms.json" in str(provenance.get("note") or ""):
             found.append(run)
-    recorded = [run for run in found if _prep_identities_of(run)]
-    return recorded or found
+    return found
 
 
 def _residue_key_in_residue(

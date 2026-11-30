@@ -1551,12 +1551,12 @@ def test_the_rebuilt_flag_survives_a_v1_record_read_first(tmp_path: Path) -> Non
     `R:CYS106A–L:CYS507` の行は **v2→v1 で True、v1→v2 で False**
     （後者は `rebuilt_region=True` が 0 行）。隣の CYS106 はどちらも False。
 
-    この対照を手元で再現したときの値（`spikes/out/r15_p2.py`）:
-    修正前は `v1→v2` で採用が v1・補完残基が空、修正後は両順序で
-    採用が v2・`R:106A` のみ。
+    手元で同じ対照を組んだときの値: 修正前は `v1→v2` で採用が v1・補完残基が
+    空、修正後は両順序で `R:106A` のみ（調査用スクリプトは追跡しない）。
 
     直し方は、採用した run を**全部**見て、それぞれの記録から確定した分を
-    入力残基 ID で束ねること。所属を記録した run を優先する。
+    入力残基 ID で束ねること。v1 はこの残基の所属を確定できない（部分集合で
+    106 と 106A が統合され候補が 2 つになる）ので、何も足さない。
     """
     import json
 
@@ -1639,6 +1639,126 @@ def test_the_rebuilt_flag_survives_a_v1_record_read_first(tmp_path: Path) -> Non
     for order, label in (([v2, v1], "v2→v1"), ([v1, v2], "v1→v2")):
         found = rebuilt_for(order)
         assert found == {residue_key("R", 106, "A")}, f"{label}: {sorted(found)}"
-    # 所属を記録した run を優先する（どちらの順でも）。
-    assert [run.run_id for run in _runs_with_trusted_map([v1, v2])] == ["v2"]
-    assert [run.run_id for run in _runs_with_trusted_map([v2, v1])] == ["v2"]
+    # **裏づけのある run はどれも捨てない**（捨てると、その run だけが保存して
+    # いる残基の補完が消える。16 巡目の指摘）。
+    assert [run.run_id for run in _runs_with_trusted_map([v1, v2])] == ["v1", "v2"]
+    assert [run.run_id for run in _runs_with_trusted_map([v2, v1])] == ["v2", "v1"]
+    # v1 は 106 / 106A を区別できないので、単独では何も確定しない。
+    assert rebuilt_for([v1]) == set()
+
+
+def test_a_replica_that_saved_the_residue_still_proves_the_rebuilt_atom(tmp_path: Path) -> None:
+    """**退行テスト。保存範囲の狭いレプリカが、広いレプリカの確定を消した。**
+
+    レビュー指摘 [P2]（16 巡目）: 所属を記録した run（`prep_residues`）を
+    優先したので、**v2 が 1 本あると v1 を丸ごと除いた**。保存範囲は run ごとに
+    違ってよい — 実測の対照では 10 Å 保存の v1（782 原子）が `R:LEU113` を含み、
+    2.5 Å 保存の v2（626 原子）は含まない。どちらも製品の `subset_selection`
+    による範囲である。
+
+    | 解析するレプリカ | CSV の `R:LEU113–L:PHE501` |
+    |---|---|
+    | v1 単独 | `rebuilt_region=True` |
+    | v2 単独 | LEU113 を保存しておらず該当行なし |
+    | v1→v2・v2→v1 | v1 由来の行が残るのに **False** |
+
+    **v2 がその残基を保存していないことは、v1 の CD1 が入力 PDB で観測された
+    根拠にならない。** 各 run で確定できた分（v2 は調製記録、v1 は所属が一意な
+    重原子だけ）を論理和で足す。
+    """
+    import json
+
+    import numpy as np
+
+    from kagigata.analysis.annotate import _rebuilt_residues, _runs_with_trusted_map
+    from kagigata.analysis.residue_metrics import residue_key
+    from kagigata.frame.inputframe import InputFrame
+    from kagigata.frame.subset import SUBSET_ATOMS_JSON
+
+    # 入力 PDB: LEU113 の CD1 だけが無い（調製で補われる重原子）。
+    input_pdb = tmp_path / "input.pdb"
+    input_pdb.write_text(
+        _pdb_lines(
+            [
+                ("R", 113, " ", "LEU", "N"),
+                ("R", 113, " ", "LEU", "CA"),
+                ("R", 113, " ", "LEU", "CB"),
+                ("L", 501, " ", "PHE", "CZ"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def replica(
+        name: str,
+        atoms: list[tuple[str, int, str, str, str]],
+        atom_map: dict[int, int],
+        *,
+        prep: list[list[Any]] | None,
+    ) -> Any:
+        job = tmp_path / name
+        job.mkdir()
+        (job / "subset.pdb").write_text(_pdb_lines(atoms), encoding="utf-8")
+        payload: dict[str, Any] = {
+            "format": 2 if prep else 1,
+            "n_atoms": len(atoms),
+            "system_indices": list(range(len(atoms))),
+        }
+        if prep:
+            payload["prep_residues"] = prep
+        (job / SUBSET_ATOMS_JSON).write_text(json.dumps(payload), encoding="utf-8")
+        frame = InputFrame(
+            input_pdb=str(input_pdb),
+            input_pdb_sha256="",
+            atom_map=atom_map,
+            input_positions=np.zeros((4, 3)),
+            n_topology_atoms=len(atoms),
+            provenance={
+                "note": "subset_atoms.json と調製時の対応を継いだ",
+                "n_subset_ambiguous": 0,
+            },
+        )
+        return type(
+            "R",
+            (),
+            {"run_id": name, "input_frame": frame, "topology": str(job / "subset.pdb")},
+        )()
+
+    # v1: LEU113 を保存している（CD1 は入力に無い）。所属の記録は持たない。
+    v1 = replica(
+        "v1",
+        [
+            ("R", 113, " ", "LEU", "N"),
+            ("R", 113, " ", "LEU", "CA"),
+            ("R", 113, " ", "LEU", "CB"),
+            ("R", 113, " ", "LEU", "CD1"),
+            ("L", 501, " ", "PHE", "CZ"),
+        ],
+        {0: 0, 1: 1, 2: 2, 4: 3},
+        prep=None,
+    )
+    # v2: 保存範囲が狭く LEU113 を含まない。所属は記録している。
+    v2 = replica(
+        "v2",
+        [("L", 501, " ", "PHE", "CZ")],
+        {0: 3},
+        prep=[["L", 501, "", "PHE", "CZ"]],
+    )
+
+    def rebuilt_for(order: list[Any]) -> set[str]:
+        """`annotate` が行う束ね方（採用した run の論理和）。"""
+        found: set[str] = set()
+        for run in _runs_with_trusted_map(order):
+            found |= _rebuilt_residues(
+                run,
+                chain_of=lambda atom: str(getattr(atom, "chainID", "") or "R"),
+                element_of=lambda atom: str(getattr(atom, "name", ""))[:1],
+            )
+        return found
+
+    expected = {residue_key("R", 113)}
+    assert rebuilt_for([v1]) == expected, "v1 単独で補完を確定できていない"
+    assert rebuilt_for([v2]) == set(), "保存していない残基に印が付いている"
+    for order, label in (([v1, v2], "v1→v2"), ([v2, v1], "v2→v1")):
+        found = rebuilt_for(order)
+        assert found == expected, f"{label}: {sorted(found)}"
