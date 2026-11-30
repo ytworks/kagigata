@@ -23,7 +23,14 @@ from typing import Any
 
 from ..errors import ExitCode, KagigataError
 from ..files import read_json
-from ..io.frames import FRAMES_NAME, read_frames
+from ..io.frames import (
+    COVERAGE_NAME,
+    FRAMES_FORMAT,
+    FRAMES_NAME,
+    REQUIRED_FRAME_COLUMNS,
+    read_coverage,
+    read_frames,
+)
 
 #: `gc --level` が消すもの。**軽い方へ向かって消す。**
 #:
@@ -156,13 +163,64 @@ def _frame_record_problems(root: Path, only: str | None = None) -> list[str]:
         except Exception as error:  # 壊れた parquet / 途中まで書かれた CSV
             problems.append(f"{row_dir.name}: {FRAMES_NAME} が読めない（{type(error).__name__}）")
             continue
-        covered = {str(record.get("run_id") or "") for record in records}
         wanted = _runs_with_trajectories(row_dir)
-        uncovered = sorted(wanted - covered)
+
+        # **記録の形式を確かめる。** 古い形式は原子対・幾何の列が無いので、
+        # 別のカットオフでの再解析ができない（レビュー指摘 [P1]）。
+        if records:
+            missing_columns = sorted(set(REQUIRED_FRAME_COLUMNS) - set(records[0]))
+            if missing_columns:
+                problems.append(
+                    f"{row_dir.name}: 記録に列が足りない（{', '.join(missing_columns[:4])}）。"
+                    "幾何を再現できないので軌道を残す"
+                )
+                continue
+
+        # **何フレーム解析したかを宣言と突き合わせる。**
+        #
+        # レビュー指摘 [P1]: run ID があるかだけを見ていたので、**40 フレームの
+        # 軌道に対してフレーム 0 だけを記録しても `gc` が軌道を消せた**。
+        # 記録だけでは書き漏らしと「接触が無かった」の区別が付かないので、
+        # 解析した側が `frames_coverage.json` に宣言する。
+        coverage = read_coverage(exports / COVERAGE_NAME)
+        declared = {str(name): int(count) for name, count in (coverage.get("runs") or {}).items()}
+        if not declared:
+            problems.append(
+                f"{row_dir.name}: {COVERAGE_NAME} が無い（何フレーム解析したか分からない）。"
+                f"`analyze --reanalyze` で作り直すこと"
+            )
+            continue
+        if int(coverage.get("format") or 0) < FRAMES_FORMAT:
+            problems.append(
+                f"{row_dir.name}: 記録の形式が古い"
+                f"（{coverage.get('format')} < {FRAMES_FORMAT}）。"
+                "`analyze --reanalyze` で作り直すこと"
+            )
+            continue
+
+        uncovered = sorted(wanted - set(declared))
         if uncovered:
             problems.append(
-                f"{row_dir.name}: 記録に無い run の軌道がある（{', '.join(uncovered[:3])}）"
+                f"{row_dir.name}: 解析していない run の軌道がある（{', '.join(uncovered[:3])}）"
             )
+            continue
+
+        # **フレームの数まで照合する。** 接触 0 のフレームも 1 行書く設計なので、
+        # 記録に出る相異なるフレーム数は宣言と一致するはずである。
+        seen_frames: dict[str, set[int]] = {}
+        for record in records:
+            run_id = str(record.get("run_id") or "")
+            try:
+                seen_frames.setdefault(run_id, set()).add(int(record.get("frame")))
+            except (TypeError, ValueError):
+                continue
+        short = [
+            f"{run_id}: 記録 {len(seen_frames.get(run_id, ()))} / 解析 {count} フレーム"
+            for run_id, count in sorted(declared.items())
+            if run_id in wanted and len(seen_frames.get(run_id, ())) < count
+        ]
+        if short:
+            problems.append(f"{row_dir.name}: 記録が解析したフレームを覆っていない（{short[0]}）")
     return problems
 
 
@@ -170,6 +228,18 @@ def _frame_record_problems(root: Path, only: str | None = None) -> list[str]:
 #: 掃除しない。`interrupted` と `abandoned` は `completed_ns` から続ける経路が
 #: あり、`state.xml.gz` と既存の `traj.*.xtc` がその入力である。
 UNFINISHED_JOB_STATES = ("pending", "claimed", "running", "interrupted", "abandoned")
+
+#: **進捗があるなら掃除しない状態。** `failed` でも `completed_ns > 0` なら
+#: `state.xml.gz` から続けられるので、消すと**記録上の進捗だけが残る**。
+#:
+#: レビュー指摘 [P1]: 完了レプリカと `failed, completed_ns=5` が同じ行にあると
+#: `--keep analysis` が失敗レプリカの再開状態を消していた（実測で再現）。
+#: 再投入すると「5 ns まで進んだ」という記録はあるのに続ける先が無く、
+#: **最初からやり直す**ことになる（100 ns なら数時間）。
+#:
+#: `failed` を無条件に保護しないのは、1 フレームも進まずに落ちたジョブの
+#: 空のチェックポイントまで残すと `analysis` が何も空けなくなるため。
+RESUMABLE_IF_PROGRESSED = ("failed",)
 
 
 def _unfinished_job_dirs(root: Path) -> list[Path]:
@@ -185,14 +255,58 @@ def _unfinished_job_dirs(root: Path) -> list[Path]:
     unfinished: list[Path] = []
     for state_path in root.rglob("job.json"):
         try:
-            state = str(read_json(state_path).get("state") or "")
+            record = read_json(state_path)
         except (OSError, ValueError):
             # 読めない記録は「確定していない」に倒す。**消す側に倒さない。**
             unfinished.append(state_path.parent)
             continue
+        state = str(record.get("state") or "")
         if state in UNFINISHED_JOB_STATES:
             unfinished.append(state_path.parent)
+            continue
+        # **進捗のある `failed` も保護する。** `completed_ns > 0` なら
+        # `state.xml.gz` から続けられるので、消すと記録上の進捗だけが残る
+        # （レビュー指摘 [P1]、実測で再現）。
+        if state in RESUMABLE_IF_PROGRESSED:
+            try:
+                progressed = float(record.get("completed_ns") or 0.0) > 0.0
+            except (TypeError, ValueError):
+                progressed = True  # 読めないなら保護側に倒す
+            if progressed:
+                unfinished.append(state_path.parent)
     return unfinished
+
+
+def resume_point_problems(root: Path) -> list[str]:
+    """**再開点と記録上の進捗が食い違っているジョブ。**
+
+    レビュー指摘 [P1] の後半（「再開点と進捗の整合も検査してください」）。
+    `completed_ns > 0` と書いてあるのに `state.xml.gz` が無いジョブは、
+    再投入しても続けられない — それでも記録は「5 ns まで進んだ」と言う。
+    どちらが正しいか機械には決められないので、**名指しして出す**。
+
+    `status` と `gc --dry-run` がこれを返すので、再投入する前に気付ける。
+    """
+    problems: list[str] = []
+    for state_path in sorted(root.rglob("job.json")):
+        try:
+            record = read_json(state_path)
+        except (OSError, ValueError):
+            continue
+        try:
+            completed = float(record.get("completed_ns") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if completed <= 0.0:
+            continue
+        if (state_path.parent / "state.xml.gz").exists():
+            continue
+        job = record.get("job_id") or state_path.parent.name
+        problems.append(
+            f"{job}: completed_ns={completed} と記録されているが state.xml.gz が無い"
+            "（再投入しても続けられない）"
+        )
+    return problems
 
 
 def _matching(root: Path, patterns: tuple[str, ...]) -> list[Path]:
@@ -278,6 +392,11 @@ def collect_garbage(
         "freed_gb": round(freed / 1024**3, 4),
         "files": removed[:50],
         "n_files_listed": min(len(removed), 50),
+        # **再開点の食い違いを出す。** `completed_ns > 0` なのに
+        # `state.xml.gz` が無いジョブは、再投入しても続けられない
+        # （レビュー指摘 [P1]）。掃除で作らないようにしたうえで、
+        # 既にそうなっている run を見えるようにする。
+        "resume_point_problems": resume_point_problems(root),
         "note": (
             "出力 CSV と副産物には触らない。`results` は軌道も消すので、"
             "別の相互作用検出スキームで再解析はできなくなる"
@@ -288,9 +407,11 @@ def collect_garbage(
 __all__ = [
     "CHECKPOINT_GLOBS",
     "GC_LEVELS",
+    "RESUMABLE_IF_PROGRESSED",
     "TRAJECTORY_GLOBS",
     "UNFINISHED_JOB_STATES",
     "PostRunError",
     "collect_garbage",
     "collect_garbage_for_rows",
+    "resume_point_problems",
 ]

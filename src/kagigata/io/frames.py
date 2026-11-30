@@ -57,6 +57,62 @@ FRAME_COLUMNS: tuple[str, ...] = (
 
 FRAMES_NAME = "frames.parquet"
 
+#: 網羅性の記録。`frames.parquet` の隣に置く。
+COVERAGE_NAME = "frames_coverage.json"
+
+#: 記録の形式。**列を増やしたら上げる。** `gc` が「古い形式で原子対・幾何の
+#: 列が足りない記録」を受け取らないようにするための番号（レビュー指摘 [P1]）。
+FRAMES_FORMAT = 2
+
+#: この列が無い記録は使えない。**再解析に必須の列だけ**を挙げる。
+#: 統計を再計算するには (run, frame) と成立・幾何・関与原子が要る。
+REQUIRED_FRAME_COLUMNS: tuple[str, ...] = (
+    "run_id",
+    "frame",
+    "present",
+    "strict",
+    "distance_a",
+    "angle_deg",
+    "protein_atoms",
+    "ligand_atoms",
+)
+
+
+def write_coverage(path: str | Path, frames_by_run: dict[str, int]) -> Path:
+    """**何を解析したか**を書く。`gc` がこれと記録を突き合わせる。
+
+    レビュー指摘 [P1]: 記録に run ID があるかだけを見ていたので、
+    **40 フレームの軌道に対してフレーム 0 だけを記録しても軌道を消せた**。
+    「どれだけ解析したか」は記録からは分からない（接触 0 のフレームも書くが、
+    書き漏らしと区別が付かない）ので、解析した側が宣言する。
+    """
+    from ..files import atomic_write_json
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        target,
+        {
+            "format": FRAMES_FORMAT,
+            "columns": list(FRAME_COLUMNS),
+            "runs": {str(name): int(count) for name, count in frames_by_run.items()},
+        },
+    )
+    return target
+
+
+def read_coverage(path: str | Path) -> dict[str, Any]:
+    """網羅性の記録を読む。無ければ空の辞書。"""
+    from ..files import read_json
+
+    target = Path(path)
+    if not target.exists():
+        return {}
+    try:
+        return read_json(target)
+    except (OSError, ValueError):
+        return {}
+
 
 def frame_rows(groups: list[Any]) -> list[dict[str, Any]]:
     """束から**観測単位**の行を作る。
@@ -187,4 +243,15 @@ def read_frames(path: str | Path) -> list[dict[str, Any]]:
         return list(csv.DictReader(handle))
 
 
-__all__ = ["FRAMES_NAME", "FRAME_COLUMNS", "frame_rows", "read_frames", "write_frames"]
+__all__ = [
+    "COVERAGE_NAME",
+    "FRAMES_FORMAT",
+    "FRAMES_NAME",
+    "FRAME_COLUMNS",
+    "REQUIRED_FRAME_COLUMNS",
+    "frame_rows",
+    "read_coverage",
+    "read_frames",
+    "write_coverage",
+    "write_frames",
+]

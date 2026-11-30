@@ -78,7 +78,7 @@ def _run_dir(tmp_path: Path, rows: list[dict[str, Any]], *, with_frames: bool = 
     `with_frames` は `frames.parquet` を置くかどうか。**`gc --level results` は
     これが無いと軌道を消さない**（消すと統計が復元不能になるため）。
     """
-    from kagigata.io.frames import FRAMES_NAME, write_frames
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
 
     run_dir = tmp_path / "out"
     exports = run_dir / "rows" / "r1" / "exports"
@@ -86,6 +86,9 @@ def _run_dir(tmp_path: Path, rows: list[dict[str, Any]], *, with_frames: bool = 
     write_csv(exports / "pharmacophores.csv", rows)
     if with_frames:
         write_frames(exports / FRAMES_NAME, _frame_records("r1/pose_0/rep_0"))
+        # **何フレーム解析したかの宣言も要る。** `gc` は記録のフレーム数を
+        # これと突き合わせる（レビュー指摘 [P1]）。
+        write_coverage(exports / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
     return run_dir
 
 
@@ -570,13 +573,16 @@ def test_reanalysis_refuses_a_run_whose_trajectories_were_collected(tmp_path: Pa
     「掃除したら再解析できない」は仕様であり、`gc` の `note` にも書いてある。
     """
     pytest.importorskip("prolif")
-    from kagigata.io.frames import FRAMES_NAME, write_frames
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
     from kagigata.runner.postrun import collect_garbage, reanalyze
 
     directory, row_id = _synthetic_run(tmp_path / "out")
     write_frames(
         directory.row_dir(row_id) / "exports" / FRAMES_NAME,
         _frame_records(f"{row_id}/pose_0/rep_0"),
+    )
+    write_coverage(
+        directory.row_dir(row_id) / "exports" / COVERAGE_NAME, {f"{row_id}/pose_0/rep_0": 1}
     )
     collect_garbage(tmp_path / "out", "results")
     with pytest.raises(PostRunError, match="軌道"):
@@ -620,7 +626,7 @@ def test_keep_does_not_delete_trajectories_of_failed_rows(tmp_path: Path) -> Non
 
     成果物が確定した行だけを掃除する。
     """
-    from kagigata.io.frames import FRAMES_NAME, write_frames
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
     from kagigata.runner.postrun import collect_garbage_for_rows
 
     run_dir = _run_dir(tmp_path, SAMPLE, with_frames=True)
@@ -637,6 +643,7 @@ def test_keep_does_not_delete_trajectories_of_failed_rows(tmp_path: Path) -> Non
     write_frames(
         run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, _frame_records("r1/pose_0/rep_0")
     )
+    write_coverage(run_dir / "rows" / "r1" / "exports" / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
 
     collect_garbage_for_rows(run_dir, "results", row_ids=["r1"])
 
@@ -665,7 +672,7 @@ def test_gc_refuses_when_the_records_do_not_cover_every_trajectory(tmp_path: Pat
 
     記録が覆っていない run の軌道があるなら、消してはいけない。
     """
-    from kagigata.io.frames import FRAMES_NAME, write_frames
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
 
     run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
     covered = _with_artifacts(run_dir)
@@ -681,8 +688,9 @@ def test_gc_refuses_when_the_records_do_not_cover_every_trajectory(tmp_path: Pat
     write_frames(
         run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, _frame_records("r1/pose_0/rep_0")
     )
+    write_coverage(run_dir / "rows" / "r1" / "exports" / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
 
-    with pytest.raises(PostRunError, match="記録に無い run"):
+    with pytest.raises(PostRunError, match="解析していない run"):
         collect_garbage(run_dir, "results")
     assert covered["trajectory"].exists(), "拒否したのに軌道を消している"
     assert uncovered.exists()
@@ -691,6 +699,10 @@ def test_gc_refuses_when_the_records_do_not_cover_every_trajectory(tmp_path: Pat
     write_frames(
         run_dir / "rows" / "r1" / "exports" / FRAMES_NAME,
         _frame_records("r1/pose_0/rep_0", "r1/pose_0/rep_1"),
+    )
+    write_coverage(
+        run_dir / "rows" / "r1" / "exports" / COVERAGE_NAME,
+        {"r1/pose_0/rep_0": 1, "r1/pose_0/rep_1": 1},
     )
     collect_garbage(run_dir, "results")
     assert not covered["trajectory"].exists()
@@ -743,12 +755,14 @@ def test_gc_keeps_an_interrupted_replica_in_an_otherwise_done_row(tmp_path: Path
         encoding="utf-8",
     )
 
-    from kagigata.io.frames import FRAMES_NAME, write_frames
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
 
     write_frames(
         run_dir / "rows" / "r1" / "exports" / FRAMES_NAME,
         _frame_records("r1/pose_0/rep_0"),
     )
+    # 中断レプリカは解析していないので宣言に入らない（入れてはいけない）。
+    write_coverage(run_dir / "rows" / "r1" / "exports" / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
 
     collect_garbage_for_rows(run_dir, "results", row_ids=["r1"])
 
@@ -769,11 +783,12 @@ def test_gc_protects_a_job_record_it_cannot_read(tmp_path: Path) -> None:
     paths = _with_artifacts(run_dir, state="done")
     paths["job_record"].write_bytes(b"\x00 not json")
 
-    from kagigata.io.frames import FRAMES_NAME, write_frames
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
 
     write_frames(
         run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, _frame_records("r1/pose_0/rep_0")
     )
+    write_coverage(run_dir / "rows" / "r1" / "exports" / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
     collect_garbage(run_dir, "results")
     assert paths["trajectory"].exists(), "状態が読めないジョブの軌道を消した"
 
@@ -956,3 +971,223 @@ def test_rerank_keeps_subsites_of_one_interaction_at_one_rank(tmp_path: Path) ->
     # `rank_within_type` も相互作用の単位（サブサイトで増えない）。
     within = {item["interaction_id"]: item["rank_within_type"] for item in written}
     assert within["A57-Hydrophobic-c0-s0"] == within["A57-Hydrophobic-c0-s1"], within
+
+
+def test_gc_counts_the_frames_not_just_the_run_ids(tmp_path: Path) -> None:
+    """**退行テスト。40 フレームの軌道にフレーム 0 だけの記録で軌道を消せた。**
+
+    レビュー指摘 [P1] `runner/retention.py:159`: run ID があるかだけを見ていた。
+    記録だけでは「書き漏らし」と「接触が無かった」の区別が付かない（接触 0 の
+    フレームも 1 行書く設計なので）。だから**解析した側が
+    `frames_coverage.json` に宣言**し、`gc` が突き合わせる。
+    """
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
+    paths = _with_artifacts(run_dir)
+    exports = run_dir / "rows" / "r1" / "exports"
+
+    # 40 フレーム解析したと宣言しつつ、記録は 1 フレームだけ。
+    write_frames(exports / FRAMES_NAME, _frame_records("r1/pose_0/rep_0"))
+    write_coverage(exports / COVERAGE_NAME, {"r1/pose_0/rep_0": 40})
+
+    with pytest.raises(PostRunError, match="覆っていない"):
+        collect_garbage(run_dir, "results")
+    assert paths["trajectory"].exists(), "拒否したのに軌道を消している"
+
+    # 宣言と一致すれば通る（偽の拒否をしない）。
+    write_coverage(exports / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
+    collect_garbage(run_dir, "results")
+    assert not paths["trajectory"].exists()
+
+
+def test_gc_refuses_a_record_in_the_old_format(tmp_path: Path) -> None:
+    """**原子対・幾何の列が無い古い記録では軌道を消さない。**
+
+    レビュー指摘 [P1]: 「旧形式で原子対・幾何の列が足りない場合も通ります」。
+    別のカットオフで再解析するには、どの原子対が何 Å だったかが要る。
+    """
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
+    paths = _with_artifacts(run_dir)
+    exports = run_dir / "rows" / "r1" / "exports"
+
+    # 列を落とした記録（`protein_atoms` / `distance_a` が無い）。
+    old = [
+        {
+            key: value
+            for key, value in record.items()
+            if key not in ("protein_atoms", "ligand_atoms", "distance_a", "angle_deg")
+        }
+        for record in _frame_records("r1/pose_0/rep_0")
+    ]
+    import csv as _csv
+
+    path = exports / "frames.csv"
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = _csv.DictWriter(handle, fieldnames=list(old[0]))
+        writer.writeheader()
+        writer.writerows(old)
+    write_coverage(exports / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})
+
+    with pytest.raises(PostRunError, match="列が足りない"):
+        collect_garbage(run_dir, "results")
+    assert paths["trajectory"].exists()
+
+    # 現行形式なら通る。
+    write_frames(exports / FRAMES_NAME, _frame_records("r1/pose_0/rep_0"))
+    collect_garbage(run_dir, "results")
+    assert not paths["trajectory"].exists()
+
+
+def test_keep_analysis_preserves_a_failed_replica_that_made_progress(tmp_path: Path) -> None:
+    """**退行テスト。進捗のある失敗レプリカの再開状態を消していた。**
+
+    レビュー指摘 [P1] `runner/retention.py:172`: 完了レプリカと
+    `failed, completed_ns=5` が同じ行にあると、`--keep analysis` が失敗
+    レプリカの `state.xml.gz` を消した。再投入すると**「5 ns まで進んだ」
+    という記録だけが残り、続ける先が無い**（100 ns なら数時間がやり直し）。
+    """
+    import json as _json
+
+    from kagigata.runner.postrun import collect_garbage_for_rows
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=True)
+    done = _with_artifacts(run_dir, state="done")
+
+    failed = run_dir / "rows" / "r1" / "md" / "pose_0" / "rep_1"
+    failed.mkdir(parents=True)
+    keep_state = failed / "state.xml.gz"
+    keep_state.write_bytes(b"x" * 1024)
+    (failed / "job.json").write_text(
+        _json.dumps({"state": "failed", "completed_ns": 5.0, "attempts": 2}), encoding="utf-8"
+    )
+
+    collect_garbage_for_rows(run_dir, "analysis", row_ids=["r1"])
+
+    assert not done["checkpoint"].exists(), "完了したジョブのチェックポイントが残っている"
+    assert keep_state.exists(), (
+        "**進捗のある失敗レプリカの再開状態を消した**（記録上の進捗だけが残る）"
+    )
+
+
+def test_a_failed_replica_with_no_progress_is_cleaned(tmp_path: Path) -> None:
+    """**1 フレームも進まずに落ちたジョブは掃除する。**
+
+    `failed` を無条件に保護すると、空のチェックポイントまで残って
+    `analysis` が何も空けなくなる。保護の根拠は「続けられる進捗がある」こと。
+    """
+    import json as _json
+
+    from kagigata.runner.postrun import collect_garbage_for_rows
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=True)
+    _with_artifacts(run_dir, state="done")
+
+    failed = run_dir / "rows" / "r1" / "md" / "pose_0" / "rep_1"
+    failed.mkdir(parents=True)
+    state = failed / "state.xml.gz"
+    state.write_bytes(b"x" * 1024)
+    (failed / "job.json").write_text(
+        _json.dumps({"state": "failed", "completed_ns": 0.0, "attempts": 3}), encoding="utf-8"
+    )
+
+    collect_garbage_for_rows(run_dir, "analysis", row_ids=["r1"])
+    assert not state.exists(), "進捗の無い失敗ジョブのチェックポイントが残っている"
+
+
+def test_gc_reports_a_progress_record_without_a_resume_point(tmp_path: Path) -> None:
+    """**再開点と記録上の進捗の食い違いを名指しする。**
+
+    `completed_ns > 0` と書いてあるのに `state.xml.gz` が無いジョブは、
+    再投入しても続けられない。どちらが正しいか機械には決められないので、
+    結果に出して再投入前に気付けるようにする。
+    """
+    import json as _json
+
+    from kagigata.runner.postrun import collect_garbage
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=True)
+    _with_artifacts(run_dir, state="done")
+    broken = run_dir / "rows" / "r1" / "md" / "pose_0" / "rep_1"
+    broken.mkdir(parents=True)
+    (broken / "job.json").write_text(
+        _json.dumps({"state": "interrupted", "completed_ns": 59.6, "job_id": "r1/pose_0/rep_1"}),
+        encoding="utf-8",
+    )
+
+    result = collect_garbage(run_dir, "analysis", dry_run=True)
+    assert any("state.xml.gz が無い" in problem for problem in result["resume_point_problems"]), (
+        result["resume_point_problems"]
+    )
+
+
+def test_reanalysis_refuses_when_the_csv_points_at_another_pdb(tmp_path: Path) -> None:
+    """**退行テスト。CSV の参照先を別の PDB に変えると素通りしていた。**
+
+    レビュー指摘 [P1] `runner/postrun.py:376`: 実行後に CSV の参照先を
+    12 Å 平行移動した別の PDB に変えると、manifest の入力 SHA と違うのに
+    **旧軌道と新しい参照先が出力処理へ渡った**。`check_reference_unchanged`
+    は pose の provenance に記録した**古いパス**を見るので、CSV が別の
+    ファイルを指すように変わった場合は捕まえられなかった。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.runner.postrun import reanalyze
+
+    _directory, row_id = _synthetic_run(tmp_path / "out")
+    reanalyze(tmp_path / "out")  # まずは通ること
+
+    # 12 Å 平行移動した別の PDB を作り、CSV の参照先をそちらへ変える。
+    original = (tmp_path / "reference.pdb").read_text(encoding="utf-8")
+    moved_lines = []
+    for line in original.splitlines():
+        if line.startswith(("ATOM", "HETATM")):
+            x = float(line[30:38]) + 12.0
+            line = f"{line[:30]}{x:8.3f}{line[38:]}"
+        moved_lines.append(line)
+    other = tmp_path / "moved.pdb"
+    other.write_text("\n".join(moved_lines) + "\n", encoding="utf-8")
+
+    csv_path = tmp_path / "out" / "in.csv"
+    csv_path.write_text(
+        f"ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS\n{row_id},{other},B,A\n", encoding="utf-8"
+    )
+
+    with pytest.raises(PostRunError, match="中身が変わっている"):
+        reanalyze(tmp_path / "out")
+
+
+def test_a_system_prepared_at_another_ph_is_not_reused(tmp_path: Path) -> None:
+    """**退行テスト。pH 7.4 で調製した系が pH 5.0 指定で再利用された。**
+
+    レビュー指摘 [P1]: プロトン化は**結果ではなく仮定**であり、His の誤りは
+    Donor と Acceptor を反転させる（`config/blocks.py` の `prep.ph` の説明）。
+    設定を変えたのに古い系を使い回すと、**設定したつもりの条件で計算して
+    いない**。
+    """
+    from kagigata.config import Config
+    from kagigata.prep.reference import ReferenceChanged, check_prep_conditions_unchanged
+
+    stored = {"ph": 7.4, "keep_waters": False}
+    # 同じ条件なら通る。
+    check_prep_conditions_unchanged(stored, Config(), row_id="p1")
+
+    with pytest.raises(ReferenceChanged, match=r"prep\.ph") as caught:
+        check_prep_conditions_unchanged(
+            stored,
+            Config(prep={"ph": 5.0}),  # type: ignore[arg-type]
+            row_id="p1",
+        )
+    assert "p1" in str(caught.value)
+
+    # 結晶水の扱いも条件（軌道の中身が変わる）。
+    with pytest.raises(ReferenceChanged, match="keep_waters"):
+        check_prep_conditions_unchanged(
+            stored,
+            Config(prep={"keep_waters": True}),  # type: ignore[arg-type]
+            row_id="p1",
+        )
+
+    # 条件を残す前に作られた系は素通しする（古い run を壊さない）。
+    check_prep_conditions_unchanged(None, Config(prep={"ph": 5.0}), row_id="p1")  # type: ignore[arg-type]

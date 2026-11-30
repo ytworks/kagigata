@@ -278,7 +278,13 @@ def analyse_and_export(
     from ..exports.kagiana_query import write_queries_per_mode
     from ..exports.pymol_out import write_pymol
     from ..exports.sidecar import build_provenance, write_provenance
-    from ..io.frames import FRAMES_NAME, frame_rows, write_frames
+    from ..io.frames import (
+        COVERAGE_NAME,
+        FRAMES_NAME,
+        frame_rows,
+        write_coverage,
+        write_frames,
+    )
     from ..stages.analyze import analyze
 
     target_ns = row.md_ns or config.md.ns
@@ -293,6 +299,8 @@ def analyse_and_export(
     frame_records: list[dict[str, Any]] = []
     diagnostics: dict[str, Any] = {}
     versions: dict[str, str] = {}
+    # run ごとに解析したフレーム数。 に書く。
+    coverage: dict[str, int] = {}
     n_ranked = 0
     n_runs_analyzed = 0
     for pose_index in sorted(inputs_by_pose):
@@ -317,6 +325,7 @@ def analyse_and_export(
         rows_by_pose[pose_index] = pose_rows
         rows.extend(pose_rows)
         frame_records.extend(frame_rows([item.group for item in analysis.ranked]))
+        coverage.update(analysis.frames_by_run)
     analysis_versions = versions
     csv_path = write_csv(exports / "pharmacophores.csv", rows)
     pml_path = write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
@@ -326,6 +335,11 @@ def analyse_and_export(
     # （レビュー指摘 [P1]）。集計 CSV だけでは共起・寿命・別のブロック長での
     # 信頼区間を復元できない。
     frames_path = write_frames(exports / FRAMES_NAME, frame_records)
+    # **何を解析したかを宣言する。** `gc --level results` はこれと記録を
+    # 突き合わせてから軌道を消す（レビュー指摘 [P1]: 記録に run ID があるか
+    # だけを見ていたので、40 フレームの軌道にフレーム 0 だけの記録でも
+    # 消せた）。棄却された run は入らない（記録にも出ない）。
+    write_coverage(exports / COVERAGE_NAME, coverage)
 
     # **kagiana のクエリは結合モードごとに出す。** 1 つにまとめると、
     # ポーズごとに 1 から振り直した順位が混ざり、**実際には共存しなかった点が

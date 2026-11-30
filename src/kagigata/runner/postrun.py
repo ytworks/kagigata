@@ -373,6 +373,32 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
         )
 
     config = load_config(str(root / "resolved_config.yaml"), {})
+
+    # **入力 CSV が変わっていたら再解析しない。**
+    #
+    # レビュー指摘 [P1]: 実行後に CSV の参照先を別の PDB（12 Å 平行移動）へ
+    # 変えると、manifest の入力 SHA と違うのに**旧軌道と新しい参照先が
+    # 出力処理へ渡った**。`check_reference_unchanged` は pose の provenance に
+    # 記録した**古いパス**を見るので、CSV が別のファイルを指すように変わった
+    # 場合は捕まえられない。manifest の SHA はまさにそのために記録してある。
+    if manifest.input_sha256:
+        from ..files import sha256_of
+
+        try:
+            actual = sha256_of(manifest.input_path)
+        except OSError:
+            actual = ""
+        if actual and actual != manifest.input_sha256:
+            raise PostRunError(
+                "input_changed",
+                f"入力 {manifest.input_path} の中身が変わっている"
+                f"（記録 {manifest.input_sha256[:12]}… / 現在 {actual[:12]}…）。"
+                "軌道は記録時の入力から作られているので、"
+                "**新しい入力の結果として説明することになる**",
+                "別の出力先を指定するか、入力を元に戻すこと。"
+                "意図して作り直すなら `kagigata run --force-rerun prep` を使うこと",
+            )
+
     report = validate_file(manifest.input_path, manifest.mode)
     rows = [row for row in report.rows if row_id is None or row.row_id == row_id]
     if not rows:
@@ -400,11 +426,24 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
         # `coord_frame=input_pdb` と言って新しい PDB の座標系で説明される
         # （数 Å ずれる形の壊れ方。計画 §15）。
         for pose in poses:
+            recorded = _FrameSha(str((pose.provenance or {}).get("input_pdb_sha256") or ""))
+            # (a) 記録したパスの**中身**が変わっていないか。
             check_reference_unchanged(
-                _FrameSha(str((pose.provenance or {}).get("input_pdb_sha256") or "")),
+                recorded,
                 (pose.provenance or {}).get("input_pdb") or row.pdb_path,
                 row_id=row.row_id,
                 what="保存した軌道と原子対応",
+            )
+            # (b) **いまの CSV が指す PDB**が、記録した構造と同じか。
+            #
+            # レビュー指摘 [P1]: CSV の参照先を別の PDB に変えると (a) は
+            # 素通りする（古いパスは変わっていないので）。軌道は古い構造から
+            # 作られているのに、出力は新しい参照先の座標系で説明される。
+            check_reference_unchanged(
+                recorded,
+                row.pdb_path,
+                row_id=row.row_id,
+                what="保存した軌道と原子対応（CSV の参照先が指す構造）",
             )
 
         # **ジョブの状態は読むだけ。** `md_jobs_for` は書く側なので呼ばない

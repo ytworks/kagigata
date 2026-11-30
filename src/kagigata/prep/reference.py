@@ -50,4 +50,49 @@ def check_reference_unchanged(frame: Any, pdb_path: str | Path, *, row_id: str, 
     )
 
 
-__all__ = ["ReferenceChanged", "check_reference_unchanged"]
+#: 系を使い回す前に一致していなければならない調製条件。
+#:
+#: レビュー指摘 [P1]: **pH 7.4 で調製した系が pH 5.0 指定で再利用された**。
+#: プロトン化は「結果ではなく仮定」であり、His の誤りは Donor と Acceptor を
+#: 反転させる（`config/blocks.py` の `prep.ph` の説明）。設定を変えたのに
+#: 古い系を使い回すと、**設定したつもりの条件で計算していない**。
+PREP_CONDITION_KEYS: tuple[str, ...] = ("ph", "keep_waters")
+
+
+def check_prep_conditions_unchanged(
+    stored: dict[str, Any] | None, config: Any, *, row_id: str
+) -> None:
+    """保存した系の調製条件が、いまの設定と同じであることを確かめる。
+
+    `stored` は `prep/store.py` が残した `meta["prep"]`。条件を残す前に
+    作られた系は素通しする（古い run を壊さない）。
+    """
+    if not stored:
+        return
+    current = {"ph": float(config.prep.ph), "keep_waters": bool(config.prep.keep_waters)}
+    for key in PREP_CONDITION_KEYS:
+        if key not in stored:
+            continue
+        was, now = stored[key], current[key]
+        if isinstance(now, float):
+            if abs(float(was) - now) < 1e-9:
+                continue
+        elif bool(was) == now:
+            continue
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 保存した系は prep.{key}={was} で作られている（いまの設定は {now}）。"
+            "**設定したつもりの条件で計算していない**ことになる"
+            "（プロトン化は仮定であり、His の誤りは Donor と Acceptor を反転させる）",
+            "別の出力先を指定するか、設定を戻すこと。"
+            "意図して作り直すなら `--force-rerun prep` を使うこと",
+            locus={"row": row_id, "setting": f"prep.{key}", "stored": was, "config": now},
+        )
+
+
+__all__ = [
+    "PREP_CONDITION_KEYS",
+    "ReferenceChanged",
+    "check_prep_conditions_unchanged",
+    "check_reference_unchanged",
+]

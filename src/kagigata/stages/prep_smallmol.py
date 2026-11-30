@@ -119,8 +119,12 @@ def _build_pose(
     """1 ポーズぶんの系を組んで置き、`PoseSpec` を返す。"""
     from ..engines.backend import get_backend
     from ..engines.poses import pose_coordinates, pose_to_rdkit
+    from ..files import read_json
     from ..frame.inputframe import FRAME_JSON, InputFrame, build_input_frame
-    from ..prep.reference import check_reference_unchanged
+    from ..prep.reference import (
+        check_prep_conditions_unchanged,
+        check_reference_unchanged,
+    )
     from ..prep.store import META_JSON, save_built
     from ..prep.system import build_system, prepare_protein
 
@@ -137,6 +141,9 @@ def _build_pose(
         check_reference_unchanged(
             frame, row.pdb_path, row_id=row.row_id, what="保存した系と原子対応"
         )
+        # **調製条件も照合する**（PPI と同じ理由。レビュー指摘 [P1]）。
+        stored_meta = read_json(system_dir / META_JSON) if (system_dir / META_JSON).exists() else {}
+        check_prep_conditions_unchanged(stored_meta.get("prep"), config, row_id=row.row_id)
         jsonio.progress(
             "prep_smallmol_reuse", row=row.row_id, pose=pose.pose_index, system_dir=str(system_dir)
         )
@@ -165,7 +172,6 @@ def _build_pose(
         )
 
     topology, positions = receptor_topology, receptor_positions
-    _ = prep_again
     # **配位子を受容体のトポロジに足す。** 鎖 ID と残基名を固定するので、
     # 解析が鎖で切り出せる（`analysis/molecules.py` は鎖でテンプレートを作る）。
     combined_topology, combined_positions = _add_ligand(topology, positions, posed)
@@ -194,7 +200,7 @@ def _build_pose(
             "配位子のトポロジ結合に失敗している。--debug で再実行して報告すること",
         )
 
-    save_built(built, system_dir, ligand_indices=ligand_indices)
+    save_built(built, system_dir, ligand_indices=ligand_indices, prep=prep_again)
     # **配位子の化学を SDF で残す。** 解析は部分集合トポロジ（PDB）から分子を
     # 復元するが、**PDB は形式電荷も結合次数も持たない**。`LIG` は残基
     # テンプレートに無いので距離だけの単結合で組まれ、実測でベンザミジンが

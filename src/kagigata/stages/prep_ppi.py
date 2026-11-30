@@ -100,7 +100,10 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
     """
     from ..engines.backend import get_backend
     from ..frame.inputframe import FRAME_JSON, InputFrame, build_input_frame
-    from ..prep.reference import check_reference_unchanged
+    from ..prep.reference import (
+        check_prep_conditions_unchanged,
+        check_reference_unchanged,
+    )
     from ..prep.store import META_JSON, load_built, save_built
     from ..prep.system import build_system, prepare_protein
 
@@ -112,6 +115,10 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
         check_reference_unchanged(
             frame, row.pdb_path, row_id=row.row_id, what="保存した系と原子対応"
         )
+        # **調製条件も照合する。** レビュー指摘 [P1]: pH 7.4 で調製した系が
+        # pH 5.0 指定で再利用された。プロトン化は仮定であり、設定を変えたのに
+        # 古い系を使うと**設定したつもりの条件で計算していない**。
+        check_prep_conditions_unchanged((meta or {}).get("prep"), config, row_id=row.row_id)
         ligand_chains, receptor_chains = resolve_chains(built.topology, row)
         jsonio.progress(
             "prep_ppi_reuse",
@@ -139,7 +146,7 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
             "鎖 ID を確かめること",
         )
 
-    save_built(built, system_dir, ligand_indices=ligand_indices)
+    save_built(built, system_dir, ligand_indices=ligand_indices, prep=prep_info)
     # **溶媒化後のトポロジで対応を取り直す。** 溶質の番号は変わらないが、
     # `n_topology_atoms` を溶媒化後の値にしておかないと `reference_positions()` の
     # 長さが軌道と合わない。

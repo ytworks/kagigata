@@ -47,12 +47,23 @@ class SystemStoreError(KagigataError):
     """保存した系を読めない、または書けない。"""
 
 
-def save_built(built: Any, directory: str | Path, *, ligand_indices: np.ndarray) -> Path:
+def save_built(
+    built: Any,
+    directory: str | Path,
+    *,
+    ligand_indices: np.ndarray,
+    prep: dict[str, Any] | None = None,
+) -> Path:
     """`BuiltSystem` を `directory` に置く。アトミックに書く。
 
     `ligand_indices` を一緒に置くのは、MD の部分集合選択（`stages/md.py`）と
     解析の剛直コア選択が**同じ原子番号**を見る必要があるため。子プロセスで
     作り直すと、残基の並び順が同じでも番号付けが揺れ得る。
+
+    `prep` には調製条件（pH など）を渡す。**系を使い回す前に設定と照合する
+    ために要る** — レビュー指摘 [P1]: pH 7.4 で調製した系が pH 5.0 指定で
+    再利用された。プロトン化は結果ではなく仮定なので、条件が違う系を
+    使い回すと「設定したつもりの条件で計算していない」ことになる。
     """
     import openmm
     from openmm import app
@@ -88,6 +99,8 @@ def save_built(built: Any, directory: str | Path, *, ligand_indices: np.ndarray)
             "has_membrane": bool(built.has_membrane),
             "ligand_indices": [int(index) for index in np.asarray(ligand_indices).ravel()],
             "provenance": built.provenance,
+            # **調製条件。** 使い回す前にいまの設定と照合する。
+            "prep": dict(prep or {}),
         },
     )
     return directory

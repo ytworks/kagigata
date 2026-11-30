@@ -92,6 +92,12 @@ class AnalyzeResult:
     versions: dict[str, str] = field(default_factory=dict)
     parameters: dict[str, Any] = field(default_factory=dict)
     n_frames: int = 0
+    #: run ごとに**解析したフレーム数**。`frames.parquet` の網羅性を
+    #: 照合するのに要る（レビュー指摘 [P1]: 40 フレームの軌道に対して
+    #: フレーム 0 だけを記録しても `gc` が軌道を消せた）。
+    #:
+    #: 棄却された run は入らない（束に入れていないので記録にも出ない）。
+    frames_by_run: dict[str, int] = field(default_factory=dict)
 
 
 def build_rigid_core(
@@ -424,6 +430,7 @@ def analyze(
         versions=versions,
         parameters=parameters,
         n_frames=n_frames,
+        frames_by_run=dict(frames_by_run),
     )
 
 
