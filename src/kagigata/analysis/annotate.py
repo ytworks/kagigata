@@ -19,6 +19,7 @@ MDAnalysis の原子の読み方（鎖 ID や元素の取り方）は呼び出�
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from ..frame.rigidcore import RigidCore
@@ -243,6 +244,9 @@ def _sidechain_rmsf_of(
     return round(sum(values) / len(values), 4)
 
 
+#: 末端の候補から外す残基（水とイオン）。ポリマーの一部ではない。
+SOLVENT_RESNAMES = frozenset({"HOH", "WAT", "TIP3", "DOD", "NA", "CL", "K", "MG", "ZN", "CA"})
+
 #: プロトン化状態が pH と環境で変わり得る残基。**仮定であることを印にする。**
 TITRATABLE_RESNAMES = frozenset({"HIS", "HID", "HIE", "HIP", "ASP", "GLU", "CYS", "LYS", "TYR"})
 
@@ -315,18 +319,38 @@ def _input_chain_terminals(run: Any) -> set[str]:
     frame = getattr(run, "input_frame", None)
     if frame is None:
         return set()
+    # **ポリマー区間だけを見る。** レビュー指摘 [P2]: すべての ATOM / HETATM を
+    # 見ていたので、`TER` の後に同じ鎖 ID の結晶水を 1 個足すだけで、真の C 末端
+    # ASN121 から末端フラグが消えた。wwPDB では `TER` がポリマー鎖の終わりを
+    # 示すので、鎖ごとに**最初の `TER` まで**を見て、結晶水・遊離分子は候補から
+    # 外す（修飾アミノ酸は `TER` より前にあるので残る）。
     try:
-        from ..frame.inputframe import atom_identities_of_pdb
-
-        identities = atom_identities_of_pdb(frame.input_pdb)
+        lines = Path(frame.input_pdb).read_text(encoding="utf-8").splitlines()
     except (OSError, ValueError):
         return set()
     order: dict[str, list[tuple[int, str]]] = {}
-    for chain, resseq, icode, _resname, _name in identities:
+    closed: set[str] = set()
+    for line in lines:
+        if line.startswith("TER"):
+            chain = line[21:22].strip() or "A"
+            closed.add(chain)
+            continue
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        chain = line[21:22].strip() or "A"
+        if chain in closed:
+            continue  # ポリマーの後に来る水・遊離分子
+        resname = line[17:20].strip().upper()
+        if resname in SOLVENT_RESNAMES:
+            continue
+        try:
+            resseq, icode = int(line[22:26]), line[26:27].strip()
+        except ValueError:
+            continue
         residues = order.setdefault(chain, [])
         # 出現順に残基を並べる（同じ残基が続く行は足さない）。
-        if (int(resseq), str(icode)) not in residues:
-            residues.append((int(resseq), str(icode)))
+        if (resseq, icode) not in residues:
+            residues.append((resseq, icode))
     found: set[str] = set()
     for chain, residues in order.items():
         if not residues:

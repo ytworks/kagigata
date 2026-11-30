@@ -308,10 +308,57 @@ def build_input_frame(
     )
 
 
+def fill_identities_from_prep(
+    job_dir: Any, identity_of: dict[int, tuple[str, int, str, str, str]]
+) -> dict[int, tuple[str, int, str, str, str]]:
+    """入力 PDB に無い原子の所属を、調製時の記録（`prep_residues`）で埋める。
+
+    入力に**ある**原子は入力側の同定を優先する（挿入コードまで一致する）。
+    記録が無ければ何もしない（所属は決められないままにする）。
+    """
+    from .subset import prep_identities
+
+    recorded = prep_identities(job_dir)
+    if not recorded:
+        return identity_of
+    filled = dict(identity_of)
+    for index, identity in recorded.items():
+        filled.setdefault(int(index), identity)
+    return filled
+
+
+def spread_identities_within_residues(
+    universe: Any, identity_of: dict[int, tuple[str, int, str, str, str]]
+) -> dict[str, Any]:
+    """トポロジ残基の中で、対応が付いた原子の残基帰属を残りの原子へ広げる。
+
+    同じ残基の原子が**複数の入力残基**を指しているときは広げない（どれか
+    決まらないので未帰属のまま）。原子名はその原子自身のものを使う。
+    """
+    spread = dict(identity_of)
+    for residue in getattr(universe, "residues", ()) or ():
+        atoms = list(getattr(residue, "atoms", ()) or ())
+        resolved = {
+            (found[0], found[1], found[2], found[3])
+            for atom in atoms
+            if (found := identity_of.get(int(getattr(atom, "index", -1)))) is not None
+        }
+        if len(resolved) != 1:
+            continue
+        chain, resseq, icode, resname = next(iter(resolved))
+        for atom in atoms:
+            index = int(getattr(atom, "index", -1))
+            if index not in spread:
+                spread[index] = (chain, resseq, icode, resname, str(getattr(atom, "name", "")))
+    return spread
+
+
 __all__ = [
     "FRAME_JSON",
     "MIN_MAPPED_FRACTION",
     "InputFrame",
     "InputFrameError",
     "build_input_frame",
+    "fill_identities_from_prep",
+    "spread_identities_within_residues",
 ]

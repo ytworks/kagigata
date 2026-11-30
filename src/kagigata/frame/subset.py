@@ -273,19 +273,72 @@ class _PbcCorrectedXTCReporter:
 SUBSET_ATOMS_JSON = "subset_atoms.json"
 
 
-def _write_subset_atoms(path: Path, subset: np.ndarray) -> None:
-    """部分集合の原子番号 → 全系の原子番号 を書く（`SUBSET_ATOMS_JSON`）。"""
+def _write_subset_atoms(path: Path, subset: np.ndarray, topology: Any = None) -> None:
+    """部分集合の原子番号 → 全系の原子番号と**調製時の残基 ID** を書く。
+
+    残基 ID を残すのは、**入力 PDB に無い原子の所属**を決めるため。
+    レビュー指摘 [P2]: 調製で補った重原子は入力に対応が無いので、部分集合
+    トポロジの「最初に対応した原子」から所属を決めていた。挿入コードが
+    落ちた PDB では同名・同番号の 2 残基が統合されるので、**隣の残基**が
+    選ばれる。実測 — 入力に無いのは CYS106A の SG だけなのに、
+    `rebuilt_region` が R:CYS106 に付き、106A からは消えた。
+
+    調製時のトポロジ（`prep/system.py` が作る全系）の残基は挿入コードを
+    持っているので、そこから `(鎖, 符号付き番号, 挿入コード, 残基名, 原子名)` を
+    写しておけば、補完原子の所属が一意に決まる。
+    """
     from ..files import atomic_write_json
 
-    atomic_write_json(
-        path,
-        {
-            "format": 1,
-            "n_atoms": len(subset),
-            # 添字が部分集合（XTC）内の番号、値が全系トポロジの番号。
-            "system_indices": [int(index) for index in subset],
-        },
-    )
+    payload: dict[str, Any] = {
+        "format": 2,
+        "n_atoms": len(subset),
+        # 添字が部分集合（XTC）内の番号、値が全系トポロジの番号。
+        "system_indices": [int(index) for index in subset],
+    }
+    if topology is not None:
+        atoms = list(topology.atoms())
+        identities = []
+        for index in subset:
+            atom = atoms[int(index)]
+            residue = atom.residue
+            identities.append(
+                [
+                    str(getattr(residue.chain, "id", "") or "A").strip() or "A",
+                    int(residue.id),
+                    str(getattr(residue, "insertionCode", "") or "").strip(),
+                    str(residue.name).strip(),
+                    str(atom.name).strip(),
+                ]
+            )
+        # 調製時の所属。**入力 PDB に無い原子でもこれで残基が決まる。**
+        payload["prep_residues"] = identities
+    atomic_write_json(path, payload)
+
+
+def prep_identities(job_dir: Path) -> dict[int, tuple[str, int, str, str, str]]:
+    """部分集合の原子番号 → **調製時の残基 ID**（`SUBSET_ATOMS_JSON` から）。
+
+    入力 PDB に無い原子（調製で補った重原子・水素）の所属を決めるのに使う。
+    記録が無い古い run では空を返す（所属は決められない）。
+    """
+    from ..files import read_json
+
+    path = job_dir / SUBSET_ATOMS_JSON
+    if not path.exists():
+        return {}
+    try:
+        payload = read_json(path)
+        rows = payload.get("prep_residues") or []
+    except (OSError, ValueError, TypeError):
+        return {}
+    found: dict[int, tuple[str, int, str, str, str]] = {}
+    for index, row in enumerate(rows):
+        try:
+            chain, resseq, icode, resname, name = row
+            found[index] = (str(chain), int(resseq), str(icode), str(resname), str(name))
+        except (TypeError, ValueError):
+            continue
+    return found
 
 
 def _write_subset_topology(path: Path, simulation: Any, subset: np.ndarray) -> None:
@@ -312,6 +365,7 @@ __all__ = [
     "discard_unaccounted_segments",
     "frames_in",
     "next_segment",
+    "prep_identities",
     "solute_indices",
     "subset_selection",
 ]

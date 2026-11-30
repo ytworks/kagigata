@@ -275,7 +275,7 @@ def run_md(
         _write_subset_topology(subset_topology, simulation, subset)
     # **「XTC 内番号 → 全系の原子番号」を残す。** PDB では復元できない情報が
     # あるので、鍵で引き直してはいけない（`SUBSET_ATOMS_JSON` の説明）。
-    _write_subset_atoms(job_dir / SUBSET_ATOMS_JSON, subset)
+    _write_subset_atoms(job_dir / SUBSET_ATOMS_JSON, subset, built.topology)
 
     # **会計に入っていないセグメントを先に消す。** `kill -9` された試行が残した
     # フレームは `completed_ns` に入っていないので、残すと解析が二重に数える。

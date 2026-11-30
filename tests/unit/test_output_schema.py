@@ -834,12 +834,16 @@ def test_old_artifacts_are_not_reverified(tmp_path: Path) -> None:
         row(2, "Acceptor", "HBAcceptor", "c1", 120, 5.0),
     ]
 
-    # 古い版の成果物 → 未検証、必須点は 1 点。
+    # **古い版の成果物で入力 PDB も読めないなら 0 点。** レビュー指摘 [P1]
+    # （13 巡目）: 記録済みの PDB パスを読めなくすると、旧成果物の誤った点
+    # （`LEU113, CB;CE2`）が再び出た。帰属を直す前の版は帰属そのものが誤って
+    # いるので、照合できないなら候補を確定できない。
     old = write_queries_per_mode(
         tmp_path / "old", {0: rows}, top_k=4, records=records, analysis_version="18"
     )[0]
     assert not old["cooccurrence_verified"]
-    assert old["n_points"] == 1
+    assert old["n_points"] == 0
+    assert "入力 PDB" in old["points_note"]
     # いまの版なら検証して 2 点（同じ 100 フレームで共起している）。
     new = write_queries_per_mode(
         tmp_path / "new",
@@ -1160,3 +1164,105 @@ def test_the_rebuilt_flag_does_not_depend_on_the_replica_order() -> None:
     assert _run_with_trusted_map([legacy, trusted]) is trusted
     # 裏づけのある run が無ければ `None`（印を付けない）。
     assert _run_with_trusted_map([legacy]) is None
+
+
+def test_both_sides_of_a_query_point_are_checked_against_the_input(tmp_path: Path) -> None:
+    """**退行テスト。旧版 PPI の点が別の残基に帰属していた。**
+
+    レビュー指摘 [P1]（13 巡目）: 受容体側の原子名だけを検査していたので、
+    旧成果物から `R:ASN121 → L:ARG521, NE;NH1` が出た。入力の L:521 は GLU で、
+    その原子は **L:ARG521A** のもの。残基名と**リガンド側**も照合する。
+    """
+    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+
+    atoms = [
+        ("R", 121, " ", "ASN", "ND2"),
+        ("L", 521, " ", "GLU", "OE1"),
+        ("L", 521, "A", "ARG", "NE"),
+        ("L", 521, "A", "ARG", "NH1"),
+    ]
+    input_pdb = tmp_path / "ppi.pdb"
+    input_pdb.write_text(
+        "\n".join(
+            "ATOM  {:5d} {:<4s} {:3s} {:1s}{:4d}{:1s}   {:8.3f}{:8.3f}{:8.3f}"
+            "  1.00  0.00           N".format(
+                serial, (" " + name)[:4], resname, chain, resseq, icode, 0.0, 0.0, 0.0
+            )
+            for serial, (chain, resseq, icode, resname, name) in enumerate(atoms, start=1)
+        )
+        + "\nEND\n",
+        encoding="utf-8",
+    )
+    table = input_atoms_of(str(input_pdb))
+    assert table is not None
+
+    def row(ligand_icode: str, ligand_resname: str) -> dict[str, Any]:
+        return {
+            "protein_chain": "R",
+            "protein_resseq": 121,
+            "protein_icode": "",
+            "protein_resname": "ASN",
+            "protein_atoms": "ND2",
+            "ligand_chain": "L",
+            "ligand_resseq": 521,
+            "ligand_icode": ligand_icode,
+            "ligand_resname": ligand_resname,
+            "ligand_atom_names": "NE;NH1",
+        }
+
+    # 正しい帰属（521A の ARG）は通る。
+    assert _atoms_exist_in_input(row("A", "ARG"), table)
+    # **誤帰属**: `L:521`（GLU）に ARG の原子を割り当てている。
+    assert not _atoms_exist_in_input(row("", "ARG"), table)
+    # 残基名が入力と違う場合も落ちる。
+    assert not _atoms_exist_in_input(row("A", "LYS"), table)
+
+
+def test_the_polymer_terminus_ignores_crystal_water(tmp_path: Path) -> None:
+    """**退行テスト。同じ鎖 ID の結晶水が C 末端を上書きした。**
+
+    レビュー指摘 [P2]（13 巡目）: `TER` の後に `HETATM HOH R 201` を 1 個
+    加えるだけで、真の C 末端 `R:ASN121` の `terminal_residue` が
+    True → False になった。`TER` までのポリマー区間で決め、結晶水や遊離分子は
+    候補から外す。
+    """
+    import numpy as np
+
+    from kagigata.analysis.annotate import _input_chain_terminals
+    from kagigata.analysis.residue_metrics import residue_key
+    from kagigata.frame.inputframe import InputFrame
+
+    def atom(record: str, serial: int, resname: str, resseq: int) -> str:
+        return (
+            f"{record:<6s}{serial:5d}  CA  {resname:3s} R{resseq:4d}    "
+            "   0.000   0.000   0.000  1.00  0.00           C"
+        )
+
+    body = [
+        atom("ATOM", 1, "MET", 119),
+        atom("ATOM", 2, "TYR", 120),
+        atom("ATOM", 3, "ASN", 121),
+    ]
+    plain = tmp_path / "plain.pdb"
+    plain.write_text("\n".join(body) + "\nTER\nEND\n", encoding="utf-8")
+    watered = tmp_path / "watered.pdb"
+    watered.write_text(
+        "\n".join(body) + "\nTER\n" + atom("HETATM", 4, "HOH", 201) + "\nEND\n",
+        encoding="utf-8",
+    )
+
+    def run_for(path: Path) -> Any:
+        frame = InputFrame(
+            input_pdb=str(path),
+            input_pdb_sha256="",
+            atom_map={},
+            input_positions=np.zeros((1, 3)),
+            n_topology_atoms=1,
+        )
+        return type("R", (), {"input_frame": frame})()
+
+    expected = {residue_key("R", 119), residue_key("R", 121)}
+    assert _input_chain_terminals(run_for(plain)) == expected
+    assert _input_chain_terminals(run_for(watered)) == expected, (
+        "結晶水がポリマーの C 末端を上書きしている"
+    )

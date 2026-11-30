@@ -409,10 +409,8 @@ def test_the_shared_core_is_remapped_for_each_replica(tmp_path: Path) -> None:
     """
     import numpy as np
 
-    from kagigata.config import Config
     from kagigata.frame.inputframe import InputFrame
-    from kagigata.frame.rigidcore import MIN_CORE_ATOMS, RigidCore, RigidCoreError
-    from kagigata.stages.analyze import _core_for_run
+    from kagigata.frame.rigidcore import MIN_CORE_ATOMS, RigidCore, RigidCoreError, core_for_run
 
     n_input = 40
 
@@ -441,12 +439,11 @@ def test_the_shared_core_is_remapped_for_each_replica(tmp_path: Path) -> None:
         residues=tuple(f"A:{index}" for index in range(MIN_CORE_ATOMS + 3)),
         selection={"n_atoms": MIN_CORE_ATOMS + 3},
     )
-    config = Config()
 
     # 先頭 run はそのまま。
-    assert _core_for_run(core, first, first, config) is core
+    assert core_for_run(core, first, first) is core
     # 2 本目は入力 ID を介して引き直され、参照座標が対応したまま移る。
-    remapped = _core_for_run(core, first, second, config)
+    remapped = core_for_run(core, first, second)
     assert len(remapped.indices) >= MIN_CORE_ATOMS
     # 共有コアの先頭（1 本目の局所 0 = 入力 0）は、2 本目では局所 29 になる。
     assert len(remapped.indices) == len(core.indices)
@@ -456,4 +453,56 @@ def test_the_shared_core_is_remapped_for_each_replica(tmp_path: Path) -> None:
     # 共通が足りなければ、理由を名指しして落ちる（単独結果を棄却しない）。
     disjoint = _Run("rep2", frame_of({index: index + 100 for index in range(5)}))
     with pytest.raises(RigidCoreError, match="共通の基準原子"):
-        _core_for_run(core, first, disjoint, config)
+        core_for_run(core, first, disjoint)
+
+
+def test_the_fast_path_checks_the_mapping_not_the_atom_count() -> None:
+    """**退行テスト。原子数が同じレプリカで共有コアの照合を省いていた。**
+
+    レビュー指摘 [P1]（13 巡目）: 12 巡目の引き直しには「原子数が一致したら
+    そのまま使う」高速経路が付いていた。保存対象の 2 残基が入れ替わった
+    **114 原子ずつ**の 2 本では原子数が一致するので照合が省かれ、単独では
+    0.0047 Å・検索 2 点なのに併合すると RMSD 4.4329 / 3.5756 Å・検索 0 点に
+    なった。高速経路の条件は「基準原子のローカル番号 → 入力 PDB ID の対応が
+    先頭 run と一致する」こと。
+    """
+    import numpy as np
+
+    from kagigata.frame.inputframe import InputFrame
+    from kagigata.frame.rigidcore import MIN_CORE_ATOMS, RigidCore, core_for_run
+
+    n = MIN_CORE_ATOMS + 3
+
+    class _Run:
+        def __init__(self, run_id: str, local_to_input: dict[int, int]) -> None:
+            self.run_id = run_id
+            self.input_frame = InputFrame(
+                input_pdb="x.pdb",
+                input_pdb_sha256="",
+                atom_map=local_to_input,
+                input_positions=np.zeros((2 * n, 3)),
+                n_topology_atoms=len(local_to_input),
+            )
+
+    straight = {index: index for index in range(n)}
+    # **原子数は同じ（n 個）だが、前半と後半が入れ替わっている。**
+    half = n // 2
+    swapped = {index: (index + half if index < half else index - half) for index in range(n)}
+    first = _Run("rep0", straight)
+    same_count = _Run("rep1", swapped)
+
+    core = RigidCore(
+        indices=np.arange(n),
+        reference=np.arange(3 * n, dtype=float).reshape(-1, 3),
+        residues=tuple(f"A:{index}" for index in range(n)),
+        selection={"n_atoms": n},
+    )
+    remapped = core_for_run(core, first, same_count)
+    # 原子数が同じでも引き直される。局所 0（入力 0）は 2 本目では局所 half。
+    assert remapped is not core, "原子数の一致で照合を省いている"
+    assert int(remapped.indices[0]) == half
+    np.testing.assert_allclose(remapped.reference[0], core.reference[0])
+
+    # 対応が本当に同じレプリカは、そのまま使う（余計な引き直しをしない）。
+    plain = _Run("rep2", dict(straight))
+    assert core_for_run(core, first, plain) is core

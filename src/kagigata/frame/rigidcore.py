@@ -200,10 +200,66 @@ def rigid_core_from_reference(
     )
 
 
+def core_for_run(core: RigidCore, first_run: Any, run: Any) -> RigidCore:
+    """共有の剛直コアを、その run のローカル原子番号に読み替える。
+
+    先頭 run と同じ原子集合なら何もしない（普通のレプリカ）。保存範囲が違う
+    場合は、入力 PDB の原子 ID を介して引き直す。引き直せる原子が足りなければ
+    **理由を名指しして落ちる** — 正常な単独結果を「座標不良」として扱わない。
+    """
+    if run is first_run:
+        return core
+    first_frame = getattr(first_run, "input_frame", None)
+    frame = getattr(run, "input_frame", None)
+    if first_frame is None or frame is None:
+        return core
+    # **原子数が同じでも、同じローカル番号が同じ入力原子を指すとは限らない。**
+    # レビュー指摘 [P1]: 原子数が一致すると照合を省いていたので、保存対象の
+    # 2 残基が入れ替わった 114 原子ずつの 2 本で、単独では 0.0047 Å・検索 2 点
+    # なのに併合で RMSD 4.4329 / 3.5756 Å・検索 0 点になった。高速経路は
+    # 「基準原子の入力 PDB ID とローカル番号の対応が一致する」ときだけ。
+    same_mapping = all(
+        first_frame.atom_map.get(int(local)) == frame.atom_map.get(int(local))
+        for local in core.indices
+    )
+    if same_mapping:
+        return core  # 同じ原子集合（普通のレプリカ）
+
+    # 入力 PDB の原子番号 → この run のローカル番号。
+    local_of_input = {int(value): int(key) for key, value in frame.atom_map.items()}
+    wanted: list[int] = []
+    reference: list[Any] = []
+    for position, local in enumerate(core.indices):
+        input_index = first_frame.atom_map.get(int(local))
+        if input_index is None:
+            continue
+        found = local_of_input.get(int(input_index))
+        if found is None:
+            continue
+        wanted.append(found)
+        reference.append(core.reference[position])
+    if len(wanted) < MIN_CORE_ATOMS:
+        raise RigidCoreError(
+            ErrorCode.REFERENCE_FRAME_UNRELIABLE,
+            f"{run.run_id}: 先頭レプリカと共通の基準原子が {len(wanted)} 個しかない"
+            f"（{MIN_CORE_ATOMS} 個以上必要）。保存範囲（`md.keep_cutoff_a` / "
+            "`md.keep_all_solute`）がレプリカ間で違う",
+            "レプリカの保存範囲を揃えるか、`--force-rerun md` で作り直すこと",
+            locus={"run": run.run_id},
+        )
+    return RigidCore(
+        indices=np.array(wanted, dtype=int),
+        reference=np.array(reference, dtype=float),
+        residues=core.residues,
+        selection={**core.selection, "remapped_for": run.run_id, "n_atoms": len(wanted)},
+    )
+
+
 __all__ = [
     "BACKBONE_NAMES",
     "MIN_CORE_ATOMS",
     "RigidCore",
     "RigidCoreError",
+    "core_for_run",
     "rigid_core_from_reference",
 ]

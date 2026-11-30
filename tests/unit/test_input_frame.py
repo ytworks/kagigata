@@ -422,3 +422,57 @@ def test_an_old_run_does_not_match_an_insertion_residue_to_the_plain_number(
     # `OG` は 11A にしか無いので対応し、`N` / `CA` は決まらないので対応しない。
     assert set(got.atom_map) == {2}
     assert got.provenance["n_subset_mapped"] == 1
+
+
+def test_atoms_absent_from_the_input_are_attributed_by_the_prep_record(tmp_path: Path) -> None:
+    """**退行テスト。調製で補った原子の所属が隣の残基に付いた。**
+
+    レビュー指摘 [P2]（13 巡目）: 入力 PDB に対応が無い原子（調製で補った
+    重原子・水素）の所属は、部分集合トポロジで「最初に対応が付いた原子」から
+    決めていた。部分集合 PDB は挿入コードを落とすので、`106` と `106A` が
+    統合され**隣の残基**が選ばれる。実測 — 入力に無いのは CYS106A の SG
+    だけなのに、`rebuilt_region` が R:CYS106 に付き 106A からは消えた。
+
+    調製時のトポロジは挿入コードを持っているので、`subset_atoms.json` に
+    `(鎖, 番号, 挿入コード, 残基名, 原子名)` を書いておけば一意に決まる。
+    """
+    import openmm.app as app
+
+    from kagigata.frame.inputframe import fill_identities_from_prep
+    from kagigata.frame.subset import SUBSET_ATOMS_JSON, _write_subset_atoms, prep_identities
+
+    topology = app.Topology()
+    chain = topology.addChain(id="R")
+    plain = topology.addResidue("CYS", chain, id="106", insertionCode=" ")
+    inserted = topology.addResidue("CYS", chain, id="106", insertionCode="A")
+    element = app.element.get_by_symbol("S")
+    carbon = app.element.get_by_symbol("C")
+    topology.addAtom("CA", carbon, plain)  # 全系 0
+    topology.addAtom("SG", element, plain)  # 全系 1
+    topology.addAtom("CA", carbon, inserted)  # 全系 2
+    topology.addAtom("SG", element, inserted)  # 全系 3（入力に無い原子）
+
+    job = tmp_path / "job"
+    job.mkdir()
+    subset = np.array([0, 1, 2, 3], dtype=int)
+    _write_subset_atoms(job / SUBSET_ATOMS_JSON, subset, topology)
+
+    recorded = prep_identities(job)
+    # 挿入コード付きの残基が、番号だけの残基と区別されて残っている。
+    assert recorded[3] == ("R", 106, "A", "CYS", "SG")
+    assert recorded[1] == ("R", 106, "", "CYS", "SG")
+
+    # 入力 PDB で対応が付いた原子は入力側を優先し、付かなかった 3 番だけを埋める。
+    from_input = {
+        0: ("R", 106, "", "CYS", "CA"),
+        1: ("R", 106, "", "CYS", "SG"),
+        2: ("R", 106, "A", "CYS", "CA"),
+    }
+    filled = fill_identities_from_prep(job, from_input)
+    assert filled[0] == from_input[0]
+    assert filled[3] == ("R", 106, "A", "CYS", "SG"), "補完原子が隣の残基に付いている"
+
+    # 記録が無い古い run では何も足さない（所属を決めないままにする）。
+    empty = tmp_path / "old"
+    empty.mkdir()
+    assert fill_identities_from_prep(empty, from_input) == from_input

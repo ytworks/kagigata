@@ -36,10 +36,10 @@ from ..analysis.residue_metrics import (
     identity_key_of,
 )
 from ..config.schema import Config
-from ..errors import ErrorCode
 from ..frame import RigidCore, rigid_core_from_reference, superpose
 from ..frame.diagnostics import summarise
-from ..frame.rigidcore import MIN_CORE_ATOMS, RigidCoreError
+from ..frame.inputframe import fill_identities_from_prep, spread_identities_within_residues
+from ..frame.rigidcore import core_for_run
 from ..prep.membrane import is_lipid
 
 
@@ -112,76 +112,12 @@ class AnalyzeResult:
     rejected_runs: list[dict[str, Any]] = field(default_factory=list)
 
 
-def _spread_identity_within_residues(
-    universe: Any, identity_of: dict[int, tuple[str, int, str, str, str]]
-) -> dict[str, Any]:
-    """トポロジ残基の中で、対応が付いた原子の残基帰属を残りの原子へ広げる。
+def run_job_dir(inputs: Any) -> Any:
+    """その run のジョブディレクトリ（軌道と対応表が置かれている場所）。"""
+    from pathlib import Path as _Path
 
-    同じ残基の原子が**複数の入力残基**を指しているときは広げない（どれか
-    決まらないので未帰属のまま）。原子名はその原子自身のものを使う。
-    """
-    spread = dict(identity_of)
-    for residue in getattr(universe, "residues", ()) or ():
-        atoms = list(getattr(residue, "atoms", ()) or ())
-        resolved = {
-            (found[0], found[1], found[2], found[3])
-            for atom in atoms
-            if (found := identity_of.get(int(getattr(atom, "index", -1)))) is not None
-        }
-        if len(resolved) != 1:
-            continue
-        chain, resseq, icode, resname = next(iter(resolved))
-        for atom in atoms:
-            index = int(getattr(atom, "index", -1))
-            if index not in spread:
-                spread[index] = (chain, resseq, icode, resname, str(getattr(atom, "name", "")))
-    return spread
-
-
-def _core_for_run(core: RigidCore, first_run: Any, run: Any, config: Config) -> RigidCore:
-    """共有の剛直コアを、その run のローカル原子番号に読み替える。
-
-    先頭 run と同じ原子集合なら何もしない（普通のレプリカ）。保存範囲が違う
-    場合は、入力 PDB の原子 ID を介して引き直す。引き直せる原子が足りなければ
-    **理由を名指しして落ちる** — 正常な単独結果を「座標不良」として扱わない。
-    """
-    if run is first_run:
-        return core
-    first_frame = getattr(first_run, "input_frame", None)
-    frame = getattr(run, "input_frame", None)
-    if first_frame is None or frame is None:
-        return core
-    if first_frame.n_topology_atoms == frame.n_topology_atoms:
-        return core  # 同じ原子集合（普通のレプリカ）
-
-    # 入力 PDB の原子番号 → この run のローカル番号。
-    local_of_input = {int(value): int(key) for key, value in frame.atom_map.items()}
-    wanted: list[int] = []
-    reference: list[Any] = []
-    for position, local in enumerate(core.indices):
-        input_index = first_frame.atom_map.get(int(local))
-        if input_index is None:
-            continue
-        found = local_of_input.get(int(input_index))
-        if found is None:
-            continue
-        wanted.append(found)
-        reference.append(core.reference[position])
-    if len(wanted) < MIN_CORE_ATOMS:
-        raise RigidCoreError(
-            ErrorCode.REFERENCE_FRAME_UNRELIABLE,
-            f"{run.run_id}: 先頭レプリカと共通の基準原子が {len(wanted)} 個しかない"
-            f"（{MIN_CORE_ATOMS} 個以上必要）。保存範囲（`md.keep_cutoff_a` / "
-            "`md.keep_all_solute`）がレプリカ間で違う",
-            "レプリカの保存範囲を揃えるか、`--force-rerun md` で作り直すこと",
-            locus={"run": run.run_id},
-        )
-    return RigidCore(
-        indices=np.array(wanted, dtype=int),
-        reference=np.array(reference, dtype=float),
-        residues=core.residues,
-        selection={**core.selection, "remapped_for": run.run_id, "n_atoms": len(wanted)},
-    )
+    topology = getattr(inputs, "topology", None)
+    return _Path(str(topology)).parent if topology else _Path(".")
 
 
 def build_rigid_core(
@@ -380,7 +316,11 @@ def analyze_trajectory(
             # **同じ残基の中で広げる。** レビュー指摘 [P1]: 旧軌道では一部の
             # 原子だけが曖昧で対応を外されるが、残基の帰属は残りの原子から
             # 決まる。決まるなら広げ、決まらない残基はそのまま未帰属にする。
-            identity_of = _spread_identity_within_residues(universe, identity_of)
+            identity_of = spread_identities_within_residues(universe, identity_of)
+            # **入力 PDB に無い原子は調製時の所属で埋める。** 補完した重原子や
+            # 水素は入力に対応が無いので、部分集合トポロジから所属を推測すると
+            # 挿入コードが落ちた残基で隣を選ぶ（レビュー指摘 [P2]）。
+            identity_of = fill_identities_from_prep(run_job_dir(inputs), identity_of)
         except (OSError, ValueError):
             identity_of = None  # 入力 PDB が読めないなら、トポロジの同定に委ねる
 
@@ -480,9 +420,16 @@ def analyze(
         # RMSD が 5.2627 Å になって棄却され検索 0 点、逆順では `IndexError`
         # になった。共有するのは**入力 PDB 上の原子 ID と参照座標**で、
         # ローカル番号は run ごとに対応表で引き直す。
-        core_for_run = _core_for_run(shared_core, runs[0], run, config)
+        run_core = core_for_run(shared_core, runs[0], run)
+        # **参照座標も run ごとに引き直す。** レビュー指摘 [P1]: 先頭レプリカの
+        # 配列で並べた参照を品質判定にも渡していたので、保存範囲が違うレプリカの
+        # 「投入ポーズからのリガンド RMSD」が 9.5404 Å と誤計算され、正常な
+        # 40 フレームが棄却された（集計が 40/80 フレームになる）。
+        reference_for_run = (
+            run.input_frame.reference_positions() if run.input_frame is not None else reference
+        )
         groups, run_diagnostics, fingerprint = analyze_trajectory(
-            run, config, reference_positions=reference, core=core_for_run
+            run, config, reference_positions=reference_for_run, core=run_core
         )
         diagnostics[run.run_id] = run_diagnostics
         # **棄却された run は束に入れない。** 入れると「本当に存在しない」として

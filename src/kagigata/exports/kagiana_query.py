@@ -60,10 +60,16 @@ def _rank_of(row: dict[str, Any]) -> int:
         return 10**9
 
 
-def input_atoms_of(reference_pdb: str) -> dict[tuple[str, int, str], set[str]] | None:
-    """入力 PDB の `(鎖, 符号付き番号, 挿入コード)` → その残基の原子名。
+def input_atoms_of(
+    reference_pdb: str,
+) -> dict[tuple[str, int, str], tuple[str, set[str]]] | None:
+    """入力 PDB の `(鎖, 符号付き番号, 挿入コード)` → `(残基名, 原子名の集合)`。
 
-    読めなければ `None`（照合できない、の意味。空集合と区別する）。
+    **残基名まで持つ。** レビュー指摘 [P1]: 原子名だけを見ていたので、旧版の
+    成果物から `R:ASN121 → L:ARG521, NE;NH1` が出た（入力の L:521 は GLU で、
+    その原子は L:ARG521A のもの）。残基名が合わなければ帰属は確定していない。
+
+    読めなければ `None`（照合できない、の意味。空の表と区別する）。
     """
     if not reference_pdb:
         return None
@@ -73,14 +79,42 @@ def input_atoms_of(reference_pdb: str) -> dict[tuple[str, int, str], set[str]] |
         identities = atom_identities_of_pdb(reference_pdb)
     except (OSError, ValueError):
         return None
-    found: dict[tuple[str, int, str], set[str]] = {}
-    for chain, resseq, icode, _resname, name in identities:
-        found.setdefault((chain, int(resseq), str(icode)), set()).add(name.strip().upper())
+    found: dict[tuple[str, int, str], tuple[str, set[str]]] = {}
+    for chain, resseq, icode, resname, name in identities:
+        key = (chain, int(resseq), str(icode))
+        entry = found.setdefault(key, (resname.strip().upper(), set()))
+        entry[1].add(name.strip().upper())
     return found or None
 
 
+def _side_exists_in_input(
+    input_atoms: dict[tuple[str, int, str], tuple[str, set[str]]],
+    chain: Any,
+    resseq: Any,
+    icode: Any,
+    resname: Any,
+    atom_names: Any,
+) -> bool:
+    """片側（受容体またはリガンド）の残基と構成原子が入力 PDB に実在するか。"""
+    try:
+        number = int(str(resseq or "0"))
+    except (TypeError, ValueError):
+        return True  # 番号が無い（低分子側など）。この関数の対象ではない。
+    key = (str(chain or "").strip() or "A", number, str(icode or "").strip())
+    entry = input_atoms.get(key)
+    if entry is None:
+        return False  # その残基が入力に無い
+    present_resname, present = entry
+    wanted_resname = str(resname or "").strip().upper()
+    if wanted_resname and wanted_resname != present_resname:
+        return False  # 残基の種類が違う（`L:521` は GLU、点は ARG と言っている）
+    names = [name.strip().upper() for name in str(atom_names or "").split(";") if name.strip()]
+    return all(name in present for name in names)
+
+
 def _atoms_exist_in_input(
-    row: dict[str, Any], input_atoms: dict[tuple[str, int, str], set[str]] | None
+    row: dict[str, Any],
+    input_atoms: dict[tuple[str, int, str], tuple[str, set[str]]] | None,
 ) -> bool:
     """その行の**受容体側の構成原子が入力 PDB に実在する**か。
 
@@ -94,24 +128,26 @@ def _atoms_exist_in_input(
     """
     if not input_atoms:
         return True
-    try:
-        resseq = int(str(row.get("protein_resseq") or "0"))
-    except (TypeError, ValueError):
-        return True
-    key = (
-        str(row.get("protein_chain") or "").strip() or "A",
-        resseq,
-        str(row.get("protein_icode") or "").strip(),
-    )
-    present = input_atoms.get(key)
-    if present is None:
-        return False  # その残基が入力に無い（`L:LEU505` のような誤帰属）
-    names = [
-        name.strip().upper()
-        for name in str(row.get("protein_atoms") or "").split(";")
-        if name.strip()
-    ]
-    return all(name in present for name in names)
+    if not _side_exists_in_input(
+        input_atoms,
+        row.get("protein_chain"),
+        row.get("protein_resseq"),
+        row.get("protein_icode"),
+        row.get("protein_resname"),
+        row.get("protein_atoms"),
+    ):
+        return False
+    # **PPI ではリガンド側も照合する**（リガンド側残基が出ている行だけ）。
+    if str(row.get("ligand_resseq") or "").strip():
+        return _side_exists_in_input(
+            input_atoms,
+            row.get("ligand_chain"),
+            row.get("ligand_resseq"),
+            row.get("ligand_icode"),
+            row.get("ligand_resname"),
+            row.get("ligand_atom_names"),
+        )
+    return True
 
 
 def select_points(
@@ -389,9 +425,16 @@ def write_queries_per_mode(
         # **入力 PDB の原子表。** 行の `reference_pdb` が入力を指している。
         # 読めないときは `None`（照合しない）。
         input_atoms = input_atoms_of(str(rows[0].get("reference_pdb") or ""))
+        # **古い成果物で照合もできないなら、1 点も出さない。**
+        #
+        # レビュー指摘 [P1]: 記録済みの PDB パスを読めなくすると、旧成果物の
+        # 誤った点（`LEU113, CB;CE2`）が再び出た。帰属を直す前の版は帰属そのものが
+        # 誤っているので、照合できないなら候補を確定できない。
+        recent = _version_is_recent(analysis_version or str(ANALYSIS_VERSION))
+        unverifiable_old = not recent and input_atoms is None
         path, n_points = write_query(
             directory / name,
-            rows,
+            [] if unverifiable_old else rows,
             top_k=top_k if verified else 1,
             cooccurrence=cooccurrence,
             input_atoms=input_atoms,
@@ -414,9 +457,18 @@ def write_queries_per_mode(
                     ""
                     if n_points
                     else (
-                        "入力 PDB の残基・原子に帰属できる点が無い。"
-                        "`kagigata analyze --output <dir> --reanalyze` で"
-                        "記録を作り直すこと"
+                        (
+                            "帰属を直す前の解析版の成果物で、入力 PDB も読めないので"
+                            "点の由来を確定できない。入力 PDB を元の場所に戻すか、"
+                            "`kagigata analyze --output <dir> --reanalyze` で"
+                            "記録を作り直すこと"
+                        )
+                        if unverifiable_old
+                        else (
+                            "入力 PDB の残基・原子に帰属できる点が無い。"
+                            "`kagigata analyze --output <dir> --reanalyze` で"
+                            "記録を作り直すこと"
+                        )
                     )
                 ),
                 # 未検証のときは**何が足りないか**を言う（黙って 1 点にしない）。
