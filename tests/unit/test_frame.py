@@ -393,3 +393,67 @@ def test_superpose_reports_a_large_fit_when_the_core_deforms() -> None:
     _restored, fit = superpose(deformed, core.indices, core.reference)
     assert fit > 1.0
     assert verdict_for(fit) in {FrameVerdict.AMBER, FrameVerdict.RED}
+
+
+def test_the_shared_core_is_remapped_for_each_replica(tmp_path: Path) -> None:
+    """**退行テスト。保存範囲が違うレプリカで共有コアの番号がずれた。**
+
+    レビュー指摘 [P1]（12 巡目）: 先頭レプリカで作った基準原子の「XTC 内番号」を
+    そのまま次のレプリカにも当てていた。同じ物理座標を 10 Å（138 原子）と
+    11 Å（193 原子）で保存した 2 本は、単独ではどちらも重ね合わせ RMSD
+    0.0047 Å・GREEN・検索 2 点なのに、統合すると 2 本目の RMSD が 5.2627 Å に
+    なって棄却され検索 0 点、逆順では `IndexError` になった。
+
+    共有するのは**入力 PDB 上の原子 ID と参照座標**で、ローカル番号は run
+    ごとに対応表で引き直す。共通が足りなければ理由を名指しして落ちる。
+    """
+    import numpy as np
+
+    from kagigata.config import Config
+    from kagigata.frame.inputframe import InputFrame
+    from kagigata.frame.rigidcore import MIN_CORE_ATOMS, RigidCore, RigidCoreError
+    from kagigata.stages.analyze import _core_for_run
+
+    n_input = 40
+
+    class _Run:
+        def __init__(self, run_id: str, frame: InputFrame) -> None:
+            self.run_id = run_id
+            self.input_frame = frame
+
+    def frame_of(local_to_input: dict[int, int]) -> InputFrame:
+        return InputFrame(
+            input_pdb="x.pdb",
+            input_pdb_sha256="",
+            atom_map=local_to_input,
+            input_positions=np.zeros((n_input, 3)),
+            n_topology_atoms=len(local_to_input),
+        )
+
+    # 1 本目: 入力の 0..19 を局所 0..19 に。2 本目は保存範囲が広く（30 原子）、
+    # **同じ入力原子が別の局所番号**になる（並びが逆）。
+    first = _Run("rep0", frame_of({index: index for index in range(20)}))
+    second = _Run("rep1", frame_of({index: 29 - index for index in range(30)}))
+
+    core = RigidCore(
+        indices=np.arange(MIN_CORE_ATOMS + 3),
+        reference=np.arange(3 * (MIN_CORE_ATOMS + 3), dtype=float).reshape(-1, 3),
+        residues=tuple(f"A:{index}" for index in range(MIN_CORE_ATOMS + 3)),
+        selection={"n_atoms": MIN_CORE_ATOMS + 3},
+    )
+    config = Config()
+
+    # 先頭 run はそのまま。
+    assert _core_for_run(core, first, first, config) is core
+    # 2 本目は入力 ID を介して引き直され、参照座標が対応したまま移る。
+    remapped = _core_for_run(core, first, second, config)
+    assert len(remapped.indices) >= MIN_CORE_ATOMS
+    # 共有コアの先頭（1 本目の局所 0 = 入力 0）は、2 本目では局所 29 になる。
+    assert len(remapped.indices) == len(core.indices)
+    assert int(remapped.indices[0]) == 29
+    np.testing.assert_allclose(remapped.reference[0], core.reference[0])
+
+    # 共通が足りなければ、理由を名指しして落ちる（単独結果を棄却しない）。
+    disjoint = _Run("rep2", frame_of({index: index + 100 for index in range(5)}))
+    with pytest.raises(RigidCoreError, match="共通の基準原子"):
+        _core_for_run(core, first, disjoint, config)

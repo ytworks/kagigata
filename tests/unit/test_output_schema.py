@@ -963,3 +963,200 @@ def test_the_unresolved_flag_does_not_depend_on_the_merge_order() -> None:
         # `stages/analyze.py` の統合と同じ論理。
         existing.identity_unresolved = existing.identity_unresolved or incoming.identity_unresolved
         assert existing.identity_unresolved, f"順 {order} で印が落ちている"
+
+
+def test_a_query_point_must_exist_in_the_input_pdb(tmp_path: Path) -> None:
+    """**退行テスト。旧成果物の対応表が存在しない原子を指していた。**
+
+    レビュー指摘 [P1]（12 巡目）: 旧版の成果物を `report --query` に通すと、
+    点は 4 → 1 に減り `cooccurrence_verified=false` になったが、対応表の唯一の
+    行は `R:LEU113, protein_atoms=CB;CE2` のままだった。入力の LEU113 に CB は
+    あるが **CE2 は隣の TYR113A の原子**。点を減らしても由来は確定しない。
+
+    構成原子を入力 PDB に照合し、帰属できない点は必須点にも対応表にも出さない。
+    """
+    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+
+    atoms = [
+        ("R", 113, " ", "LEU", "CB"),
+        ("R", 113, " ", "LEU", "CG"),
+        ("R", 113, "A", "TYR", "CB"),
+        ("R", 113, "A", "TYR", "CE2"),
+    ]
+    input_pdb = tmp_path / "input.pdb"
+    input_pdb.write_text(
+        "\n".join(
+            "ATOM  {:5d} {:<4s} {:3s} {:1s}{:4d}{:1s}   {:8.3f}{:8.3f}{:8.3f}"
+            "  1.00  0.00           C".format(
+                serial, (" " + name)[:4], resname, chain, resseq, icode, 0.0, 0.0, 0.0
+            )
+            for serial, (chain, resseq, icode, resname, name) in enumerate(atoms, start=1)
+        )
+        + "\nEND\n",
+        encoding="utf-8",
+    )
+    table = input_atoms_of(str(input_pdb))
+    assert table is not None
+
+    def row(icode: str, protein_atoms: str) -> dict[str, Any]:
+        return {
+            "protein_chain": "R",
+            "protein_resseq": 113,
+            "protein_icode": icode,
+            "protein_atoms": protein_atoms,
+        }
+
+    # 正しい行は通る。
+    assert _atoms_exist_in_input(row("", "CB;CG"), table)
+    assert _atoms_exist_in_input(row("A", "CB;CE2"), table)
+    # **誤統合**（LEU113 に TYR113A の CE2 が混ざっている）は落ちる。
+    assert not _atoms_exist_in_input(row("", "CB;CE2"), table)
+    # 入力に無い残基も落ちる（`L:LEU505` のような誤帰属）。
+    assert not _atoms_exist_in_input(
+        {"protein_chain": "L", "protein_resseq": 505, "protein_icode": "", "protein_atoms": "N"},
+        table,
+    )
+    # 照合できない（入力 PDB が読めない）ときは落とさない。
+    assert input_atoms_of("") is None
+    assert _atoms_exist_in_input(row("", "CB;CE2"), None)
+
+
+def test_metrics_skip_atoms_that_cannot_be_attributed() -> None:
+    """**退行テスト。補完した重原子が隣の残基の RMSF に入った。**
+
+    レビュー指摘 [P1]（12 巡目）: 入力に無い原子は対応を引けず、部分集合
+    トポロジの鎖と番号に落ちる。挿入コードが落ちた PDB ではそれが隣の残基の
+    鍵になるので、2 個目の CYS の SG を入力から外して CYS107 を 106A に
+    再採番すると、**変えていない CYS106 の側鎖 RMSF が 1.0032 → 0.6704 Å**
+    （静止している隣の SG を足した値）になった。
+
+    帰属できない原子はどの残基にも足さない。
+    """
+    import numpy as np
+
+    from kagigata.analysis.residue_metrics import (
+        UNRESOLVED_RESIDUE,
+        _sidechain_rmsf,
+        identity_key_of,
+        residue_key,
+    )
+
+    class _Atom:
+        def __init__(self, index: int, name: str, resid: int) -> None:
+            self.index = index
+            self.name = name
+            self.resid = resid
+            self.resname = "CYS"
+            self.element = type("E", (), {"symbol": "C"})()
+            self.segid = "R"
+
+    # 対応表があるのに当たらない原子は、実在する残基の鍵にしない。
+    identity = {0: ("R", 106, "", "CYS", "CB")}
+    assert identity_key_of(_Atom(0, "CB", 106), identity) == residue_key("R", 106)
+    assert identity_key_of(_Atom(9, "SG", 106), identity) == UNRESOLVED_RESIDUE
+    # 対応表そのものが無い run ではトポロジの番号に落ちる（従来どおり）。
+    assert identity_key_of(_Atom(9, "SG", 106), None) == residue_key("R", 106)
+
+    # 動く CB（106）と、入力に無い静止した SG。SG を混ぜると値が薄まる。
+    moving = [_Atom(0, "CB", 106), _Atom(1, "CG", 106)]
+    orphan = [_Atom(2, "SG", 106)]
+    universe = type("U", (), {"atoms": moving + orphan})()
+    identity = {atom.index: ("R", 106, "", "CYS", atom.name) for atom in moving}
+    base = np.zeros((3, 3))
+    base[:, 0] = np.arange(3)
+    frames = {}
+    for frame in range(10):
+        coordinates = base.copy()
+        if frame % 2:
+            coordinates[0:2, 1] += 2.0
+        frames[frame] = coordinates
+    got = _sidechain_rmsf(universe, frames, identity)
+    assert set(got) == {residue_key("R", 106)}, "帰属できない原子を残基に足している"
+    assert got[residue_key("R", 106)] == pytest.approx(1.0, abs=0.01)
+
+
+def test_the_terminal_flag_comes_from_the_input_chain_order(tmp_path: Path) -> None:
+    """**退行テスト。残基番号の大小で N 末端が移った。**
+
+    レビュー指摘 [P2]（12 巡目）: 内部の L:LEU506 を −1 に再採番するだけで、
+    その LEU が末端と表示され、実際の N 末端 PHE501 に接触する行は末端でなく
+    なった。入力の鎖端は変わっていない。
+
+    末端は入力 PDB の**鎖の残基の出現順**で決める（番号ではない）。
+    """
+    import numpy as np
+
+    from kagigata.analysis.annotate import _input_chain_terminals
+    from kagigata.analysis.residue_metrics import residue_key
+    from kagigata.frame.inputframe import InputFrame
+
+    def write(residues: list[tuple[int, str]]) -> Path:
+        path = tmp_path / f"input_{len(list(tmp_path.glob('input_*.pdb')))}.pdb"
+        path.write_text(
+            "\n".join(
+                "ATOM  {:5d} {:<4s} {:3s} {:1s}{:4d}{:1s}   {:8.3f}{:8.3f}{:8.3f}"
+                "  1.00  0.00           C".format(
+                    serial, " CA ", "LEU", "L", resseq, icode, 0.0, 0.0, 0.0
+                )
+                for serial, (resseq, icode) in enumerate(residues, start=1)
+            )
+            + "\nEND\n",
+            encoding="utf-8",
+        )
+        return path
+
+    class _Run:
+        def __init__(self, path: Path) -> None:
+            self.input_frame = InputFrame(
+                input_pdb=str(path),
+                input_pdb_sha256="",
+                atom_map={},
+                input_positions=np.zeros((1, 3)),
+                n_topology_atoms=1,
+            )
+
+    # 鎖の並びは 501, 502, ..., 506。末端は 501 と 506。
+    plain = _input_chain_terminals(_Run(write([(number, " ") for number in range(501, 507)])))
+    assert plain == {residue_key("L", 501), residue_key("L", 506)}
+
+    # **内部の残基を -1 に再採番しても、鎖端は変わらない。**
+    renumbered = _input_chain_terminals(
+        _Run(write([(501, " "), (502, " "), (503, " "), (504, " "), (505, " "), (-1, " ")]))
+    )
+    assert residue_key("L", 501) in renumbered, "N 末端が移っている"
+    assert residue_key("L", -1) in renumbered, "C 末端（出現順の最後）が出ていない"
+    assert len(renumbered) == 2
+
+
+def test_the_rebuilt_flag_does_not_depend_on_the_replica_order() -> None:
+    """**退行テスト。旧レプリカを先にすると補完フラグが付いた。**
+
+    レビュー指摘 [P2]（12 巡目）: 先頭レプリカの対応表に原子が無いことを
+    「調製で重原子を補った証拠」にしていたので、旧形式（対応が曖昧）の
+    レプリカを先にするだけで `rebuilt_region` が付いた（入力重原子も調製内容も
+    同じ）。対応表に裏づけられた run を選び、無ければ印を付けない。
+    """
+    import numpy as np
+
+    from kagigata.analysis.annotate import _run_with_trusted_map
+    from kagigata.frame.inputframe import InputFrame
+
+    def run(name: str, note: str, ambiguous: int) -> Any:
+        frame = InputFrame(
+            input_pdb="x.pdb",
+            input_pdb_sha256="",
+            atom_map={0: 0},
+            input_positions=np.zeros((1, 3)),
+            n_topology_atoms=1,
+            provenance={"note": note, "n_subset_ambiguous": ambiguous},
+        )
+        return type("R", (), {"run_id": name, "input_frame": frame})()
+
+    trusted = run("new", "subset_atoms.json と調製時の対応を継いだ", 0)
+    legacy = run("old", "記録が無いので鍵で引き直した（…2 原子は対応させていない）", 2)
+
+    # どちらの順でも、裏づけのある run が選ばれる。
+    assert _run_with_trusted_map([trusted, legacy]) is trusted
+    assert _run_with_trusted_map([legacy, trusted]) is trusted
+    # 裏づけのある run が無ければ `None`（印を付けない）。
+    assert _run_with_trusted_map([legacy]) is None

@@ -60,12 +60,67 @@ def _rank_of(row: dict[str, Any]) -> int:
         return 10**9
 
 
+def input_atoms_of(reference_pdb: str) -> dict[tuple[str, int, str], set[str]] | None:
+    """入力 PDB の `(鎖, 符号付き番号, 挿入コード)` → その残基の原子名。
+
+    読めなければ `None`（照合できない、の意味。空集合と区別する）。
+    """
+    if not reference_pdb:
+        return None
+    try:
+        from ..frame.inputframe import atom_identities_of_pdb
+
+        identities = atom_identities_of_pdb(reference_pdb)
+    except (OSError, ValueError):
+        return None
+    found: dict[tuple[str, int, str], set[str]] = {}
+    for chain, resseq, icode, _resname, name in identities:
+        found.setdefault((chain, int(resseq), str(icode)), set()).add(name.strip().upper())
+    return found or None
+
+
+def _atoms_exist_in_input(
+    row: dict[str, Any], input_atoms: dict[tuple[str, int, str], set[str]] | None
+) -> bool:
+    """その行の**受容体側の構成原子が入力 PDB に実在する**か。
+
+    レビュー指摘 [P1]: 旧成果物（帰属を直す前の版）から作った対応表の行が
+    `R:LEU113, protein_atoms=CB;CE2` のままだった。入力の LEU113 に CB は
+    あるが **CE2 は隣の TYR113A の原子**である。点を 1 つに減らしても、
+    その由来は確定していない。照合できない行は必須点にも対応表にも出さない。
+
+    照合そのものができない（入力 PDB が読めない）ときは True に倒す
+    — 「入力が手元に無い」ことを「原子が存在しない」と同じに扱わない。
+    """
+    if not input_atoms:
+        return True
+    try:
+        resseq = int(str(row.get("protein_resseq") or "0"))
+    except (TypeError, ValueError):
+        return True
+    key = (
+        str(row.get("protein_chain") or "").strip() or "A",
+        resseq,
+        str(row.get("protein_icode") or "").strip(),
+    )
+    present = input_atoms.get(key)
+    if present is None:
+        return False  # その残基が入力に無い（`L:LEU505` のような誤帰属）
+    names = [
+        name.strip().upper()
+        for name in str(row.get("protein_atoms") or "").split(";")
+        if name.strip()
+    ]
+    return all(name in present for name in names)
+
+
 def select_points(
     rows: list[dict[str, Any]],
     top_k: int,
     cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]
     | None = None,
     min_cooccurring_frames: int = 1,
+    input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """クエリに出す点を選ぶ。
 
@@ -112,6 +167,9 @@ def select_points(
         # 部分集合トポロジのラベルを付けたまま、第 3 必須点として
         # `LEU505.L:backbone`（入力に存在しない残基）を出していた。
         if "identity_unresolved" in str(row.get("flags") or ""):
+            continue
+        # **構成原子が入力 PDB に実在すること。** 旧成果物の誤統合を弾く。
+        if not _atoms_exist_in_input(row, input_atoms):
             continue
         if str(row.get("frame_verdict", "")).upper() == "RED":
             continue
@@ -216,6 +274,7 @@ def write_query(
     top_k: int = 4,
     cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]
     | None = None,
+    input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
 ) -> tuple[Path, int]:
     """クエリ CSV と**対応表**を書く。返すのは (パス, 書いた点の数)。
 
@@ -223,7 +282,7 @@ def write_query(
     4 列の検索 CSV は kagiana の既存形式なので変えない。
     """
     target = Path(path)
-    chosen = select_points(rows, top_k, cooccurrence)
+    chosen = select_points(rows, top_k, cooccurrence, input_atoms=input_atoms)
     with atomic_write(target, newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(COLUMNS)
@@ -327,11 +386,15 @@ def write_queries_per_mode(
         # 2 必須点を出していた。クエリは全点一致を要求するので、同時に
         # 成立しているか確かめられない組を必須にしてはいけない。1 点なら
         # 共起の問いが立たないので出せる。
+        # **入力 PDB の原子表。** 行の `reference_pdb` が入力を指している。
+        # 読めないときは `None`（照合しない）。
+        input_atoms = input_atoms_of(str(rows[0].get("reference_pdb") or ""))
         path, n_points = write_query(
             directory / name,
             rows,
             top_k=top_k if verified else 1,
             cooccurrence=cooccurrence,
+            input_atoms=input_atoms,
         )
         written.append(
             {
@@ -345,6 +408,17 @@ def write_queries_per_mode(
                 # **共起を確かめたかを明示する。** 確かめていないクエリを
                 # 確かめたものと同じに扱えない（レビュー指摘 [P1]）。
                 "cooccurrence_verified": verified,
+                # **0 点の理由を言う。** 入力 PDB に無い原子を指す行しか
+                # 残らなければ、そのまま出すより「再解析が要る」と言う。
+                "points_note": (
+                    ""
+                    if n_points
+                    else (
+                        "入力 PDB の残基・原子に帰属できる点が無い。"
+                        "`kagigata analyze --output <dir> --reanalyze` で"
+                        "記録を作り直すこと"
+                    )
+                ),
                 # 未検証のときは**何が足りないか**を言う（黙って 1 点にしない）。
                 "cooccurrence_note": (
                     ""
@@ -364,7 +438,7 @@ def write_queries_per_mode(
                 # 組み合わせの run 別共起率と支持する独立 run 数を併記する。
                 "cooccurrence": _cooccurrence_report(
                     cooccurrence,
-                    select_points(rows, top_k, cooccurrence),
+                    select_points(rows, top_k, cooccurrence, input_atoms=input_atoms),
                     records,
                     f"pose_{pose_index}",
                 )

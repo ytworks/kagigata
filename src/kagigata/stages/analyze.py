@@ -36,8 +36,10 @@ from ..analysis.residue_metrics import (
     identity_key_of,
 )
 from ..config.schema import Config
+from ..errors import ErrorCode
 from ..frame import RigidCore, rigid_core_from_reference, superpose
 from ..frame.diagnostics import summarise
+from ..frame.rigidcore import MIN_CORE_ATOMS, RigidCoreError
 from ..prep.membrane import is_lipid
 
 
@@ -134,6 +136,52 @@ def _spread_identity_within_residues(
             if index not in spread:
                 spread[index] = (chain, resseq, icode, resname, str(getattr(atom, "name", "")))
     return spread
+
+
+def _core_for_run(core: RigidCore, first_run: Any, run: Any, config: Config) -> RigidCore:
+    """共有の剛直コアを、その run のローカル原子番号に読み替える。
+
+    先頭 run と同じ原子集合なら何もしない（普通のレプリカ）。保存範囲が違う
+    場合は、入力 PDB の原子 ID を介して引き直す。引き直せる原子が足りなければ
+    **理由を名指しして落ちる** — 正常な単独結果を「座標不良」として扱わない。
+    """
+    if run is first_run:
+        return core
+    first_frame = getattr(first_run, "input_frame", None)
+    frame = getattr(run, "input_frame", None)
+    if first_frame is None or frame is None:
+        return core
+    if first_frame.n_topology_atoms == frame.n_topology_atoms:
+        return core  # 同じ原子集合（普通のレプリカ）
+
+    # 入力 PDB の原子番号 → この run のローカル番号。
+    local_of_input = {int(value): int(key) for key, value in frame.atom_map.items()}
+    wanted: list[int] = []
+    reference: list[Any] = []
+    for position, local in enumerate(core.indices):
+        input_index = first_frame.atom_map.get(int(local))
+        if input_index is None:
+            continue
+        found = local_of_input.get(int(input_index))
+        if found is None:
+            continue
+        wanted.append(found)
+        reference.append(core.reference[position])
+    if len(wanted) < MIN_CORE_ATOMS:
+        raise RigidCoreError(
+            ErrorCode.REFERENCE_FRAME_UNRELIABLE,
+            f"{run.run_id}: 先頭レプリカと共通の基準原子が {len(wanted)} 個しかない"
+            f"（{MIN_CORE_ATOMS} 個以上必要）。保存範囲（`md.keep_cutoff_a` / "
+            "`md.keep_all_solute`）がレプリカ間で違う",
+            "レプリカの保存範囲を揃えるか、`--force-rerun md` で作り直すこと",
+            locus={"run": run.run_id},
+        )
+    return RigidCore(
+        indices=np.array(wanted, dtype=int),
+        reference=np.array(reference, dtype=float),
+        residues=core.residues,
+        selection={**core.selection, "remapped_for": run.run_id, "n_atoms": len(wanted)},
+    )
 
 
 def build_rigid_core(
@@ -423,8 +471,18 @@ def analyze(
     n_frames = 0
 
     for run in runs:
+        # **各レプリカのローカル番号に引き直す。**
+        #
+        # レビュー指摘 [P1]: 先頭レプリカで作った基準原子の「XTC 内番号」を
+        # そのまま次のレプリカにも当てていた。保存範囲が違うレプリカ（10 Å で
+        # 138 原子・11 Å で 193 原子）では番号の意味が違うので、単独では
+        # どちらも RMSD 0.0047 Å・GREEN・検索 2 点なのに、統合すると 2 本目の
+        # RMSD が 5.2627 Å になって棄却され検索 0 点、逆順では `IndexError`
+        # になった。共有するのは**入力 PDB 上の原子 ID と参照座標**で、
+        # ローカル番号は run ごとに対応表で引き直す。
+        core_for_run = _core_for_run(shared_core, runs[0], run, config)
         groups, run_diagnostics, fingerprint = analyze_trajectory(
-            run, config, reference_positions=reference, core=shared_core
+            run, config, reference_positions=reference, core=core_for_run
         )
         diagnostics[run.run_id] = run_diagnostics
         # **棄却された run は束に入れない。** 入れると「本当に存在しない」として
@@ -511,7 +569,9 @@ def analyze(
         md_ns_per_run=md_ns_per_run,
         frame_verdict=worst,
     )
-    annotate(ranked, shared_core, diagnostics, runs[0], _chain_of, _element_of)
+    # **run の一覧も渡す。** 補完の判定に「対応表に裏づけられた run」を
+    # 選ぶため（先頭レプリカの形式で結果が変わってはいけない）。
+    annotate(ranked, shared_core, diagnostics, runs[0], _chain_of, _element_of, runs)
     return AnalyzeResult(
         ranked=ranked,
         frame_diagnostics=diagnostics,

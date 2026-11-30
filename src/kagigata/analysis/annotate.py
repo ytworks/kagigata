@@ -56,6 +56,7 @@ def annotate(
     first_run: Any,
     chain_of: Callable[[Any], str],
     element_of: Callable[[Any], str],
+    runs: list[Any] | None = None,
 ) -> None:
     """束に依らない列を後から埋める。
 
@@ -78,7 +79,18 @@ def annotate(
             identity_of = identities_by_topology_atom(first_run.input_frame)
         except (OSError, ValueError):
             identity_of = {}
-    rebuilt = _rebuilt_residues(first_run, chain_of, element_of, identity_of)
+    # **補完の判定には、対応表に裏づけられた run を使う。**
+    #
+    # レビュー指摘 [P2]: 先頭レプリカの対応表に原子が無いことを「調製で重原子を
+    # 補った証拠」にしていたので、旧形式（対応表が無く対応が曖昧）のレプリカを
+    # 先にするだけで `rebuilt_region` が付いた（入力重原子も調製内容も同じ）。
+    # 曖昧な run は証拠にしない。どの run も裏づけられなければ印を付けない。
+    trusted = _run_with_trusted_map(runs if runs is not None else [first_run])
+    rebuilt = (
+        _rebuilt_residues(trusted, chain_of, element_of, identity_of)
+        if trusted is not None
+        else set()
+    )
     terminals, titratable = _residue_context(first_run, chain_of, identity_of)
 
     for item in ranked:
@@ -282,16 +294,65 @@ def _residue_context(
         if str(residue.atoms[0].resname).strip().upper() in TITRATABLE_RESNAMES:
             titratable.add(key)
 
-    terminals: set[str] = set()
-    for residues in residues_by_chain.values():
+    # **末端は入力 PDB の鎖の残基の出現順で決める。**
+    #
+    # レビュー指摘 [P2]: 残基番号の大小で決めていたので、内部の L:LEU506 を
+    # -1 に再採番すると、その LEU が末端と表示され、実際の N 末端 PHE501 に
+    # 接触する行は末端でなくなった。入力の鎖端は変わっていない。
+    #
+    # **切り出しの端は末端にしない。** 部分集合の端はペプチド末端ではないので、
+    # 同じフラグにすると実際の末端を誤って表示する（同指摘）。
+    terminals = _input_chain_terminals(run)
+    return terminals, titratable
+
+
+def _input_chain_terminals(run: Any) -> set[str]:
+    """入力 PDB の各鎖の N / C 末端残基の鍵。読めなければ空。
+
+    番号ではなく**ファイル中の出現順**で決める（PDB の残基は鎖ごとに
+    連結の順に並ぶ。wwPDB の ATOM / TER の定義）。
+    """
+    frame = getattr(run, "input_frame", None)
+    if frame is None:
+        return set()
+    try:
+        from ..frame.inputframe import atom_identities_of_pdb
+
+        identities = atom_identities_of_pdb(frame.input_pdb)
+    except (OSError, ValueError):
+        return set()
+    order: dict[str, list[tuple[int, str]]] = {}
+    for chain, resseq, icode, _resname, _name in identities:
+        residues = order.setdefault(chain, [])
+        # 出現順に残基を並べる（同じ残基が続く行は足さない）。
+        if (int(resseq), str(icode)) not in residues:
+            residues.append((int(resseq), str(icode)))
+    found: set[str] = set()
+    for chain, residues in order.items():
         if not residues:
             continue
-        # **部分集合のトポロジなので「端」は切り出しの端でもある。** それも
-        # 末端として扱う（どちらも相互作用が不安定になる理由になる）。
-        ordered = sorted(residues.values(), key=lambda item: (item[0], item[1]))
-        terminals.add(ordered[0][2])
-        terminals.add(ordered[-1][2])
-    return terminals, titratable
+        found.add(residue_key(chain, residues[0][0], residues[0][1]))
+        found.add(residue_key(chain, residues[-1][0], residues[-1][1]))
+    return found
+
+
+def _run_with_trusted_map(runs: list[Any]) -> Any | None:
+    """原子対応が**曖昧でない** run。無ければ `None`。
+
+    `runner/restore.py` が `provenance` に残す記録で判断する。対応表
+    （`subset_atoms.json`）を継いだ run は全原子が一意に対応する。鍵で
+    引き直した run は曖昧な原子があり得るので、補完の証拠には使わない。
+    """
+    for run in runs:
+        frame = getattr(run, "input_frame", None)
+        if frame is None:
+            continue
+        provenance = getattr(frame, "provenance", {}) or {}
+        if int(provenance.get("n_subset_ambiguous") or 0):
+            continue
+        if "subset_atoms.json" in str(provenance.get("note") or ""):
+            return run
+    return None
 
 
 def _residue_key_in_residue(

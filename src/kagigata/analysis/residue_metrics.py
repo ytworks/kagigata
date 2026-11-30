@@ -62,19 +62,32 @@ def residue_key(chain: str, resseq: Any, icode: str = "") -> str:
     return f"{chain}:{int(resseq)}{str(icode or '').strip()}"
 
 
+#: 入力 PDB の残基に帰属できない原子の鍵。**実在する残基の鍵と混ぜない。**
+UNRESOLVED_RESIDUE = "?"
+
+
 def identity_key_of(
     atom: Any, identity_of: dict[int, tuple[str, int, str, str, str]] | None
 ) -> str:
     """原子 1 つから残基の鍵を作る。**入力 PDB の同定を優先する。**
 
     トポロジ側（部分集合 PDB）は挿入コードを持たないので、対応表があるなら
-    そちらを使う。無ければトポロジの鎖と番号に落ちる。
+    そちらを使う。対応表が無い run ではトポロジの鎖と番号に落ちる。
+
+    **対応表があるのに当たらない原子は、どの残基にも入れない。**
+    レビュー指摘 [P1]: 入力 PDB に無い原子（調製で補った重原子）は対応を
+    引けないので、部分集合トポロジの鎖と番号に落ちていた。挿入コードが
+    落ちた PDB ではそれが**隣の残基の鍵**になる。実測 — 2 個目の CYS の SG を
+    入力から外し、CYS107 を 106A に再採番すると、変えていない CYS106 の
+    側鎖 RMSF が **1.0032 → 0.6704 Å**（静止している隣の SG を足した値）に
+    なった。だから `UNRESOLVED_RESIDUE` を返し、集計から外す。
     """
     if identity_of:
         found = identity_of.get(int(getattr(atom, "index", -1)))
         if found is not None:
             chain, resseq, icode, _resname, _name = found
             return residue_key(chain, resseq, icode)
+        return UNRESOLVED_RESIDUE
     return residue_key(_chain_of(atom), int(getattr(atom, "resid", 0)))
 
 
@@ -107,7 +120,12 @@ def _sidechain_rmsf(
         name = str(atom.name).strip().upper()
         if name in BACKBONE_ATOM_NAMES or name.startswith("H") or _element_of(atom) == "H":
             continue
-        by_residue.setdefault(identity_key_of(atom, identity_of), []).append(int(atom.index))
+        key = identity_key_of(atom, identity_of)
+        if key == UNRESOLVED_RESIDUE:
+            # **帰属できない原子は足さない。** 隣の残基に混ぜると、動いて
+            # いない原子で RMSF が薄まる（レビュー指摘 [P1] の 0.6704 Å）。
+            continue
+        by_residue.setdefault(key, []).append(int(atom.index))
 
     out: dict[str, float] = {}
     for key, indices in by_residue.items():
@@ -117,6 +135,44 @@ def _sidechain_rmsf(
         per_atom = np.sqrt(np.mean(np.sum((positions - mean) ** 2, axis=2), axis=0))
         out[key] = round(float(per_atom.mean()), 4)
     return out
+
+
+def _retopologised(topology: Any, identity_of: dict[int, Any] | None) -> Any:
+    """入力 PDB の残基 ID で**残基境界を引き直した**トポロジ。
+
+    原子の並びは変えない（座標の添字がそのまま使える）。入力の
+    `(鎖, 符号付き番号, 挿入コード)` が変わるところで残基を切る。対応表が
+    無いか引けない原子は、直前の残基に残す（境界を作れないので変えない）。
+    """
+    import mdtraj
+
+    if not identity_of:
+        return topology
+    rebuilt = mdtraj.Topology()
+    chains: dict[str, Any] = {}
+    residue = None
+    previous: tuple[str, int, str] | None = None
+    for atom in topology.atoms:
+        found = identity_of.get(int(atom.index))
+        if found is None:
+            if residue is None:  # 先頭から引けないなら作り直さない
+                return topology
+            rebuilt.add_atom(atom.name, atom.element, residue)
+            continue
+        chain_id, resseq, icode, resname, _name = found
+        if chain_id not in chains:
+            chains[chain_id] = rebuilt.add_chain()
+            chains[chain_id].chain_id = chain_id
+            previous = None
+        current = (chain_id, int(resseq), str(icode))
+        if residue is None or current != previous:
+            residue = rebuilt.add_residue(str(resname), chains[chain_id], resSeq=int(resseq))
+            previous = current
+        rebuilt.add_atom(atom.name, atom.element, residue)
+    # 結合も写す（DSSP は結合を見る）。
+    for first, second in topology.bonds:
+        rebuilt.add_bond(rebuilt.atom(first.index), rebuilt.atom(second.index))
+    return rebuilt if rebuilt.n_atoms == topology.n_atoms else topology
 
 
 def _residue_shape(
@@ -145,6 +201,13 @@ def _residue_shape(
         return {}
 
     topology = mdtraj.load_topology(str(inputs.topology))
+    # **残基の境界を入力 PDB の ID で作り直す。** レビュー指摘 [P1]: 部分集合
+    # PDB は挿入コードを落とすので、mdtraj は同名・同番号の 2 残基（PHE524 と
+    # PHE525→524A）を 1 残基に統合する。統合された残基に DSSP と SASA をかけて
+    # いたので、実測 — PHE524 が E・0.2519、PHE525 が C・0.2861 だったものが、
+    # 524A に再採番すると 524 の C・0.2765 に混ざり、CSV の PHE524A 行の
+    # 2 列が空欄になった。計算の前に境界を直す。
+    topology = _retopologised(topology, identity_of)
     # 重ね合わせ済みの座標を nm にして mdtraj のトラジェクトリにする。
     coordinates = np.stack([restored[key] for key in sorted(restored)]) / 10.0
     trajectory = mdtraj.Trajectory(coordinates, topology)
