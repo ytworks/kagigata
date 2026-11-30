@@ -325,7 +325,13 @@ def build_plan(
     else:
         aggregate = MPS_AGGREGATE_FACTOR if config.resources.mps else TIME_SLICED_AGGREGATE_FACTOR
     ns_per_day = ns_per_day_for(DEFAULT_SYSTEM_ATOMS, config.md.backend)
-    ns_per_hour = ns_per_day / 24.0 * n_gpus * aggregate
+
+    # **並列はジョブ数で上限が決まる。** GPU が 2 枚あってもジョブが 1 個なら
+    # 1 枚しか働かない。実測で踏んだ: PPI（1 ポーズ × 1 レプリカ = 1 ジョブ）の
+    # 見積りが 0.4 h と出たが、2 枚で割っていたせいで**実際の約半分**だった。
+    # 既定が 1 レプリカになってジョブ数が減ったので、この誤りが効くようになった。
+    effective_gpus = min(n_gpus, max(1, len(jobs)))
+    ns_per_hour = ns_per_day / 24.0 * effective_gpus * aggregate
 
     total_ns = sum(job.ns + EQUILIBRATION_NS for job in jobs)
     hours = total_ns / ns_per_hour if ns_per_hour > 0 else 0.0

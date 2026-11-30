@@ -27,6 +27,7 @@ from typing import Any
 from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, ExitCode, KagigataError
+from ..files import atomic_write_json, read_json
 from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow
 from ..seeds import seed_for
 from ..specs import PoseSpec
@@ -41,19 +42,52 @@ class PipelineError(KagigataError):
     """ステージの接続で止まった。"""
 
 
+#: ポーズの仕様を置くファイル名。`pose_<n>/` に入る。
+POSE_SPEC_NAME = "pose.json"
+
+
 def head_poses(row: Row, config: Config, run_dir: RunDir) -> list[PoseSpec]:
     """頭部を走らせて `PoseSpec` を出す。モードで分岐するのはここだけ。"""
     if isinstance(row, PpiRow):
         from ..stages.prep_ppi import POSE_INDEX, prepare_pose
 
         system_dir = run_dir.row_dir(row.row_id) / "md" / f"pose_{POSE_INDEX}" / SYSTEM_DIRNAME
-        return [prepare_pose(row, config, system_dir)]
+        poses = [prepare_pose(row, config, system_dir)]
+    else:
+        # 低分子は `pose_<n>/system/` を `top_n` 個作る（`stages/prep_smallmol.py`）。
+        from ..stages.prep_smallmol import prepare_poses
 
-    # 低分子は `pose_<n>/system/` を `top_n` 個作る（`stages/prep_smallmol.py`）。
+        poses = prepare_poses(row, config, run_dir.row_dir(row.row_id) / "md")
 
-    from ..stages.prep_smallmol import prepare_poses
+    # **仕様をディスクに残す。** 残さないと `analyze` が結合モードを復元できず、
+    # 解析のやり直しがドッキングのやり直しから始まることになる（ポーズの
+    # 由来は推測では復元できない。どの鎖がリガンドか、SDF がどれか、
+    # ドッキングのスコアが何だったか）。
+    for pose in poses:
+        save_pose_spec(pose)
+    return poses
 
-    return prepare_poses(row, config, run_dir.row_dir(row.row_id) / "md")
+
+def save_pose_spec(pose: PoseSpec) -> Path:
+    """`PoseSpec` を `pose_<n>/pose.json` に書く。アトミックに置く。"""
+    path = pose.system_dir.parent / POSE_SPEC_NAME
+    atomic_write_json(path, pose.to_payload())
+    return path
+
+
+def load_pose_specs(row_md_dir: Path) -> list[PoseSpec]:
+    """`rows/<ID>/md/pose_*/pose.json` を読んで `PoseSpec` に戻す。
+
+    **無いものは飛ばす。** この仕組みより前に作られた run には `pose.json` が
+    無いので、`analyze` 側で「作り直しが要る」と言えるようにする。
+    """
+    found: list[PoseSpec] = []
+    for pose_dir in sorted(row_md_dir.glob("pose_*")):
+        path = pose_dir / POSE_SPEC_NAME
+        if not path.exists():
+            continue
+        found.append(PoseSpec.from_payload(read_json(path)))
+    return found
 
 
 def md_jobs_for(poses: list[PoseSpec], row: Row, config: Config, run_dir: RunDir) -> list[MDJob]:

@@ -50,6 +50,17 @@ class LigandSpec:
             "smiles": self.smiles,
         }
 
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> LigandSpec:
+        sdf = payload.get("sdf")
+        return cls(
+            kind=payload["kind"],
+            sdf=Path(sdf) if sdf else None,
+            chains=tuple(payload.get("chains") or ()),
+            net_charge=payload.get("net_charge"),
+            smiles=str(payload.get("smiles", "")),
+        )
+
 
 @dataclass(frozen=True)
 class PoseSpec:
@@ -86,6 +97,24 @@ class PoseSpec:
             "frame_dir": str(self.frame_dir),
             "provenance": self.provenance,
         }
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> PoseSpec:
+        """`pose.json` から戻す。**`analyze` が結合モードを復元する入口。**
+
+        残しておかないと、解析のやり直しがドッキングのやり直しから始まる
+        （どの鎖がリガンドか、SDF がどれか、ドッキングのスコアが何だったかは
+        推測では復元できない）。
+        """
+        return cls(
+            row_id=str(payload["row_id"]),
+            pose_index=int(payload["pose_index"]),
+            receptor_chains=tuple(payload.get("receptor_chains") or ()),
+            ligand=LigandSpec.from_payload(payload["ligand"]),
+            system_dir=Path(payload["system_dir"]),
+            frame_dir=Path(payload["frame_dir"]),
+            provenance=dict(payload.get("provenance") or {}),
+        )
 
 
 __all__ = ["LigandKind", "LigandSpec", "PoseSpec"]

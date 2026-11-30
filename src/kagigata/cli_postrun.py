@@ -168,6 +168,38 @@ def gc_command(ctx: click.Context, output_dir: str, level: str, dry_run: bool) -
     jsonio.emit(jsonio.ok(collect_garbage(output_dir, level, dry_run=dry_run)), fmt=settings.fmt)
 
 
+@click.command(name="analyze")
+@click.option("--output", "output_dir", required=True, help="run ディレクトリ。")
+@click.option("--row", "row_id", default=None, help="1 行だけやり直す。")
+@click.option(
+    "--reanalyze",
+    is_flag=True,
+    required=True,
+    help="既にある軌道から解析と出力をやり直す。**このフラグが確認そのもの**（出力を上書きする）。",
+)
+@click.pass_context
+def analyze_command(
+    ctx: click.Context, output_dir: str, row_id: str | None, reanalyze: bool
+) -> None:
+    """**MD をやり直さず**、ディスクの軌道から解析と出力をやり直す。
+
+    解析の数値が変わる変更（`ANALYSIS_VERSION` を上げるような）を既存の run に
+    当て直すための口。ドッキングも系の組み立ても平衡化もやり直さない。
+
+    設定は `resolved_config.yaml`、モードと入力は `manifest.json`、結合モードは
+    `pose_*/pose.json` から復元する。それらが無い古い run は、推測で埋めずに
+    名指しで落ちる。
+
+    **出力を上書きするので `--reanalyze` を必須にしている**（フラグが確認そのもの。
+    対話的な問い返しを一切しないという規約のため）。
+    """
+    from .runner.postrun import reanalyze as run_reanalysis
+
+    settings = settings_of(ctx)
+    _ = reanalyze
+    jsonio.emit(jsonio.ok(run_reanalysis(output_dir, row_id=row_id)), fmt=settings.fmt)
+
+
 @click.command(name="cancel")
 @click.option("--output", "output_dir", required=True, help="run ディレクトリ。")
 @click.pass_context
@@ -188,6 +220,13 @@ def cancel_command(ctx: click.Context, output_dir: str) -> None:
 
 
 #: `cli.py` が登録するコマンド。**グループを import しない**（循環を避ける）。
-COMMANDS = (inspect_command, rank_command, report_command, gc_command, cancel_command)
+COMMANDS = (
+    inspect_command,
+    rank_command,
+    report_command,
+    gc_command,
+    cancel_command,
+    analyze_command,
+)
 
 __all__ = ["COMMANDS"]

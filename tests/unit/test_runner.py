@@ -733,3 +733,30 @@ def test_rewriting_the_manifest_keeps_the_creation_time(tmp_path: Path) -> None:
     created = Manifest.load(directory.path).created_at  # type: ignore[union-attr]
     write_manifest(directory, "small-molecule", csv_path, Config(), plan)
     assert Manifest.load(directory.path).created_at == created  # type: ignore[union-attr]
+
+
+def test_one_job_cannot_use_two_gpus_in_the_estimate() -> None:
+    """**退行テスト。** 並列はジョブ数で上限が決まる。
+
+    実測で踏んだ: PPI（1 ポーズ × 1 レプリカ = 1 ジョブ）の見積りが 0.4 h と
+    出たが、GPU 2 枚で割っていたので**実際の約半分**だった。既定が 1 レプリカに
+    なってジョブ数が減ったため、この誤りが効くようになった。
+
+    GPU を増やしても、ジョブが 1 個なら時間は変わらないのが正しい。
+    """
+    one_gpu = build_plan([ppi()], Config(), "ppi", ["GPU-a"])
+    two_gpus = build_plan([ppi()], Config(), "ppi", ["GPU-a", "GPU-b"])
+    assert len(one_gpu.jobs) == len(two_gpus.jobs) == 1
+    assert two_gpus.hours == pytest.approx(one_gpu.hours), (
+        f"1 ジョブなのに GPU 2 枚で {two_gpus.hours} h と出た（1 枚なら {one_gpu.hours} h）"
+    )
+
+
+def test_more_gpus_still_help_when_there_are_more_jobs() -> None:
+    """ジョブが十分あれば GPU を増やした分だけ速くなること（上限が効きすぎない）。"""
+    rows = [smallmol(f"L{i}") for i in range(4)]
+    one = build_plan(rows, Config(), "small-molecule", ["GPU-a"])
+    two = build_plan(rows, Config(), "small-molecule", ["GPU-a", "GPU-b"])
+    assert two.hours == pytest.approx(one.hours / 2, rel=0.01), (
+        f"GPU を 2 倍にしたのに {one.hours} h → {two.hours} h"
+    )

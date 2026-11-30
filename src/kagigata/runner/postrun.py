@@ -242,6 +242,83 @@ def report(
     return {"rows": written, "csv_only": not (pymol or query)}
 
 
+def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]:
+    """**MD をやり直さず**、ディスクの軌道から解析と出力をやり直す。
+
+    解析の数値が変わる変更（`ANALYSIS_VERSION` を上げるような）を既存の run に
+    当て直すための口。ドッキングも系の組み立ても平衡化もやり直さない。
+
+    ## 何から復元するか
+
+    | 要るもの | どこから |
+    |---|---|
+    | 設定 | `resolved_config.yaml` |
+    | モードと入力 CSV | `manifest.json` |
+    | 行 | その CSV を検証して得る |
+    | 結合モード（ポーズ） | `rows/<ID>/md/pose_*/pose.json` |
+    | 軌道と部分集合トポロジ | `rows/<ID>/md/pose_*/rep_*/` |
+
+    **`pose.json` が無い run はやり直せない。** あれを残す前に作った run には
+    無いので、推測で埋めずに名指しで落ちる（どの鎖がリガンドか、SDF がどれか、
+    ドッキングのスコアが何だったかは推測では復元できない）。
+    """
+    from ..config.load import load_config
+    from ..inputs import validate_file
+    from .manifest import Manifest
+    from .pipeline import POSE_SPEC_NAME, analyse_and_export, load_pose_specs, trajectory_inputs
+    from .rundir import RunDir
+
+    root = Path(run_dir)
+    manifest = Manifest.load(root)
+    if manifest is None:
+        raise PostRunError(
+            "no_manifest",
+            f"{root} に manifest.json が無い",
+            "この仕組みより前に作られた run なので、`kagigata run` で作り直すこと",
+        )
+
+    config = load_config(str(root / "resolved_config.yaml"), {})
+    report = validate_file(manifest.input_path, manifest.mode)
+    rows = [row for row in report.rows if row_id is None or row.row_id == row_id]
+    if not rows:
+        raise PostRunError(
+            "no_such_row",
+            f"行 {row_id} が入力 {manifest.input_path} に無い",
+            "`kagigata inspect --output DIR` で行の一覧を見ること",
+        )
+
+    directory = RunDir(path=root)
+    analysed: list[dict[str, Any]] = []
+    for row in rows:
+        md_dir = directory.row_dir(row.row_id) / "md"
+        poses = load_pose_specs(md_dir)
+        if not poses:
+            raise PostRunError(
+                "no_pose_spec",
+                f"行 {row.row_id} に {POSE_SPEC_NAME} が無い",
+                "ポーズの仕様を残す前に作られた run なので、`kagigata run` で作り直すこと",
+            )
+        inputs = trajectory_inputs(poses, row, config, directory)
+        if not inputs:
+            raise PostRunError(
+                "no_trajectories",
+                f"行 {row.row_id} に解析できる軌道が無い",
+                "`gc --level results` で軌道を捨てていないか確かめること",
+            )
+        result = analyse_and_export(
+            row,
+            poses,
+            inputs,
+            config,
+            directory,
+            # **MD はやり直していない**ことを記録に残す。
+            {"reanalyzed": True, "note": "既にある軌道から解析だけをやり直した"},
+        )
+        analysed.append({"row_id": row.row_id, "n_poses": len(poses), **result})
+
+    return {"reanalyzed": analysed, "n_rows": len(analysed)}
+
+
 def collect(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]:
     """run の中身を読み取って返す。**何も書かない。**
 
