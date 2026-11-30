@@ -90,38 +90,49 @@ def load_pose_specs(row_md_dir: Path) -> list[PoseSpec]:
     return found
 
 
-def md_jobs_for(poses: list[PoseSpec], row: Row, config: Config, run_dir: RunDir) -> list[MDJob]:
-    """ポーズ × レプリカのジョブを作り、`job.json` に目標と種を書く。
+def md_jobs_of(poses: list[PoseSpec], row: Row, config: Config, run_dir: RunDir) -> list[MDJob]:
+    """ポーズ × レプリカのジョブを組み立てる。**何も書かない。**
 
-    **進捗を消さない。** 既に `completed_ns` があるジョブはそれを保つ（再開の経路）。
+    `md_jobs_for` から切り出した。`analyze --reanalyze` はジョブの状態を
+    読むだけなので、**書く側を呼びたくない**（再解析がジョブ記録を触るのは
+    筋が違う。種や目標を書き戻すと、記録が「いつ書かれたか」の意味を失う）。
+
     **レプリカは独立な種から始める**（共有平衡化から分岐させると再現性の指標が
     同語反復に膨れる。計画 §6）。
     """
     replicas = row.replicas or config.md.replicas
     target_ns = row.md_ns or config.md.ns
-    jobs: list[MDJob] = []
-    for pose in poses:
-        for replica in range(replicas):
-            seed = seed_for(config.seed, row.row_id, pose.pose_index, replica)
-            job = MDJob(
-                row_id=row.row_id,
-                pose=pose.pose_index,
-                replica=replica,
-                target_ns=target_ns,
-                seed=seed,
-                job_dir=run_dir.md_dir(row.row_id, pose.pose_index, replica),
-            )
-            job.job_dir.mkdir(parents=True, exist_ok=True)
-            existing = job.read_state()
-            fields: dict[str, Any] = {"target_ns": target_ns, "seed": seed}
-            if not existing.get("completed_ns"):
-                fields |= {
-                    "state": str(JobState.PENDING),
-                    "completed_ns": 0.0,
-                    "attempts": 0,
-                }
-            job.write_state(**fields)
-            jobs.append(job)
+    return [
+        MDJob(
+            row_id=row.row_id,
+            pose=pose.pose_index,
+            replica=replica,
+            target_ns=target_ns,
+            seed=seed_for(config.seed, row.row_id, pose.pose_index, replica),
+            job_dir=run_dir.md_dir(row.row_id, pose.pose_index, replica),
+        )
+        for pose in poses
+        for replica in range(replicas)
+    ]
+
+
+def md_jobs_for(poses: list[PoseSpec], row: Row, config: Config, run_dir: RunDir) -> list[MDJob]:
+    """ポーズ × レプリカのジョブを作り、`job.json` に目標と種を書く。
+
+    **進捗を消さない。** 既に `completed_ns` があるジョブはそれを保つ（再開の経路）。
+    """
+    jobs = md_jobs_of(poses, row, config, run_dir)
+    for job in jobs:
+        job.job_dir.mkdir(parents=True, exist_ok=True)
+        existing = job.read_state()
+        fields: dict[str, Any] = {"target_ns": job.target_ns, "seed": job.seed}
+        if not existing.get("completed_ns"):
+            fields |= {
+                "state": str(JobState.PENDING),
+                "completed_ns": 0.0,
+                "attempts": 0,
+            }
+        job.write_state(**fields)
     return jobs
 
 

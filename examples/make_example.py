@@ -67,6 +67,17 @@ class SmallMoleculeExample:
     note: str
     #: 期待する結果（`docs/validation.md` の突き合わせに使う）。
     expected: str = ""
+    #: 導出した SMILES の代わりに使う SMILES（デコイ用）。
+    #:
+    #: **デコイは結晶に入っていない分子**なので、理想 SDF から導出できない。
+    #: 箱と受容体は本物の系から取り、リガンドだけを差し替える。
+    override_smiles: str = ""
+    #: 導出した箱の辺の代わりに使う値。
+    #:
+    #: **対照は変数を 1 つだけにする。** 陰性対照では探索体積も揃えたいので、
+    #: 比べる相手（`examples/trypsin`）と同じ辺を明示する。導出値は
+    #: リガンドの広がりに依るので、分子が違えば僅かに変わってしまう。
+    override_edges: tuple[float, float, float] | None = None
 
     @property
     def mode(self) -> str:
@@ -122,6 +133,29 @@ EXAMPLES: dict[str, SmallMoleculeExample | PpiExample] = {
             "ambiguous_protonation_nearby に出ることを確かめる系でもある"
         ),
         expected="Asp25/Asp25' への二座 H 結合。Val82/Ile84 の疎水接触",
+    ),
+    "decoy": SmallMoleculeExample(
+        name="decoy",
+        pdb_id="3PTB",
+        ligand_resname="BEN",
+        receptor_chains=("A",),
+        # **ベンザミジンの電荷だけを外した分子を同じサイトに入れる。**
+        # 骨格は同じで、アミジニウム（+1）がアミド（中性）になっている。
+        override_smiles="NC(=O)c1ccccc1",
+        # 比べる相手（examples/trypsin）と同じ箱。変数をリガンドだけにする。
+        override_edges=(20.0, 20.0, 20.0),
+        note=(
+            "低分子の陰性対照（計画 §14）。トリプシン S1 に**ベンズアミド**を"
+            "ドッキングする。ベンザミジンと骨格は同じで、アミジニウム（+1）が"
+            "アミド（中性）になっているだけ。**形ではなく電荷が効いていることを"
+            "分離する対照**なので、Asp189 の塩橋（`Cationic`/`PosIonizable`）が"
+            "core に出てはいけない。出たら、今日入れた形式電荷の処理か ProLIF の"
+            "イオン性判定が形だけで成立している疑いがある"
+        ),
+        expected=(
+            "Asp189 の塩橋が core に出ないこと。疎水・芳香の接触は出てよい"
+            "（骨格は同じなので）"
+        ),
     ),
     "bclxl": PpiExample(
         name="bclxl",
@@ -258,8 +292,15 @@ def build(example: SmallMoleculeExample | PpiExample, cache: Path) -> dict[str, 
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if isinstance(example, SmallMoleculeExample):
-        smiles = ligand_smiles(example.ligand_resname, cache)
+        if example.override_smiles:
+            smiles = example.override_smiles
+            print(f"  SMILES を差し替え（デコイ）: {smiles}", file=sys.stderr)
+        else:
+            smiles = ligand_smiles(example.ligand_resname, cache)
         centre, edges = ligand_box(pdb_path, example.ligand_resname)
+        if example.override_edges is not None:
+            edges = example.override_edges
+            print(f"  箱の辺を揃えた（対照のため）: {edges}", file=sys.stderr)
         n_atoms = write_receptor(pdb_path, out_dir / "receptor.pdb", example.receptor_chains)
         row = {
             "ID": example.name,

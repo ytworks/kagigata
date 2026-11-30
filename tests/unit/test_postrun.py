@@ -366,3 +366,138 @@ def test_inspect_refuses_an_unknown_row(tmp_path: Path) -> None:
     run_dir = _run_dir(tmp_path, SAMPLE)
     with pytest.raises(PostRunError, match="行 nope"):
         collect(run_dir, row_id="nope")
+
+
+# --------------------------------------------------------------------------
+# analyze --reanalyze（MD をやり直さない解析のやり直し）
+# --------------------------------------------------------------------------
+def _synthetic_run(out: Path) -> tuple[Any, str]:
+    """合成フィクスチャから、解析をやり直せる run ディレクトリを組む。
+
+    **GPU も MD も使わない。** `run` が残すはずのものを手で置くので、
+    「復元に何が要るか」がこの関数そのものに書かれている:
+    `resolved_config.yaml` / `manifest.json` / `pose_*/pose.json` /
+    `pose_*/system/frame.json` / `rep_*/{subset_topology.pdb, traj.*.xtc}` と
+    `job.json` の DONE。
+    """
+    import shutil
+
+    from openmm import app
+
+    from kagigata.frame.inputframe import build_input_frame
+    from kagigata.runner.manifest import Manifest
+    from kagigata.runner.md_job import SYSTEM_DIRNAME, MDJob
+    from kagigata.runner.pipeline import save_pose_spec
+    from kagigata.runner.rundir import RunDir
+    from kagigata.runner.supervisor import JobState
+    from kagigata.specs import LigandSpec, PoseSpec
+
+    data = Path(__file__).parent.parent / "data"
+    topology = data / "synthetic_complex_topology.pdb"
+    trajectory = data / "synthetic_complex.xtc"
+
+    directory = RunDir.create(out)
+    directory.prepare()
+    config = Config(md={"replicas": 1})  # type: ignore[arg-type]
+    directory.write_resolved_config(config)
+
+    row_id = "r1"
+    system_dir = directory.row_dir(row_id) / "md" / "pose_0" / SYSTEM_DIRNAME
+    system_dir.mkdir(parents=True, exist_ok=True)
+    build_input_frame(app.PDBFile(str(topology)).topology, topology).save(system_dir)
+    save_pose_spec(
+        PoseSpec(
+            row_id=row_id,
+            pose_index=0,
+            receptor_chains=("A",),
+            ligand=LigandSpec(kind="chain", chains=("B",)),
+            system_dir=system_dir,
+            frame_dir=system_dir,
+            provenance={"source": "input_complex"},
+        )
+    )
+
+    job_dir = directory.md_dir(row_id, 0, 0)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy(topology, job_dir / "subset_topology.pdb")
+    shutil.copy(trajectory, job_dir / "traj.000.xtc")
+    MDJob(row_id=row_id, pose=0, replica=0, target_ns=20.0, seed=1, job_dir=job_dir).write_state(
+        state=str(JobState.DONE), completed_ns=20.0, attempts=1
+    )
+
+    csv_path = out / "in.csv"
+    csv_path.write_text(
+        f"ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS\n{row_id},{topology},B,A\n", encoding="utf-8"
+    )
+    Manifest.for_run(mode="ppi", input_path=csv_path, config=config.dump()).save(out)
+    return directory, row_id
+
+
+def test_reanalysis_produces_the_outputs_without_running_md(tmp_path: Path) -> None:
+    """**幸福経路。** ディスクの軌道だけで解析と出力をやり直せること。
+
+    MD も GPU も使わない。これが通るということは、復元に要るものが全部
+    ディスクに残っているということ（設定・モード・入力・結合モード・軌道）。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.runner.postrun import reanalyze
+
+    directory, row_id = _synthetic_run(tmp_path / "out")
+    result = reanalyze(tmp_path / "out")
+
+    entry = result["reanalyzed"][0]
+    assert entry["row_id"] == row_id
+    assert entry["n_poses"] == 1
+    exports = directory.row_dir(row_id) / "exports"
+    written = {path.name for path in exports.glob("*")}
+    assert {
+        "pharmacophores.csv",
+        "pharmacophores.pml",
+        "kagiana_query.csv",
+        "provenance.json",
+    } <= written, written
+    assert read_rows(exports / "pharmacophores.csv"), "行が 1 つも出ていない"
+
+
+def test_reanalysis_does_not_touch_the_job_records(tmp_path: Path) -> None:
+    """**ジョブ記録を書き換えないこと。**
+
+    再解析がジョブの状態を触るのは筋が違う（種や目標を書き戻すと、記録が
+    「いつ書かれたか」の意味を失う）。だから書く側の `md_jobs_for` ではなく
+    読むだけの `md_jobs_of` を呼んでいる。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.runner.postrun import reanalyze
+
+    directory, row_id = _synthetic_run(tmp_path / "out")
+    job_json = directory.md_dir(row_id, 0, 0) / "job.json"
+    before = job_json.read_text(encoding="utf-8")
+    reanalyze(tmp_path / "out")
+    assert job_json.read_text(encoding="utf-8") == before, "job.json が書き換わった"
+
+
+def test_reanalysis_refuses_a_run_without_pose_specs(tmp_path: Path) -> None:
+    """**ポーズの仕様が無い古い run は推測で埋めずに落ちる。**
+
+    どの鎖がリガンドか・SDF がどれか・ドッキングのスコアが何だったかは
+    推測では復元できない。
+    """
+    from kagigata.runner.pipeline import POSE_SPEC_NAME
+    from kagigata.runner.postrun import reanalyze
+
+    directory, row_id = _synthetic_run(tmp_path / "out")
+    (directory.row_dir(row_id) / "md" / "pose_0" / POSE_SPEC_NAME).unlink()
+    with pytest.raises(PostRunError, match=r"pose\.json"):
+        reanalyze(tmp_path / "out")
+
+
+def test_reanalysis_refuses_a_run_whose_trajectories_were_collected(tmp_path: Path) -> None:
+    """`gc --level results` で軌道を捨てた run は、そう言って落ちること。"""
+    pytest.importorskip("prolif")
+    from kagigata.runner.postrun import collect_garbage, reanalyze
+
+    directory, row_id = _synthetic_run(tmp_path / "out")
+    collect_garbage(tmp_path / "out", "results")
+    with pytest.raises(PostRunError, match="軌道"):
+        reanalyze(tmp_path / "out")
+    _ = directory, row_id

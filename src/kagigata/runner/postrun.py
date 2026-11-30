@@ -265,7 +265,13 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
     from ..config.load import load_config
     from ..inputs import validate_file
     from .manifest import Manifest
-    from .pipeline import POSE_SPEC_NAME, analyse_and_export, load_pose_specs, trajectory_inputs
+    from .pipeline import (
+        POSE_SPEC_NAME,
+        analyse_and_export,
+        load_pose_specs,
+        md_jobs_of,
+        trajectory_inputs,
+    )
     from .rundir import RunDir
 
     root = Path(run_dir)
@@ -298,11 +304,16 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 f"行 {row.row_id} に {POSE_SPEC_NAME} が無い",
                 "ポーズの仕様を残す前に作られた run なので、`kagigata run` で作り直すこと",
             )
-        inputs = trajectory_inputs(poses, row, config, directory)
+        # **ジョブの状態は読むだけ。** `md_jobs_for` は書く側なので呼ばない
+        # （再解析がジョブ記録を触るのは筋が違う）。
+        jobs = md_jobs_of(poses, row, config, directory)
+        inputs = trajectory_inputs(poses, jobs, config)
         if not inputs:
             raise PostRunError(
                 "no_trajectories",
-                f"行 {row.row_id} に解析できる軌道が無い",
+                f"行 {row.row_id} に解析できる軌道が無い（完了した MD が無いか、"
+                "軌道が捨てられている）",
+                "`kagigata status --output DIR` でジョブの状態を見る。"
                 "`gc --level results` で軌道を捨てていないか確かめること",
             )
         result = analyse_and_export(
