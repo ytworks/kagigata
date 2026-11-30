@@ -28,22 +28,27 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass, field
-from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, ResourceRefused
-from ..files import atomic_write_json, free_disk_gb, read_json
+from ..files import free_disk_gb
 from ..gpu import PooledGpu, check_pool_is_free, mps_daemon_reachable
+from .jobs import (  # 従来どおりここから import できるよう再公開する
+    HEARTBEAT_STALE_SECONDS,
+    JobState,
+    MDJob,
+    Running,
+    Slot,
+    _die_with_parent,
+    build_slots,
+    needs_running,
+)
 
 #: 中断時に子プロセスへ猶予を与える秒数。チェックポイントを書く時間。
 STOP_GRACE_SECONDS = 120
-
-#: ハートビートが古いと判断する秒数。これを超えて更新が無ければ見捨てられたとみなす。
-HEARTBEAT_STALE_SECONDS = 600
 
 #: `kagigata cancel` が run ディレクトリに置く中断要求の名前。
 #:
@@ -52,150 +57,6 @@ HEARTBEAT_STALE_SECONDS = 600
 #: pid 1 だった）。GPU のインデックスと同型の問題なので、対処も同型 —
 #: 両者が共有しているもの（run ディレクトリ）を媒体にする。
 CANCEL_NAME = ".kagigata.cancel"
-
-
-#: `prctl(PR_SET_PDEATHSIG)` の番号（Linux）。
-_PR_SET_PDEATHSIG = 1
-
-
-def _die_with_parent() -> None:
-    """子に「親が死んだら SIGTERM」を設定する（fork 後・exec 前に走る）。
-
-    Linux 固有。`subprocess` はこれを露出しないので `prctl` を直接呼ぶ。
-    失敗しても黙って続ける — **これは安全網であって、正常な終了経路ではない**
-    （正常な中断は `_terminate_children` が送る SIGTERM）。設定できない環境では
-    `kill -9` のとき孤児が残るだけで、再開の判定はハートビートで効く。
-    """
-    import ctypes
-    import ctypes.util
-
-    try:
-        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
-        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
-    except Exception:  # pragma: no cover - 環境依存。失敗しても続ける
-        pass
-
-
-class JobState(StrEnum):
-    """ジョブの状態。`job.json` が唯一の真実。"""
-
-    PENDING = "pending"
-    CLAIMED = "claimed"
-    RUNNING = "running"
-    DONE = "done"
-    FAILED = "failed"
-    #: 中断された。チェックポイントから続けられる。
-    INTERRUPTED = "interrupted"
-    #: pid が消えた。再投入する。`kill -9` からの復帰経路。
-    ABANDONED = "abandoned"
-
-
-@dataclass
-class MDJob:
-    """投入する 1 ジョブ。"""
-
-    row_id: str
-    pose: int
-    replica: int
-    target_ns: float
-    seed: int
-    job_dir: Path
-
-    @property
-    def job_id(self) -> str:
-        return f"{self.row_id}/pose_{self.pose}/rep_{self.replica}"
-
-    @property
-    def state_path(self) -> Path:
-        return self.job_dir / "job.json"
-
-    @property
-    def log_path(self) -> Path:
-        return self.job_dir / "job.log"
-
-    def read_state(self) -> dict[str, Any]:
-        if not self.state_path.exists():
-            return {"state": str(JobState.PENDING), "completed_ns": 0.0, "attempts": 0}
-        try:
-            return read_json(self.state_path)
-        except (OSError, ValueError):
-            # 壊れた状態ファイルは「分からない」として扱い、再投入する。
-            return {"state": str(JobState.PENDING), "completed_ns": 0.0, "attempts": 0}
-
-    def write_state(self, **fields: Any) -> None:
-        state = self.read_state()
-        state.update(fields)
-        state.setdefault("job_id", self.job_id)
-        state["updated_at"] = time.time()
-        atomic_write_json(self.state_path, state)
-
-
-@dataclass
-class Slot:
-    """GPU の 1 スロット。"""
-
-    gpu: PooledGpu
-    index: int
-
-    @property
-    def label(self) -> str:
-        return f"{self.gpu.config_id}#{self.index}"
-
-
-@dataclass
-class Running:
-    """走っているジョブ。"""
-
-    job: MDJob
-    slot: Slot
-    process: subprocess.Popen[bytes]
-    log: Any
-    started_at: float = field(default_factory=time.time)
-
-
-def build_slots(pool: list[PooledGpu], jobs_per_gpu: int) -> list[Slot]:
-    """GPU プールからスロットを作る。"""
-    return [Slot(gpu=gpu, index=index) for gpu in pool for index in range(jobs_per_gpu)]
-
-
-def needs_running(job: MDJob, made_from: dict[str, Any]) -> tuple[bool, str]:
-    """このジョブを走らせる必要があるか。
-
-    **`done` かつ設定が一致するときだけ飛ばす。** mtime は見ない。
-    pid が消えた `running` は `abandoned` として再投入する（`kill -9` からの復帰）。
-    """
-    state = job.read_state()
-    current = str(state.get("state", JobState.PENDING))
-
-    if current == str(JobState.DONE):
-        if state.get("made_from") == made_from:
-            return False, "完了していて設定も一致する"
-        return True, "完了しているが設定が変わった"
-
-    if current in (str(JobState.CLAIMED), str(JobState.RUNNING)):
-        pid = state.get("pid")
-        heartbeat = float(state.get("updated_at") or 0.0)
-        alive = bool(pid) and _pid_alive(int(pid))
-        stale = (time.time() - heartbeat) > HEARTBEAT_STALE_SECONDS
-        if alive and not stale:
-            return False, f"別のプロセス（pid {pid}）が走らせている"
-        return True, f"pid {pid} が消えている（見捨てられたジョブを再投入）"
-
-    if current == str(JobState.INTERRUPTED):
-        done_ns = float(state.get("completed_ns") or 0.0)
-        return True, f"中断から再開する（{done_ns:g} ns まで完了）"
-
-    return True, f"状態 {current}"
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # 別ユーザのプロセスだが生きている
-    return True
 
 
 class Supervisor:

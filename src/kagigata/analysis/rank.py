@@ -54,6 +54,13 @@ class GroupedObservations:
     #: タンパク質側で関与した原子名。`backbone_mediated` の判定に使う
     #: （主鎖が媒介する H 結合は側鎖の改変では消せないので、設計上の意味が違う）。
     protein_atom_names: set[str] = field(default_factory=set)
+    #: リガンド側で関与した原子名。**低分子モードの出力列 `ligand_atom_names`。**
+    #:
+    #: どの原子がそのファーマコフォアを作っているかは、設計上そのまま使う情報で
+    #: ある（「この窒素を外せるか」の答えが変わる）。タンパク質側は
+    #: `protein_atom_names` で出していたのに、リガンド側は列だけあって
+    #: 空のままだった。
+    ligand_atom_names: set[str] = field(default_factory=set)
     #: 補助情報（PPI のリガンド側残基など）。
     extra: dict[str, Any] = field(default_factory=dict)
 

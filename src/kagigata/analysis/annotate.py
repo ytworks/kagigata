@@ -94,6 +94,11 @@ def annotate(
             flags.append("lifetime_mostly_censored")
         names = sorted(item.group.protein_atom_names)
         item.metrics["protein_atoms"] = ";".join(names)
+        # **リガンド側の原子名。** 低分子モードの `ligand_atom_names`。
+        # どの原子がそのファーマコフォアを作っているかは設計でそのまま使う
+        # （「この窒素を外せるか」の答えが変わる）。タンパク質側は出していたのに
+        # リガンド側は列だけあって空のままだった。
+        item.metrics["ligand_atom_names"] = ";".join(sorted(item.group.ligand_atom_names))
         # **主鎖が媒介しているか。** 主鎖の H 結合は側鎖を変えても消えないので、
         # 「この相互作用を外せるか」という設計上の問いの答えが変わる。
         item.metrics["backbone_mediated"] = bool(names) and all(

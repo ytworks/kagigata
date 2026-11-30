@@ -4,7 +4,10 @@
 （`pharmacophores.csv` の先頭コメント、`provenance.json` の `claims`）に同じ本文が
 入っており、`src/kagigata/io/schema.py` の `CLAIMS` が唯一の出所である。
 
-- `ANALYSIS_VERSION` = 3（解析の数値が変わるときに上げる）
+- `ANALYSIS_VERSION` = 4（解析の数値が変わるときに上げる）
+  - 4: `ligand_atom_names` を埋めるようにした（列だけあって空だった）。併せて
+    run をまたぐ原子名の合流を直した（2 本目以降の run でだけ関与した原子が
+    落ちていた。`protein_atoms` も同じ）
   - 3: 定数列（全フレーム成立／不成立）に**ゼロ失敗の厳密な下限**
     （Clopper–Pearson の片側）を使うようにした。以前は τ = n として n_eff を 1 に
     落としていたため、**100% 成立する接触が CI を持てず `core` に入れなかった**

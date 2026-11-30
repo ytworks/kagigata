@@ -385,3 +385,41 @@ def mda_frames(topology: Path, trajectory: Path) -> list[int]:
 
     universe = mda.Universe(str(topology), str(trajectory))
     return [int(frame.frame) for frame in universe.trajectory]
+
+
+def test_the_ligand_side_atoms_are_reported(analysed: Any) -> None:
+    """**`ligand_atom_names` が埋まること。** 列だけあって空のままだった。
+
+    どの原子がそのファーマコフォアを作っているかは、設計でそのまま使う情報で
+    ある（「この窒素を外せるか」の答えが変わる）。タンパク質側は
+    `protein_atoms` で出していたのに、リガンド側は 94 列のうちの 1 つとして
+    存在するだけで、**全 run を調べて一度も埋まったことがなかった**。
+
+    化学的に筋が通っていることも見る: `Cationic`（リガンド側が陽イオン）なら
+    窒素が含まれるはず。
+    """
+    filled = [item for item in analysed.ranked if item.metrics.get("ligand_atom_names")]
+    assert filled, "ligand_atom_names が 1 行も埋まっていない"
+
+    for item in analysed.ranked:
+        if item.metrics["interaction_type"] != "Cationic":
+            continue
+        names = str(item.metrics["ligand_atom_names"]).split(";")
+        assert any(name.startswith("N") for name in names), (
+            f"Cationic のリガンド側に窒素が無い: {names}"
+        )
+
+
+def test_atom_names_from_every_run_are_kept(analysed: Any) -> None:
+    """**run をまたいで原子名を合流させること。**
+
+    束を run ごとに作って合流させるとき、原子名の集合を union して
+    いなかったので、**2 本目以降の run でだけ関与した原子が落ちていた**
+    （`protein_atoms` も同じ）。ここでは 1 run のフィクスチャなので
+    「落ちていない」ことしか見られないが、合流の経路自体は
+    `_merge` が通る形で固定しておく。
+    """
+    for item in analysed.ranked:
+        assert item.metrics["protein_atoms"] or item.metrics["ligand_atom_names"], (
+            f"どちらの原子名も空: {item.metrics['interaction_type']}"
+        )

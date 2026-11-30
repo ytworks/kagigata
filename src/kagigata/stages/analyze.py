@@ -376,6 +376,14 @@ def _group_observations(
             if 0 <= int(index) < len(universe.atoms):
                 group.protein_atom_names.add(str(universe.atoms[int(index)].name).strip())
 
+        # **リガンド側の原子名も集める。** `observation.ligand_atoms` は
+        # `metadata["parent_indices"]["ligand"]` をテンプレートの `parent_indices`
+        # で引き直した**部分集合トポロジでの番号**なので、タンパク質側と同じ
+        # `universe.atoms` で引ける（`analysis/fingerprint.py` に経緯）。
+        for index in observation.ligand_atoms:
+            if 0 <= int(index) < len(universe.atoms):
+                group.ligand_atom_names.add(str(universe.atoms[int(index)].name).strip())
+
         group.distances.append(observation.distance)
         group.angles.append(observation.angle)
         if observation.strict:
@@ -531,6 +539,10 @@ def analyze(
             existing.distances.extend(group.distances)
             existing.angles.extend(group.angles)
             existing.n_strict += group.n_strict
+            # **原子名を合流させる。** 合流させていなかったので、2 本目以降の
+            # run でだけ関与した原子が落ちていた（`protein_atoms` 列も同じ）。
+            existing.protein_atom_names |= group.protein_atom_names
+            existing.ligand_atom_names |= group.ligand_atom_names
 
     # **観測されなかった run を 0 で埋める。** これをしないと、
     # `series_by_run` に「見えた run だけ」が入り:
