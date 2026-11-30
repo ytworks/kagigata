@@ -1602,3 +1602,41 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
     ppi = dict(water)
     ppi["provenance"] = dict(water["provenance"], ligand_forcefield="なし")
     check_prep_conditions_unchanged(None, Config(), row_id="p1", meta=ppi)
+
+
+def test_gc_keeps_the_trajectory_when_a_frame_number_is_missing(tmp_path: Path) -> None:
+    """**退行テスト。欠番のある記録で GC が元軌道を消した。**
+
+    レビュー指摘 [P1]（10 巡目）: 5 フレームの軌道に対して記録が
+    `[0,1,3,4,5]`（2 番が欠けて 5 番が入っている）でも `gc --level results` が
+    XTC と状態を消した。そのあと再投入すると完了判定が 2 番の欠落を認識して
+    全長を計算し直すが、**元の軌道の 2 番はもう回収できない**。
+
+    完了判定と同じ「`0..n-1` の全包含」を GC でも要求する。
+    """
+    from kagigata.io.frames import FRAMES_NAME, write_frames
+
+    def build(name: str, frames: list[int]) -> tuple[Path, dict[str, Path]]:
+        run_dir = _run_dir(tmp_path / name, SAMPLE, with_frames=False)
+        paths = _with_artifacts(run_dir, n_frames=5)
+        write_frames(
+            run_dir / "rows" / "r1" / "exports" / FRAMES_NAME,
+            [
+                record
+                for frame in frames
+                for record in _frame_records("r1/pose_0/rep_0", rows=SAMPLE[:1])
+                if (record.update({"frame": frame}) or True)
+            ],
+        )
+        return run_dir, paths
+
+    # 欠番あり → 拒否（軌道が残る）。
+    run_dir, paths = build("gap", [0, 1, 3, 4, 5])
+    with pytest.raises(PostRunError, match="覆っていない"):
+        collect_garbage(run_dir, "results")
+    assert paths["trajectory"].exists(), "欠番のある記録で軌道を消している"
+
+    # 0〜4 が揃っていれば消せる（偽の拒否をしない）。
+    run_dir, paths = build("ok", [0, 1, 2, 3, 4])
+    collect_garbage(run_dir, "results")
+    assert not paths["trajectory"].exists()

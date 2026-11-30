@@ -327,10 +327,18 @@ def _frame_record_problems(root: Path, only: str | None = None) -> list[str]:
                 seen_frames.setdefault(run_id, set()).add(int(record.get("frame")))
             except (TypeError, ValueError):
                 continue
+        # **番号の集合まで照合する。** レビュー指摘 [P1]: 件数だけを見ていたので、
+        # 5 フレームの軌道に対して記録が `[0,1,3,4,5]`（2 番が欠けて 5 番が
+        # 入っている）でも GC が軌道と状態を消した。そのあと再投入すると
+        # 完了判定が 2 番の欠落を認識して全長を計算し直すが、**元の軌道の
+        # 2 番はもう回収できない**。完了判定と同じ検査をここでも使う。
         short = [
-            f"{run_id}: 記録 {len(seen_frames.get(run_id, ()))} / 解析 {count} フレーム"
+            (
+                f"{run_id}: 記録が {sorted(set(range(count)) - seen_frames.get(run_id, set()))[:3]} "
+                f"を欠いている（解析 {count} フレーム）"
+            )
             for run_id, count in sorted(declared.items())
-            if run_id in wanted and len(seen_frames.get(run_id, ())) < count
+            if run_id in wanted and not seen_frames.get(run_id, set()).issuperset(range(count))
         ]
         if short:
             problems.append(f"{row_dir.name}: 記録が解析したフレームを覆っていない（{short[0]}）")

@@ -21,7 +21,10 @@ from typing import Any
 import numpy as np
 
 from ..config.schema import Config
-from .annotate import BACKBONE_ATOM_NAMES
+
+#: 主鎖の原子名。**ここに置くのは層のため。** `annotate` はこの下の層
+#: （`residue_metrics`）を import するので、逆向きにすると循環する。
+BACKBONE_ATOM_NAMES = frozenset({"N", "CA", "C", "O", "OXT"})
 
 #: フィーチャの局所環境を広げる結合数。1 では官能基が切れ、3 以上では
 #: 分子の大半が入って「局所」でなくなる。
@@ -44,8 +47,43 @@ def _chain_of(atom: Any) -> str:
     return "A"
 
 
-def _sidechain_rmsf(universe: Any, restored: dict[int, np.ndarray]) -> dict[str, float]:
-    """残基ごとの側鎖重原子の RMSF（Å）。鍵は `"<鎖>:<残基番号>"`。
+def residue_key(chain: str, resseq: Any, icode: str = "") -> str:
+    """残基別の指標を引く鍵。**挿入コードまで入れる。**
+
+    レビュー指摘 [P1]: 鎖と整数番号だけで辞書を作っていたので、`113` と
+    `113A` が同じ鍵になり**別残基の値で上書き**された。実測 — LEU113 の側鎖を
+    交互に 2 Å 動かした軌道で、通常番号なら LEU113 の側鎖 RMSF は 1.0026 Å・
+    TYR114 は 0.0048 Å。座標を変えずに TYR を 113A に採番し直すだけで
+    **両方が 0.0048 Å** になり、プロトン化注意フラグも反転した（実際に動いた
+    側鎖を「固定に近い」と読めてしまう）。
+
+    作る側と引く側の両方でこの関数を通す。
+    """
+    return f"{chain}:{int(resseq)}{str(icode or '').strip()}"
+
+
+def identity_key_of(
+    atom: Any, identity_of: dict[int, tuple[str, int, str, str, str]] | None
+) -> str:
+    """原子 1 つから残基の鍵を作る。**入力 PDB の同定を優先する。**
+
+    トポロジ側（部分集合 PDB）は挿入コードを持たないので、対応表があるなら
+    そちらを使う。無ければトポロジの鎖と番号に落ちる。
+    """
+    if identity_of:
+        found = identity_of.get(int(getattr(atom, "index", -1)))
+        if found is not None:
+            chain, resseq, icode, _resname, _name = found
+            return residue_key(chain, resseq, icode)
+    return residue_key(_chain_of(atom), int(getattr(atom, "resid", 0)))
+
+
+def _sidechain_rmsf(
+    universe: Any,
+    restored: dict[int, np.ndarray],
+    identity_of: dict[int, tuple[str, int, str, str, str]] | None = None,
+) -> dict[str, float]:
+    """残基ごとの側鎖重原子の RMSF（Å）。鍵は `residue_key`。
 
     **重ね合わせ済みの座標から計算する。** 生の座標だと全体の並進・回転が
     混ざって、側鎖が動いていなくても大きな値が出る。`restored` は剛直コアで
@@ -72,13 +110,16 @@ def _sidechain_rmsf(universe: Any, restored: dict[int, np.ndarray]) -> dict[str,
         mean = positions.mean(axis=0)
         # 各原子の時間平均からのずれを二乗平均し、残基内の原子で平均する。
         per_atom = np.sqrt(np.mean(np.sum((positions - mean) ** 2, axis=2), axis=0))
-        chain = _chain_of(residue.atoms[0])
-        out[f"{chain}:{int(residue.resid)}"] = round(float(per_atom.mean()), 4)
+        out[identity_key_of(residue.atoms[0], identity_of)] = round(float(per_atom.mean()), 4)
     return out
 
 
-def _residue_shape(inputs: Any, restored: dict[int, np.ndarray]) -> dict[str, Any]:
-    """残基ごとの二次構造と相対埋没度。鍵は `"<鎖>:<残基番号>"`。
+def _residue_shape(
+    inputs: Any,
+    restored: dict[int, np.ndarray],
+    identity_of: dict[int, tuple[str, int, str, str, str]] | None = None,
+) -> dict[str, Any]:
+    """残基ごとの二次構造と相対埋没度。鍵は `residue_key`（挿入コードまで）。
 
     **mdtraj で計算する**（DSSP と Shrake-Rupley の両方を持っている）。
     フレームごとに出して時間平均・最頻値を取る。
@@ -141,7 +182,19 @@ def _residue_shape(inputs: Any, restored: dict[int, np.ndarray]) -> dict[str, An
         chain = str(getattr(residue.chain, "chain_id", "") or "").upper()
         if chain not in ligand_chains:
             continue
-        key = f"{chain}:{int(residue.resSeq)}"
+        first = next(iter(residue.atoms), None)
+        icode = ""
+        if identity_of is not None and first is not None:
+            found = identity_of.get(int(first.index))
+            if found is not None:
+                chain, _resseq, icode, _resname, _name = (
+                    found[0],
+                    found[1],
+                    found[2],
+                    found[3],
+                    found[4],
+                )
+        key = residue_key(chain, int(residue.resSeq), icode)
         record: dict[str, Any] = {}
         if codes is not None and index < codes.shape[1]:
             column = [str(value) for value in codes[:, index] if str(value) != "NA"]

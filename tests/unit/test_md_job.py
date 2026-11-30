@@ -967,3 +967,132 @@ def test_completion_needs_every_planned_frame(tmp_path: Path) -> None:
         "正しい CSV の記録を再計算へ戻している"
     )
     assert not _completion_evidence(build("csvgap", swapped, as_csv=True), target_ns, save_ps)
+
+
+def test_an_interrupted_and_resumed_job_stays_complete_after_gc(tmp_path: Path) -> None:
+    """**退行テスト。正しく中断・再開したジョブが GC 後に全長再計算になった。**
+
+    レビュー指摘 [P2]（10 巡目）: 5 フレーム目標を 2 フレームで中断し、残り
+    3 フレームを正規の入口から再開すると、最後の `md_result.json` は
+    `n_frames=3`（**今回の呼び出しで書いた数**）になる。それを目標の 5 と
+    比べていたので、全長を解析済みでも完了と認められなかった。
+
+    累計を言っているのは `completed_ns` と解析記録なので、判定はその 2 つで
+    行う（`n_frames` は診断として出す）。
+    """
+    import json
+
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.runner.md_job import _completion_evidence
+
+    target_ns, save_ps, planned = 0.05, 10.0, 5
+    run_id = "r1/pose_0/rep_0"
+
+    def build(name: str, written_frames: int, analysed: list[int]) -> Path:
+        root = tmp_path / name
+        job_dir = root / "rows" / "r1" / "md" / "pose_0" / "rep_0"
+        job_dir.mkdir(parents=True)
+        (job_dir / "md_result.json").write_text(
+            json.dumps(
+                {
+                    "interrupted": False,
+                    # 最後の呼び出しで書いたフレーム数（累計ではない）。
+                    "n_frames": written_frames,
+                    "completed_ns": target_ns,
+                },
+            ),
+            encoding="utf-8",
+        )
+        exports = root / "rows" / "r1" / "exports"
+        exports.mkdir(parents=True)
+        write_coverage(exports / COVERAGE_NAME, {run_id: planned}, {run_id: []})
+        write_frames(
+            exports / FRAMES_NAME,
+            [
+                {
+                    "run_id": run_id,
+                    "frame": frame,
+                    "binding_mode_id": "pose_0",
+                    "protein_chain": "A",
+                    "protein_resseq": 189,
+                    "protein_icode": "",
+                    "protein_resname": "ASP",
+                    "interaction_type": "HBDonor",
+                    "ligand_feature_id": "c0",
+                    "present": True,
+                    "strict": False,
+                    "distance_a": 2.9,
+                    "angle_deg": 160.0,
+                    "protein_atoms": "OD1",
+                    "ligand_atoms": "N1",
+                    "x": 1.0,
+                    "y": 2.0,
+                    "z": 3.0,
+                }
+                for frame in analysed
+            ],
+        )
+        return job_dir
+
+    # 中断・再開（最後の試行は 3 フレーム）でも、累計と記録が揃えば完了。
+    assert _completion_evidence(build("resumed", 3, list(range(planned))), target_ns, save_ps)
+    # 中断なしで 5 フレーム書いた対照も完了（偽の拒否をしない）。
+    assert _completion_evidence(build("straight", 5, list(range(planned))), target_ns, save_ps)
+    # 記録が欠けていれば、累計が足りていても完了にしない。
+    assert not _completion_evidence(build("gap", 5, [0, 1, 3, 4, 5]), target_ns, save_ps), (
+        "記録に欠番があるのに完了にしている"
+    )
+
+
+def test_resuming_an_old_trajectory_checks_the_selection(tmp_path: Path) -> None:
+    """**退行テスト。対応表の無い旧軌道に別の原子集合を足していた。**
+
+    レビュー指摘 [P1]（10 巡目）: 2 フレームで中断した 325 原子の旧軌道から
+    `keep_all_solute=true` で継続すると、先頭 XTC は 2×325 原子・後続は
+    3×642 原子・PDB は 325・対応表は 642 原子になり、ジョブは `done` なのに
+    MDTraj がトポロジ不一致で読めなかった。
+
+    対応表が無いなら、**部分集合 PDB の原子の並び**で選択の一致を裏づける。
+    裏づけられなければ退避して全長を計算し直す。
+    """
+    import mdtraj
+    from openmm import app, unit
+
+    from kagigata.stages.md import _subset_matches_topology, subset_selection
+
+    topology = app.Topology()
+    chain = topology.addChain()
+
+    def add(resname: str, names: tuple[str, ...]) -> None:
+        residue = topology.addResidue(resname, chain)
+        for name in names:
+            topology.addAtom(name, app.element.carbon, residue)
+
+    add("LIG", ("C1", "C2"))
+    add("LEU", ("N", "CA", "CB"))
+    add("ASP", ("N", "CA", "OD1"))
+    coordinates = np.array(
+        [[0, 0, 0], [1, 0, 0], [5, 0, 0], [6, 0, 0], [7, 0, 0], [12, 0, 0], [13, 0, 0], [14, 0, 0]],
+        dtype=float,
+    )
+    positions = unit.Quantity(coordinates, unit.angstrom)
+    ligand = np.array([0, 1])
+    narrow = subset_selection(topology, ligand, 10.0, positions)
+    everything = subset_selection(topology, ligand, 10.0, positions, True)
+    assert len(narrow) < len(everything)
+
+    # 旧 run が書いた PDB（10 Å 選択）を用意する。
+    job = tmp_path / "job"
+    job.mkdir()
+    sliced = mdtraj.Topology.from_openmm(topology).subset(narrow.tolist())
+    mdtraj.Trajectory(np.zeros((1, len(narrow), 3)), sliced).save_pdb(
+        str(job / "subset_topology.pdb")
+    )
+
+    # 同じ選択なら裏づけられる。全溶質保存に変えたら裏づけられない。
+    assert _subset_matches_topology(job / "subset_topology.pdb", topology, narrow)
+    assert not _subset_matches_topology(job / "subset_topology.pdb", topology, everything), (
+        "原子集合が違うのに同じ選択だと判定している"
+    )
+    # PDB が無い（何も裏づけられない）なら False に倒す。
+    assert not _subset_matches_topology(job / "missing.pdb", topology, narrow)

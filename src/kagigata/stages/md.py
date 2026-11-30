@@ -92,6 +92,38 @@ class MDOutput:
         }
 
 
+def _subset_matches_topology(pdb_path: Path, topology: Any, subset: np.ndarray) -> bool:
+    """部分集合 PDB が、いまの選択と**同じ原子の並び**かどうか。
+
+    対応表の無い旧 run で、再開していい選択かを裏づける唯一の手段。
+    挿入コードは PDB から落ちているので、`(鎖, 番号, 原子名)` の並びで比べる
+    （選択が変われば原子数か並びが必ず変わる）。読めなければ False に倒す。
+    """
+    if not pdb_path.exists():
+        return False
+    try:
+        from ..frame.inputframe import _atoms_of_pdb
+
+        written = [
+            (chain, resseq, name) for chain, resseq, _icode, name in _atoms_of_pdb(pdb_path)[0]
+        ]
+    except (OSError, ValueError):
+        return False
+    atoms = list(topology.atoms())
+    try:
+        wanted = [
+            (
+                str(getattr(atoms[int(index)].residue.chain, "id", "") or "A").strip() or "A",
+                int(atoms[int(index)].residue.id),
+                str(atoms[int(index)].name).strip().upper(),
+            )
+            for index in subset
+        ]
+    except (IndexError, TypeError, ValueError):
+        return False
+    return written == wanted
+
+
 def _recorded_subset(path: Path) -> list[int] | None:
     """前回の試行が記録した「XTC 内番号 → 全系の原子番号」。無ければ `None`。
 
@@ -173,16 +205,27 @@ def run_md(
     # mdtraj のトポロジ不一致で落ちた。既存のセグメントは古い選択で
     # 書かれているので、混ぜることはできない。
     recorded_subset = _recorded_subset(job_dir / SUBSET_ATOMS_JSON)
-    if recorded_subset is not None and recorded_subset != [int(i) for i in subset]:
+    changed = recorded_subset is not None and recorded_subset != [int(i) for i in subset]
+    if recorded_subset is None and sorted(job_dir.glob("traj.*.xtc")):
+        # **対応表が無い旧軌道からの継続再開。** レビュー指摘 [P1]: ここを
+        # 素通りさせていたので、2 フレーム書いて中断した 325 原子の軌道に
+        # 642 原子のセグメントが足され、ジョブは `done` のまま MDTraj が
+        # トポロジ不一致で読めなくなった。対応表が無い以上、選択が同じで
+        # あることは**部分集合 PDB の原子の並び**で裏づけるしかない。
+        changed = not _subset_matches_topology(
+            job_dir / "subset_topology.pdb", built.topology, subset
+        )
+    if changed:
         quarantined = quarantine_attempt(job_dir)
         jsonio.progress(
             "md_subset_changed",
-            n_atoms_before=len(recorded_subset),
+            n_atoms_before=len(recorded_subset) if recorded_subset is not None else None,
             n_atoms_after=len(subset),
             quarantined=str(quarantined) if quarantined else None,
             note=(
                 "軌道に残す原子の選択が前回と違う（`md.keep_cutoff_a` か "
-                "`md.keep_all_solute` を変えた）。既存のセグメントは古い選択で"
+                "`md.keep_all_solute` を変えた）、または対応表が無く同じ選択で"
+                "あることを裏づけられない。既存のセグメントは古い選択で"
                 "書かれているので混ぜられない。退避して全長を計算し直す"
             ),
         )

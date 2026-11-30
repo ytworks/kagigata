@@ -25,6 +25,7 @@ from ..frame.rigidcore import RigidCore
 from ..pharm.mapping import DirectionKind, mapping_for
 from ..pharm.points import mean_direction
 from .rank import GroupedObservations
+from .residue_metrics import BACKBONE_ATOM_NAMES, identity_key_of, residue_key
 
 
 def summarise_directions(group: GroupedObservations, kind: DirectionKind) -> dict[str, Any]:
@@ -68,8 +69,17 @@ def annotate(
     local_frame_rmsd = max(
         (float(value.get("mean_a") or 0.0) for value in diagnostics.values()), default=0.0
     )
-    rebuilt = _rebuilt_residues(first_run, chain_of, element_of)
-    terminals, titratable = _residue_context(first_run, chain_of)
+    # **残基の同定は入力 PDB から取る**（トポロジ側は挿入コードを持たない）。
+    identity_of: dict[int, tuple[str, int, str, str, str]] = {}
+    if getattr(first_run, "input_frame", None) is not None:
+        from ..frame.inputframe import identities_by_topology_atom
+
+        try:
+            identity_of = identities_by_topology_atom(first_run.input_frame)
+        except (OSError, ValueError):
+            identity_of = {}
+    rebuilt = _rebuilt_residues(first_run, chain_of, element_of, identity_of)
+    terminals, titratable = _residue_context(first_run, chain_of, identity_of)
 
     for item in ranked:
         mapping = mapping_for(item.group.interaction)
@@ -79,20 +89,33 @@ def annotate(
         # 下位種を別の相互作用として取っているので、ここに写すだけでよい。
         item.metrics["interaction_subtype"] = mapping.subtype
         item.metrics["local_frame_rmsd"] = round(local_frame_rmsd, 4)
-        residue = (item.group.protein_chain, item.group.protein_resseq)
+        # **挿入コードまで入れた残基 ID で引く。** レビュー指摘 [P1]:
+        # 鎖と整数番号だけで引いていたので、`113` の値が `113A` の行に付いた
+        # （実測: 実際に動いた側鎖の RMSF 1.0026 Å が 0.0048 Å に見え、
+        # プロトン化注意フラグも反転した）。
+        residue = residue_key(
+            item.group.protein_chain, item.group.protein_resseq, item.group.protein_icode
+        )
         item.metrics["protein_in_rigid_core"] = residue in core_residues
         item.metrics["rebuilt_region"] = residue in rebuilt
         # **側鎖の揺らぎ。** run をまたいで平均する（run 等重み）。
         # 主鎖が剛直でも側鎖が揺れていれば、その点を設計の制約として使うときの
         # 意味が変わる。`rmsf`（点の揺らぎ）とは別の量である。
         item.metrics["protein_sidechain_rmsf"] = _sidechain_rmsf_of(
-            diagnostics, item.group.protein_chain, item.group.protein_resseq
+            diagnostics,
+            item.group.protein_chain,
+            item.group.protein_resseq,
+            item.group.protein_icode,
         )
         flags: list[str] = []
         if item.metrics.get("frame_verdict") == "RED":
             flags.append("frame_unreliable")
         if residue in rebuilt:
             flags.append("rebuilt_region")
+        # **入力 PDB の残基に帰属できていない接触。** 旧軌道で対応表が無く、
+        # 挿入コードの違う残基を区別できないときに出る（レビュー指摘 [P1]）。
+        if getattr(item.group, "identity_unresolved", False):
+            flags.append("identity_unresolved")
         if not item.cluster.localized:
             flags.append("not_localized")
         if item.metrics.get("occupancy_ci95_lo") in (None, ""):
@@ -114,9 +137,10 @@ def annotate(
         item.metrics["backbone_mediated"] = bool(names) and all(
             name.upper() in BACKBONE_ATOM_NAMES for name in names
         )
-        ligand_residue = (
+        ligand_residue = residue_key(
             str(item.group.extra.get("ligand_chain") or ""),
             int(item.group.extra.get("ligand_resseq") or 0),
+            str(item.group.extra.get("ligand_icode") or ""),
         )
         # **末端残基は偽の一過性相互作用を生む**（ペプチド末端がほつれる。計画 §5）。
         item.metrics["terminal_residue"] = residue in terminals or ligand_residue in terminals
@@ -127,7 +151,12 @@ def annotate(
             residue in titratable or ligand_residue in titratable
         )
         # **リガンド側残基の形。** 二次構造は最頻値、埋没度は run 間の平均。
-        shape = _residue_shape_of(diagnostics, *ligand_residue)
+        shape = _residue_shape_of(
+            diagnostics,
+            str(item.group.extra.get("ligand_chain") or ""),
+            int(item.group.extra.get("ligand_resseq") or 0),
+            str(item.group.extra.get("ligand_icode") or ""),
+        )
         item.metrics["secondary_structure"] = shape.get("secondary_structure", "")
         item.metrics["ligand_res_rel_burial"] = shape.get("rel_burial", "")
         # **フィーチャの局所環境。** どの原子かは `ligand_atom_names` が伝えるが、
@@ -154,15 +183,16 @@ def annotate(
 
 
 #: 主鎖の原子名。`backbone_mediated` の判定に使う。
-BACKBONE_ATOM_NAMES = frozenset({"N", "CA", "C", "O", "OXT"})
 
 
-def _residue_shape_of(diagnostics: dict[str, Any], chain: str, resseq: int) -> dict[str, Any]:
+def _residue_shape_of(
+    diagnostics: dict[str, Any], chain: str, resseq: int, icode: str = ""
+) -> dict[str, Any]:
     """リガンド側残基の二次構造と埋没度を run 間でまとめる。
 
     二次構造は**最頻値**（記号なので平均できない）、埋没度は run 等重みの平均。
     """
-    key = f"{str(chain).upper()}:{int(resseq)}"
+    key = residue_key(str(chain).upper(), resseq, icode)
     records = [
         record["residue_shape"][key]
         for record in diagnostics.values()
@@ -180,7 +210,9 @@ def _residue_shape_of(diagnostics: dict[str, Any], chain: str, resseq: int) -> d
     return out
 
 
-def _sidechain_rmsf_of(diagnostics: dict[str, Any], chain: str, resseq: int) -> float | str:
+def _sidechain_rmsf_of(
+    diagnostics: dict[str, Any], chain: str, resseq: int, icode: str = ""
+) -> float | str:
     """その残基の側鎖 RMSF を run 間で平均する。無ければ空文字。
 
     **run 等重みで平均する**（フレーム数の多い run に引きずられない）。
@@ -188,7 +220,7 @@ def _sidechain_rmsf_of(diagnostics: dict[str, Any], chain: str, resseq: int) -> 
     トポロジに入っていない場合。**0 で埋めない** — 「揺らいでいない」と
     「測っていない」は別である。
     """
-    key = f"{chain}:{int(resseq)}"
+    key = residue_key(chain, resseq, icode)
     values = [
         float(record["sidechain_rmsf"][key])
         for record in diagnostics.values()
@@ -206,8 +238,9 @@ TITRATABLE_RESNAMES = frozenset({"HIS", "HID", "HIE", "HIP", "ASP", "GLU", "CYS"
 def _residue_context(
     run: Any,
     chain_of: Callable[[Any], str],
-) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
-    """(末端残基, 滴定可能な残基) を鎖ごとに拾う。"""
+    identity_of: dict[int, tuple[str, int, str, str, str]] | None = None,
+) -> tuple[set[str], set[str]]:
+    """(末端残基, 滴定可能な残基)。鍵は `residue_key`（挿入コードまで）。"""
     try:
         import MDAnalysis as mda
 
@@ -215,28 +248,52 @@ def _residue_context(
     except Exception:  # pragma: no cover
         return set(), set()
 
-    by_chain: dict[str, set[int]] = {}
-    titratable: set[tuple[str, int]] = set()
+    # 鎖ごとに (残基番号, 鍵) を集める。端は番号で決め、出すのは鍵。
+    by_chain: dict[str, dict[int, str]] = {}
+    titratable: set[str] = set()
     for atom in universe.atoms:
         chain = chain_of(atom)
-        by_chain.setdefault(chain, set()).add(int(atom.resid))
+        key = identity_key_of(atom, identity_of)
+        by_chain.setdefault(chain, {})[int(atom.resid)] = key
         if str(atom.resname).strip().upper() in TITRATABLE_RESNAMES:
-            titratable.add((chain, int(atom.resid)))
+            titratable.add(key)
 
-    terminals: set[tuple[str, int]] = set()
-    for chain, residues in by_chain.items():
+    terminals: set[str] = set()
+    for residues in by_chain.values():
         if not residues:
             continue
         # **部分集合のトポロジなので「端」は切り出しの端でもある。** それも
         # 末端として扱う（どちらも相互作用が不安定になる理由になる）。
-        terminals.add((chain, min(residues)))
-        terminals.add((chain, max(residues)))
+        terminals.add(residues[min(residues)])
+        terminals.add(residues[max(residues)])
     return terminals, titratable
 
 
+def _residue_key_in_residue(
+    atom: Any,
+    identity_of: dict[int, tuple[str, int, str, str, str]] | None,
+    chain_of: Callable[[Any], str],
+) -> str:
+    """その原子の残基の鍵。**残基内の対応が付いた原子**から引く。
+
+    補われた原子（対応が無い）自身からは挿入コードが分からないので、同じ
+    残基の他の原子を見る。どれも対応していなければトポロジの番号に落ちる。
+    """
+    if identity_of:
+        for sibling in getattr(getattr(atom, "residue", None), "atoms", ()) or ():
+            found = identity_of.get(int(getattr(sibling, "index", -1)))
+            if found is not None:
+                chain, resseq, icode, _resname, _name = found
+                return residue_key(chain, resseq, icode)
+    return residue_key(chain_of(atom), int(getattr(atom, "resid", 0)))
+
+
 def _rebuilt_residues(
-    run: Any, chain_of: Callable[[Any], str], element_of: Callable[[Any], str]
-) -> set[tuple[str, int]]:
+    run: Any,
+    chain_of: Callable[[Any], str],
+    element_of: Callable[[Any], str],
+    identity_of: dict[int, tuple[str, int, str, str, str]] | None = None,
+) -> set[str]:
     """入力 PDB に無い重原子を含む残基。**観測値のように見せない**ための印。
 
     PDBFixer が補った原子（欠けた側鎖やループ）がここに入る。原子対応が無い
@@ -252,13 +309,15 @@ def _rebuilt_residues(
         universe = mda.Universe(str(run.topology))
     except Exception:  # pragma: no cover - トポロジが読めないなら印は付けない
         return set()
-    rebuilt: set[tuple[str, int]] = set()
+    rebuilt: set[str] = set()
     for atom in universe.atoms:
         if element_of(atom).upper() == "H":
             continue
         if int(atom.index) in frame.atom_map:
             continue
-        rebuilt.add((chain_of(atom), int(atom.resid)))
+        # **同じ残基の対応が付いた原子から鍵を作る。** その原子自身は対応が
+        # 無い（だからここに来た）ので、残基内の他の原子で引く。
+        rebuilt.add(_residue_key_in_residue(atom, identity_of, chain_of))
     return rebuilt
 
 

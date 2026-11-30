@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -546,3 +547,199 @@ def test_an_insertion_code_is_the_same_key_from_detection_to_the_query(tmp_path:
     with map_path_for(Path(written["path"])).open(encoding="utf-8") as handle:
         table = list(csv.DictReader(handle))
     assert [entry["protein_resseq"] for entry in table] == ["113"]
+
+
+def test_residue_metrics_do_not_move_to_another_residue_on_renumbering() -> None:
+    """**退行テスト。別残基の揺らぎを報告していた。**
+
+    レビュー指摘 [P1]（10 巡目）: 残基別の指標を「鎖＋整数番号」で引いて
+    いたので、`113` の値が `113A` の行に付いた。実測 — LEU113 の側鎖だけを
+    交互に 2 Å 動かすと、通常番号では LEU113 の側鎖 RMSF 1.0026 Å・
+    TYR114 0.0048 Å。座標を変えずに TYR を 113A に採番し直すだけで
+    **両方が 0.0048 Å** になり、プロトン化注意フラグも反転した
+    （実際に動いた側鎖を「固定に近い」と読めてしまう）。
+
+    鍵を `residue_key`（挿入コードまで）に統一し、**再採番しても各残基の
+    値が変わらない**ことを検査する。
+    """
+    import numpy as np
+
+    from kagigata.analysis.residue_metrics import _sidechain_rmsf, residue_key
+
+    class _Atom:
+        def __init__(self, index: int, name: str, resid: int, resname: str) -> None:
+            self.index = index
+            self.name = name
+            self.resid = resid
+            self.resname = resname
+            self.element = type("E", (), {"symbol": "C"})()
+            self.segid = "R"
+
+    class _Residue:
+        def __init__(self, resid: int, atoms: list[_Atom]) -> None:
+            self.resid = resid
+            self.atoms = atoms
+
+    def build(tyr_is_insertion: bool):
+        leu = [_Atom(i, name, 113, "LEU") for i, name in enumerate(["CB", "CG", "CD1", "CD2"])]
+        tyr_resid = 113 if tyr_is_insertion else 114
+        tyr = [
+            _Atom(4 + i, name, tyr_resid, "TYR")
+            for i, name in enumerate(["CB", "CG", "CD1", "CE2"])
+        ]
+        universe = type(
+            "U",
+            (),
+            {
+                "atoms": leu + tyr,
+                "residues": [_Residue(113, leu), _Residue(tyr_resid, tyr)],
+            },
+        )()
+        identity = {atom.index: ("R", 113, "", "LEU", atom.name) for atom in leu}
+        identity |= {
+            atom.index: ("R", tyr_resid, "A" if tyr_is_insertion else "", "TYR", atom.name)
+            for atom in tyr
+        }
+        # LEU の側鎖だけを交互に 2 Å 動かす。TYR は固定。
+        base = np.zeros((8, 3))
+        base[:, 0] = np.arange(8)
+        frames = {}
+        for frame in range(10):
+            coordinates = base.copy()
+            if frame % 2:
+                coordinates[0:4, 1] += 2.0
+            frames[frame] = coordinates
+        return universe, frames, identity
+
+    plain = _sidechain_rmsf(*build(False))
+    renumbered = _sidechain_rmsf(*build(True))
+    # 実際に動いた残基の値が、再採番しても同じであること。
+    assert plain[residue_key("R", 113)] == renumbered[residue_key("R", 113)] > 0.5
+    # 動かなかった残基は、どちらの採番でも 0 に近いこと（別の鍵で出る）。
+    assert plain[residue_key("R", 114)] < 0.01
+    assert renumbered[residue_key("R", 113, "A")] < 0.01
+    assert len(renumbered) == 2, "挿入コードの違う 2 残基が 1 つの鍵に潰れている"
+
+
+def test_an_unresolved_contact_is_kept_but_never_required(tmp_path: Path) -> None:
+    """**退行テスト。帰属できない接触を必須点にしていた。**
+
+    レビュー指摘 [P1]（10 巡目）: 対応表の無い旧軌道で復元が「曖昧」として
+    対応を外した原子に、部分集合トポロジのラベル（挿入コードなし）を付けた
+    まま必須点に入れた。実測 — `L:505` が HIS・`L:505A` が LEU の入力で、
+    旧形式は 46 原子の曖昧性を警告しながら品質判定 GREEN のまま
+    `LEU505.L:backbone` を第 3 必須点に出した（入力にその LEU は無い）。
+    """
+    from kagigata.analysis.fingerprint import identity_resolved
+    from kagigata.exports.kagiana_query import select_points
+
+    identity = {0: ("R", 113, "", "LEU", "CB")}
+    # 対応が付いた原子があれば帰属できる。無ければできない。
+    assert identity_resolved(identity, (0,))
+    assert not identity_resolved(identity, (7,))
+    # 対応表そのものが無い run では問えない（True に倒す）。
+    assert identity_resolved(None, (7,))
+
+    def row(rank: int, flags: str) -> dict[str, object]:
+        return {
+            "pharmacophore_type": "Donor",
+            "x": float(rank),
+            "y": 0.0,
+            "z": 0.0,
+            "rank": rank,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": f"R113-HBDonor-c{rank}-s0",
+            "interaction_type": "HBDonor",
+            "protein_chain": "R",
+            "protein_resseq": 113,
+            "protein_icode": "",
+            "protein_resname": "LEU",
+            "ligand_feature_id": f"c{rank}",
+            "flags": flags,
+        }
+
+    chosen = select_points([row(1, ""), row(2, "identity_unresolved")], top_k=4)
+    assert [item["rank"] for item in chosen] == [1], (
+        "入力 PDB の残基に帰属できない点を必須条件にしている"
+    )
+
+
+def test_old_records_without_an_icode_column_are_not_verified(tmp_path: Path) -> None:
+    """**退行テスト。挿入コード列の無い旧記録で共起を「検証済み」にしていた。**
+
+    レビュー指摘 [P1]（10 巡目）: `R:113` 前半 50・`R:120` 後半 50 の旧記録に
+    `R:113A` 由来の Donor を後半 50 に足すと、`report --query` が
+    **2 必須点・`cooccurrence_verified=true`・50/100** と報告した。対応表が
+    指す `R:113` と `R:120` の真の共起は 0 である。
+
+    「列が無い」と「入力の挿入コードが空」は別なので、列の有無で判定する。
+    """
+    from kagigata.exports.kagiana_query import write_queries_per_mode
+
+    def record(frame: int, resseq: int, interaction: str, feature: str, *, icode: Any) -> dict:
+        found = {
+            "run_id": "rep0",
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "R",
+            "protein_resseq": resseq,
+            "protein_resname": "LEU",
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": True,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "CB",
+            "ligand_atoms": "N1",
+            "x": 0.0 if resseq == 113 else 5.0,
+            "y": 0.0,
+            "z": 0.0,
+        }
+        if icode is not None:
+            found["protein_icode"] = icode
+        return found
+
+    def row(rank: int, kind: str, interaction: str, feature: str, resseq: int, x: float) -> dict:
+        return {
+            "pharmacophore_type": kind,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "rank": rank,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": f"R{resseq}-{interaction}-{feature}-s0",
+            "interaction_type": interaction,
+            "protein_chain": "R",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "LEU",
+            "ligand_feature_id": feature,
+        }
+
+    rows = [
+        row(1, "Donor", "HBDonor", "c0", 113, 0.0),
+        row(2, "Acceptor", "HBAcceptor", "c1", 120, 5.0),
+    ]
+    # 旧形式: 挿入コード列が無い。`R:113A` の観測が `R:113` に混ざってしまう。
+    old = [record(f, 113, "HBDonor", "c0", icode=None) for f in range(50)]
+    old += [record(f, 113, "HBDonor", "c0", icode=None) for f in range(50, 100)]
+    old += [record(f, 120, "HBAcceptor", "c1", icode=None) for f in range(50, 100)]
+    written = write_queries_per_mode(tmp_path / "old", {0: rows}, top_k=4, records=old)[0]
+    assert not written["cooccurrence_verified"]
+    assert written["n_points"] == 1, "確かめられない組を 2 必須点で出している"
+    assert "再解析" in written["cooccurrence_note"] or "reanalyze" in written["cooccurrence_note"]
+
+    # 新形式（列がある。値は空でよい）なら共起を確かめられる。
+    new = [record(f, 113, "HBDonor", "c0", icode="") for f in range(50)]
+    new += [record(f, 120, "HBAcceptor", "c1", icode="") for f in range(50, 100)]
+    (tmp_path / "new").mkdir(parents=True, exist_ok=True)
+    written = write_queries_per_mode(tmp_path / "new", {0: rows}, top_k=4, records=new)[0]
+    assert written["cooccurrence_verified"]
+    assert written["n_points"] == 1, "同時に出ない 2 点を必須にしている"

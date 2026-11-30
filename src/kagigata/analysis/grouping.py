@@ -170,6 +170,11 @@ def _group_observations(
             )
             groups[key] = group
 
+        # **帰属できない観測があれば群に印を付ける。** 記録は残すが、
+        # 入力 PDB 由来の必須点からは外す（レビュー指摘 [P1]）。
+        if observation.identity_unresolved:
+            group.identity_unresolved = True
+
         series = group.series_by_run.setdefault(
             inputs.run_id, np.zeros(fingerprint.n_frames, dtype=bool)
         )

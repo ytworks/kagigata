@@ -49,8 +49,10 @@ class RigidCore:
     indices: np.ndarray
     #: それらの参照座標。復元の目標になる。
     reference: np.ndarray
-    #: 含まれる残基の (chain, resseq) 。出力列 `protein_in_rigid_core` の元。
-    residues: tuple[tuple[str, int], ...]
+    #: 含まれる残基の鍵（`"<鎖>:<番号><挿入コード>"`）。出力列
+    #: `protein_in_rigid_core` の元。**挿入コードまで入れる** — 入れないと
+    #: `113` と `113A` が同じ残基に見える（レビュー指摘 [P1]）。
+    residues: tuple[str, ...]
     #: どう選んだかの記録。provenance に入れる。
     selection: dict[str, Any]
 
@@ -75,6 +77,7 @@ def rigid_core_from_reference(
     atom_names: list[str],
     chain_ids: list[str],
     residue_numbers: list[int],
+    residue_keys: list[str] | None = None,
     elements: list[str],
     pocket_centre: np.ndarray | None = None,
     ligand_indices: np.ndarray | None = None,
@@ -172,7 +175,14 @@ def rigid_core_from_reference(
             backbone_only = False
 
     residues = tuple(
-        dict.fromkeys((chain_ids[int(i)], int(residue_numbers[int(i)])) for i in indices)
+        dict.fromkeys(
+            (
+                residue_keys[int(i)]
+                if residue_keys is not None
+                else f"{chain_ids[int(i)]}:{int(residue_numbers[int(i)])}"
+            )
+            for i in indices
+        )
     )
 
     return RigidCore(

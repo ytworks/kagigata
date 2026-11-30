@@ -2133,6 +2133,8 @@ def test_the_cooccurrence_report_separates_rare_from_repeated(tmp_path: Path) ->
             "binding_mode_id": "pose_0",
             "protein_chain": "A",
             "protein_resseq": 189,
+            # 記録の形式 7 以降は挿入コード列を持つ（無い旧形式は未検証扱い）。
+            "protein_icode": "",
             "protein_resname": "ASP",
             "interaction_type": "HBDonor" if feature == "c0" else "HBAcceptor",
             "ligand_feature_id": feature,

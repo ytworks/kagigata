@@ -202,6 +202,22 @@ def _analysed_frames_by_run(
     return found
 
 
+def _records_have_residue_ids(records: list[dict[str, Any]]) -> bool:
+    """記録が**残基を一意に決める列**（挿入コード）を持っているか。
+
+    レビュー指摘 [P1]: 挿入コード列を持たない旧形式（記録の形式 v5 以前）でも
+    共起を「検証済み」としていた。実測 — `R:113` 前半 50・`R:120` 後半 50 の
+    記録に `R:113A` 由来の Donor を後半 50 に足すと、`report --query` が
+    **2 必須点・`cooccurrence_verified=true`・50/100** と報告した。対応表が
+    指す `R:113` と `R:120` の真の共起は 0 である。
+
+    **「列が無い」と「入力の挿入コードが空」を区別する。** 列があれば、値が
+    すべて空でも（挿入コードを持たない入力なら当然そうなる）残基は一意に
+    決まっている。列が無ければ区別できないので未検証に倒す。
+    """
+    return any("protein_icode" in record for record in records)
+
+
 def _records_have_modes(records: list[dict[str, Any]]) -> bool:
     """記録が `binding_mode_id` を持っているか。
 
@@ -315,6 +331,13 @@ def select_points(
         # （`docs/protocol.md`）。信用しない座標を**必須条件**として出すのは
         # 筋が通らない。`localized=False` は雲が単一点として報告できない
         # （多峰）という意味なので、こちらも 1 点では表せない。
+        # **入力 PDB の残基に帰属できない点は出さない。**
+        #
+        # レビュー指摘 [P1]: 旧軌道で復元が「曖昧」として対応を外した原子に
+        # 部分集合トポロジのラベルを付けたまま、第 3 必須点として
+        # `LEU505.L:backbone`（入力に存在しない残基）を出していた。
+        if "identity_unresolved" in str(row.get("flags") or ""):
+            continue
         if str(row.get("frame_verdict", "")).upper() == "RED":
             continue
         if str(row.get("localized", "")).strip().lower() in ("false", "0", "no"):
@@ -505,10 +528,26 @@ def write_queries_per_mode(
         # 黙って全ポーズの記録で照合すると流用になり、黙って空にすると
         # 点が全部消える。どちらでもなく「確かめていない」と言う。
         cooccurrence = None
-        if records is not None and _records_have_modes(records):
+        if (
+            records is not None
+            and _records_have_modes(records)
+            # **残基を一意に決められない旧形式は未検証に倒す。**
+            and _records_have_residue_ids(records)
+        ):
             cooccurrence = cooccurrence_from_records(records, f"pose_{pose_index}")
         verified = cooccurrence is not None
-        path, n_points = write_query(directory / name, rows, top_k=top_k, cooccurrence=cooccurrence)
+        # **共起を確かめられないなら、複数の必須点を出さない。**
+        #
+        # レビュー指摘 [P1]: 旧形式（ポーズ列や挿入コード列が無い記録）でも
+        # 2 必須点を出していた。クエリは全点一致を要求するので、同時に
+        # 成立しているか確かめられない組を必須にしてはいけない。1 点なら
+        # 共起の問いが立たないので出せる。
+        path, n_points = write_query(
+            directory / name,
+            rows,
+            top_k=top_k if verified else 1,
+            cooccurrence=cooccurrence,
+        )
         written.append(
             {
                 "path": str(path),
@@ -521,6 +560,18 @@ def write_queries_per_mode(
                 # **共起を確かめたかを明示する。** 確かめていないクエリを
                 # 確かめたものと同じに扱えない（レビュー指摘 [P1]）。
                 "cooccurrence_verified": verified,
+                # 未検証のときは**何が足りないか**を言う（黙って 1 点にしない）。
+                "cooccurrence_note": (
+                    ""
+                    if verified
+                    else (
+                        "フレーム記録が結合モードか残基の挿入コードを持たないので、"
+                        "点が同時に成立していたかを確かめられない。必須点は 1 点に"
+                        "留める。複数点のクエリには "
+                        "`kagigata analyze --output <dir> --reanalyze` で記録を"
+                        "作り直すこと"
+                    )
+                ),
                 # **どれだけ共起したかも出す。** レビュー指摘: 同時出現が
                 # 1/1,000 でも 500/1,000 でも同じ「2 必須点・確認済み」に
                 # 見えていた。希少な配座と繰り返し出た配座を区別できるように、

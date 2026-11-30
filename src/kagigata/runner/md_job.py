@@ -292,17 +292,23 @@ def _completion_evidence(job_dir: Path, target_ns: float, save_interval_ps: floa
             completed_ns = float(record.get("completed_ns") or 0.0)
         except (TypeError, ValueError):
             return ""
+        # **`n_frames` は「今回の呼び出しで書いたフレーム数」で、累計ではない。**
+        #
+        # レビュー指摘 [P2]: 2 フレームで中断して残り 3 フレームを正規の入口から
+        # 再開したジョブは、最後の `md_result.json` に `n_frames=3` を書く。
+        # これを目標の 5 と比べていたので、**正しく全長を解析したジョブが
+        # GC 後に全長再計算**になった。累計を言っているのは `completed_ns` と
+        # 解析記録なので、判定はその 2 つで行う（`n_frames` は診断として出す）。
         if (
             not interrupted
-            and recorded >= planned
-            # **記録自身が目標到達を言っていること。** フレーム数だけを見ると、
-            # `completed_ns=0.4` と矛盾する記録が通る。
+            # **記録自身が目標到達を言っていること。** これが無いと
+            # `completed_ns=0.4` と矛盾する記録が通る（8 巡目の反例）。
             and completed_ns + tolerance_ns >= target_ns
             and _analysis_covers(job_dir, planned)
         ):
             return (
-                f"md_result.json（{recorded} / {planned} フレーム、"
-                f"{completed_ns:.3f} ns、解析記録が覆っている）"
+                f"md_result.json（最後の試行 {recorded} フレーム、累計 "
+                f"{completed_ns:.3f} ns、解析記録が 0〜{planned - 1} を覆っている）"
             )
     return ""
 

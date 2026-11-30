@@ -277,7 +277,7 @@ def test_core_records_how_it_was_chosen() -> None:
 def test_core_lists_its_residues() -> None:
     """出力列 `protein_in_rigid_core` の元になる。"""
     core = rigid_core_from_reference(**_grid(n=5))  # type: ignore[arg-type]
-    assert core.residues == (("A", 1), ("A", 2), ("A", 3), ("A", 4), ("A", 5))
+    assert core.residues == ("A:1", "A:2", "A:3", "A:4", "A:5")
 
 
 def test_too_small_a_core_is_refused() -> None:

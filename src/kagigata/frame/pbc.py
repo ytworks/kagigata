@@ -172,49 +172,85 @@ def fix_frame(
     ligand_indices: np.ndarray,
     receptor_indices: np.ndarray,
 ) -> np.ndarray:
-    """1 フレームの後始末。分子を連結し、**両側を成分ごとに**置き直す。
+    """1 フレームの後始末。分子を連結し、**全成分を接触の近い順に**置き直す。
 
-    **受容体も成分ごとに置く。** レビュー指摘 [P1]: リガンド側だけを成分ごとに
-    置いていたので、**受容体が独立した 2 鎖のとき**に同じ物理配置から違う界面が
-    出た。実測 — 3 鎖 A/B/C で A を受容体にすると C の周期像を変えても A–C は
-    2.68 Å のままだが、**B/C を受容体・A をリガンド**にすると A–C が
-    104.67 Å になった（レビューでは A–B が 3.05 → 81.90 Å）。受容体の成分が
-    別々の像にあると、リガンドはそのうち片方の界面にしか合わせられない。
+    ## 役割（受容体／リガンド）で順番を決めてはいけない
 
-    順番は「受容体の最大成分を基準に受容体を揃える」→「その全体を基準に
-    リガンドを置く」。どちらも `image_components_near` で、置いた成分を次の
-    基準に加えるので、成分間の配置も再現される。
+    レビュー指摘 [P1]: 「受容体を揃えてからリガンドを置く」としたので、
+    **受容体の 2 成分が互いに接触していない**とき（間にリガンドが挟まる配置）、
+    受容体同士を近づける像がリガンドとの界面を壊した。実測 — A が B と C の
+    両方に接触し B–C は接触していない配置で、A をリガンド・B/C を受容体に
+    すると **A–B が 3.00 → 7.00 Å**（レビューの溶媒和 3 鎖系では全溶質保存で
+    A–C が 3.057 → 39.918 Å、4.5 Å 以内の重原子対が 10 組から 0 組）。
+
+    だから役割を見ない。**全成分を「置いた側への最小像距離が最も近いもの」から
+    順に置く**（Prim 法の順序）。接触は最短距離なので、入力にあった接触から
+    順に確定していくことになり、受容体・リガンドの役割を入れ替えても、
+    保存範囲を変えても同じ配置になる。
     """
     whole = make_whole(positions, box, molecules)
     if len(ligand_indices) == 0 or len(receptor_indices) == 0:
         return whole
 
-    def components_of(indices: np.ndarray) -> list[np.ndarray]:
-        """共有結合でつながる成分に割る。大きい順（決定的）。"""
-        wanted = {int(index) for index in indices}
-        found = [
-            np.array(sorted(wanted & {int(index) for index in members}), dtype=int)
-            for members in molecules
-        ]
-        found = [members for members in found if len(members)]
-        assigned = {int(index) for members in found for index in members}
-        leftover = sorted(wanted - assigned)
-        # 分子の一覧に出てこない原子（単原子イオンなど）は 1 つずつ置く。
-        found.extend(np.array([index], dtype=int) for index in leftover)
-        found.sort(key=lambda members: (-len(members), int(members[0])))
-        return found
+    wanted = {int(index) for index in ligand_indices} | {int(index) for index in receptor_indices}
+    components = [
+        np.array(sorted(wanted & {int(index) for index in members}), dtype=int)
+        for members in molecules
+    ]
+    components = [members for members in components if len(members)]
+    assigned = {int(index) for members in components for index in members}
+    # 分子の一覧に出てこない原子（単原子イオンなど）は 1 つずつ置く。
+    components.extend(np.array([index], dtype=int) for index in sorted(wanted - assigned))
+    components.sort(key=lambda members: (-len(members), int(members[0])))
+    if len(components) < 2:
+        return whole
 
-    receptor_parts = components_of(np.asarray(receptor_indices, dtype=int))
-    fixed = whole
-    if len(receptor_parts) > 1:
-        # 最大成分を基準に、残りの受容体成分を近いイメージへ。
-        fixed = image_components_near(fixed, box, receptor_parts[1:], receptor_parts[0])
-    return image_components_near(
-        fixed,
-        box,
-        components_of(np.asarray(ligand_indices, dtype=int)),
-        np.asarray(receptor_indices, dtype=int),
-    )
+    # **成分数が多い系（膜の脂質など）は上位だけを一緒に解く。** 接触として
+    # 意味があるのは大きい成分（鎖・配位子）で、残りは置いた側へ 1 つずつ寄せる。
+    # 全対を毎フレーム解くと脂質数百成分で現実的な速度にならない。
+    jointly, remaining = components[:_JOINT_COMPONENT_LIMIT], components[_JOINT_COMPONENT_LIMIT:]
+    fixed = _place_by_closest_contact(whole, box, jointly)
+    if remaining:
+        placed = np.concatenate(jointly)
+        fixed = image_components_near(fixed, box, remaining, placed)
+    return fixed
+
+
+#: 接触の近い順に一緒に解く成分の数。これを超える分は置いた側へ寄せるだけ。
+_JOINT_COMPONENT_LIMIT = 32
+
+
+def _place_by_closest_contact(
+    positions: np.ndarray, box: np.ndarray, components: list[np.ndarray]
+) -> np.ndarray:
+    """**最小像距離が最も近い成分から**順に、その像へ置く。
+
+    最初に置くのは最大成分（決定的）。以後は、未配置の成分 × 隣接 27 像の中で
+    「置いた側への最小距離」が最小の組を選んで確定する。接触は最短距離なので、
+    入力にあった接触が順に再現される。
+    """
+    fixed = np.array(positions, dtype=float, copy=True)
+    inverse = np.linalg.inv(box)
+    placed = [components[0]]
+    pending = list(components[1:])
+    while pending:
+        best = (float("inf"), 0, None)  # (距離, 候補の添字, シフト)
+        anchors = fixed[np.concatenate(placed)]
+        for order, members in enumerate(pending):
+            # まず重心で寄せる（何箱離れていても戻る）。その近傍 27 像を見る。
+            centre = fixed[members].mean(axis=0)
+            coarse = np.round((centre - anchors.mean(axis=0)) @ inverse) @ box
+            for shift in _NEIGHBOUR_SHIFTS:
+                candidate = fixed[members] - coarse - shift @ box
+                distance = _nearest_distance(candidate, anchors)
+                if distance < best[0] - 1e-9:
+                    best = (distance, order, coarse + shift @ box)
+        _distance, order, shift = best
+        members = pending.pop(order)
+        if shift is not None and np.any(shift != 0):
+            fixed[members] -= shift
+        placed.append(members)
+    return fixed
 
 
 def minimum_image_distances(left: np.ndarray, right: np.ndarray, box: np.ndarray) -> np.ndarray:

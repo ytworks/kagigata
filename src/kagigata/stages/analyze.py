@@ -33,6 +33,7 @@ from ..analysis.residue_metrics import (
     _pocket_states,
     _residue_shape,
     _sidechain_rmsf,
+    identity_key_of,
 )
 from ..config.schema import Config
 from ..frame import RigidCore, rigid_core_from_reference, superpose
@@ -109,6 +110,32 @@ class AnalyzeResult:
     rejected_runs: list[dict[str, Any]] = field(default_factory=list)
 
 
+def _spread_identity_within_residues(
+    universe: Any, identity_of: dict[int, tuple[str, int, str, str, str]]
+) -> dict[str, Any]:
+    """トポロジ残基の中で、対応が付いた原子の残基帰属を残りの原子へ広げる。
+
+    同じ残基の原子が**複数の入力残基**を指しているときは広げない（どれか
+    決まらないので未帰属のまま）。原子名はその原子自身のものを使う。
+    """
+    spread = dict(identity_of)
+    for residue in getattr(universe, "residues", ()) or ():
+        atoms = list(getattr(residue, "atoms", ()) or ())
+        resolved = {
+            (found[0], found[1], found[2], found[3])
+            for atom in atoms
+            if (found := identity_of.get(int(getattr(atom, "index", -1)))) is not None
+        }
+        if len(resolved) != 1:
+            continue
+        chain, resseq, icode, resname = next(iter(resolved))
+        for atom in atoms:
+            index = int(getattr(atom, "index", -1))
+            if index not in spread:
+                spread[index] = (chain, resseq, icode, resname, str(getattr(atom, "name", "")))
+    return spread
+
+
 def build_rigid_core(
     universe: Any,
     ligand_indices: np.ndarray,
@@ -137,11 +164,22 @@ def build_rigid_core(
     excluded = np.concatenate(
         [np.asarray(ligand_indices, dtype=int), _lipid_indices(universe)]
     ).astype(int)
+    # **残基の鍵は入力 PDB の同定から作る。** トポロジ側は挿入コードを
+    # 持たないので、`113` と `113A` が同じ鍵になる（レビュー指摘 [P1]）。
+    identity_of: dict[int, tuple[str, int, str, str, str]] = {}
+    if input_frame is not None:
+        from ..frame.inputframe import identities_by_topology_atom
+
+        try:
+            identity_of = identities_by_topology_atom(input_frame)
+        except (OSError, ValueError):
+            identity_of = {}
     return rigid_core_from_reference(
         reference,
         atom_names=[str(name) for name in atoms.names],
         chain_ids=[_chain_of(atom) for atom in atoms],
         residue_numbers=[int(resid) for resid in atoms.resids],
+        residue_keys=[identity_key_of(atom, identity_of) for atom in atoms],
         elements=[_element_of(atom) for atom in atoms],
         ligand_indices=excluded,
         anchor_positions=anchor_positions,
@@ -291,6 +329,10 @@ def analyze_trajectory(
 
         try:
             identity_of = identities_by_topology_atom(inputs.input_frame)
+            # **同じ残基の中で広げる。** レビュー指摘 [P1]: 旧軌道では一部の
+            # 原子だけが曖昧で対応を外されるが、残基の帰属は残りの原子から
+            # 決まる。決まるなら広げ、決まらない残基はそのまま未帰属にする。
+            identity_of = _spread_identity_within_residues(universe, identity_of)
         except (OSError, ValueError):
             identity_of = None  # 入力 PDB が読めないなら、トポロジの同定に委ねる
 
@@ -312,12 +354,12 @@ def analyze_trajectory(
     # `rmsf`（ファーマコフォア点の揺らぎ）とは別の量で、「その残基の側鎖が
     # そもそも動いているか」を伝える。主鎖は剛直でも側鎖が揺れていれば、
     # その点を設計の制約として使うときの意味が変わる。
-    diagnostics["sidechain_rmsf"] = _sidechain_rmsf(universe, restored)
+    diagnostics["sidechain_rmsf"] = _sidechain_rmsf(universe, restored, identity_of)
     # **リガンド側残基の二次構造と相対埋没度。** PPI の出力列
     # `secondary_structure` と `ligand_res_rel_burial`。どちらも
     # 「どの残基を模倣すべきか」の判断に使う（ヘリックスの一面を埋める残基と、
     # ループの先端で偶然触っている残基は、設計上まったく別物である）。
-    diagnostics["residue_shape"] = _residue_shape(inputs, restored)
+    diagnostics["residue_shape"] = _residue_shape(inputs, restored, identity_of)
     # **ポケットの状態。** 出力列 `pocket_state_id` / `n_pocket_states_observed`。
     # fit RMSD が二峰性なら、単一の平均点を出すのは誤りである（計画 §2）。
     diagnostics["pocket_states"] = _pocket_states(fits, config)

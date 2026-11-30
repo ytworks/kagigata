@@ -47,6 +47,14 @@ class Observation:
     #: 同じ行に入った。表示される残基名は `PYTHONHASHSEED` で変わった）。
     protein_icode: str = ""
     ligand_icode: str = ""
+    #: 入力 PDB の残基に**帰属できなかった**か。
+    #:
+    #: レビュー指摘 [P1]: 対応表の無い旧軌道で復元が「曖昧」として対応を
+    #: 外した原子に、部分集合トポロジのラベル（挿入コードなし）をそのまま
+    #: 付けていた。実測 — `L:505` が HIS・`L:505A` が LEU の入力で、
+    #: 旧形式は 46 原子の曖昧性を警告しながら品質判定 GREEN のまま
+    #: `LEU505.L:backbone` を第 3 必須点に出した（入力にその LEU は無い）。
+    identity_unresolved: bool = False
     distance: float = float("nan")
     angle: float = float("nan")
     strict: bool = False
@@ -117,6 +125,20 @@ def identified_residue(
             return str(chain), int(resseq), str(icode), str(resname)
     chain, resseq, resname = fallback
     return str(chain), int(resseq), "", str(resname)
+
+
+def identity_resolved(
+    identity_of: dict[int, tuple[str, int, str, str, str]] | None,
+    atoms: tuple[int, ...],
+) -> bool:
+    """その接触を**入力 PDB の残基に帰属できたか**。
+
+    対応表が無い run（`identity_of` が空）では「帰属できたか」を問えないので
+    True に倒す（判定の対象は、対応表があるのに当たらなかった場合）。
+    """
+    if not identity_of:
+        return True
+    return any(int(index) in identity_of for index in atoms)
 
 
 def run_fingerprint(
@@ -209,6 +231,12 @@ def run_fingerprint(
                     protein_resname=protein_resname,
                     protein_icode=protein_icode,
                     ligand_icode=ligand_icode if ligand_is_protein else "",
+                    # **帰属できなかった接触は印を付ける。** 記録は残すが、
+                    # 入力 PDB 由来の必須点からは外す（`exports/kagiana_query.py`）。
+                    identity_unresolved=not (
+                        identity_resolved(identity_of, protein_atoms)
+                        and identity_resolved(identity_of, ligand_atoms)
+                    ),
                     protein_atoms=protein_atoms,
                     ligand_atoms=ligand_atoms,
                     ligand_chain=(ligand_chain or ligand.chain) if ligand_is_protein else "",
