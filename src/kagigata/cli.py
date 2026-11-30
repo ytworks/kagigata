@@ -23,7 +23,9 @@ from typing import Any, cast
 import click
 
 from . import PROGRAM_NAME, SCHEMA_VERSION, __version__, jsonio
+from . import cli_postrun as _postrun
 from . import schemas as schema_module
+from .cli_support import CONTEXT_SETTINGS, SETTINGS_KEY, Settings, settings_of
 from .config.load import load_config
 from .envcheck import doctor_report
 from .errors import (
@@ -39,30 +41,6 @@ from .gpu import resolve_pool
 from .inputs import validate_file
 from .inputs.rows import Mode
 from .runner import RunDir, build_plan
-
-#: `click.Context` に持たせる共通設定の入れ物のキー。
-_SETTINGS = "kagigata_settings"
-
-CONTEXT_SETTINGS = {
-    "help_option_names": ["-h", "--help"],
-    "max_content_width": 100,
-}
-
-
-class Settings:
-    """全サブコマンドで共通の出力設定。"""
-
-    def __init__(self, *, fmt: str, progress: str, debug: bool) -> None:
-        self.fmt = fmt
-        self.progress = progress
-        self.debug = debug
-
-
-def _settings(ctx: click.Context) -> Settings:
-    found = ctx.find_root().meta.get(_SETTINGS)
-    if not isinstance(found, Settings):  # 到達しないが、型を狭めるために置く
-        raise RuntimeError("共通設定が初期化されていない")
-    return found
 
 
 @click.group(context_settings=CONTEXT_SETTINGS)
@@ -89,7 +67,7 @@ def cli(ctx: click.Context, fmt: str, progress: str, debug: bool, no_color: bool
     """MD から重要なファーマコフォアとその三次元座標を抽出する。"""
     if no_color or os.environ.get("NO_COLOR"):
         ctx.color = False
-    ctx.find_root().meta[_SETTINGS] = Settings(fmt=fmt, progress=progress, debug=debug)
+    ctx.find_root().meta[SETTINGS_KEY] = Settings(fmt=fmt, progress=progress, debug=debug)
     jsonio.configure_progress(enabled=progress != "none")
 
 
@@ -134,7 +112,7 @@ def doctor(
     必須モジュールの版数と空き容量を報告する。import が通ることと sm_120 向けの
     カーネルが吐けることは別なので、本当に積分するところが要点。
     """
-    settings = _settings(ctx)
+    settings = settings_of(ctx)
     report, ok = doctor_report(
         require_cuda=require_cuda,
         gpu_ids=gpu_ids,
@@ -180,7 +158,7 @@ def validate(
     全ての問題を1パスでまとめて報告する。最初の誤りで止めると、直して走らせ直すのを
     何度も繰り返させることになる。問題があれば終了コード 2 で終わる。
     """
-    settings = _settings(ctx)
+    settings = settings_of(ctx)
     overrides: dict[str, Any] = {}
     if gpu_ids:
         overrides["resources"] = {"gpu_ids": gpu_ids}
@@ -258,7 +236,7 @@ def run(
     低分子 1 行（= リガンド 1 個）が約 1.5 時間、ディスク 0.22 GB。stock OpenMM では
     約 4.4 時間。見積りは仮定したバックエンド・原子数・ns/day を併記するので検算できる。
     """
-    settings = _settings(ctx)
+    settings = settings_of(ctx)
     config = load_config(
         config_path, _run_overrides(gpu_ids, jobs_per_gpu, mps, ns, replicas, top_n, seed)
     )
@@ -397,7 +375,7 @@ def stage_md_run(ctx: click.Context, output_dir: str, job_id: str, config_path: 
     """
     from .runner.md_job import JobInterrupted, run_md_job
 
-    settings = _settings(ctx)
+    settings = settings_of(ctx)
     run_dir = RunDir(Path(output_dir))
     # 既定は run ディレクトリの解決済み設定。ジョブごとに設定が変わらないことが
     # 再現性の前提なので、`--config` は明示的に上書きしたいときだけ使う。
@@ -429,7 +407,7 @@ def status_command(ctx: click.Context, output_dir: str) -> None:
     """
     from .runner.status import status_report
 
-    settings = _settings(ctx)
+    settings = settings_of(ctx)
     jsonio.emit(jsonio.ok(status_report(output_dir)), fmt=settings.fmt)
 
 
@@ -446,7 +424,7 @@ def schema_command(ctx: click.Context, name: str | None, list_only: bool) -> Non
     AI エージェントがドキュメントを読まずに入出力の形を知れるようにするためのもの。
     `schema cli` はコマンド木を click から生成するので、実装とずれ得ない。
     """
-    settings = _settings(ctx)
+    settings = settings_of(ctx)
     if list_only or name in (None, "list"):
         jsonio.emit(
             jsonio.ok({"schemas": schema_module.available(), "schema_version": SCHEMA_VERSION}),
@@ -473,7 +451,7 @@ def schema_command(ctx: click.Context, name: str | None, list_only: bool) -> Non
 @click.pass_context
 def version_command(ctx: click.Context) -> None:
     """版を機械可読に出す。"""
-    settings = _settings(ctx)
+    settings = settings_of(ctx)
     jsonio.emit(
         jsonio.ok(
             {
@@ -551,6 +529,13 @@ def main(argv: list[str] | None = None) -> int:
 
 def _debug_requested(args: list[str]) -> bool:
     return "--debug" in args
+
+
+# **終わった run への後処理は別モジュールにある**（`cli_postrun.py`）。
+# あちらはグループを import せず素の `click.Command` を並べ、ここで登録する。
+# 向きを片方向にしておかないと循環 import になる。
+for _command in _postrun.COMMANDS:
+    cli.add_command(_command)
 
 
 # `[project.scripts]` の `kagigata = "kagigata.cli:main"` は、console_scripts の
