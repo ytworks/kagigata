@@ -36,6 +36,9 @@ from ..errors import KagigataError
 from ..files import atomic_write_json
 from ..frame.pbc import box_matrix, fix_frame, molecule_indices
 
+#: 位置拘束を入れる力の群。他の力と混ざらないようにする（検査できるように）。
+RESTRAINT_FORCE_GROUP = 11
+
 #: 平衡化の段。(拘束力 kcal/mol/Å², 長さ ns)。拘束を段階的に抜く。
 EQUILIBRATION_STAGES: tuple[tuple[float, float], ...] = (
     (10.0, 0.1),
@@ -379,11 +382,93 @@ def _equilibrate(simulation: Any, built: Any, config: Config, seed: int) -> None
     total = config.membrane.equilibration_ns if built.has_membrane else config.md.equilibration_ns
     scale = total / sum(length for _force, length in EQUILIBRATION_STAGES)
 
+    # **拘束を実際に掛ける。** 以前は 10 / 2 / 0 kcal/mol/Å² が進捗ログにだけ
+    # 出ていて、3 段とも拘束なしで `simulation.step()` が走っていた。
+    # 記録どおりの平衡化をしたと読めるのに、その条件で作った軌道ではなかった。
+    # ドッキング直後のポーズや膜系では、ここが効くかどうかで結果が変わる。
+    restraint = _add_position_restraint(simulation, built)
+
     for force, length in EQUILIBRATION_STAGES:
         steps = round(length * scale * 1e6 / config.md.timestep_fs)
+        _set_restraint_strength(simulation, restraint, force)
         jsonio.progress("md_equilibrate", restraint_kcal=force, ns=round(length * scale, 3))
         if steps > 0:
             simulation.step(steps)
+
+    # **本番の前に必ずゼロにする。** 最後の段が 0 でも、段の表を変えたときに
+    # 拘束が残ったまま本番に入る事故を防ぐ。
+    _set_restraint_strength(simulation, restraint, 0.0)
+
+
+#: 位置拘束を掛ける原子の選び方。**重原子だけ**。水素に掛けても意味が無く、
+#: 質量が小さいので積分が不安定になる。
+def _restrained_indices(built: Any) -> list[int]:
+    """拘束する原子（溶質の重原子）。水と脂質は拘束しない。
+
+    水を拘束すると溶媒が緩和できず、平衡化の意味が無くなる。脂質も同じで、
+    膜の面積が落ち着かないまま本番に入る。
+    """
+    from ..prep.membrane import LIPID_RESNAMES
+
+    solvent = {"HOH", "WAT", "TIP3", "NA", "CL", "K", "MG", "ZN"} | set(LIPID_RESNAMES)
+    return [
+        int(atom.index)
+        for atom in built.topology.atoms()
+        if atom.residue.name.strip().upper() not in solvent
+        and str(atom.element.symbol if atom.element else "H").upper() != "H"
+    ]
+
+
+def _add_position_restraint(simulation: Any, built: Any) -> Any:
+    """参照位置への調和拘束を足して返す。力定数は段ごとに更新する。
+
+    `CustomExternalForce` にグローバルパラメータ 1 つを持たせ、段の切り替えでは
+    **力を作り直さずパラメータだけ変える**（作り直すと `reinitialize` が要り、
+    速度と状態が失われる）。
+    """
+    import openmm
+    from openmm import unit
+
+    indices = _restrained_indices(built)
+    if not indices:
+        return None
+
+    force = openmm.CustomExternalForce("k_restraint*periodicdistance(x, y, z, x0, y0, z0)^2")
+    # **専用の力の群に入れる。** 他の力と混ざらないので、拘束エネルギーだけを
+    # 取り出して「段ごとに本当に変わっているか」を検査できる。
+    force.setForceGroup(RESTRAINT_FORCE_GROUP)
+    force.addGlobalParameter("k_restraint", 0.0)
+    for name in ("x0", "y0", "z0"):
+        force.addPerParticleParameter(name)
+
+    positions = built.positions
+    for index in indices:
+        point = positions[index]
+        force.addParticle(
+            index,
+            [
+                point.x if hasattr(point, "x") else point[0],
+                point.y if hasattr(point, "y") else point[1],
+                point.z if hasattr(point, "z") else point[2],
+            ],
+        )
+    simulation.system.addForce(force)
+    # **力を足したらコンテキストを作り直す必要がある。** 位置と箱は引き継ぐ。
+    state = simulation.context.getState(getPositions=True, getVelocities=True)
+    simulation.context.reinitialize()
+    simulation.context.setState(state)
+    _ = unit
+    return force
+
+
+def _set_restraint_strength(simulation: Any, restraint: Any, kcal_per_mol_a2: float) -> None:
+    """拘束の力定数を更新する。単位は kJ/mol/nm² に直して入れる。
+
+    1 kcal/mol/Å² = 4.184 kJ/mol / (0.1 nm)² = 418.4 kJ/mol/nm²。
+    """
+    if restraint is None:
+        return
+    simulation.context.setParameter("k_restraint", float(kcal_per_mol_a2) * 418.4)
 
 
 def _write_subset_topology(path: Path, simulation: Any, subset: np.ndarray) -> None:

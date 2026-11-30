@@ -378,3 +378,103 @@ def test_run_md_discards_unaccounted_segments_before_writing(tmp_path: Path) -> 
         f"ディスク上のフレームが {total} 個ある。会計外の 7 個が残っていると "
         f"解析がそれも読んで二重に数える"
     )
+
+
+# --------------------------------------------------------------------------
+# 平衡化の位置拘束が実際に掛かること
+# --------------------------------------------------------------------------
+def test_the_staged_restraints_are_actually_applied(tmp_path: Path) -> None:
+    """**退行テスト。拘束が進捗ログにだけ出ていて、実際には掛かっていなかった。**
+
+    `EQUILIBRATION_STAGES` の 10 / 2 / 0 kcal/mol/Å² は `jsonio.progress` に
+    渡されるだけで、3 段とも拘束なしで `simulation.step()` が走っていた。
+    **記録どおりの平衡化をしたと読めるのに、その条件で作った軌道ではなかった。**
+    ドッキング直後のポーズや膜系では、ここが効くかどうかで結果が変わる。
+
+    同じ変位（全原子を 1 Å ずらす）に対する**拘束エネルギーの比**で確かめる。
+    調和拘束なので 10 : 2 : 0 = 5 : 1 : 0 になるはず。専用の力の群に入れて
+    あるので、他の力と混ざらずに取り出せる。
+    """
+    import numpy as np
+    from openmm import app, unit
+
+    from kagigata.prep.system import BuiltSystem
+    from kagigata.stages.md import (
+        RESTRAINT_FORCE_GROUP,
+        _add_position_restraint,
+        _set_restraint_strength,
+    )
+
+    system, topology, positions = _vacuum_system()
+    built = BuiltSystem(
+        system=system, topology=topology, positions=positions, n_atoms=system.getNumParticles()
+    )
+    integrator = openmm.LangevinMiddleIntegrator(
+        300 * unit.kelvin, 1.0 / unit.picosecond, 2.0 * unit.femtoseconds
+    )
+    simulation = app.Simulation(
+        topology, system, integrator, openmm.Platform.getPlatformByName("CPU")
+    )
+    simulation.context.setPositions(positions)
+
+    restraint = _add_position_restraint(simulation, built)
+    assert restraint is not None and restraint.getNumParticles() > 0, "拘束する原子が無い"
+
+    shifted = np.array(positions.value_in_unit(unit.nanometer)) + 0.1
+    energies = []
+    for strength in (10.0, 2.0, 0.0):
+        _set_restraint_strength(simulation, restraint, strength)
+        simulation.context.setPositions(shifted * unit.nanometer)
+        state = simulation.context.getState(getEnergy=True, groups={RESTRAINT_FORCE_GROUP})
+        energies.append(float(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)))
+
+    strong, weak, free = energies
+    assert strong > 0.0, "10 kcal/mol/Å² で拘束エネルギーが 0（掛かっていない）"
+    assert weak == pytest.approx(strong / 5.0, rel=1e-6), (
+        f"10 : 2 の比が 5 : 1 になっていない（{strong} / {weak}）"
+    )
+    assert free == pytest.approx(0.0, abs=1e-9), f"0 kcal/mol/Å² なのに {free} kJ/mol 残っている"
+
+
+def test_water_and_lipids_are_not_restrained() -> None:
+    """**水と脂質は拘束しない。**
+
+    水を拘束すると溶媒が緩和できず、平衡化の意味が無くなる。脂質も同じで、
+    膜の面積が落ち着かないまま本番に入る（膜の平衡化を水系より長く取って
+    いるのと同じ理由）。
+    """
+    from kagigata.stages.md import _restrained_indices
+
+    class _Element:
+        def __init__(self, symbol: str) -> None:
+            self.symbol = symbol
+
+    class _Residue:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _Atom:
+        def __init__(self, index: int, symbol: str, residue: str) -> None:
+            self.index = index
+            self.element = _Element(symbol)
+            self.residue = _Residue(residue)
+
+    class _Topology:
+        def __init__(self, atoms: list[_Atom]) -> None:
+            self._atoms = atoms
+
+        def atoms(self) -> list[_Atom]:
+            return self._atoms
+
+    class _Built:
+        def __init__(self, topology: _Topology) -> None:
+            self.topology = topology
+
+    atoms = [
+        _Atom(0, "C", "ALA"),  # 溶質の重原子 → 拘束する
+        _Atom(1, "H", "ALA"),  # 水素 → しない
+        _Atom(2, "O", "HOH"),  # 水 → しない
+        _Atom(3, "P", "POP"),  # 脂質 → しない
+        _Atom(4, "NA", "NA"),  # イオン → しない
+    ]
+    assert _restrained_indices(_Built(_Topology(atoms))) == [0]
