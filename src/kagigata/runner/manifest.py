@@ -192,6 +192,45 @@ class Manifest:
         }
         return manifest
 
+    @classmethod
+    def for_run(
+        cls,
+        *,
+        mode: Mode,
+        input_path: str | Path,
+        config: dict[str, Any],
+        seed: int = 0,
+        derived_seeds: dict[str, int] | None = None,
+        gpu_uuids: list[str] | None = None,
+        allowed_busy_gpus: bool = False,
+        row_ids: list[str] | None = None,
+    ) -> Manifest:
+        """これから走る run のマニフェストを作る。既にあれば作成時刻を引き継ぐ。
+
+        **入力の sha256 を入れる。** パスが同じでも中身が差し替わったことを
+        検出できるようにするため（`input_path` の比較だけでは、同じ名前のまま
+        別の内容になった CSV を見逃す）。
+        """
+        from ..files import sha256_of
+
+        path = Path(input_path)
+        digest = ""
+        try:
+            digest = sha256_of(path)
+        except OSError:  # pragma: no cover - 入力は検証済みなので通常来ない
+            digest = ""
+        return cls(
+            mode=mode,
+            input_path=str(path.resolve()),
+            config=config,
+            input_sha256=digest,
+            seed=seed,
+            derived_seeds=dict(derived_seeds or {}),
+            gpu_uuids=list(gpu_uuids or []),
+            allowed_busy_gpus=allowed_busy_gpus,
+            row_ids=list(row_ids or []),
+        )
+
     def save(self, directory: str | Path) -> Path:
         """アトミックに書く。中途半端なマニフェストを残さない。"""
         self.updated_at = time.time()

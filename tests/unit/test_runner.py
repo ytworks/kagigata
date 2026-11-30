@@ -639,3 +639,99 @@ def test_row_failures_are_reported_without_crashing(tmp_path: Path) -> None:
     assert failure["row_id"] == "r1"
     assert failure["code"] == ErrorCode.NO_INTERFACE
     assert failure["message"] and failure["hint"]
+
+
+# --------------------------------------------------------------------------
+# マニフェスト — 書かれていなかったので何も守っていなかった
+# --------------------------------------------------------------------------
+def test_a_different_mode_on_the_same_run_dir_is_refused(tmp_path: Path) -> None:
+    """**退行テスト。** モードの違う run を同じディレクトリに重ねられないこと。
+
+    実測で踏んだ: `Manifest.save()` がどこからも呼ばれておらず `manifest.json`
+    が存在しなかった。`check_compatible` は読めなければ `None` を返すので、
+    **低分子で作った run ディレクトリに PPI の別入力を重ねても黙って通った**。
+
+    計画が警告する「どの行がどの入力から来たのか追えなくなる」状態そのもので、
+    2 つの実験が 1 つのディレクトリで上書きし合う。
+    """
+    from kagigata.runner.manifest import Manifest
+    from kagigata.runner.rundir import RunDir, RunDirConflict
+
+    csv_path = tmp_path / "in.csv"
+    csv_path.write_text("ID\nx\n", encoding="utf-8")
+    directory = RunDir.create(tmp_path / "out")
+    Manifest.for_run(
+        mode="small-molecule", input_path=csv_path, config={}
+    ).save(directory.path)
+
+    with pytest.raises(RunDirConflict, match="--mode"):
+        directory.check_compatible("ppi", csv_path)
+
+
+def test_a_different_input_on_the_same_run_dir_is_refused(tmp_path: Path) -> None:
+    """入力が違う run も重ねられないこと。"""
+    from kagigata.runner.manifest import Manifest
+    from kagigata.runner.rundir import RunDir, RunDirConflict
+
+    first = tmp_path / "a.csv"
+    second = tmp_path / "b.csv"
+    for path in (first, second):
+        path.write_text("ID\nx\n", encoding="utf-8")
+    directory = RunDir.create(tmp_path / "out")
+    Manifest.for_run(mode="ppi", input_path=first, config={}).save(directory.path)
+
+    with pytest.raises(RunDirConflict, match="別の入力"):
+        directory.check_compatible("ppi", second)
+
+
+def test_the_manifest_records_the_input_digest(tmp_path: Path) -> None:
+    """**パスが同じでも中身が差し替わったことを検出できるように sha256 を入れる。**
+
+    `input_path` の比較だけでは、同じ名前のまま別の内容になった CSV を見逃す。
+    """
+    from kagigata.runner.manifest import Manifest
+
+    csv_path = tmp_path / "in.csv"
+    csv_path.write_text("ID\nx\n", encoding="utf-8")
+    manifest = Manifest.for_run(mode="ppi", input_path=csv_path, config={})
+    assert len(manifest.input_sha256) == 64, manifest.input_sha256
+
+    csv_path.write_text("ID\ny\n", encoding="utf-8")
+    changed = Manifest.for_run(mode="ppi", input_path=csv_path, config={})
+    assert changed.input_sha256 != manifest.input_sha256
+
+
+def test_the_manifest_records_every_derived_seed(tmp_path: Path) -> None:
+    """**種無しの RNG をどこにも置かない**という判断は、記録されて初めて意味を持つ。"""
+    from kagigata.runner.control import write_manifest
+    from kagigata.runner.manifest import Manifest
+    from kagigata.runner.rundir import RunDir
+
+    csv_path = tmp_path / "in.csv"
+    csv_path.write_text("ID\nx\n", encoding="utf-8")
+    directory = RunDir.create(tmp_path / "out")
+    plan = build_plan([smallmol("L1")], Config(), "small-molecule", ["GPU-a"])
+
+    write_manifest(directory, "small-molecule", csv_path, Config(), plan)
+    loaded = Manifest.load(directory.path)
+    assert loaded is not None
+    assert len(loaded.derived_seeds) == len(plan.jobs) > 0, loaded.derived_seeds
+    assert all(seed > 0 for seed in loaded.derived_seeds.values())
+    assert loaded.row_ids == ["L1"]
+
+
+def test_rewriting_the_manifest_keeps_the_creation_time(tmp_path: Path) -> None:
+    """再開のたびに作成時刻を作り直さないこと（いつ始めた run かが消える）。"""
+    from kagigata.runner.control import write_manifest
+    from kagigata.runner.manifest import Manifest
+    from kagigata.runner.rundir import RunDir
+
+    csv_path = tmp_path / "in.csv"
+    csv_path.write_text("ID\nx\n", encoding="utf-8")
+    directory = RunDir.create(tmp_path / "out")
+    plan = build_plan([smallmol("L1")], Config(), "small-molecule", ["GPU-a"])
+
+    write_manifest(directory, "small-molecule", csv_path, Config(), plan)
+    created = Manifest.load(directory.path).created_at  # type: ignore[union-attr]
+    write_manifest(directory, "small-molecule", csv_path, Config(), plan)
+    assert Manifest.load(directory.path).created_at == created  # type: ignore[union-attr]

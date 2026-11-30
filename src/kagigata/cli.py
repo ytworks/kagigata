@@ -41,7 +41,7 @@ from .gpu import resolve_pool
 from .inputs import validate_file
 from .inputs.rows import Mode
 from .runner import RunDir, build_plan
-from .runner.control import clear_cancel_request
+from .runner.control import clear_cancel_request, write_manifest
 from .runner.plan import check_no_override_conflict
 
 
@@ -285,6 +285,13 @@ def run(
         # 最初でそれを見て即座に中断する（`runner/control.py`）。
         if clear_cancel_request(directory.path):
             jsonio.progress("cancel_request_cleared", run_dir=str(directory.path))
+
+        # **マニフェストを書く。** 書かれていなかったので `check_compatible` が
+        # 常に None を返し、何も守っていなかった（実測: 低分子で作った run
+        # ディレクトリに PPI の別入力を重ねても黙って通った）。これが
+        # 「どの行がどの入力から来たのか追えなくなる」状態そのものである。
+        # `analyze` が入力とモードをここから読むので、復元の土台でもある。
+        write_manifest(directory, typed_mode, input_path, config, plan)
 
         from .runner.pipeline import run_pipeline
 

@@ -128,6 +128,37 @@ def clear_cancel_request(run_dir: str | Path) -> bool:
     return existed
 
 
+def write_manifest(run_dir: Any, mode: str, input_path: str | Path, config: Any, plan: Any) -> Path:
+    """run のマニフェストを書く。**書かないと `check_compatible` が何も守らない。**
+
+    実測で踏んだ: `Manifest.save()` がどこからも呼ばれておらず、`manifest.json`
+    が存在しなかった。`check_compatible` は読めなければ `None` を返すので、
+    **低分子で作った run ディレクトリに PPI の別入力を重ねても黙って通った**。
+    計画が警告する「どの行がどの入力から来たのか追えなくなる」状態である。
+
+    作成時刻は既にあるマニフェストから引き継ぐ（再開のたびに作り直さない）。
+    """
+    from .manifest import Manifest
+
+    existing = Manifest.load(run_dir.path)
+    manifest = Manifest.for_run(
+        mode=mode,  # type: ignore[arg-type]
+        input_path=input_path,
+        config=config.dump(),
+        seed=config.seed,
+        # **導出した種を全部残す。** 種無しの RNG をどこにも置かない、という
+        # 設計判断は「記録されている」ことまで含めて意味を持つ。
+        derived_seeds={job.job_id: job.seed for job in getattr(plan, "jobs", [])},
+        gpu_uuids=list(getattr(plan, "gpu_uuids", []) or []),
+        allowed_busy_gpus=bool(config.resources.allow_busy_gpus),
+        row_ids=sorted({job.row_id for job in getattr(plan, "jobs", [])}),
+    )
+    if existing is not None:
+        manifest.created_at = existing.created_at
+        manifest.stages = existing.stages
+    return manifest.save(run_dir.path)
+
+
 def cancel_request_age_seconds(run_dir: str | Path) -> float | None:
     """中断要求が置かれてからの秒数。無ければ `None`。`status` が使う。"""
     marker = Path(run_dir) / CANCEL_NAME
