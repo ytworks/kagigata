@@ -120,6 +120,7 @@ def _build_pose(
     from ..engines.backend import get_backend
     from ..engines.poses import pose_coordinates, pose_to_rdkit
     from ..frame.inputframe import FRAME_JSON, InputFrame, build_input_frame
+    from ..prep.reference import check_reference_unchanged
     from ..prep.store import META_JSON, save_built
     from ..prep.system import build_system, prepare_protein
 
@@ -132,6 +133,10 @@ def _build_pose(
 
     if (system_dir / META_JSON).exists() and (system_dir / FRAME_JSON).exists():
         frame = InputFrame.load(system_dir)
+        # **参照構造が変わっていたら使い回さない**（レビュー指摘 [P1]）。
+        check_reference_unchanged(
+            frame, row.pdb_path, row_id=row.row_id, what="保存した系と原子対応"
+        )
         jsonio.progress(
             "prep_smallmol_reuse", row=row.row_id, pose=pose.pose_index, system_dir=str(system_dir)
         )

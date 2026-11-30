@@ -100,6 +100,7 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
     """
     from ..engines.backend import get_backend
     from ..frame.inputframe import FRAME_JSON, InputFrame, build_input_frame
+    from ..prep.reference import check_reference_unchanged
     from ..prep.store import META_JSON, load_built, save_built
     from ..prep.system import build_system, prepare_protein
 
@@ -107,6 +108,10 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
     if (system_dir / META_JSON).exists() and (system_dir / FRAME_JSON).exists():
         built, ligand_indices, meta = load_built(system_dir)
         frame = InputFrame.load(system_dir)
+        # **参照構造が変わっていたら使い回さない**（レビュー指摘 [P1]）。
+        check_reference_unchanged(
+            frame, row.pdb_path, row_id=row.row_id, what="保存した系と原子対応"
+        )
         ligand_chains, receptor_chains = resolve_chains(built.topology, row)
         jsonio.progress(
             "prep_ppi_reuse",

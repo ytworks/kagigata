@@ -35,6 +35,7 @@ from ..config.schema import Config
 from ..exports import write_csv, write_pymol
 from ..exports.kagiana_query import write_queries_per_mode
 from ..io.schema import RANKING_VERSION
+from ..prep.reference import check_reference_unchanged
 
 #: 出力が置かれる場所（run ディレクトリから見た相対）。
 ROWS_DIRNAME = "rows"
@@ -261,6 +262,17 @@ def report(
     return {"rows": written, "csv_only": not (pymol or query)}
 
 
+@dataclass(frozen=True)
+class _FrameSha:
+    """`check_reference_unchanged` に渡すための最小の持ち物。
+
+    再解析は `InputFrame` を読まずに `pose.json` の provenance から照合する
+    （系のディレクトリが掃除されていても効くようにするため）。
+    """
+
+    input_pdb_sha256: str
+
+
 def _rows_by_mode(rows: list[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
     """出力 CSV の行を**結合モードごと**に分ける。
 
@@ -346,6 +358,20 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 f"行 {row.row_id} に {POSE_SPEC_NAME} が無い",
                 "ポーズの仕様を残す前に作られた run なので、`kagigata run` で作り直すこと",
             )
+        # **参照構造が変わっていたら再解析しない。**
+        #
+        # レビュー指摘 [P1]: `--reanalyze` は保存済み入力との照合をしていな
+        # かった。軌道は古い構造から作られているのに、出力は
+        # `coord_frame=input_pdb` と言って新しい PDB の座標系で説明される
+        # （数 Å ずれる形の壊れ方。計画 §15）。
+        for pose in poses:
+            check_reference_unchanged(
+                _FrameSha(str((pose.provenance or {}).get("input_pdb_sha256") or "")),
+                (pose.provenance or {}).get("input_pdb") or row.pdb_path,
+                row_id=row.row_id,
+                what="保存した軌道と原子対応",
+            )
+
         # **ジョブの状態は読むだけ。** `md_jobs_for` は書く側なので呼ばない
         # （再解析がジョブ記録を触るのは筋が違う）。
         jobs = md_jobs_of(poses, row, config, directory)

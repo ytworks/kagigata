@@ -114,3 +114,74 @@ def test_every_required_criterion_checks_a_residue_or_an_atom() -> None:
             assert criterion.resseq is not None or criterion.resseqs or criterion.atoms, (
                 f"{name}: 「{criterion.label}」が残基も原子名も見ていない"
             )
+
+
+def test_the_mdm2_donor_criterion_names_both_sides() -> None:
+    """**退行テスト。片側だけの照合で別の残基が当たっていた。**
+
+    レビュー指摘 [P2] `scripts/compare_validation.py:219`: 「Trp23 NE1 →
+    Leu54 O の Donor」を **Leu54 側だけ**で照合していたので、
+    **Lys8 NZ → Leu54 O でも一致した**。界面には同じ相手に供与する残基が
+    複数あるので、片側では特定できない。
+    """
+    module = _module()
+    criterion = next(
+        item
+        for item in module.EXPECTATIONS["mdm2"].watch
+        if "Trp23" in item.label and "Donor" in item.label
+    )
+
+    def row(resseq: str, resname: str, atoms: str) -> dict[str, str]:
+        return {
+            "protein_chain": "A",
+            "protein_resseq": "54",
+            "protein_resname": "LEU",
+            "protein_atoms": "O",
+            "ligand_chain": "B",
+            "ligand_resseq": resseq,
+            "ligand_resname": resname,
+            "ligand_atom_names": atoms,
+            "interaction_type": "HBDonor",
+            "pharmacophore_type": "Donor",
+        }
+
+    # 本来の正解（実測: runs/mdm2 の core rank 3 が LEU54 ← TRP23）。
+    assert criterion.matches(row("23", "TRP", "NE1")), "正解が落ちている（絞りすぎ）"
+    # 別の残基が同じ相手に供与しているだけの行。
+    assert not criterion.matches(row("8", "LYS", "NZ")), (
+        "Lys8 NZ → Leu54 O で Trp23 の条件が通ってしまう"
+    )
+    # 同じ残基でも別の原子（主鎖 N）なら別の設計指示である。
+    assert not criterion.matches(row("23", "TRP", "N")), (
+        "Trp23 の主鎖 N でインドール NH の条件が通ってしまう"
+    )
+
+
+def test_the_hydrophobic_criteria_know_the_current_family_names() -> None:
+    """**退行テスト。族名を変えたのに期待値を直していなかった。**
+
+    レビュー指摘 [P2]: 疎水の点は `LumpedHydrophobe` で出すようにしたので、
+    `Hydrophobe` だけを期待する基準は**自分の正解を落とす**（MDM2–p53 の
+    Phe19 は、まさに疎水・芳香が正解の系である）。
+
+    期待値を結果に合わせて緩めるのではなく、**出力の語彙が変わったことを
+    期待値に反映する**。どちらの族名でも当たるのが正しい（fdef が
+    `Hydrophobe` を原子 1 個、環や脂肪鎖の全体を `LumpedHydrophobe` と
+    定義しているため、分子によってどちらにもなる）。
+    """
+    module = _module()
+    phe19 = next(item for item in module.EXPECTATIONS["mdm2"].must if "Phe19" in item.label)
+    assert "LumpedHydrophobe" in phe19.pharmacophores, phe19.pharmacophores
+    assert "Hydrophobe" in phe19.pharmacophores, phe19.pharmacophores
+
+    def row(family: str) -> dict[str, str]:
+        return {
+            "ligand_resseq": "19",
+            "ligand_resname": "PHE",
+            "interaction_type": "Hydrophobic",
+            "pharmacophore_type": family,
+        }
+
+    assert phe19.matches(row("LumpedHydrophobe")), "新しい族名で正解が落ちる"
+    assert phe19.matches(row("Hydrophobe"))
+    assert not phe19.matches(row("Donor"))

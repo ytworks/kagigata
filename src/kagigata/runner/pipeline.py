@@ -33,6 +33,12 @@ from ..seeds import seed_for
 from ..specs import PoseSpec
 from .failure import PipelineError, _no_inputs_error
 from .md_job import SYSTEM_DIRNAME
+from .restore import (
+    _anchor_for,
+    _box_of,
+    _frame_for_subset,
+    _ligand_sdf_for,
+)
 from .rundir import RunDir
 from .supervisor import JobState, MDJob, Supervisor
 
@@ -203,94 +209,6 @@ def trajectory_inputs(
         )
     _ = config
     return inputs
-
-
-def _box_of(pose: Any, which: str) -> tuple[float, float, float] | None:
-    """ポーズの provenance からドッキングボックスを読む。
-
-    **`pose.json` から読む**ので、`analyze --reanalyze` でも効く（低分子の
-    ボックスは入力 CSV にしか無いが、再解析は CSV を読み直さない経路もある）。
-    PPI にはボックスが無いので None。
-    """
-    values = (pose.provenance or {}).get(f"box_{which}")
-    if not values or len(values) != 3:
-        return None
-    try:
-        return (float(values[0]), float(values[1]), float(values[2]))
-    except (TypeError, ValueError):
-        return None
-
-
-def _anchor_for(pose: PoseSpec) -> Any:
-    """ドッキングポーズの座標（入力 PDB の座標系）。無ければ `None`。
-
-    低分子は入力 PDB に存在しないので、これが無いとリガンドの参照座標が全部
-    NaN になり、剛直コアの選択が壊れる（レビュー指摘 [P1]）。PPI では
-    リガンド鎖が入力 PDB にあるので要らない。
-    """
-    import numpy as np
-
-    from ..stages.prep_smallmol import ANCHOR_NPY
-
-    path = pose.frame_dir / ANCHOR_NPY
-    if not path.exists():
-        return None
-    try:
-        return np.load(path)
-    except (OSError, ValueError):
-        return None
-
-
-def _ligand_sdf_for(pose: PoseSpec) -> Path | None:
-    """低分子の化学を持つ SDF（あれば）。
-
-    PPI では `None`（リガンドはタンパク質鎖で、残基テンプレートから正しく
-    復元される）。低分子では**これが無いと電荷と芳香性が失われる**。
-    """
-    from ..stages.prep_smallmol import LIGAND_SDF
-
-    if pose.ligand.is_protein:
-        return None
-    candidate = pose.system_dir / LIGAND_SDF
-    return candidate if candidate.exists() else None
-
-
-def _frame_for_subset(frame: Any, subset_topology: Path) -> Any:
-    """全系の原子対応を、部分集合トポロジの番号に読み替える。
-
-    MD は**リガンド＋ポケット 10 Å の残基だけ**を軌道に書く（計画 §7）。したがって
-    解析が読むトポロジの原子番号は全系の番号ではない。鍵（鎖・残基番号・挿入コード・
-    原子名）で引き直せば、同じ入力 PDB の座標に辿り着く。
-    """
-    from ..frame.inputframe import InputFrame, _atoms_of_pdb, _key_of
-
-    subset_keys, _positions = _atoms_of_pdb(subset_topology)
-    # 入力 PDB 側の鍵 → 入力 PDB の原子番号。
-    input_keys, _ = _atoms_of_pdb(frame.input_pdb)
-    by_key: dict[tuple[str, int, str, str], int] = {}
-    for index, key in enumerate(input_keys):
-        by_key.setdefault(key, index)
-
-    atom_map: dict[int, int] = {}
-    for subset_index, key in enumerate(subset_keys):
-        found = by_key.get(_key_of(*key))
-        if found is not None:
-            atom_map[subset_index] = found
-
-    return InputFrame(
-        input_pdb=frame.input_pdb,
-        input_pdb_sha256=frame.input_pdb_sha256,
-        atom_map=atom_map,
-        input_positions=frame.input_positions,
-        n_topology_atoms=len(subset_keys),
-        provenance={
-            **frame.provenance,
-            "subset_topology": str(subset_topology),
-            "n_subset_atoms": len(subset_keys),
-            "n_subset_mapped": len(atom_map),
-            "note": "軌道は部分集合なので、全系の番号から鍵で引き直した",
-        },
-    )
 
 
 def _seeds_of(row: Row, poses: list[PoseSpec], config: Config) -> list[tuple[Any, int]]:

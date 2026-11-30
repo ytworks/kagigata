@@ -157,11 +157,34 @@ def _kmedoids(points: np.ndarray, k: int, seed: int = 0) -> np.ndarray:
     # 取れば形は保たれる — サブサイトの判定に要るのは**塊の位置と大きさ**で、
     # 1 点ごとの所属は最近傍で復元できる。
     if n > MAX_POINTS_FOR_FULL_MATRIX:
-        step = int(np.ceil(n / MAX_POINTS_FOR_FULL_MATRIX))
-        sample_indices = np.arange(0, n, step)
+        # **等間隔に取ってはいけない。**
+        #
+        # レビュー指摘 [P1]: `arange(0, n, step)` は入力の順序と同期しうる。
+        # 実測の反例 — 0 Å と 5 Å の状態が `0,0,0,5,5` の順に繰り返す 1 万点では
+        # `step = 5` が周期と一致し、**代表点が全部 0 Å になって 40% の状態が
+        # 消え、観測されなかった 2 Å が単一の中心になった**。多峰の雲を平均して
+        # 「一度も存在しない座標」を出すのは、このモジュールが避けるために
+        # ある失敗そのものである（計画 §4.1）。
+        #
+        # 固定シードの無作為抽出なら、入力の並び方と無関係になる。
+        # 決定性は保たれる（同じ入力・同じシードで同じ標本）。
+        sample_indices = np.sort(
+            np.random.default_rng(seed).choice(n, size=MAX_POINTS_FOR_FULL_MATRIX, replace=False)
+        )
         sample = points[sample_indices]
         sample_labels = _kmedoids(sample, k, seed=seed)
-        centres = np.stack([sample[sample_labels == index].mean(axis=0) for index in range(k)])
+        # **空のクラスタで NaN を作らない。** 標本が退化していると
+        # `mean` が NaN を返し、中心が「存在しない座標」になる。
+        centres = np.stack(
+            [
+                (
+                    sample[sample_labels == index].mean(axis=0)
+                    if np.any(sample_labels == index)
+                    else sample[int(np.argmax(sample_labels == index)) % len(sample)]
+                )
+                for index in range(k)
+            ]
+        )
         # 全点を最近傍の中心へ。**分割して計算する**（ここでも一時配列を作らない）。
         labels = np.empty(n, dtype=int)
         for start in range(0, n, DIAMETER_CHUNK):

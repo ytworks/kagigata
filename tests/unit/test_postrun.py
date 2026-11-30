@@ -15,6 +15,7 @@ MD のやり直しになっていた。
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -328,7 +329,6 @@ def _with_artifacts(run_dir: Path, *, state: str = "done") -> dict[str, Path]:
     「成果物が確定していないジョブは触らない」と判断するので（レビュー指摘
     [P1]）、中身がゴミだと保護側に倒れて検査にならない。
     """
-    import json
 
     job = run_dir / "rows" / "r1" / "md" / "pose_0" / "rep_0"
     job.mkdir(parents=True)
@@ -439,6 +439,7 @@ def _synthetic_run(out: Path) -> tuple[Any, str]:
 
     from openmm import app
 
+    from kagigata.files import sha256_of
     from kagigata.frame.inputframe import build_input_frame
     from kagigata.runner.manifest import Manifest
     from kagigata.runner.md_job import SYSTEM_DIRNAME, MDJob
@@ -448,8 +449,12 @@ def _synthetic_run(out: Path) -> tuple[Any, str]:
     from kagigata.specs import LigandSpec, PoseSpec
 
     data = Path(__file__).parent.parent / "data"
-    topology = data / "synthetic_complex_topology.pdb"
     trajectory = data / "synthetic_complex.xtc"
+    # **参照 PDB は run ディレクトリの外にコピーして使う。** 追跡しているフィクス
+    # チャの中身を書き換える検査があるため（`check_reference_unchanged`）。
+    topology = out.parent / "reference.pdb"
+    topology.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(data / "synthetic_complex_topology.pdb", topology)
 
     directory = RunDir.create(out)
     directory.prepare()
@@ -474,7 +479,12 @@ def _synthetic_run(out: Path) -> tuple[Any, str]:
             ligand=LigandSpec(kind="chain", chains=("B",)),
             system_dir=system_dir,
             frame_dir=system_dir,
-            provenance={"source": "input_complex"},
+            provenance={
+                "source": "input_complex",
+                "input_pdb": str(topology),
+                # **本番と同じ形**（`stages/prep_ppi.py` が入れる）。
+                "input_pdb_sha256": sha256_of(topology),
+            },
         )
     )
 
@@ -715,7 +725,6 @@ def test_gc_keeps_an_interrupted_replica_in_an_otherwise_done_row(tmp_path: Path
 
     掃除の単位はジョブである。
     """
-    import json
 
     from kagigata.runner.postrun import collect_garbage_for_rows
 
@@ -850,3 +859,35 @@ def test_report_query_keeps_one_file_for_a_single_mode(tmp_path: Path) -> None:
     exports = run_dir / "rows" / "r1" / "exports"
     assert (exports / "kagiana_query.csv").exists()
     assert not list(exports.glob("kagiana_query.pose_*.csv"))
+
+
+def test_reanalysis_refuses_when_the_reference_structure_changed(tmp_path: Path) -> None:
+    """**退行テスト。参照 PDB の中身を差し替えても再解析が通っていた。**
+
+    レビュー指摘 [P1] `runner/rundir.py:154`: 入力 CSV の sha は照合して
+    いたが、**CSV を固定して参照 PDB の中身だけを変えると受理された**。
+    軌道は古い構造から作られているのに、出力は `coord_frame=input_pdb` と
+    言って新しい PDB の座標系で説明される。
+
+    **明らかに壊れるのではなく数 Å ずれる**形の失敗で、計画 §15 がこの製品
+    最大のリスクとして挙げているもの。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.prep.reference import ReferenceChanged
+    from kagigata.runner.postrun import reanalyze
+
+    _directory, row_id = _synthetic_run(tmp_path / "out")
+
+    # 再解析が通ることを先に確かめる（この検査が空振りでないこと）。
+    reanalyze(tmp_path / "out")
+
+    # 参照 PDB の中身を変える（パスと名前はそのまま）。
+    reference = tmp_path / "reference.pdb"
+    assert reference.exists(), "フィクスチャの参照 PDB が見つからない"
+    reference.write_text(
+        reference.read_text(encoding="utf-8") + "REMARK   変更した\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ReferenceChanged, match="中身が変わっている") as caught:
+        reanalyze(tmp_path / "out")
+    assert row_id in str(caught.value), "行を名指ししていない"

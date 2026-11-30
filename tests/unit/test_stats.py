@@ -736,3 +736,57 @@ def test_lifetime_is_not_called_a_lower_bound_when_some_runs_finished() -> None:
     assert result["lifetime_is_lower_bound"] is False, (
         "終わりまで観測できた run があるのに下限値だと言っている"
     )
+
+
+def test_representative_sampling_does_not_sync_with_the_input_order() -> None:
+    """**退行テスト。代表点の等間隔抽出が入力の周期と同期していた。**
+
+    レビュー指摘 [P1] `stats/cluster.py:160`: 1 万点を超えると代表点を
+    `arange(0, n, step)` で取っていた。実測の反例 — 0 Å と 5 Å の状態が
+    `0,0,0,5,5` の順に繰り返す 1 万点では `step = 5` が周期と一致し、
+    **代表点が全部 0 Å になって 40% の状態が消え、観測されなかった 2 Å が
+    単一の中心になった**。
+
+    多峰の雲を平均して「一度も存在しない座標」を出すのは、このモジュールが
+    避けるためにある失敗そのものである（計画 §4.1）。**そこに基を設計すると
+    衝突する。**
+    """
+    import numpy as np
+
+    from kagigata.stats.cluster import split_point_cloud
+
+    xs = np.tile(np.array([0.0, 0.0, 0.0, 5.0, 5.0]), 2000)
+    points = np.stack([xs, np.zeros_like(xs), np.zeros_like(xs)], axis=1)
+    assert len(points) == 10000
+
+    result = split_point_cloud(points, min_fraction=0.2, min_separation_a=2.0, seed=0)
+    assert len(result.subsites) == 2, (
+        f"2 つの状態が {len(result.subsites)} 個のサブサイトになった"
+        f"（中心 {[float(s.centre[0]) for s in result.subsites]}）"
+    )
+    centres = sorted(float(subsite.centre[0]) for subsite in result.subsites)
+    assert centres[0] == pytest.approx(0.0, abs=0.2), centres
+    assert centres[1] == pytest.approx(5.0, abs=0.2), centres
+    # **観測されなかった座標を中心にしていないこと。**
+    assert all(abs(centre - 2.0) > 1.0 for centre in centres), (
+        f"一度も存在しない 2 Å を中心にしている: {centres}"
+    )
+    fractions = sorted(subsite.fraction for subsite in result.subsites)
+    assert fractions[0] == pytest.approx(0.4, abs=0.05), fractions
+    assert fractions[1] == pytest.approx(0.6, abs=0.05), fractions
+
+
+def test_representative_sampling_is_deterministic() -> None:
+    """無作為抽出にしても**同じ入力・同じシードで同じ結果**になること。
+
+    決定性は製品の要件（同一シードの 2 回の run が byte 一致する）。
+    """
+    import numpy as np
+
+    from kagigata.stats.cluster import split_point_cloud
+
+    xs = np.tile(np.array([0.0, 0.0, 0.0, 5.0, 5.0]), 2000)
+    points = np.stack([xs, np.zeros_like(xs), np.zeros_like(xs)], axis=1)
+    first = split_point_cloud(points, min_fraction=0.2, min_separation_a=2.0, seed=0)
+    second = split_point_cloud(points, min_fraction=0.2, min_separation_a=2.0, seed=0)
+    assert [tuple(s.centre) for s in first.subsites] == [tuple(s.centre) for s in second.subsites]

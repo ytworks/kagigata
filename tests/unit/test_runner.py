@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -953,3 +954,102 @@ def test_an_unchanged_input_still_passes(tmp_path: Path) -> None:
     directory = RunDir.create(tmp_path / "out")
     Manifest.for_run(mode="ppi", input_path=csv_path, config={}).save(directory.path)
     assert directory.check_compatible("ppi", csv_path) is not None
+
+
+# --------------------------------------------------------------------------
+# 低分子のポケットアンカー
+# --------------------------------------------------------------------------
+def _small_molecule_pose(tmp_path: Path) -> Any:
+    """低分子のポーズ 1 つ（系のディレクトリに SDF だけがある状態）。"""
+    from kagigata.specs import LigandSpec, PoseSpec
+
+    system_dir = tmp_path / "pose_0" / "system"
+    system_dir.mkdir(parents=True)
+    return PoseSpec(
+        row_id="tryp1",
+        pose_index=0,
+        receptor_chains=("A",),
+        ligand=LigandSpec(kind="small_molecule", smiles="NC(=[NH2+])c1ccccc1"),
+        system_dir=system_dir,
+        frame_dir=system_dir,
+        provenance={"source": "docking"},
+    )
+
+
+def test_a_missing_anchor_is_recovered_from_the_saved_conformer(tmp_path: Path) -> None:
+    """**退行テスト。アンカーが無いと黙って `None` で先へ進んでいた。**
+
+    レビュー指摘 [P1] `runner/pipeline.py:218`: 旧 run の再解析とアンカー破損で
+    `None` のまま進み、**ポケット距離による剛直コアの選択が外れた**。
+    壊れ方は「明らかに壊れる」ではなく「数 Å ずれる」で、計画 §15 が
+    この製品最大のリスクとして挙げている形そのもの。
+
+    保存した配座から復元できるならする。
+    """
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.runner.pipeline import _anchor_for
+    from kagigata.stages.prep_smallmol import LIGAND_SDF
+
+    pose = _small_molecule_pose(tmp_path)
+    molecule = Chem.AddHs(Chem.MolFromSmiles("NC(=[NH2+])c1ccccc1"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=11) == 0
+    writer = Chem.SDWriter(str(pose.system_dir / LIGAND_SDF))
+    writer.write(molecule)
+    writer.close()
+
+    anchor = _anchor_for(pose)
+    assert anchor is not None, "配座があるのに復元していない"
+    # 重原子だけ（水素は要らない）。
+    n_heavy = sum(1 for atom in molecule.GetAtoms() if atom.GetAtomicNum() > 1)
+    assert anchor.shape == (n_heavy, 3), anchor.shape
+
+
+def test_an_unrecoverable_anchor_stops_with_the_row_named(tmp_path: Path) -> None:
+    """**復元できないなら止める。** 黙って進むと座標が数 Å ずれる。"""
+    from kagigata.runner.failure import PipelineError
+    from kagigata.runner.pipeline import _anchor_for
+
+    pose = _small_molecule_pose(tmp_path)
+    with pytest.raises(PipelineError, match="アンカーが無い") as caught:
+        _anchor_for(pose)
+    assert "tryp1" in str(caught.value), "行を名指ししていない"
+
+
+def test_a_corrupt_anchor_file_falls_back_to_the_conformer(tmp_path: Path) -> None:
+    """**途中まで書かれた `.npy` を読めたふりをしない。**"""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.runner.pipeline import _anchor_for
+    from kagigata.stages.prep_smallmol import ANCHOR_NPY, LIGAND_SDF
+
+    pose = _small_molecule_pose(tmp_path)
+    (pose.frame_dir / ANCHOR_NPY).write_bytes(b"\x93NUMPY truncated")
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=5) == 0
+    writer = Chem.SDWriter(str(pose.system_dir / LIGAND_SDF))
+    writer.write(molecule)
+    writer.close()
+
+    anchor = _anchor_for(pose)
+    assert anchor is not None and anchor.shape[1] == 3
+
+
+def test_ppi_needs_no_anchor(tmp_path: Path) -> None:
+    """PPI はリガンド鎖が入力 PDB にあるので、アンカーが無くてよい。"""
+    from kagigata.runner.pipeline import _anchor_for
+    from kagigata.specs import LigandSpec, PoseSpec
+
+    system_dir = tmp_path / "pose_0" / "system"
+    system_dir.mkdir(parents=True)
+    pose = PoseSpec(
+        row_id="bb1",
+        pose_index=0,
+        receptor_chains=("A",),
+        ligand=LigandSpec(kind="chain", chains=("B",)),
+        system_dir=system_dir,
+        frame_dir=system_dir,
+    )
+    assert _anchor_for(pose) is None

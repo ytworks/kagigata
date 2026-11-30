@@ -63,6 +63,12 @@ class Criterion:
     #: 相手側（`side` の反対）の原子名が**全て**出ていること。
     #: 水素結合はドナーとアクセプタの組で意味が決まるので、片側だけでは足りない。
     counterpart_atoms: tuple[str, ...] = ()
+    #: 相手側の残基番号。**両側を名指しするために要る。**
+    #: レビュー指摘 [P2]: 「Trp23 NE1 → Leu54 O」を Leu54 側だけで照合して
+    #: いたので、**Lys8 NZ → Leu54 O でも一致した**。界面には同じ相手に
+    #: 供与する残基が複数あるので、片側では特定できない。
+    counterpart_resseq: int | None = None
+    counterpart_resname: str | None = None
     #: `interaction_type` のいずれか。空なら種を問わない。
     interactions: tuple[str, ...] = ()
     #: `pharmacophore_type` のいずれか。空なら問わない。
@@ -82,6 +88,8 @@ class Criterion:
                 self.resname,
                 self.atoms,
                 self.counterpart_atoms,
+                self.counterpart_resseq is not None,
+                self.counterpart_resname,
             )
         ):
             raise ValueError(
@@ -130,6 +138,15 @@ class Criterion:
             name.upper() for name in self.counterpart_atoms
         } <= self._atom_names(
             row.get("protein_atoms" if other == "protein" else "ligand_atom_names", "")
+        ):
+            return False
+        if self.counterpart_resseq is not None and str(row.get(f"{other}_resseq", "")) != str(
+            self.counterpart_resseq
+        ):
+            return False
+        if (
+            self.counterpart_resname is not None
+            and str(row.get(f"{other}_resname", "")).upper() != self.counterpart_resname.upper()
         ):
             return False
         if self.interactions and row.get("interaction_type", "") not in self.interactions:
@@ -196,14 +213,14 @@ EXPECTATIONS: dict[str, Expectation] = {
                 side="ligand",
                 resseq=23,
                 resname="TRP",
-                pharmacophores=("Hydrophobe", "Aromatic"),
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe", "Aromatic"),
             ),
             Criterion(
                 label="p53 Phe19 の疎水・芳香（溝に入る側鎖）",
                 side="ligand",
                 resseq=19,
                 resname="PHE",
-                pharmacophores=("Hydrophobe", "Aromatic"),
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe", "Aromatic"),
             ),
         ),
         watch=(
@@ -213,13 +230,19 @@ EXPECTATIONS: dict[str, Expectation] = {
                 side="ligand",
                 resseq=26,
                 resname="LEU",
-                pharmacophores=("Hydrophobe",),
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe"),
             ),
             Criterion(
-                label="Trp23 NE1 → Leu54 主鎖カルボニル O の Donor",
+                # **両側を名指しする。** レビュー指摘 [P2]: タンパク質側だけを
+                # 見ていたので、**Lys8 NZ → Leu54 O でも一致した**。期待して
+                # いるのは p53 Trp23 のインドール NH（NE1）である。
+                label="p53 Trp23 NE1 → MDM2 Leu54 主鎖カルボニル O の Donor",
                 resseq=54,
                 resname="LEU",
                 atoms=("O",),
+                counterpart_resseq=23,
+                counterpart_resname="TRP",
+                counterpart_atoms=("NE1",),
                 interactions=("HBDonor",),
                 pharmacophores=("Donor",),
             ),
@@ -296,7 +319,7 @@ EXPECTATIONS: dict[str, Expectation] = {
                 label="背面ポケット Ile10 / Leu134 / Ala144 の疎水接触",
                 resseqs=(10, 134, 144),
                 interactions=("Hydrophobic",),
-                pharmacophores=("Hydrophobe",),
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe"),
             ),
         ),
     ),
@@ -346,14 +369,14 @@ EXPECTATIONS: dict[str, Expectation] = {
                 resseq=82,
                 resname="VAL",
                 interactions=("Hydrophobic",),
-                pharmacophores=("Hydrophobe",),
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe"),
             ),
             Criterion(
                 label="Ile84 の疎水接触",
                 resseq=84,
                 resname="ILE",
                 interactions=("Hydrophobic",),
-                pharmacophores=("Hydrophobe",),
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe"),
             ),
         ),
         notes=(
@@ -373,7 +396,7 @@ EXPECTATIONS: dict[str, Expectation] = {
                 side="ligand",
                 resseqs=(78, 81, 85),
                 interactions=("Hydrophobic",),
-                pharmacophores=("Hydrophobe",),
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe"),
             ),
         ),
         watch=(
