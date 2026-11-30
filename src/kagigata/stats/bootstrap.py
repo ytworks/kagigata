@@ -62,6 +62,51 @@ def integrated_autocorrelation_time(series: np.ndarray | list[float]) -> float:
     return float(max(1.0, 1.0 + 2.0 * total))
 
 
+def _is_constant(values: np.ndarray) -> bool:
+    """全フレームで同じ値か。`variance == 0` の判定を 1 箇所にまとめる。"""
+    return bool(values.size >= 1 and values.var() <= 0.0)
+
+
+def _constant_series_interval(
+    values: np.ndarray, *, occupancy: float, confidence: float, min_n_eff: float
+) -> dict[str, float | None]:
+    """定数列の占有率と区間。**ゼロ失敗の厳密な下限を使う。**
+
+    n 回の独立観測がすべて成立（失敗 0）なら、確率 p の 95% 下限は
+    `alpha ** (1 / n)` である（Clopper-Pearson の片側、いわゆる「3 の法則」の
+    厳密形）。すべて不成立なら上限が `1 - alpha ** (1 / n)`。
+
+    **独立観測の数は保守的に数える。** 定数列では τ が推定できないので、
+    ブロック長を下限値 `MIN_BLOCK_LENGTH` に固定してブロック数で数える。
+    τ を使った値より小さくなる側なので、区間は広めに出る。
+
+    `tau_int` は `None` を返す（推定できないものを数字で埋めない）。
+    """
+    n_blocks = max(1.0, values.size / MIN_BLOCK_LENGTH)
+    alpha = 1.0 - confidence
+    bound = float(alpha ** (1.0 / n_blocks))
+    result: dict[str, float | None] = {
+        "occupancy": occupancy,
+        # **推定できないものは None。** 以前は n を入れていて、それが
+        # n_eff = 1 に化けて core を塞いでいた。
+        "tau_int": None,
+        "n_eff": float(n_blocks),
+        "block_length": float(MIN_BLOCK_LENGTH),
+        "ci_lo": None,
+        "ci_hi": None,
+    }
+    if n_blocks < min_n_eff:
+        # 短すぎる定数列には区間を出さない（既存の方針どおり）。
+        return result
+    if occupancy >= 1.0:
+        result["ci_lo"] = bound
+        result["ci_hi"] = 1.0
+    else:
+        result["ci_lo"] = 0.0
+        result["ci_hi"] = 1.0 - bound
+    return result
+
+
 def effective_sample_size(series: np.ndarray | list[float]) -> float:
     """有効サンプル数。これが小さいなら、区間を出しても意味が無い。"""
     values = np.asarray(series, dtype=float)
@@ -133,6 +178,28 @@ def occupancy_with_ci(
         }
 
     occupancy = float(values.mean())
+
+    # **定数列は別扱いにする。** 以前は「相関の概念が無いので区間も意味を持たない」
+    # として τ = n（= n_eff 1）にしていた。方針（偽の精度を出さない）とは整合して
+    # いたが、**帰結が倒錯していた**。実測:
+    #
+    #     全フレーム成立（occ=1.0）     n_eff=1.0  tau=600 → CI 無し → core に入れない
+    #     599/600 成立（occ=0.998）    n_eff=600  tau=1   → CI 出る   → core
+    #
+    # **100% 成立する接触が 99.83% のものより下に落ちる。** core は「頼れる
+    # 相互作用」を指す主たる出力なので、この順序はどの CI 哲学を採っても擁護
+    # できない。自己相関が推定できないのは退化のためで、証拠が足りないからではない。
+    #
+    # 代わりに**ゼロ失敗の厳密な下限**（Clopper-Pearson の片側）を使う。
+    # n 回の独立観測がすべて成立なら、95% の下限は alpha^(1/n) である。
+    # 独立観測の数は保守的にブロック数で数える（τ が使えないので、ブロック長は
+    # 下限値に固定する）。これは区間を作っているが、**標本数を正直に反映した
+    # 区間**であって偽の精度ではない。
+    if _is_constant(values):
+        return _constant_series_interval(
+            values, occupancy=occupancy, confidence=confidence, min_n_eff=min_n_eff
+        )
+
     tau = integrated_autocorrelation_time(values)
     n_eff = float(values.size / tau)
     length = block_length_for(values)

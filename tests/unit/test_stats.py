@@ -80,11 +80,64 @@ def test_stronger_correlation_means_fewer_effective_samples() -> None:
     assert strong < weak
 
 
-def test_constant_series_has_no_meaningful_statistics() -> None:
-    """定数列には相関の概念が無い。区間も意味を持たない。"""
-    result = occupancy_with_ci(np.ones(100))
+def test_a_fully_persistent_contact_is_not_demoted_below_a_nearly_full_one() -> None:
+    """**退行テスト。100% 成立が 99.83% より下に落ちていた。**
+
+    以前は定数列を「相関の概念が無いので区間も意味を持たない」として
+    τ = n（= n_eff 1）にしていた。方針（偽の精度を出さない）とは整合して
+    いたが、帰結が倒錯していた。実測:
+
+        全フレーム成立（occ=1.0）     n_eff=1.0  tau=600 → CI 無し → core に入れない
+        599/600 成立（occ=0.998）    n_eff=600  tau=1   → CI 出る   → core
+
+    `core` は「頼れる相互作用」を指す主たる出力なので、**最強の証拠が
+    core に入れない**のはどの CI 哲学を採っても擁護できない。自己相関が
+    推定できないのは退化のためで、証拠が足りないからではない。
+
+    代わりにゼロ失敗の厳密な下限（Clopper-Pearson の片側）を使う。
+    """
+    full = occupancy_with_ci(np.ones(600), min_n_eff=10.0, seed=1)
+    nearly = occupancy_with_ci(np.concatenate([np.ones(599), np.zeros(1)]), min_n_eff=10.0, seed=1)
+
+    assert full["occupancy"] == pytest.approx(1.0)
+    assert full["ci_lo"] is not None, "100% 成立に区間が出ない（core に入れない）"
+    assert nearly["ci_lo"] is not None
+    # どちらも core の閾値（0.5）を超えること。これが直したかった点。
+    assert float(full["ci_lo"]) > 0.5
+    assert float(nearly["ci_lo"]) > 0.5
+    # **τ は推定できないので None。** 数字で埋めると n_eff に化けて core を塞ぐ。
+    assert full["tau_int"] is None
+
+
+def test_a_short_constant_series_still_gets_no_interval() -> None:
+    """**短い定数列には区間を出さない。** 既存の方針はそこでは変えていない。
+
+    独立観測の数をブロック数で保守的に数えるので、フレームが少なければ
+    `min_n_eff` を下回って区間が出ない。「3 フレーム連続で成立したから
+    信頼できる」と言わせないため。
+    """
+    result = occupancy_with_ci(np.ones(20), min_n_eff=10.0)
     assert result["occupancy"] == pytest.approx(1.0)
-    assert result["ci_lo"] is None, "定数列に区間を出してはいけない"
+    assert result["ci_lo"] is None, f"20 フレームの定数列に区間が出た: {result}"
+    assert result["n_eff"] == pytest.approx(2.0)
+
+
+def test_the_zero_failure_bound_tightens_with_more_frames() -> None:
+    """ゼロ失敗の下限は、フレームが増えるほど厳しく（1 に近く）なること。
+
+    `alpha ** (1/n)` なので単調。標本数が区間に反映されているという確認。
+    """
+    short = occupancy_with_ci(np.ones(200), min_n_eff=10.0)
+    long = occupancy_with_ci(np.ones(2000), min_n_eff=10.0)
+    assert float(short["ci_lo"]) < float(long["ci_lo"]) < 1.0
+
+
+def test_an_always_absent_contact_gets_an_upper_bound() -> None:
+    """全フレーム不成立なら、下限 0 と**上限**が出ること（対称に扱う）。"""
+    result = occupancy_with_ci(np.zeros(600), min_n_eff=10.0)
+    assert result["occupancy"] == pytest.approx(0.0)
+    assert result["ci_lo"] == pytest.approx(0.0)
+    assert 0.0 < float(result["ci_hi"]) < 0.1, result["ci_hi"]
 
 
 def test_short_series_does_not_crash() -> None:
