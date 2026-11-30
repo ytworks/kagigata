@@ -20,13 +20,13 @@ import numpy as np
 
 from .. import jsonio
 from ..config.schema import Config
-from ..pharm.mapping import DirectionKind, mapping_for, residue_group
+from ..pharm.mapping import DirectionKind, PointRule, mapping_for, residue_group
 from ..pharm.points import orient_towards, ring_normal
 from ..prep.membrane import is_lipid
 from .fdef_points import (
-    GEOMETRY_FAMILIES,
     FdefCandidates,
     FdefFeature,
+    _chosen_feature,
     _fdef_features_by_atom,
     _fdef_point,
     _point_for,
@@ -139,6 +139,9 @@ def _group_observations(
                 features_by_atom,
                 mapping.pharmacophore_type,
                 equivalent_in_residue,
+                # 環は**観測した原子集合と完全一致**するフィーチャで識別する
+                # （座標と同じ規則。`_chosen_feature`）。
+                match_observed_set=mapping.point_rule is PointRule.RING_CENTROID,
             )
             if inputs.ligand_is_protein
             else ""
@@ -304,6 +307,7 @@ def _residue_group_suffix(
     features_by_atom: dict[int, dict[str, FdefCandidates]] | None,
     family: str,
     equivalent_in_residue: Any = None,
+    match_observed_set: bool = False,
 ) -> str:
     """PPI のリガンド側残基の**どの官能基か**を表す接尾辞。
 
@@ -325,19 +329,15 @@ def _residue_group_suffix(
     """
     atoms: tuple[int, ...] | None = None
     if features_by_atom:
-        wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
-        for index in observation.ligand_atoms:
-            by_family = features_by_atom.get(int(index)) or {}
-            for name in wanted:
-                found = by_family.get(name)
-                if not found:
-                    continue
-                # 候補は全部来る（原子順への依存を断つため）。官能基の名前を
-                # 付けるのが目的なので、ここは**広いもの**を採る。
-                widest = max(found, key=lambda candidate: len(candidate[0]))[0]
-                if atoms is None or len(widest) > len(atoms):
-                    atoms = widest
-                    break
+        # **座標と同じ選択を使う。** 別に選ぶと識別と座標が食い違う。
+        # レビュー指摘 [P1]: ここだけ「原子数の最も多いフィーチャ」を採って
+        # いたので、Trp の 5 員環への接触にも 6 員環の原子名が付き、2 つの環が
+        # 1 つの特徴 ID になった。結果、クエリは 2 点あるべきところ 1 点になり、
+        # 交互接触では占有率が各 0.5 ではなく両方 1.0 になった（実測。しかも
+        # 点は 2 つの環中心の中点＝**どちらの環にも無い位置**に出た）。
+        found = _chosen_feature(observation, features_by_atom, family, match_observed_set)
+        if found is not None:
+            atoms = found[0][0]
     chosen = atoms if atoms else tuple(observation.ligand_atoms)
     if equivalent_in_residue is not None:
         chosen = tuple(equivalent_in_residue(chosen))

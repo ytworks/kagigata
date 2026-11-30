@@ -105,6 +105,54 @@ GEOMETRY_FAMILIES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _chosen_feature(
+    observation: Observation,
+    features_by_atom: dict[int, dict[str, FdefCandidates]],
+    family: str,
+    match_observed_set: bool = False,
+) -> tuple[FdefFeature, str] | None:
+    """観測に対応する fdef フィーチャ 1 つと、その族。無ければ None。
+
+    **座標と識別子は同じ選択から出す。** レビュー指摘 [P1]: 座標は観測した環と
+    完全一致するフィーチャから出すようにしたのに、PPI の識別子（残基のどの
+    官能基か）は別に**原子数の最も多いフィーチャ**を採っていた。その結果
+    Trp の 5 員環と 6 員環に**同じ特徴 ID** が付き、
+
+    - 別々の Phe に同時接触すると、CSV の中心は正しい 2 点なのに
+      `report --query` は**1 点しか出さない**（同じ特徴は 1 点に畳むため）、
+    - 同じ Phe に交互接触すると、1 群 100 フレームに潰れて**占有率が各 0.5
+      ではなく両方 1.0** になり、点は**どちらの環にも無い位置**に出た
+      （実測: 各中心から 1.062 Å。2 つの環中心の中点）。
+
+    選び方は `_fdef_point` の docstring にある規則そのままで、ここに 1 つだけ
+    置く。識別と座標が同じフィーチャを指していることが要件である。
+    """
+    wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
+    observed = {int(index) for index in observation.ligand_atoms}
+    chosen: FdefFeature | None = None
+    chosen_family = ""
+    chosen_score = -1.0
+    for index in observation.ligand_atoms:
+        by_family = features_by_atom.get(int(index)) or {}
+        for name in wanted:
+            found = by_family.get(name)
+            if not found:
+                continue
+            for candidate in found:
+                atoms = set(candidate[0])
+                if match_observed_set:
+                    # **完全一致のみ。** 部分一致を許すと隣の環が通る。
+                    if atoms != observed:
+                        continue
+                    score = 1.0
+                else:
+                    score = float(len(atoms))
+                if score > chosen_score:
+                    chosen, chosen_family, chosen_score = candidate, name, score
+            break
+    return None if chosen is None else (chosen, chosen_family)
+
+
 def _fdef_point(
     coordinates: np.ndarray,
     observation: Observation,
@@ -138,32 +186,10 @@ def _fdef_point(
     残り（呼び出し側が接触原子の重心に落とす）、族名を返さないことで
     検索用の必須点からは外れる。
     """
-    wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
-    observed = {int(index) for index in observation.ligand_atoms}
-    chosen: FdefFeature | None = None
-    chosen_family = ""
-    chosen_score = -1.0
-    for index in observation.ligand_atoms:
-        by_family = features_by_atom.get(int(index)) or {}
-        for name in wanted:
-            found = by_family.get(name)
-            if not found:
-                continue
-            for candidate in found:
-                atoms = set(candidate[0])
-                if match_observed_set:
-                    # **完全一致のみ。** 部分一致を許すと隣の環が通る。
-                    if atoms != observed:
-                        continue
-                    score = 1.0
-                else:
-                    score = float(len(atoms))
-                if score > chosen_score:
-                    chosen, chosen_family, chosen_score = candidate, name, score
-            break
-    if chosen is None:
+    found = _chosen_feature(observation, features_by_atom, family, match_observed_set)
+    if found is None:
         return None
-    atoms, weights = chosen
+    (atoms, weights), chosen_family = found
     if not atoms or len(atoms) != len(weights):
         return None
     points = np.asarray(coordinates, dtype=float)[list(atoms)]

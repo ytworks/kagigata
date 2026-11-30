@@ -1723,3 +1723,163 @@ def test_a_ring_contact_without_an_exact_fdef_match_leaves_the_query() -> None:
     assert found is not None, "接触は実在するので行は残る"
     # 族名が空 = fdef 由来ではない = クエリの必須点に入らない。
     assert found[1] == ""
+
+
+def test_a_ppi_ring_is_identified_by_the_ring_the_coordinate_came_from() -> None:
+    """**退行テスト。PPI で Trp の 2 つの環に同じ特徴 ID が付いていた。**
+
+    レビュー指摘 [P1]: 座標は観測した環と完全一致するフィーチャから出すように
+    したのに、PPI の識別子（残基のどの官能基か）は別に**原子数の最も多い
+    フィーチャ**を採っていた。Trp は 5 員環と 6 員環が別の fdef フィーチャ
+    なので、5 員環への接触にも 6 員環の原子名が付き、2 つが 1 つの特徴に
+    なった。実測した害は 2 つ:
+
+    1. 別々の Phe に同時接触すると、CSV の中心は正しい 2 点なのに
+       `report --query` は**1 点しか出さない**（同じ特徴から 2 点は出さない）。
+    2. 同じ Phe に交互接触すると 1 群に潰れ、**占有率が各 0.5 ではなく
+       両方 1.0** になった。点も 2 つの環中心の中点、つまり**どちらの環にも
+       無い位置**に出た（実測 1.062 Å）。
+
+    識別と座標を同じ選択（`_chosen_feature`）から出す。検査は CSV・フレーム
+    記録・クエリまで通して行う（識別と座標を一緒に検証できる）。
+    """
+    import os
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.fingerprint import FingerprintResult, Observation
+    from kagigata.analysis.grouping import _group_observations
+    from kagigata.analysis.rank import rank_groups
+    from kagigata.config import Config
+    from kagigata.exports.csv_out import rows_for
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+    from kagigata.io.frames import frame_rows
+    from kagigata.stages.analyze import TrajectoryInput
+
+    n_frames = 100
+    molecule = Chem.AddHs(Chem.MolFromSmiles("Cc1c[nH]c2ccccc12"))  # 3-メチルインドール
+    assert AllChem.EmbedMolecule(molecule, randomSeed=5) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    rings = [
+        tuple(int(index) for index in feature.GetAtomIds())
+        for feature in factory.GetFeaturesForMol(molecule)
+        if feature.GetFamily() == "Aromatic"
+    ]
+    five = next(ring for ring in rings if len(ring) == 5)
+    six = next(ring for ring in rings if len(ring) == 6)
+    centres = {ring: np.asarray(coordinates[list(ring)]).mean(axis=0) for ring in (five, six)}
+    assert float(np.linalg.norm(centres[five] - centres[six])) > 2.0, (
+        "2 つの環の中心が近すぎて、取り違えを検出できない"
+    )
+
+    class _Atom:
+        def __init__(self, index: int, symbol: str) -> None:
+            self.name = f"X{index}"
+            self.element = type("E", (), {"symbol": symbol})()
+            self.segid = "B"
+            self.resid = 23
+
+    universe = type(
+        "U",
+        (),
+        {"atoms": [_Atom(i, a.GetSymbol()) for i, a in enumerate(molecule.GetAtoms())]},
+    )()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology="x.pdb",
+        trajectory="x.xtc",
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=True,
+    )
+
+    def observe(frame: int, ring: tuple[int, ...], resseq: int) -> Observation:
+        return Observation(
+            frame=frame,
+            interaction="FaceToFace",
+            protein_chain="A",
+            protein_resseq=resseq,
+            protein_resname="PHE",
+            ligand_atoms=ring,
+            protein_atoms=(0,),
+            ligand_chain="B",
+            ligand_resseq=23,
+            ligand_resname="TRP",
+        )
+
+    def tail(observations: list[Observation]) -> tuple[list[dict], int, list[dict]]:
+        groups = _group_observations(
+            FingerprintResult(observations=observations, n_frames=n_frames),
+            dict.fromkeys(range(n_frames), coordinates),
+            universe,
+            inputs,
+            Config(),
+            coordinates,
+            template,
+        )
+        ranked = rank_groups(
+            groups, Config(), frame_interval_ns=0.01, md_ns_per_run=1.0, frame_verdict="GREEN"
+        )
+        rows = rows_for(
+            ranked,
+            source_mode="ppi",
+            reference_pdb="ref.pdb",
+            n_poses=1,
+            n_replicas=1,
+            row_id="P1",
+        )
+        records = frame_rows([item.group for item in ranked], "pose_0")
+        points = select_points(rows, 4, cooccurrence_from_records(records, "pose_0"))
+        return rows, len(records), points
+
+    def centre_of(row: dict) -> np.ndarray:
+        return np.array([float(row["x"]), float(row["y"]), float(row["z"])])
+
+    def expected_id(ring: tuple[int, ...]) -> str:
+        """その環の原子名から作られるはずの特徴 ID。"""
+        return "TRP23.B:" + "+".join(sorted(f"X{index}" for index in ring))
+
+    # --- 別々の Phe に同時接触 → 2 つの特徴、2 点 -------------------------
+    rows, n_records, points = tail(
+        [observe(f, five, 19) for f in range(n_frames)]
+        + [observe(f, six, 54) for f in range(n_frames)]
+    )
+    # **識別子はその環の原子から作られていること**（取り違えると名前で分かる）。
+    assert {row["ligand_feature_id"] for row in rows} == {expected_id(five), expected_id(six)}
+    assert n_records == 2 * n_frames
+    assert len(points) == 2, "同時接触しているのにクエリが 1 点しか出ない"
+    # それぞれの点が、観測した環の中心そのものであること。
+    # CSV は座標を小数 3 桁に丸めるので、許容は 1e-3 Å（取り違えは 2 Å 以上
+    # ずれるので、これで十分に区別が付く）。
+    by_id = {expected_id(ring): ring for ring in (five, six)}
+    for row in rows:
+        ring = by_id[str(row["ligand_feature_id"])]
+        gap = float(np.linalg.norm(centre_of(row) - centres[ring]))
+        assert gap < 1e-3, f"観測した環の中心から {gap:.3f} Å ずれている"
+
+    # --- 同じ Phe に交互接触 → 占有率は各 0.5 ----------------------------
+    rows, _, points = tail(
+        [observe(f, five, 19) for f in range(50)]
+        + [observe(f, six, 19) for f in range(50, n_frames)]
+    )
+    assert sorted(round(float(row["occupancy"]), 3) for row in rows) == [0.5, 0.5], (
+        "交互に接触しているのに両方 100% になっている"
+    )
+    # **クエリは 1 点が正しい。** 2 つの環は同じフレームで接触しないので、
+    # 全点一致を要求する kagiana のクエリに両方を入れたら誰も満たせない。
+    assert len(points) == 1
