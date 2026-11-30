@@ -227,6 +227,10 @@ class Supervisor:
         self._mps_checked = False
         #: `kagigata cancel` が置く中断要求の目印。
         self._cancel_path = run_dir / CANCEL_NAME
+        #: 一度やり直したジョブ。**同じジョブは 1 回しかやり直さない**。
+        self._retried: set[str] = set()
+        #: ジョブが落ちた GPU の UUID。やり直しを同じ GPU に投げ返さないため。
+        self._avoid_gpus: set[str] = set()
 
     def _cancel_requested(self) -> bool:
         """`kagigata cancel` が中断を要求しているか。
@@ -307,12 +311,24 @@ class Supervisor:
                         done.append(entry.job.job_id)
                     elif outcome == JobState.INTERRUPTED:
                         interrupted.append(entry.job.job_id)
+                    elif self._should_retry_elsewhere(entry, running):
+                        # **別の GPU で 1 回やり直す**（計画 §8.2）。
+                        self._retried.add(entry.job.job_id)
+                        self._avoid_gpus.add(entry.slot.gpu.uuid)
+                        jsonio.progress(
+                            "md_retry",
+                            job=entry.job.job_id,
+                            failed_on=entry.slot.gpu.uuid,
+                            returncode=code,
+                        )
+                        queue.insert(0, entry.job)
                     else:
                         failed.append(
                             {
                                 "job_id": entry.job.job_id,
                                 "returncode": code,
                                 "log": str(entry.job.log_path),
+                                "retried": entry.job.job_id in self._retried,
                             }
                         )
                 time.sleep(0.05)
@@ -391,12 +407,48 @@ class Supervisor:
         )
         return Running(job=job, slot=slot, process=process, log=log)
 
+    def _should_retry_elsewhere(self, entry: Running, running: list[Running]) -> bool:
+        """失敗したジョブを**別の GPU で 1 回だけ**やり直すか。
+
+        計画 §8.2 が「失敗時: 別スロットで 1 回リトライ → ジョブ失敗」と定めている
+        のに、実装されていなかった（`attempts` を数えるだけだった）。
+
+        **実測で踏んだ症状。** GPU 7 が実負荷で `CUDA_ERROR_LAUNCH_FAILED` を
+        返す状態になり、barnase–barstar の run が 1 本失われた。あのとき GPU 6 は
+        健全だったので、別スロットでやり直せば通っていた。
+
+        **安価な事前検査では区別できないことも確かめた。** 3,000 原子の探針は
+        stock CUDA でも cuPotential でも**壊れた GPU で通る**（実測）。
+        37,266 原子の実系だけが落ちる。したがって「投入前に弾く」ことはできず、
+        **落ちてから別の GPU でやり直す**のが唯一の手になる。
+
+        同じジョブは 1 回しかやり直さない（無限に往復させない）。GPU が 1 枚しか
+        無いときはやり直さない（同じ GPU で繰り返しても同じ結果になる）。
+        """
+        if self._stopping:
+            return False
+        if entry.job.job_id in self._retried:
+            return False
+        # 別の GPU が実際に存在するか（同じ GPU でのやり直しは意味が無い）。
+        others = {slot.gpu.uuid for slot in self.slots} - {entry.slot.gpu.uuid}
+        if not others:
+            return False
+        _ = running
+        return True
+
     def _free_slot(self, running: list[Running]) -> Slot | None:
+        """空いているスロット。**壊れた疑いのある GPU は後回しにする。**
+
+        `_avoid_gpus` には、ジョブが落ちた GPU の UUID が入る。やり直しを
+        同じ GPU に投げ返さないため、まずそれ以外から選ぶ。全部が疑わしく
+        なったら、やむなく疑わしいものを使う（止まるより走らせる）。
+        """
         busy = {entry.slot.label for entry in running}
-        for slot in self.slots:
-            if slot.label not in busy:
+        free = [slot for slot in self.slots if slot.label not in busy]
+        for slot in free:
+            if slot.gpu.uuid not in self._avoid_gpus:
                 return slot
-        return None
+        return free[0] if free else None
 
     def _reap(self, running: list[Running]) -> list[tuple[Running, int]]:
         finished: list[tuple[Running, int]] = []

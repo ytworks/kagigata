@@ -631,3 +631,101 @@ def test_cancelling_a_run_that_is_not_running_leaves_no_marker(tmp_path: Path) -
     result = cancel(tmp_path)
     assert result["cancelled"] is False
     assert not (tmp_path / CANCEL_NAME).exists()
+
+
+# --------------------------------------------------------------------------
+# 失敗したジョブを別の GPU でやり直す
+# --------------------------------------------------------------------------
+def test_a_failed_job_is_retried_on_another_gpu(tmp_path: Path) -> None:
+    """**退行テスト。計画 §8.2 のリトライが実装されていなかった。**
+
+    「失敗時: 別スロットで 1 回リトライ → ジョブ失敗」と定められているのに、
+    `attempts` を数えるだけで実際には投げ直していなかった。
+
+    実測で踏んだ症状: GPU 7 が実負荷で `CUDA_ERROR_LAUNCH_FAILED` を返す状態に
+    なり、barnase–barstar の run が 1 本失われた。あのとき GPU 6 は健全だったので、
+    別スロットでやり直せば通っていた。
+
+    **安価な事前検査では区別できないことも確かめた。** 3,000 原子の探針は
+    stock CUDA でも cuPotential でも**壊れた GPU で通る**。37,266 原子の実系
+    だけが落ちる。したがって「投入前に弾く」ことはできず、**落ちてから別の
+    GPU でやり直す**のが唯一の手になる。
+
+    ここでは 1 回目だけ失敗する子を使い、2 回目で成功することを見る。
+    """
+    pool = [gpu("0"), gpu("1")]
+    config = Config(resources={"gpu_ids": "0,1", "allow_busy_gpus": True})  # type: ignore[arg-type]
+    marker = tmp_path / "attempted"
+    # 1 回目は 1 で落ちる。2 回目（目印がある）は 0 で終わる。
+    child = (
+        "import os,sys;"
+        f"p={str(marker)!r};"
+        "ok=os.path.exists(p);"
+        "open(p,'a').close();"
+        "sys.exit(0 if ok else 1)"
+    )
+    supervisor_under_test = Supervisor(
+        config, pool, run_dir=tmp_path, executable=[sys.executable, "-c", child, "--"]
+    )
+    job = MDJob(
+        row_id="row1",
+        pose=0,
+        replica=0,
+        target_ns=1.0,
+        seed=1,
+        job_dir=tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0",
+    )
+
+    summary = supervisor_under_test.run([job], made_from={})
+    assert summary["n_failed"] == 0, f"やり直していない: {summary}"
+    assert supervisor_under_test._retried == {job.job_id}, "やり直しが記録されていない"
+
+
+def test_a_job_is_retried_only_once(tmp_path: Path) -> None:
+    """**無限に往復させない。** 2 回落ちたら失敗として記録すること。"""
+    pool = [gpu("0"), gpu("1")]
+    config = Config(resources={"gpu_ids": "0,1", "allow_busy_gpus": True})  # type: ignore[arg-type]
+    supervisor_under_test = Supervisor(
+        config,
+        pool,
+        run_dir=tmp_path,
+        executable=[sys.executable, "-c", "import sys;sys.exit(1)", "--"],
+    )
+    job = MDJob(
+        row_id="row1",
+        pose=0,
+        replica=0,
+        target_ns=1.0,
+        seed=1,
+        job_dir=tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0",
+    )
+    summary = supervisor_under_test.run([job], made_from={})
+    assert summary["n_failed"] == 1, summary
+    assert summary["failed"][0]["retried"] is True, "やり直したことが記録されていない"
+
+
+def test_a_single_gpu_does_not_retry(tmp_path: Path) -> None:
+    """**GPU が 1 枚ならやり直さない。** 同じ GPU で繰り返しても同じ結果になる。
+
+    これは無駄な計算を避けるためで、実際に GPU 7 を外して 6 だけで走らせている
+    いまの構成がこれに当たる。
+    """
+    pool = [gpu("0")]
+    config = Config(resources={"gpu_ids": "0", "allow_busy_gpus": True})  # type: ignore[arg-type]
+    supervisor_under_test = Supervisor(
+        config,
+        pool,
+        run_dir=tmp_path,
+        executable=[sys.executable, "-c", "import sys;sys.exit(1)", "--"],
+    )
+    job = MDJob(
+        row_id="row1",
+        pose=0,
+        replica=0,
+        target_ns=1.0,
+        seed=1,
+        job_dir=tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0",
+    )
+    summary = supervisor_under_test.run([job], made_from={})
+    assert summary["n_failed"] == 1
+    assert supervisor_under_test._retried == set(), "1 枚なのにやり直した"
