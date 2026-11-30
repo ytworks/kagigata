@@ -173,3 +173,46 @@ def test_box_matrix_reads_openmm_vectors() -> None:
     )
     matrix = box_matrix(unit.Quantity(list(vectors)))
     np.testing.assert_allclose(np.diag(matrix), [6.0, 6.5, 8.0])
+
+
+def test_each_ligand_chain_is_imaged_independently() -> None:
+    """**退行テスト。独立した 2 本の鎖のうち片方しか戻らなかった。**
+
+    レビュー指摘 [P1]: リガンド側をまとめて 1 つの剛体として動かしていたので、
+    2 本の鎖が別々の周期像にあると片方だけが受容体の隣に来た。レビューの実測
+    では A–C の最接近が **3.06 Å から 66.50 Å** になり、物理的には同じ配座
+    なのに下流が読む界面が 1 つ消えた（こちらの対照では 2.68 → 104.67 Å）。
+
+    各鎖を独立に箱ベクトル分動かしても、**書き出す接触距離が不変**であること。
+    """
+    box = np.diag([120.0, 120.0, 120.0])
+    receptor_atoms = np.random.default_rng(0).normal(scale=2.0, size=(10, 3))
+    first = receptor_atoms[:5] + np.array([8.0, 0.0, 0.0])
+    second = receptor_atoms[:5] - np.array([8.0, 0.0, 0.0])
+    positions = np.vstack([receptor_atoms, first, second])
+    receptor = np.arange(10)
+    ligand = np.arange(10, 20)
+    molecules = [np.arange(10), np.arange(10, 15), np.arange(15, 20)]
+
+    def contacts(coordinates: np.ndarray) -> tuple[float, float]:
+        fixed = fix_frame(coordinates, box, molecules, ligand, receptor)
+
+        def closest(left: np.ndarray, right: np.ndarray) -> float:
+            return float(
+                np.min(np.linalg.norm(fixed[left][:, None, :] - fixed[right][None, :, :], axis=-1))
+            )
+
+        return closest(receptor, np.arange(10, 15)), closest(receptor, np.arange(15, 20))
+
+    expected = contacts(positions)
+    assert expected[0] < 5.0 and expected[1] < 5.0, "この検査の前提（どちらも接触）が崩れている"
+
+    # 鎖ごとに、箱ベクトルの各方向へ 1 箱分動かしても同じ接触距離になること。
+    for members in (slice(10, 15), slice(15, 20)):
+        for axis in range(3):
+            moved = positions.copy()
+            moved[members] += box[axis]
+            got = contacts(moved)
+            assert got == pytest.approx(expected, abs=1e-6), (
+                f"鎖 {members} を軸 {axis} に 1 箱分動かすと接触距離が変わる: {got}"
+            )

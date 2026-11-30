@@ -102,6 +102,69 @@ def image_near(
     return fixed
 
 
+#: 近傍イメージの候補（各軸 -1 / 0 / +1）。重心で選んだあとの詰めに使う。
+_NEIGHBOUR_SHIFTS: np.ndarray = np.array(
+    [(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)], dtype=float
+)
+
+
+def _nearest_distance(left: np.ndarray, right: np.ndarray) -> float:
+    """2 つの原子群の最接近距離。"""
+    if len(left) == 0 or len(right) == 0:
+        return float("inf")
+    return float(np.min(np.linalg.norm(left[:, None, :] - right[None, :, :], axis=-1)))
+
+
+def image_components_near(
+    positions: np.ndarray,
+    box: np.ndarray,
+    components: list[np.ndarray],
+    placed_indices: np.ndarray,
+) -> np.ndarray:
+    """**成分ごとに**、既に置いた原子群に最も近いイメージへ移す。
+
+    レビュー指摘 [P1]: リガンド側をまとめて 1 つの剛体として動かしていたので、
+    **独立した 2 本の鎖が別々の周期像にあると、片方しか戻せなかった**。
+    実測 — 3 鎖の配置で C だけを箱ベクトル 1 本分動かすと、A–C の最接近が
+    2.68 Å から 104.67 Å になった（物理的には同じ配座なのに、下流が読む界面が
+    1 つ消える）。レビューの実測では 3.06 Å → 66.50 Å。
+
+    成分（共有結合でつながる単位）ごとに像を選び、**置いた成分も次の成分の
+    基準に加える**ので、受容体との接触と成分間の配置の両方が再現される。
+
+    選び方は 2 段。まず重心で近いイメージへ寄せ（何箱離れていても戻る）、
+    次に隣接 27 イメージの中から**最接近距離が最小**のものを採る（重心だけでは、
+    端で接触している細長い鎖で取り違える）。
+    """
+    fixed = np.array(positions, dtype=float, copy=True)
+    inverse = np.linalg.inv(box)
+    placed = [np.asarray(placed_indices, dtype=int)]
+    for members in components:
+        if len(members) == 0:
+            continue
+        anchors = np.concatenate(placed) if placed else np.empty(0, dtype=int)
+        if len(anchors) == 0:
+            placed.append(np.asarray(members, dtype=int))
+            continue
+        # 1 段目: 重心で近いイメージへ。
+        reference = fixed[anchors].mean(axis=0)
+        centre = fixed[members].mean(axis=0)
+        fixed[members] -= np.round((centre - reference) @ inverse) @ box
+        # 2 段目: 隣接イメージの中で最接近が最小のものを採る。
+        reference_atoms = fixed[anchors]
+        best_shift = None
+        best_distance = float("inf")
+        for shift in _NEIGHBOUR_SHIFTS:
+            candidate = fixed[members] - shift @ box
+            distance = _nearest_distance(candidate, reference_atoms)
+            if distance < best_distance - 1e-9:
+                best_distance, best_shift = distance, shift
+        if best_shift is not None and np.any(best_shift != 0):
+            fixed[members] -= best_shift @ box
+        placed.append(np.asarray(members, dtype=int))
+    return fixed
+
+
 def fix_frame(
     positions: np.ndarray,
     box: np.ndarray,
@@ -109,12 +172,28 @@ def fix_frame(
     ligand_indices: np.ndarray,
     receptor_indices: np.ndarray,
 ) -> np.ndarray:
-    """1 フレームの後始末。分子を連結し、リガンドを受容体の隣に置く。"""
+    """1 フレームの後始末。分子を連結し、リガンドを受容体の隣に置く。
+
+    **リガンドは成分ごとに置く。** まとめて動かすと、独立した 2 本の鎖が
+    別々の周期像にあるときに片方しか戻らない（`image_components_near`）。
+    """
     whole = make_whole(positions, box, molecules)
     if len(ligand_indices) == 0 or len(receptor_indices) == 0:
         return whole
-    reference = whole[receptor_indices].mean(axis=0)
-    return image_near(whole, box, ligand_indices, reference)
+    wanted = {int(index) for index in ligand_indices}
+    # リガンド側を**共有結合でつながる成分**に割る。大きい順に置く（決定的）。
+    components = [
+        np.array(sorted(wanted & {int(index) for index in members}), dtype=int)
+        for members in molecules
+    ]
+    components = [members for members in components if len(members)]
+    assigned = {int(index) for members in components for index in members}
+    leftover = np.array(sorted(wanted - assigned), dtype=int)
+    if len(leftover):
+        # 分子の一覧に出てこない原子（単原子イオンなど）は 1 つずつ置く。
+        components.extend(np.array([index], dtype=int) for index in leftover)
+    components.sort(key=lambda members: (-len(members), int(members[0])))
+    return image_components_near(whole, box, components, np.asarray(receptor_indices, dtype=int))
 
 
 def box_matrix(vectors: Any) -> np.ndarray:
@@ -132,6 +211,7 @@ def box_matrix(vectors: Any) -> np.ndarray:
 __all__ = [
     "box_matrix",
     "fix_frame",
+    "image_components_near",
     "image_near",
     "make_whole",
     "molecule_indices",
