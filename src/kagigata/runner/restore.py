@@ -21,6 +21,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .. import jsonio
 from ..errors import ErrorCode
 from ..specs import PoseSpec
@@ -64,12 +66,19 @@ def _anchor_for(pose: PoseSpec) -> Any:
 
     path = pose.frame_dir / ANCHOR_NPY
     if path.exists():
+        # **読めること・形・有限値を全部確かめる。**
+        #
+        # レビュー指摘 [P2]: 実測で 3 つ素通りしていた —
+        # 0 バイトの `.npy` は `EOFError`（`OSError`/`ValueError` では
+        # 捕まらない）で**復元の前に例外**、NaN 入りの `(1,3)` と列数 6 の
+        # `(1,6)` は**そのまま受理**された。アンカーはポケットの位置を距離で
+        # 示すものなので、NaN や 6 列が入ると剛直コアの選択が静かに外れる。
         try:
             loaded = np.load(path)
-            if loaded.ndim == 2 and loaded.shape[0] > 0:
-                return loaded
-        except (OSError, ValueError):
-            pass  # 壊れている。下で配座から復元する。
+        except Exception:
+            loaded = None
+        if _is_usable_anchor(loaded):
+            return loaded
 
     if pose.ligand.is_protein:
         # PPI はリガンド鎖が入力 PDB にあるので要らない。
@@ -100,6 +109,23 @@ def _anchor_for(pose: PoseSpec) -> Any:
     )
 
 
+def _is_usable_anchor(array: Any) -> bool:
+    """アンカーとして使える配列か。`(N, 3)` で N >= 1、すべて有限。
+
+    **形と有限性を両方見る。** どちらが崩れても「明らかに壊れる」のではなく
+    剛直コアの選択が数 Å ずれる形で壊れる（計画 §15）。
+    """
+    if array is None:
+        return False
+    try:
+        values = np.asarray(array, dtype=float)
+    except (TypeError, ValueError):
+        return False
+    if values.ndim != 2 or values.shape[0] < 1 or values.shape[1] != 3:
+        return False
+    return bool(np.isfinite(values).all())
+
+
 def _anchor_from_sdf(pose: PoseSpec) -> Any:
     """保存した配座（`ligand.sdf`）からアンカーを復元する。
 
@@ -122,8 +148,37 @@ def _anchor_from_sdf(pose: PoseSpec) -> Any:
         heavy = [index for index, atom in enumerate(molecule.GetAtoms()) if atom.GetAtomicNum() > 1]
         if not heavy:
             return None
-        return np.asarray(positions[heavy], dtype=float)
+        recovered = np.asarray(positions[heavy], dtype=float)
+        # 配座から作ったものも同じ検査を通す（埋め込みが失敗した SDF は
+        # NaN を持つことがある）。
+        return recovered if _is_usable_anchor(recovered) else None
     except Exception:  # pragma: no cover - 読めないことは致命ではない（上で落ちる）
+        return None
+
+
+def _input_conformer_for(pose: PoseSpec) -> Any:
+    """低分子の**投入ポーズ**の座標（入力 PDB の座標系、全原子の順）。
+
+    ポーズ品質管理の基準に使う。`anchor_positions.npy` は重原子＋極性水素
+    （PDBQT 由来）なので原子数が系と合わないことがある。系と同じ順序・
+    同じ原子数を持つのは `ligand.sdf` の配座である
+    （`stages/prep_smallmol.py` が `_add_ligand` と同じ分子から書いている）。
+    """
+    if pose.ligand.is_protein:
+        return None  # PPI はリガンド鎖が入力 PDB にあるので参照座標から取れる
+    sdf = _ligand_sdf_for(pose)
+    if sdf is None:
+        return None
+    try:
+        from rdkit import Chem
+
+        supplier = Chem.SDMolSupplier(str(sdf), removeHs=False, sanitize=False)
+        molecule = next(iter(supplier), None)
+        if molecule is None or molecule.GetNumConformers() == 0:
+            return None
+        positions = np.asarray(molecule.GetConformer().GetPositions(), dtype=float)
+        return positions if np.isfinite(positions).all() else None
+    except Exception:  # pragma: no cover - 読めないことは致命ではない
         return None
 
 

@@ -477,6 +477,11 @@ def test_every_output_column_is_either_filled_or_structurally_empty(
         "rmsf",
         "subsite_occupancy",
         "tau_int_ns",
+        # **生存曲線が 0.5 に届かない。** このフィクスチャは 40 フレームで、
+        # 成立した接触が軌道の端にかかる（右打ち切り）ので中央値に到達しない。
+        # 空欄は「測れなかった」の意味で 0 とは違う（レビュー指摘 [P2]）。
+        # 到達する場合に値が入ることは `test_stats.py` が固定している。
+        "median_lifetime_ns",
     }
     always_empty = {
         name for name in rows[0] if all(str(row.get(name, "")).strip() == "" for row in rows)

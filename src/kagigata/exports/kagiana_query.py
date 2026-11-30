@@ -53,7 +53,45 @@ def _is_true(value: Any) -> bool:
     return str(value).strip().lower() in ("true", "1", "yes")
 
 
-def select_points(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
+def cooccurrence_from_records(
+    records: list[dict[str, Any]],
+) -> dict[tuple[str, str, str], set[tuple[str, int]]]:
+    """フレーム単位の記録から「どの点がどの (run, frame) で成立したか」を作る。
+
+    鍵は出力 CSV と同じ (残基番号, 相互作用種, リガンドフィーチャ)。
+    成立したフレームだけを集める（`present=False` は入れない）。
+    """
+    occupied: dict[tuple[str, str, str], set[tuple[str, int]]] = {}
+    for record in records:
+        if not _is_true(record.get("present")):
+            continue
+        key = (
+            str(record.get("protein_resseq", "")),
+            str(record.get("interaction_type", "")),
+            str(record.get("ligand_feature_id", "")),
+        )
+        try:
+            frame = int(record.get("frame"))
+        except (TypeError, ValueError):
+            continue
+        occupied.setdefault(key, set()).add((str(record.get("run_id", "")), frame))
+    return occupied
+
+
+def _row_key(row: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        str(row.get("protein_resseq", "")),
+        str(row.get("interaction_type", "")),
+        str(row.get("ligand_feature_id", "")),
+    )
+
+
+def select_points(
+    rows: list[dict[str, Any]],
+    top_k: int,
+    cooccurrence: dict[tuple[str, str, str], set[tuple[str, int]]] | None = None,
+    min_cooccurring_frames: int = 1,
+) -> list[dict[str, Any]]:
     """クエリに出す点を選ぶ。
 
     選び方は順位順で、**同じリガンドフィーチャから複数の点を出さない**。
@@ -65,6 +103,8 @@ def select_points(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]
     """
     chosen: list[dict[str, Any]] = []
     seen_features: set[Any] = set()
+    # 既に選んだ点が**すべて同時に**成立していたフレームの集合。
+    shared: set[tuple[str, int]] | None = None
     # **順位は数値で並べる。** `report --query` は CSV から読み直すので
     # `rank` が文字列になり、辞書順だと 1, 10, 11, 12 が上位に来る
     # （実測: 1〜13 位の表を再出力すると上位 4 点が 1・10・11・12 位になった。
@@ -110,6 +150,14 @@ def select_points(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]
         key: Any = feature if feature else (row.get("protein_resseq"), feature)
         if key in seen_features:
             continue
+        # **既に選んだ全ての点と同時に成立したフレームがあること。**
+        if cooccurrence is not None:
+            frames = cooccurrence.get(_row_key(row))
+            if frames is None:
+                continue  # 記録に無い点は共起を確かめられないので出さない
+            if shared is not None and len(shared & frames) < min_cooccurring_frames:
+                continue
+            shared = frames if shared is None else (shared & frames)
         seen_features.add(key)
         chosen.append(row)
         if len(chosen) >= top_k:
@@ -117,10 +165,15 @@ def select_points(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]
     return chosen
 
 
-def write_query(path: str | Path, rows: list[dict[str, Any]], top_k: int = 4) -> tuple[Path, int]:
+def write_query(
+    path: str | Path,
+    rows: list[dict[str, Any]],
+    top_k: int = 4,
+    cooccurrence: dict[tuple[str, str, str], set[tuple[str, int]]] | None = None,
+) -> tuple[Path, int]:
     """クエリ CSV を書く。返すのは (パス, 書いた点の数)。"""
     target = Path(path)
-    chosen = select_points(rows, top_k)
+    chosen = select_points(rows, top_k, cooccurrence)
     with atomic_write(target, newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(COLUMNS)
@@ -136,11 +189,15 @@ def write_query(path: str | Path, rows: list[dict[str, Any]], top_k: int = 4) ->
     return target, len(chosen)
 
 
-__all__ = ["COLUMNS", "select_points", "write_query"]
+__all__ = ["COLUMNS", "cooccurrence_from_records", "select_points", "write_query"]
 
 
 def write_queries_per_mode(
-    exports_dir: Any, rows_by_pose: dict[int, list[dict[str, Any]]], *, top_k: int
+    exports_dir: Any,
+    rows_by_pose: dict[int, list[dict[str, Any]]],
+    *,
+    top_k: int,
+    cooccurrence: dict[tuple[str, str, str], set[tuple[str, int]]] | None = None,
 ) -> list[dict[str, Any]]:
     """**結合モードごとに** kagiana のクエリを出す。
 
@@ -164,7 +221,7 @@ def write_queries_per_mode(
         if not rows:
             continue
         name = "kagiana_query.csv" if len(poses) == 1 else f"kagiana_query.pose_{pose_index}.csv"
-        path, n_points = write_query(directory / name, rows, top_k=top_k)
+        path, n_points = write_query(directory / name, rows, top_k=top_k, cooccurrence=cooccurrence)
         written.append(
             {
                 "path": str(path),

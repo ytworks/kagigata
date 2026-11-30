@@ -1077,3 +1077,245 @@ def test_an_empty_feature_id_does_not_collapse_every_point() -> None:
 
     chosen = select_points([row(1, 189), row(2, 220)], top_k=4)
     assert len(chosen) == 2, "空のフィーチャ ID で点を 1 つに潰している"
+
+
+@pytest.mark.parametrize(
+    ("smiles", "interaction", "family", "rule_name", "present"),
+    [
+        # 中性メチルアミン: ProLIF は HBAcceptor に一致させるが、fdef に
+        # Acceptor は **0 件**（あるのは Donor と PosIonizable）。
+        ("CN", "HBAcceptor", "Acceptor", "HEAVY_ATOM", False),
+        # 同じ分子でも Donor は fdef にある。
+        ("CN", "HBDonor", "Donor", "HEAVY_ATOM", True),
+        # エタノールの O は Acceptor も Donor も持つ。
+        ("CCO", "HBAcceptor", "Acceptor", "HEAVY_ATOM", True),
+    ],
+)
+def test_the_query_point_requires_the_family_to_exist_in_the_fdef(
+    smiles: str, interaction: str, family: str, rule_name: str, present: bool
+) -> None:
+    """**退行テスト。族が fdef に無いのに検索用の点として出していた。**
+
+    レビュー指摘 [P1] `analysis/grouping.py:530`: `HEAVY_ATOM` の経路は
+    「座標の取り方が fdef と一致する」ことを根拠に族名を無条件に返していた。
+    **座標の一致と、その族が存在するかは別の問いである。**
+
+    実測 — 中性メチルアミン `CN` の N は ProLIF の `HBAcceptor` パターンに
+    一致するが、RDKit の fdef には同じ原子に `Acceptor` が 0 件。kagiana は
+    同じ fdef で候補分子を探すので、**その族が無い化学には原理的に当たらない
+    点**を必須条件にしていた。
+
+    接触は実在するので CSV の行は残す。外すのは検索用の点だけ。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _fdef_features_by_atom, _point_for
+    from kagigata.pharm.mapping import PointRule
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=2) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+
+    heavy = next(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() in ("N", "O"))
+    observation = Observation(
+        frame=0,
+        interaction=interaction,
+        protein_chain="A",
+        protein_resseq=1,
+        protein_resname="SER",
+        ligand_atoms=(heavy,),
+        protein_atoms=(0,),
+    )
+    is_hydrogen = np.array([atom.GetSymbol() == "H" for atom in molecule.GetAtoms()])
+    found = _point_for(
+        getattr(PointRule, rule_name), coordinates, observation, is_hydrogen, features, family
+    )
+    assert found is not None, "接触の点そのものは出ること（行は残す）"
+    _point, used_family = found
+    if present:
+        assert used_family == family, (
+            f"{smiles} の {family} は fdef にあるのに検索から外れている（{used_family!r}）"
+        )
+    else:
+        assert used_family == "", f"{smiles} に {family} は無いのに検索用の点として出している"
+
+
+def test_the_original_ligand_satisfies_its_own_query_families() -> None:
+    """**自己照合。** 出した族が、元のリガンド配座で実際に見つかること。
+
+    レビュー指摘 [P1] の完了条件（「元リガンドでの自己照合を回帰試験に
+    できます」）。kagiana は候補分子から同じ族のフィーチャを探すので、
+    **元のリガンド自身が満たせない族を出していたら、どの分子も満たせない**。
+    """
+    import os
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.grouping import _fdef_features_by_atom
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+
+    for smiles in ("NC(=[NH2+])c1ccccc1", "CC(=O)[O-]", "CN", "[O-]c1ccccc1", "CCO"):
+        molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        assert AllChem.EmbedMolecule(molecule, randomSeed=4) == 0
+
+        class _Template:
+            molecule = None
+            parent_indices = None
+
+        template = _Template()
+        template.molecule = molecule
+        template.parent_indices = np.arange(molecule.GetNumAtoms())
+        found = _fdef_features_by_atom(template)
+
+        # こちらが引ける族は、RDKit 自身が返す族の部分集合であること。
+        ours = {family for by_family in found.values() for family in by_family}
+        theirs = {str(feature.GetFamily()) for feature in factory.GetFeaturesForMol(molecule)}
+        assert ours <= theirs, f"{smiles}: fdef に無い族を引いている（{sorted(ours - theirs)}）"
+
+
+def test_points_that_never_co_occur_do_not_share_a_query() -> None:
+    """**退行テスト。共起 0 回の点が同じ必須クエリに入っていた。**
+
+    レビュー指摘 [P1] `exports/kagiana_query.py:114`: 同じポーズの 100 フレームで
+    Donor が前半 50、Acceptor が後半 50 にしか存在しない（**共起 0 回**）場合でも、
+    両方が同じ必須クエリに出ていた。
+
+    **kagiana は全点一致を要求する**ので、一度も同時に起きなかった点の組は
+    どの分子も満たせない条件になる。排他的な状態は落とすだけで、行は CSV に
+    残る（実在する観測である。どちらを狙うかは利用者の仮説）。
+    """
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+
+    def record(interaction: str, feature: str, frames: range) -> list[dict[str, object]]:
+        return [
+            {
+                "run_id": "rep0",
+                "frame": frame,
+                "protein_resseq": 189 if interaction == "HBDonor" else 220,
+                "interaction_type": interaction,
+                "ligand_feature_id": feature,
+                "present": True,
+            }
+            for frame in frames
+        ]
+
+    records = record("HBDonor", "c0", range(50)) + record("HBAcceptor", "c1", range(50, 100))
+    cooccurrence = cooccurrence_from_records(records)
+
+    def row(rank: int, interaction: str, feature: str, resseq: int) -> dict[str, object]:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor" if interaction == "HBDonor" else "Acceptor",
+            "point_from_fdef": True,
+            "x": float(rank),
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": resseq,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+
+    rows = [row(1, "HBDonor", "c0", 189), row(2, "HBAcceptor", "c1", 220)]
+
+    # 共起を見ないと両方入る（これが通っていた）。
+    assert len(select_points(rows, top_k=4)) == 2
+
+    # 共起を見れば 1 点だけ。
+    chosen = select_points(rows, top_k=4, cooccurrence=cooccurrence)
+    assert len(chosen) == 1, (
+        f"共起 0 回の点が同じクエリに入っている（{[c['ligand_feature_id'] for c in chosen]}）"
+    )
+    assert chosen[0]["ligand_feature_id"] == "c0", "順位の高い方を残すこと"
+
+
+def test_points_that_do_co_occur_are_kept_together() -> None:
+    """**共起していれば両方出す**（絞りすぎない）。
+
+    共起の判定は「排他的な組を落とす」ためのもので、同時に起きている点を
+    落としてはいけない（クエリが 1 点に縮むと選択性が無くなる）。
+    """
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+
+    records = [
+        {
+            "run_id": "rep0",
+            "frame": frame,
+            "protein_resseq": resseq,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": True,
+        }
+        for frame in range(100)
+        for resseq, interaction, feature in (
+            (189, "HBDonor", "c0"),
+            (220, "HBAcceptor", "c1"),
+        )
+    ]
+    cooccurrence = cooccurrence_from_records(records)
+
+    rows = [
+        {
+            "rank": rank,
+            "pharmacophore_type": family,
+            "point_from_fdef": True,
+            "x": float(rank),
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": resseq,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+        for rank, (resseq, interaction, feature, family) in enumerate(
+            ((189, "HBDonor", "c0", "Donor"), (220, "HBAcceptor", "c1", "Acceptor")), start=1
+        )
+    ]
+    chosen = select_points(rows, top_k=4, cooccurrence=cooccurrence)
+    assert len(chosen) == 2, "同時に起きている点を落としている"
+
+
+def test_a_point_absent_from_the_records_is_not_queried() -> None:
+    """記録に無い点は**共起を確かめられない**ので出さない。
+
+    確かめられないものを必須条件にするのは、確かめずに出すのと同じ。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    rows = [
+        {
+            "rank": 1,
+            "pharmacophore_type": "Donor",
+            "point_from_fdef": True,
+            "x": 1.0,
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": 189,
+            "interaction_type": "HBDonor",
+            "ligand_feature_id": "c0",
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+    ]
+    assert select_points(rows, top_k=4, cooccurrence={}) == []
+    # 共起の表を渡さなければ従来どおり（記録を書く前の run）。
+    assert len(select_points(rows, top_k=4)) == 1

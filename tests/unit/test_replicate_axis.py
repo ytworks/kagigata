@@ -293,3 +293,91 @@ def test_two_real_runs_report_two_runs() -> None:
     assert metrics["reproducibility_basis"] == "runs"
     assert metrics["n_runs_qc_pass"] == 2
     assert metrics["n_runs_observed"] == 2
+
+
+def test_between_run_spread_enters_the_interval() -> None:
+    """**退行テスト。run 間のばらつきが区間に入っていなかった。**
+
+    レビュー指摘 [P1] `stats/bootstrap.py:398`: 再標本化が毎回**すべての run**
+    を使って内側（時間ブロック）だけ振っていたので、run 間のばらつきが
+    区間に出なかった。実測の反例 — 周期的に観測して 90% と 10% になる独立
+    2 本で、等重みの推定値 0.50 に対し 95% 区間が **[0.50, 0.50]**（幅ゼロ）。
+    **2 本が真っ二つに割れているのに「0.50 で確実」**と言っていた。
+
+    外側で run を復元抽出すれば、割れていることが区間に出る。
+    """
+    import numpy as np
+
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
+
+    high = np.tile(np.array([True] * 9 + [False]), 1000)  # 90%
+    low = np.tile(np.array([True] + [False] * 9), 1000)  # 10%
+    result = occupancy_with_ci_by_run(
+        {"r0": high, "r1": low}, frame_interval_ns=0.01, independent_block_ns=10.0
+    )
+    assert result["occupancy"] == pytest.approx(0.5, abs=1e-9)
+    assert result["ci_lo"] is not None and result["ci_hi"] is not None
+    width = result["ci_hi"] - result["ci_lo"]
+    assert width > 0.5, f"run 間のばらつきが区間に入っていない（幅 {width:.3f}）"
+    # 両方の run の占有率を含むこと。
+    assert result["ci_lo"] <= 0.1 + 1e-6 and result["ci_hi"] >= 0.9 - 1e-6, (
+        f"[{result['ci_lo']}, {result['ci_hi']}]"
+    )
+    # **`core` に入らないこと**（下限 0.5 未満）。
+    assert result["ci_lo"] < 0.5
+    assert result["ci_basis"] == "nested_run_then_block", result["ci_basis"]
+
+
+def test_a_zero_width_interval_is_never_reported() -> None:
+    """**幅ゼロの 95% 区間は出さない。**
+
+    `0 < p < 1` で幅 0 の区間は、どの標本モデルでもあり得ない。周期的な列では
+    どのブロックも同じ占有率になるので再標本化した分布が退化し、
+    パーセンタイルが 1 点に潰れる。標本数だけから出る厳密な二項区間に落とす。
+
+    これは上の修正で**新しく露出した**壊れ方である（run を 1 本にすると
+    外側の抽出が退化するので、内側だけが残る）。
+    """
+    import numpy as np
+
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
+
+    periodic = np.tile(np.array([True] * 9 + [False]), 1000)  # 厳密に 90%
+    for series in ({"r0": periodic}, {"r0": periodic, "r1": periodic.copy()}):
+        result = occupancy_with_ci_by_run(series, frame_interval_ns=0.01, independent_block_ns=10.0)
+        assert result["ci_lo"] is not None
+        width = result["ci_hi"] - result["ci_lo"]
+        assert width > 1e-6, f"幅 {width} の 95% 区間を出している（run {len(series)} 本）"
+        # 点推定を含むこと。
+        assert result["ci_lo"] <= result["occupancy"] <= result["ci_hi"]
+
+
+def test_a_realistic_correlated_series_uses_the_block_bootstrap() -> None:
+    """**現実的な列では二段のブートストラップがそのまま働く**（受け皿に落ちない）。
+
+    受け皿（厳密二項）は退化した入力のためのもので、常用する経路ではない。
+    常用経路が壊れていないことを固定する。
+    """
+    import numpy as np
+
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
+
+    rng = np.random.default_rng(3)
+
+    def correlated(probability: float, n: int = 10000, stay: float = 0.98) -> np.ndarray:
+        out = np.zeros(n, dtype=bool)
+        state = True
+        for index in range(n):
+            if rng.random() > stay:
+                state = rng.random() < probability
+            out[index] = state
+        return out
+
+    result = occupancy_with_ci_by_run(
+        {"r0": correlated(0.9), "r1": correlated(0.8), "r2": correlated(0.85)},
+        frame_interval_ns=0.01,
+        independent_block_ns=10.0,
+    )
+    assert result["ci_basis"] == "nested_run_then_block", result["ci_basis"]
+    assert result["ci_lo"] < result["occupancy"] < result["ci_hi"]
+    assert 0.0 < result["ci_hi"] - result["ci_lo"] < 0.5

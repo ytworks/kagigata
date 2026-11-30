@@ -29,6 +29,14 @@ from typing import Final, Literal
 
 from .claims import CLAIMS
 from .versions import ANALYSIS_VERSION, RANKING_VERSION
+from .vocabulary import (
+    DIRECTION_KINDS,
+    FRAME_VERDICTS,
+    INTERACTION_TYPES,
+    PHARMACOPHORE_TYPES,
+    SOURCE_MODES,
+    TIERS,
+)
 
 COORD_FRAME: Final = "input_pdb"
 
@@ -66,61 +74,6 @@ class Column:
 # --------------------------------------------------------------------------
 # 語彙
 # --------------------------------------------------------------------------
-#: `tier` に入る値。**主たる出力はこれと `rank_within_type`。**
-#: 固定電荷力場は π スタッキングとカチオン–π を系統的に過小安定化し塩橋を過大安定化
-#: するので、種をまたいだ全順序は科学的に支持できない。
-TIERS: Final[tuple[str, ...]] = ("core", "supporting", "marginal")
-
-#: `pharmacophore_type` に入る値。**RDKit の feature family 名**であることが要点で、
-#: これにより出力が kagiana の `pharm3d --pharmacophore` にそのまま渡る。
-#: 独自の HBD/HBA にしてはいけない。
-PHARMACOPHORE_TYPES: Final[tuple[str, ...]] = (
-    "Donor",
-    "Acceptor",
-    "Aromatic",
-    "Hydrophobe",
-    # fdef が環や脂肪鎖**全体**として定義する疎水フィーチャ。`Hydrophobe` は
-    # 原子 1 個なので、環の疎水接触で使うと点がフレームごとに縁を回る。
-    # kagiana も同じ fdef を使うので、この族名のまま読める。
-    "LumpedHydrophobe",
-    "PosIonizable",
-    "NegIonizable",
-    "ZnBinder",
-)
-
-#: `dir_kind` に入る値。方向の平均化の仕方が違う。
-#: `polar` は通常のベクトル平均。`axial`（環の法線）は**単純なベクトル平均をしては
-#: いけない** — 裏返る環が打ち消し合ってゼロになるので、配向テンソルの主軸を取る。
-DIRECTION_KINDS: Final[tuple[str, ...]] = ("polar", "axial", "none")
-
-#: `frame_verdict` に入る値。参照座標系の信頼度で、座標列の品質フラグ。
-#: GREEN < 1.0 Å, AMBER < 2.0 Å, RED はそれ以上（ポケット局所フィットの RMSD）。
-FRAME_VERDICTS: Final[tuple[str, ...]] = ("GREEN", "AMBER", "RED")
-
-#: 採用する ProLIF の相互作用。既定セットの `VdWContact` は**入れない**
-#: （ほぼ常に成立し、型を持たないキーが数百出て順位付けを埋める）。
-#: `WaterBridge` も既定オフで、有効時は別ファイルに出す。
-INTERACTION_TYPES: Final[tuple[str, ...]] = (
-    "Hydrophobic",
-    "HBDonor",
-    "HBAcceptor",
-    "PiStacking",
-    "FaceToFace",
-    "EdgeToFace",
-    "Cationic",
-    "Anionic",
-    "CationPi",
-    "PiCation",
-    "XBDonor",
-    "XBAcceptor",
-    "MetalDonor",
-    "MetalAcceptor",
-)
-
-#: 入力のモード。1つのスキーマで両モードを賄い、PPI 専用列は低分子では空にする。
-SOURCE_MODES: Final[tuple[str, ...]] = ("small-molecule", "ppi")
-
-
 def _c(
     name: str,
     dtype: DType,
@@ -436,7 +389,26 @@ _METRICS: Final[tuple[Column, ...]] = (
         "ns",
         core=True,
     ),
-    _c("median_lifetime_ns", "float", "metrics", "寿命の中央値（Kaplan-Meier）", "ns"),
+    _c(
+        "median_lifetime_ns",
+        "float",
+        "metrics",
+        "寿命の中央値（Kaplan-Meier）。**生存曲線が 0.5 に届かなければ空欄**"
+        "（打ち切りが多い＝強い相互作用ほど届かない。空欄は「測れなかった」で、"
+        "0 とは違う）",
+        "ns",
+        nullable=True,
+    ),
+    _c(
+        "lifetime_horizon_ns",
+        "float",
+        "metrics",
+        "`mean_lifetime_ns` の**積分上限**。`lifetime_is_lower_bound` が true の"
+        "ときは、この時刻までの制限平均であって真の平均ではない"
+        "（観測期間を超える平均を確定値として出さないため）",
+        "ns",
+        nullable=True,
+    ),
     _c(
         "censored_fraction",
         "float",

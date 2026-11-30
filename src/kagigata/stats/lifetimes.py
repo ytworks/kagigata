@@ -57,6 +57,57 @@ def episodes(series: np.ndarray | list[bool]) -> list[tuple[int, int]]:
     return [(int(start), int(end)) for start, end in zip(starts, ends, strict=True)]
 
 
+def kaplan_meier_curve(
+    durations: np.ndarray | list[float], censored: np.ndarray | list[bool]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Kaplan-Meier の生存曲線 `(時刻, S(時刻))`。打ち切りは下げない。
+
+    中央値も制限平均もここから出す。**曲線を 1 箇所で作る**のは、
+    平均と中央値が別の実装から出て食い違うのを避けるため。
+    """
+    times = np.asarray(durations, dtype=float)
+    is_censored = np.asarray(censored, dtype=bool)
+    if times.size == 0:
+        return np.array([]), np.array([])
+    order = np.argsort(times)
+    times, is_censored = times[order], is_censored[order]
+
+    n_at_risk = times.size
+    survival = 1.0
+    xs: list[float] = []
+    ys: list[float] = []
+    for time in np.unique(times):
+        at_this_time = times == time
+        n_events = int(np.count_nonzero(at_this_time & ~is_censored))
+        if n_at_risk > 0 and n_events > 0:
+            survival *= 1.0 - n_events / n_at_risk
+        n_at_risk -= int(np.count_nonzero(at_this_time))
+        xs.append(float(time))
+        ys.append(float(survival))
+    return np.array(xs), np.array(ys)
+
+
+def kaplan_meier_median(
+    durations: np.ndarray | list[float], censored: np.ndarray | list[bool]
+) -> float | None:
+    """Kaplan-Meier の中央生存時間。**未到達なら `None`。**
+
+    レビュー指摘 [P2]: 以前は観測した長さの素朴な中央値を出していた。
+    実測の反例 — 10 ps で終わった 1 件と 1 ns 時点で継続中の 2 件では
+    `median_lifetime_ns=1.0` と出たが、**生存曲線は最後まで 2/3 なので
+    中央値には到達していない**。打ち切りを無視した中央値は、長い寿命を
+    系統的に短く見せる（打ち切られた長い事象を「その長さで終わった」と
+    数えるため）。
+
+    `None` を返すのは「測れなかった」の意味で、0 とは違う。出力では空欄にする。
+    """
+    xs, ys = kaplan_meier_curve(durations, censored)
+    if xs.size == 0:
+        return None
+    reached = np.flatnonzero(ys <= 0.5)
+    return float(xs[reached[0]]) if reached.size else None
+
+
 def kaplan_meier_mean(
     durations: np.ndarray | list[float], censored: np.ndarray | list[bool]
 ) -> tuple[float, bool]:
@@ -76,29 +127,23 @@ def kaplan_meier_mean(
         # 全部打ち切り。平均は定義できないので、観測できた最長を下限として返す。
         return float(times.max()), True
 
-    order = np.argsort(times)
-    times = times[order]
-    is_censored = is_censored[order]
-
-    n_at_risk = times.size
-    survival = 1.0
+    xs, ys = kaplan_meier_curve(times, is_censored)
     area = 0.0
     previous_time = 0.0
-
-    for time in np.unique(times):
-        at_this_time = times == time
-        n_events = int(np.count_nonzero(at_this_time & ~is_censored))
-        n_leaving = int(np.count_nonzero(at_this_time))
-
+    survival = 1.0
+    for time, value in zip(xs, ys, strict=True):
         # 前の区間の面積を足してから生存確率を下げる。
         area += survival * (time - previous_time)
         previous_time = float(time)
+        survival = float(value)
 
-        if n_at_risk > 0 and n_events > 0:
-            survival *= 1.0 - n_events / n_at_risk
-        n_at_risk -= n_leaving
-
-    return float(area), False
+    # **曲線が 0 に届いていなければ制限平均である。**
+    #
+    # レビュー指摘 [P2]: 「0.67 ns は 1 ns までの制限平均です。積分上限を出力し、
+    # 観測期間を超える平均を確定値として表示しないようにしてください」。
+    # 打ち切りが残っている（S(最長) > 0）ときは、真の平均はこれ以上になる。
+    restricted = bool(survival > 0.0)
+    return float(area), restricted
 
 
 def lifetime_stats(
@@ -151,12 +196,15 @@ def lifetime_stats(
     censored = np.array([start == 0 or end == n_frames - 1 for start, end in kept], dtype=bool)
 
     mean, is_lower_bound = kaplan_meier_mean(durations, censored)
+    median = kaplan_meier_median(durations, censored)
     return {
         "n_frames": n_frames,
         "n_events_raw": len(raw_episodes),
         "n_events": len(kept),
         "mean_lifetime_ns": round(mean, 6),
-        "median_lifetime_ns": round(float(np.median(durations)), 6),
+        # **未到達は空欄。** 打ち切りを無視した素朴な中央値は、長い寿命を
+        # 系統的に短く見せる（レビュー指摘 [P2]）。
+        "median_lifetime_ns": "" if median is None else round(median, 6),
         "max_lifetime_ns": round(float(durations.max()), 6),
         "censored_fraction": round(float(censored.mean()), 6),
         "lifetime_is_lower_bound": bool(is_lower_bound),
@@ -235,18 +283,27 @@ def lifetimes_across_runs(
     # **最も強い相互作用を系統的に不利にする** — 全期間続いた接触は必ず
     # 打ち切られるので、観測長で頭を打つ。計画 §4.2 が Kaplan-Meier を
     # 指定しているのはそのため。
+    durations_all = np.array(lengths)
+    censored_all = np.array(censored_flags, dtype=bool)
     mean, is_lower_bound = (
-        kaplan_meier_mean(np.array(lengths), np.array(censored_flags, dtype=bool))
-        if lengths
-        else (0.0, False)
+        kaplan_meier_mean(durations_all, censored_all) if lengths else (0.0, False)
     )
+    median = kaplan_meier_median(durations_all, censored_all) if lengths else None
     return {
         "n_frames": sum(int(record["n_frames"]) for record in per_run),
         "n_events_raw": sum(int(record["n_events_raw"]) for record in per_run),
         "n_events": n_events,
         "mean_lifetime_ns": round(float(mean), 4),
-        "median_lifetime_ns": round(float(np.median(lengths)), 4) if lengths else 0.0,
+        # **Kaplan-Meier の中央値。未到達なら空欄**（0 ではない）。
+        #
+        # レビュー指摘 [P2]: 以前は観測した長さの素朴な中央値だった。
+        # 10 ps で終わった 1 件と 1 ns 時点で継続中の 2 件では 1.0 ns と
+        # 出たが、**生存曲線は最後まで 2/3 なので中央値には到達していない**。
+        "median_lifetime_ns": "" if median is None else round(float(median), 4),
         "max_lifetime_ns": round(max(lengths), 4) if lengths else 0.0,
+        # **積分上限。** `mean_lifetime_ns` が制限平均のときは、この時刻までの
+        # 面積である（観測期間を超える平均を確定値として出さないため）。
+        "lifetime_horizon_ns": round(max(lengths), 4) if lengths else 0.0,
         "censored_fraction": (round(float(np.mean(censored_flags)), 4) if censored_flags else 0.0),
         # **打ち切りが全部なら下限値である。** run ごとの判定を or で束ねると
         # 「1 本でも打ち切りがあれば下限」になり、強すぎる（他の run で

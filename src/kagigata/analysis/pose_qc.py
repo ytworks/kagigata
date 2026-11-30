@@ -63,6 +63,7 @@ def ligand_rmsd_from_start(
     *,
     heavy: np.ndarray | None = None,
     classes: np.ndarray | None = None,
+    submitted: np.ndarray | None = None,
 ) -> float:
     """**投入したポーズからの**リガンド RMSD（Å）。後半 50% の平均。
 
@@ -72,8 +73,10 @@ def ligand_rmsd_from_start(
     計画 §5 が言う「ポケット局所フィット後の対称性補正済みリガンド重原子
     RMSD」はこちらである（参照は入力ポーズ）。
 
-    参照はフレーム 0。重ね合わせ済みの軌道なので、フレーム 0 は**平衡化を
-    終えた投入ポーズ**を入力 PDB の座標系で表している。
+    参照は `submitted`（**投入したポーズ**、入力 PDB の座標系）。渡されない
+    ときはフレーム 0 に落ちるが、それは**平衡化を終えたあと**の位置なので、
+    平衡化中に動いた分が見えない — レビュー指摘 [P1]: 投入位置から平衡化中に
+    12 Å 移った run がドリフト 0 Å で合格した。
 
     **重原子だけを見る**（水素は位置の揺らぎが大きく、情報を薄める）。
 
@@ -90,6 +93,12 @@ def ligand_rmsd_from_start(
         chosen = positions[:, heavy, :]
         classes = None if classes is None else classes[heavy]
     reference = chosen[0]
+    if submitted is not None:
+        candidate = np.asarray(submitted, dtype=float)
+        if heavy is not None and candidate.shape[0] == heavy.size:
+            candidate = candidate[heavy]
+        if candidate.shape == reference.shape and np.isfinite(candidate).all():
+            reference = candidate
     half = chosen[chosen.shape[0] // 2 :]
     naive = np.sqrt(np.mean(np.sum((half - reference) ** 2, axis=2), axis=1))
     if classes is None or len(set(classes.tolist())) == classes.size:
@@ -154,6 +163,7 @@ def judge_run(
     box_edges: np.ndarray | None = None,
     heavy: np.ndarray | None = None,
     symmetry_classes: np.ndarray | None = None,
+    submitted_positions: np.ndarray | None = None,
 ) -> RunVerdict:
     """1 本の run を判定する。**全部の基準を測ってから返す**（最初の違反で止めない）。
 
@@ -174,8 +184,19 @@ def judge_run(
         #
         # レビュー指摘 [P1]: 以前は (2) だけだったので、**別の場所へ 12 Å
         # 動いて、そこで安定した run が RMSD 0 Å で合格した**。
-        drift = ligand_rmsd_from_start(ligand_positions, heavy=heavy, classes=symmetry_classes)
+        drift = ligand_rmsd_from_start(
+            ligand_positions,
+            heavy=heavy,
+            classes=symmetry_classes,
+            submitted=submitted_positions,
+        )
         measured["ligand_rmsd_from_start_a"] = round(drift, 4)
+        # **基準が投入ポーズか最初の保存フレームか**を記録に残す。後者だと
+        # **平衡化中の移動が見えない**（レビュー指摘 [P1]: 投入位置から
+        # 平衡化中に 12 Å 移った run がドリフト 0 Å で合格した）。
+        measured["rmsd_reference"] = (
+            "submitted_pose" if submitted_positions is not None else "first_saved_frame"
+        )
         if drift > config.qc.max_ligand_rmsd_a:
             reasons.append(
                 f"投入ポーズからのリガンド RMSD が {drift:.2f} Å で上限 "
@@ -231,12 +252,19 @@ def pose_qc_of(
     fingerprint: Any,
     restored: dict[int, np.ndarray],
     ligand_template: Any,
+    reference_positions: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """この run のポーズ品質を判定する。**設定の 3 基準を実際に当てる。**
 
     接触ゼロの割合は指紋から数える（1 件も相互作用が出なかったフレームの割合）。
     リガンド座標は復元済みのものを使う（並進・回転を除いてあるので、
     「ポケットから出た」と「箱ごと動いた」を混同しない）。
+
+    `reference_positions` は**投入したポーズ**（入力 PDB の座標系）。
+    レビュー指摘 [P1]: 渡さないと基準が最初の保存フレームになり、**平衡化中に
+    12 Å 移った run がドリフト 0 Å で合格する**（保存が始まる前に動いている
+    ので、保存フレームの間では動いていない）。PPI ではリガンド鎖が入力 PDB に
+    あるのでそこから、低分子では保存した配座（`ligand.sdf`）から来る。
     """
     n_frames = int(getattr(fingerprint, "n_frames", 0) or 0)
     if n_frames <= 0:
@@ -256,9 +284,24 @@ def pose_qc_of(
     box_centre = getattr(inputs, "box_centre", None)
     box_edges = getattr(inputs, "box_edges", None)
     heavy, symmetry_classes = _ligand_atom_properties(ligand_template)
+    # **投入ポーズの座標を基準にする。** 有限でない（低分子で入力 PDB に
+    # リガンドが無い）ときは None に落ち、`judge_run` が最初の保存フレームを
+    # 使う — そのときは「平衡化中の移動は見えない」と記録に残す。
+    submitted = None
+    if reference_positions is not None and indices.size:
+        try:
+            candidate = np.asarray(reference_positions, dtype=float)[indices]
+        except (IndexError, ValueError):
+            candidate = None
+        if candidate is not None and np.isfinite(candidate).all():
+            submitted = candidate
+    if submitted is None:
+        submitted = _submitted_from_conformer(inputs, indices.size)
+
     verdict = judge_run(
         inputs.run_id,
         ligand_positions=positions,
+        submitted_positions=submitted,
         zero_contact_fraction=zero_fraction,
         config=config,
         box_centre=None if box_centre is None else np.asarray(box_centre, dtype=float),
@@ -267,6 +310,23 @@ def pose_qc_of(
         symmetry_classes=symmetry_classes,
     )
     return verdict.to_payload() | {"n_frames": n_frames}
+
+
+def _submitted_from_conformer(inputs: Any, n_atoms: int) -> np.ndarray | None:
+    """保存した配座（低分子の `ligand.sdf`）から投入ポーズの座標を作る。
+
+    低分子は入力 PDB に存在しないので、参照座標が NaN になる。そのときの
+    ただ一つの出所がこれ（`stages/prep_smallmol.py` が入力 PDB の座標系で
+    残している）。原子の順序は系の組み立てと一致する。
+    """
+    conformer = getattr(inputs, "input_conformer", None)
+    if conformer is None:
+        return None
+    values = np.asarray(conformer, dtype=float)
+    if values.ndim != 2 or values.shape[1] != 3 or not np.isfinite(values).all():
+        return None
+    # 原子数が合わないなら使わない（対応が取れていない座標を基準にしない）。
+    return values if values.shape[0] == n_atoms else None
 
 
 def _ligand_atom_properties(ligand_template: Any) -> tuple[np.ndarray | None, np.ndarray | None]:

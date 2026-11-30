@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -222,3 +224,72 @@ def test_a_flipped_symmetric_group_does_not_fail_qc() -> None:
     assert corrected == pytest.approx(0.0, abs=1e-9), (
         f"対称等価な入れ替わりで RMSD {corrected} が出ている（偽の棄却になる）"
     )
+
+
+def test_a_move_during_equilibration_is_caught(tmp_path: Path) -> None:
+    """**退行テスト。平衡化中の 12 Å 移動がドリフト 0 Å で合格していた。**
+
+    レビュー指摘 [P1] `analysis/pose_qc.py:92`: 基準が `chosen[0]`
+    （**平衡化後の最初の保存フレーム**）だったので、投入位置から平衡化中に
+    移った分は見えなかった。保存フレームの間では動いていないので 0 Å。
+
+    基準は**保存した投入配座**にする。
+    """
+    # 投入ポーズは原点。保存が始まった時点でもう 12 Å 動いている。
+    submitted = np.array([[0.0, 0.0, 0.0]])
+    positions = np.stack([np.array([[12.0, 0.0, 0.0]])] * 20)
+
+    # 最初の保存フレーム基準では 0 Å（これが通っていた）。
+    assert ligand_rmsd_from_start(positions) == pytest.approx(0.0, abs=1e-9)
+    # 投入ポーズ基準では 12 Å。
+    assert ligand_rmsd_from_start(positions, submitted=submitted) == pytest.approx(12.0, abs=1e-6)
+
+    verdict = judge_run(
+        "rep0",
+        ligand_positions=positions,
+        zero_contact_fraction=0.0,
+        config=Config(),
+        submitted_positions=submitted,
+    )
+    assert verdict.passed is False, "平衡化中に 12 Å 動いた run が合格している"
+    assert verdict.measured["rmsd_reference"] == "submitted_pose"
+    assert verdict.measured["ligand_rmsd_from_start_a"] == pytest.approx(12.0, abs=1e-4)
+
+    # **基準が無いときは、そうと記録に残す**（平衡化中の移動は見えない）。
+    without = judge_run(
+        "rep0", ligand_positions=positions, zero_contact_fraction=0.0, config=Config()
+    )
+    assert without.measured["rmsd_reference"] == "first_saved_frame"
+
+
+def test_the_submitted_pose_is_read_from_the_saved_conformer(tmp_path: Path) -> None:
+    """低分子は入力 PDB にリガンドが無いので、投入ポーズは配座から取る。
+
+    `pose_qc_of` が `inputs.input_conformer` を使うこと（参照座標が NaN の
+    ときの唯一の出所）。
+    """
+    from kagigata.analysis.pose_qc import pose_qc_of
+
+    class _Fingerprint:
+        n_frames = 10
+        observations = ()
+
+    class _Inputs:
+        run_id = "rep0"
+        box_centre = None
+        box_edges = None
+        input_conformer = np.array([[0.0, 0.0, 0.0]])
+
+    class _Template:
+        parent_indices = np.array([0])
+        molecule = None
+
+    # 保存フレームでは静止しているが、投入ポーズからは 12 Å 離れている。
+    restored = {index: np.array([[12.0, 0.0, 0.0]]) for index in range(10)}
+    # 参照座標は NaN（低分子なので入力 PDB にリガンドが無い）。
+    reference = np.array([[float("nan")] * 3])
+
+    result = pose_qc_of(_Inputs(), Config(), _Fingerprint(), restored, _Template(), reference)
+    assert result["measured"]["rmsd_reference"] == "submitted_pose", result["measured"]
+    assert result["measured"]["ligand_rmsd_from_start_a"] == pytest.approx(12.0, abs=1e-4)
+    assert result["passed"] is False

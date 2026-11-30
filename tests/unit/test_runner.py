@@ -1053,3 +1053,80 @@ def test_ppi_needs_no_anchor(tmp_path: Path) -> None:
         frame_dir=system_dir,
     )
     assert _anchor_for(pose) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "payload"),
+    [
+        ("0 バイト", b""),
+        ("壊れたヘッダ", b"\x93NUMPY broken"),
+    ],
+)
+def test_a_damaged_anchor_file_falls_back_instead_of_raising(
+    tmp_path: Path, name: str, payload: bytes
+) -> None:
+    """**退行テスト。0 バイトの `.npy` が復元の前に例外で止まっていた。**
+
+    レビュー指摘 [P2] `runner/restore.py:69`: `np.load` の例外を
+    `(OSError, ValueError)` で捕まえていたが、0 バイトのファイルは
+    `EOFError` を上げるので**復元経路に入る前に落ちた**。
+    """
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.runner.pipeline import _anchor_for
+    from kagigata.stages.prep_smallmol import ANCHOR_NPY, LIGAND_SDF
+
+    pose = _small_molecule_pose(tmp_path / name)
+    (pose.frame_dir / ANCHOR_NPY).write_bytes(payload)
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=5) == 0
+    writer = Chem.SDWriter(str(pose.system_dir / LIGAND_SDF))
+    writer.write(molecule)
+    writer.close()
+
+    anchor = _anchor_for(pose)
+    assert anchor is not None and anchor.shape[1] == 3, f"{name} で復元できていない"
+
+
+@pytest.mark.parametrize(
+    ("name", "array"),
+    [
+        ("NaN 入り", [[float("nan"), 0.0, 0.0]]),
+        ("列数 6", [[0.0] * 6]),
+    ],
+)
+def test_an_invalid_anchor_array_is_rejected(tmp_path: Path, name: str, array: list) -> None:
+    """**退行テスト。NaN 入りと列数 6 の配列をそのまま受理していた。**
+
+    レビュー指摘 [P2]: アンカーはポケットの位置を**距離で**示すものなので、
+    NaN や 6 列が入ると剛直コアの選択が静かに外れる（計画 §15 の
+    「数 Å ずれる形の失敗」）。形 `(N, 3)` と有限性を両方見る。
+    """
+    import numpy as np
+
+    from kagigata.runner.failure import PipelineError
+    from kagigata.runner.pipeline import _anchor_for
+    from kagigata.stages.prep_smallmol import ANCHOR_NPY
+
+    pose = _small_molecule_pose(tmp_path / name)
+    np.save(pose.frame_dir / ANCHOR_NPY, np.array(array, dtype=float))
+
+    # 配座も無いので、名指しのエラーに統一される。
+    with pytest.raises(PipelineError, match="アンカーが無い"):
+        _anchor_for(pose)
+
+
+def test_a_valid_anchor_is_used_as_is(tmp_path: Path) -> None:
+    """**正しいアンカーは読む**（偽の拒否をしない）。"""
+    import numpy as np
+
+    from kagigata.runner.pipeline import _anchor_for
+    from kagigata.stages.prep_smallmol import ANCHOR_NPY
+
+    pose = _small_molecule_pose(tmp_path)
+    saved = np.arange(12, dtype=float).reshape(4, 3)
+    np.save(pose.frame_dir / ANCHOR_NPY, saved)
+    anchor = _anchor_for(pose)
+    assert anchor is not None
+    assert np.allclose(anchor, saved)

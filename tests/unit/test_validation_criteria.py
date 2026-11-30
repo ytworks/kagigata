@@ -185,3 +185,88 @@ def test_the_hydrophobic_criteria_know_the_current_family_names() -> None:
     assert phe19.matches(row("LumpedHydrophobe")), "新しい族名で正解が落ちる"
     assert phe19.matches(row("Hydrophobe"))
     assert not phe19.matches(row("Donor"))
+
+
+def test_the_barnase_criterion_rejects_a_backbone_oxygen() -> None:
+    """**退行テスト（偽陽性）。主鎖 O が側鎖の正解として通っていた。**
+
+    レビュー指摘 [P2] `scripts/compare_validation.py:271`: ラベルに
+    「側鎖カルボキシラート（OD1 または OD2）」と書いてあるのに、条件に
+    原子名を入れていなかった。そのため **Asp39 の主鎖 O と Ser7 の
+    `HBAcceptor` が陽性になった**。
+
+    主鎖のカルボニルは側鎖カルボキシラートとは別の設計指示である
+    （側鎖は変異で消せるが主鎖は消せない）。
+    """
+    module = _module()
+    criterion = module.EXPECTATIONS["barnase"].must[0]
+
+    def row(ligand_atoms: str, interaction: str = "HBAcceptor") -> dict[str, str]:
+        return {
+            "protein_chain": "A",
+            "protein_resseq": "7",
+            "protein_resname": "SER",
+            "protein_atoms": "OG",
+            "ligand_chain": "B",
+            "ligand_resseq": "39",
+            "ligand_resname": "ASP",
+            "ligand_atom_names": ligand_atoms,
+            "interaction_type": interaction,
+            "pharmacophore_type": "Acceptor",
+        }
+
+    assert not criterion.matches(row("O")), "Asp39 の主鎖 O が側鎖の正解として通っている"
+    assert not criterion.matches(row("N;O")), "主鎖の原子だけで通っている"
+    # 側鎖なら通る（偽陰性にしない）。
+    assert criterion.matches(row("OD1"))
+    assert criterion.matches(row("OD1;OD2"))
+
+
+def test_the_salt_bridge_criterion_uses_the_ligand_side_charge_direction() -> None:
+    """**退行テスト（偽陰性）。電荷の向きが逆で塩橋が落ちていた。**
+
+    レビュー指摘 [P2]: `Cationic`（= リガンドが陽イオン）を要求していたので、
+    **barstar Asp39 と barnase Arg83 の塩橋が陰性になった**。barstar の Asp は
+    リガンド側なので陰イオンであり、出るのは `Anionic` である
+    （`pharm/mapping.py` の `role` が「どちら側が供与するか」を定めている）。
+
+    実データ（`runs/barnase`）でも `Anionic ARG87 ← ASP39` の形で出ている。
+    """
+    module = _module()
+    criterion = next(item for item in module.EXPECTATIONS["barnase"].watch if "Arg83" in item.label)
+
+    def row(interaction: str, ligand_atoms: str = "OD1;OD2") -> dict[str, str]:
+        return {
+            "protein_chain": "A",
+            "protein_resseq": "83",
+            "protein_resname": "ARG",
+            "protein_atoms": "NE;NH1;NH2",
+            "ligand_chain": "B",
+            "ligand_resseq": "39",
+            "ligand_resname": "ASP",
+            "ligand_atom_names": ligand_atoms,
+            "interaction_type": interaction,
+            "pharmacophore_type": "NegIonizable",
+        }
+
+    assert criterion.matches(row("Anionic")), "リガンド基準の塩橋が落ちている"
+    # 向きが逆の行では当たらない。
+    assert not criterion.matches(row("Cationic"))
+    # 主鎖では当たらない。
+    assert not criterion.matches(row("Anionic", ligand_atoms="O"))
+    # 相手の残基が違えば当たらない。
+    assert not criterion.matches({**row("Anionic"), "ligand_resseq": "35"})
+
+
+def test_atoms_any_and_atoms_mean_different_things() -> None:
+    """`atoms`（全部必要）と `atoms_any`（いずれか）を取り違えないこと。
+
+    `atoms` は主鎖の偽陽性を止めるが、どちらの酸素が報告されるか分からない
+    場面では**側鎖の偽陰性**を作る。両方を持っているのはそのため。
+    """
+    criterion = _module().Criterion
+    both = criterion(label="両方", side="ligand", resseq=39, atoms=("OD1", "OD2"))
+    either = criterion(label="いずれか", side="ligand", resseq=39, atoms_any=("OD1", "OD2"))
+    row = {"ligand_resseq": "39", "ligand_atom_names": "OD1", "interaction_type": "Anionic"}
+    assert not both.matches(row), "`atoms` が「いずれか」になっている"
+    assert either.matches(row), "`atoms_any` が「全部」になっている"

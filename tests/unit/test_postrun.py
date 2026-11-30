@@ -42,22 +42,38 @@ def _row(**values: Any) -> dict[str, Any]:
     return row
 
 
-def _frame_records(*run_ids: str) -> list[dict[str, Any]]:
+def _frame_records(*run_ids: str, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """その run を覆うフレーム記録。
 
     **空の記録では足りない。** `gc --level results` は「消す軌道の run を
-    記録が覆っているか」まで見る（レビュー指摘 [P1]: 以前はファイルの存在
-    だけを見ていたので、1 本しか解析していない記録で 3 本の軌道を消せた）。
+    記録が覆っているか」と「解析したフレーム数を覆っているか」まで見る
+    （レビュー指摘 [P1]）。
+
+    `rows` を渡すと、その出力行と**同じ鍵**の記録を作る。クエリの共起判定は
+    記録を引くので、鍵が合っていないと「記録に無い点」として全部落ちる
+    （本番では必ず合っているので、フィクスチャも合わせる）。
     """
+    keys = (
+        [(189, "HBDonor", "c0")]
+        if rows is None
+        else [
+            (
+                int(row.get("protein_resseq") or 0),
+                str(row.get("interaction_type") or ""),
+                str(row.get("ligand_feature_id") or ""),
+            )
+            for row in rows
+        ]
+    )
     return [
         {
             "run_id": run_id,
             "frame": 0,
             "protein_chain": "A",
-            "protein_resseq": 189,
+            "protein_resseq": resseq,
             "protein_resname": "ASP",
-            "interaction_type": "HBDonor",
-            "ligand_feature_id": "c0",
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
             "present": True,
             "strict": False,
             "distance_a": 2.9,
@@ -69,6 +85,7 @@ def _frame_records(*run_ids: str) -> list[dict[str, Any]]:
             "z": 3.0,
         }
         for run_id in run_ids
+        for resseq, interaction, feature in keys
     ]
 
 
@@ -85,7 +102,7 @@ def _run_dir(tmp_path: Path, rows: list[dict[str, Any]], *, with_frames: bool = 
     exports.mkdir(parents=True)
     write_csv(exports / "pharmacophores.csv", rows)
     if with_frames:
-        write_frames(exports / FRAMES_NAME, _frame_records("r1/pose_0/rep_0"))
+        write_frames(exports / FRAMES_NAME, _frame_records("r1/pose_0/rep_0", rows=rows))
         # **何フレーム解析したかの宣言も要る。** `gc` は記録のフレーム数を
         # これと突き合わせる（レビュー指摘 [P1]）。
         write_coverage(exports / COVERAGE_NAME, {"r1/pose_0/rep_0": 1})

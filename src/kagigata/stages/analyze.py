@@ -81,6 +81,11 @@ class TrajectoryInput:
     #: （設定にあるのに効かない。レビュー指摘 [P1]）。
     box_centre: tuple[float, float, float] | None = None
     box_edges: tuple[float, float, float] | None = None
+    #: 低分子の**投入ポーズ**の座標（入力 PDB の座標系、リガンド原子の順）。
+    #: 低分子は入力 PDB に存在しないので参照座標が NaN になる。ポーズ品質
+    #: 管理の「投入ポーズからどれだけ動いたか」はこれが無いと測れない
+    #: （レビュー指摘 [P1]: 平衡化中に 12 Å 移った run が 0 Å で合格した）。
+    input_conformer: Any | None = None
 
 
 @dataclass
@@ -98,6 +103,10 @@ class AnalyzeResult:
     #:
     #: 棄却された run は入らない（束に入れていないので記録にも出ない）。
     frames_by_run: dict[str, int] = field(default_factory=dict)
+    #: QC で棄却された run の `(run_id, 理由)`。**空でなく、かつ
+    #: `frames_by_run` が空なら「全棄却」**で、結果 0 件は科学的な結論では
+    #: なく判定不能である（レビュー指摘 [P1]）。
+    rejected_runs: list[dict[str, Any]] = field(default_factory=list)
 
 
 def build_rigid_core(
@@ -301,7 +310,11 @@ def analyze_trajectory(
     diagnostics["pocket_states"] = _pocket_states(fits, config)
     # **ポーズの品質管理の材料。** 設定にあるのに読む経路が無かった
     # （レビュー指摘 [P1]）。離脱した軌道が占有率を静かに引き下げていた。
-    diagnostics["qc"] = pose_qc_of(inputs, config, fingerprint, restored, ligand_template)
+    # **投入ポーズの座標を渡す。** 渡さないと基準が最初の保存フレームになり、
+    # 平衡化中に動いた分が見えない（レビュー指摘 [P1]）。
+    diagnostics["qc"] = pose_qc_of(
+        inputs, config, fingerprint, restored, ligand_template, reference
+    )
     groups = _group_observations(
         fingerprint, restored, universe, inputs, config, reference, ligand_template
     )
@@ -348,6 +361,7 @@ def analyze(
 
     merged: dict[tuple[str, int, str, str], GroupedObservations] = {}
     frames_by_run: dict[str, int] = {}
+    rejected: list[dict[str, Any]] = []
     diagnostics: dict[str, Any] = {}
     versions: dict[str, str] = {}
     parameters: dict[str, Any] = {}
@@ -362,10 +376,14 @@ def analyze(
         # 扱われ、残りの run の占有率を引き下げる（計画 §5）。母数は
         # `qc` の集計に残るので、黙って捨てたことにはならない。
         if not run_diagnostics.get("qc", {}).get("passed", True):
-            jsonio.progress(
-                "run_rejected",
-                run=run.run_id,
-                reasons=run_diagnostics["qc"].get("reasons", []),
+            reasons = list(run_diagnostics["qc"].get("reasons", []))
+            jsonio.progress("run_rejected", run=run.run_id, reasons=reasons)
+            rejected.append(
+                {
+                    "run_id": run.run_id,
+                    "reasons": reasons,
+                    "measured": run_diagnostics["qc"].get("measured", {}),
+                }
             )
             continue
         frames_by_run[run.run_id] = fingerprint.n_frames
@@ -431,6 +449,7 @@ def analyze(
         parameters=parameters,
         n_frames=n_frames,
         frames_by_run=dict(frames_by_run),
+        rejected_runs=rejected,
     )
 
 

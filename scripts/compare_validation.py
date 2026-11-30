@@ -56,6 +56,14 @@ class Criterion:
     resname: str | None = None
     #: 鎖 ID。空なら問わない。
     chain: str | None = None
+    #: この原子名の**いずれか**が `{side}_atoms` に出ていること。
+    #:
+    #: 「側鎖カルボキシラート」のように、どちらの酸素が報告されるか分からない
+    #: ときに使う。**`atoms`（全部必要）では主鎖の偽陽性を止められるが、
+    #: 側鎖の偽陰性を作る。**
+    atoms_any: tuple[str, ...] = ()
+    #: 相手側の原子名の**いずれか**。
+    counterpart_atoms_any: tuple[str, ...] = ()
     #: この原子名が**全て** `{side}_atoms` に出ていること。
     #: 「Asp と塩橋」と「Asp の主鎖 N と水素結合」は別の設計指示なので、
     #: 原子名まで見ないと**どちらでも当たりになる**。
@@ -87,7 +95,9 @@ class Criterion:
                 self.resseqs,
                 self.resname,
                 self.atoms,
+                self.atoms_any,
                 self.counterpart_atoms,
+                self.counterpart_atoms_any,
                 self.counterpart_resseq is not None,
                 self.counterpart_resname,
             )
@@ -132,6 +142,20 @@ class Criterion:
         # 原子名の列は側によって名前が違う（`protein_atoms` / `ligand_atom_names`）。
         if self.atoms and not {name.upper() for name in self.atoms} <= self._atom_names(
             row.get("protein_atoms" if prefix == "protein" else "ligand_atom_names", "")
+        ):
+            return False
+        if self.atoms_any and not (
+            {name.upper() for name in self.atoms_any}
+            & self._atom_names(
+                row.get("protein_atoms" if prefix == "protein" else "ligand_atom_names", "")
+            )
+        ):
+            return False
+        if self.counterpart_atoms_any and not (
+            {name.upper() for name in self.counterpart_atoms_any}
+            & self._atom_names(
+                row.get("protein_atoms" if other == "protein" else "ligand_atom_names", "")
+            )
         ):
             return False
         if self.counterpart_atoms and not {
@@ -264,18 +288,43 @@ EXPECTATIONS: dict[str, Expectation] = {
             # （OD1 / OD2）が barnase の触媒部位に入る。**側鎖の原子名まで見る** —
             # 主鎖カルボニルとの水素結合は別の設計指示である。
             Criterion(
+                # **原子名を実際に検査する。** レビュー指摘 [P2]: ラベルに
+                # OD1/OD2 と書いてあるのに条件に入れていなかったので、
+                # **Asp39 の主鎖 O と Ser7 の HBAcceptor が陽性になった**。
+                # 主鎖のカルボニルは側鎖カルボキシラートとは別の設計指示である
+                # （側鎖は変異で消せるが主鎖は消せない）。
+                #
+                # どちらの酸素が報告されるかは相互作用の種によるので
+                # `atoms_any` を使う（`atoms` だと側鎖の偽陰性を作る）。
                 label="barstar Asp35 / Asp39 の側鎖カルボキシラート（OD1 または OD2）",
                 side="ligand",
                 resseqs=(35, 39),
                 resname="ASP",
-                interactions=("Cationic", "HBAcceptor"),
+                atoms_any=("OD1", "OD2"),
+                # **電荷の向きはリガンドを基準にする。** `Anionic` は
+                # 「リガンドが陰イオン」の意味（`pharm/mapping.py` の `role`）。
+                # barstar の Asp がリガンド側なので、塩橋はこちらで出る。
+                interactions=("Anionic", "HBAcceptor"),
             ),
         ),
         watch=(
             Criterion(
-                label="barnase Lys27 / Arg59 / Arg83（既知のホットスポット）",
-                resseqs=(27, 59, 83),
-                interactions=("Cationic", "HBDonor"),
+                # **両側を名指しし、電荷の向きをリガンド基準にする。**
+                # レビュー指摘 [P2]: `Cationic`（リガンドが陽イオン）を
+                # 要求していたので、**barstar Asp39 と barnase Arg83 の塩橋が
+                # 陰性になった**（リガンド側は陰イオンなので `Anionic`）。
+                label="barstar Asp39 側鎖 ↔ barnase Arg83 の塩橋",
+                resseq=83,
+                resname="ARG",
+                counterpart_resseq=39,
+                counterpart_resname="ASP",
+                counterpart_atoms_any=("OD1", "OD2"),
+                interactions=("Anionic",),
+            ),
+            Criterion(
+                label="barnase Lys27 / Arg59（既知のホットスポット）",
+                resseqs=(27, 59),
+                interactions=("Anionic", "HBAcceptor", "HBDonor"),
             ),
         ),
         frame_verdicts=("GREEN",),

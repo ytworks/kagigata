@@ -110,6 +110,7 @@ FROZEN: tuple[str, ...] = (
     "n_events",
     "mean_lifetime_ns",
     "median_lifetime_ns",
+    "lifetime_horizon_ns",
     "censored_fraction",
     "occupancy_first_half",
     "occupancy_second_half",

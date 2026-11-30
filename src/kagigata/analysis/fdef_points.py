@@ -1,0 +1,206 @@
+"""fdef の定義から**点の座標**を出す。kagiana と座標を一致させる要所。
+
+kagiana（鍵穴）は同じ `BaseFeatures.fdef` から候補分子のフィーチャを置き、
+**点の距離**で照合する。だからこちらが出す点は、あちらが同じ分子で得る点と
+同じ原子・同じ重み・同じ族から出ていなければ当たらない。
+
+守っていること（どれも実測の反例がある）:
+
+1. **重みを使う。** fdef のフィーチャは原子ごとに重みを持つ。酢酸イオンの
+   `ZnBinder5` は 4 原子のうち酸素 2 つにだけ重み 0.5 を持ち、素の重心とは
+   0.70 Å ずれる。重みは Python に出ていないので探りで復元する。
+2. **族が実在することを確かめる。** 中性メチルアミンの N は ProLIF の
+   `HBAcceptor` に一致するが、fdef に `Acceptor` は 0 件。座標の取り方が
+   一致していても、族が無い化学には当たらない。
+3. **疎水は `LumpedHydrophobe` を使う。** fdef は `Hydrophobe` を原子 1 個、
+   環や脂肪鎖の全体を lumped として定義する。前者では点が環の縁を回る。
+
+`analysis/grouping.py` から切り出してある（1 モジュール 600 行の上限）。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from ..pharm.mapping import PointRule
+from ..pharm.points import point_from_atoms
+from .fingerprint import Observation
+
+#: fdef のフィーチャ 1 つ: (原子, 正規化した重み)。
+FdefFeature = tuple[tuple[int, ...], tuple[float, ...]]
+
+
+def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, FdefFeature]]:
+    """リガンドの原子番号（部分集合トポロジ）→ {feature family: (原子, 重み)}。
+
+    **点の座標を kagiana と一致させるためのもの。** レビュー指摘 [P1]:
+    `PointRule.FEATURE_CENTROID` は「その原子が属する RDKit フィーチャ全体の
+    重心」と定義されているのに、渡していたのは **ProLIF が報告した接触原子
+    そのまま**だった。つまり規則が何もしておらず、参加原子の重心（=
+    `GROUP_CENTROID`）と同じだった。多原子の荷電基でも、ProLIF が返した
+    1 原子が点になっていた。
+
+    害は 2 つ。
+
+    1. **点が飛ぶ。** フェニル環の疎水接触ではフレームごとに近づいた炭素が
+       違う（ProLIF は接触した 1〜2 原子を返す）。接触原子の重心は環の縁を
+       回るので `r68` が広がり、出てくるのは「環がどこかにある」という弱い
+       制約になる。
+    2. **kagiana と座標が合わない。** あちらは fdef の定義（原子と**重み**）
+       から点を置く。族名が同じでも座標が違えば、全点一致を要求するクエリは
+       当たらない。
+
+    重みを無視できないことは実測で確かめた: 酢酸イオンの `ZnBinder5` は
+    4 原子のうち酸素 2 つにだけ重み 0.5 を持ち、素の重心とは **0.70 Å** ずれる。
+
+    fdef は RDKit 同梱の `BaseFeatures.fdef`（kagiana と同じ）。
+    **1 本の軌道につき 1 回だけ作る**（フィーチャ探索と重みの復元は安くない）。
+    """
+    molecule = getattr(ligand_template, "molecule", None)
+    parents = getattr(ligand_template, "parent_indices", None)
+    if molecule is None or parents is None:
+        return {}
+    try:
+        from ..pharm.features import fdef_feature_weights
+
+        local = fdef_feature_weights(molecule)
+    except Exception:  # pragma: no cover - フィーチャが引けないことは致命ではない
+        return {}
+    if molecule.GetNumAtoms() != len(parents):
+        return {}
+    to_parent = [int(value) for value in parents]
+    return {
+        to_parent[index]: {
+            family: (tuple(to_parent[atom] for atom in atoms), weights)
+            for family, (atoms, weights) in by_family.items()
+            if all(atom < len(to_parent) for atom in atoms)
+        }
+        for index, by_family in local.items()
+        if index < len(to_parent)
+    }
+
+
+#: 幾何に使う fdef 族の優先順。出力の語彙は変えない（kagiana が読む族名のまま）。
+#:
+#: **`Hydrophobe` では点が飛ぶ。** RDKit の fdef は `Hydrophobe` を**原子 1 個**
+#: として定義し、環や脂肪鎖の全体は `LumpedHydrophobe` に入れる（実測:
+#: ベンゼンの炭素は `Hydrophobe: (0,)` と `LumpedHydrophobe: (0..5)` の両方）。
+#: 点が動かないことが目的なので、あるなら lumped を使う。
+GEOMETRY_FAMILIES: dict[str, tuple[str, ...]] = {
+    "Hydrophobe": ("LumpedHydrophobe", "Hydrophobe"),
+}
+
+
+def _fdef_point(
+    coordinates: np.ndarray,
+    observation: Observation,
+    features_by_atom: dict[int, dict[str, FdefFeature]],
+    family: str,
+) -> tuple[np.ndarray, str] | None:
+    """fdef のフィーチャから点を出す。合うフィーチャが無ければ None。
+
+    族を照合するのは、1 原子が複数のフィーチャに属するため（芳香環の炭素は
+    `Aromatic` と `Hydrophobe` の両方）。合わないものに広げると疎水の点が
+    芳香環の重心になり、意味が変わる。
+
+    参加原子が複数のフィーチャにまたがるときは**最も原子数の多いもの**を採る。
+    2 つを混ぜて平均すると、どちらのフィーチャの位置でもない点になる。
+    """
+    wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
+    chosen: FdefFeature | None = None
+    chosen_family = ""
+    for index in observation.ligand_atoms:
+        by_family = features_by_atom.get(int(index)) or {}
+        for name in wanted:
+            found = by_family.get(name)
+            if found and (chosen is None or len(found[0]) > len(chosen[0])):
+                chosen, chosen_family = found, name
+                break
+    if chosen is None:
+        return None
+    atoms, weights = chosen
+    if not atoms or len(atoms) != len(weights):
+        return None
+    points = np.asarray(coordinates, dtype=float)[list(atoms)]
+    return np.asarray(weights, dtype=float) @ points, chosen_family
+
+
+def _family_present(
+    observation: Observation,
+    features_by_atom: dict[int, dict[str, FdefFeature]] | None,
+    family: str,
+) -> bool:
+    """参加原子のどれかに、**その族の** fdef フィーチャがあるか。
+
+    無いなら、座標の取り方が一致していても「検索に使える点」とは言えない
+    （kagiana は候補分子からその族のフィーチャを探すので、無い化学には
+    当たらない）。族の指定が無いときは判断できないので False に倒す。
+    """
+    if not features_by_atom or not family:
+        return False
+    wanted = GEOMETRY_FAMILIES.get(family, (family,))
+    for index in observation.ligand_atoms:
+        by_family = features_by_atom.get(int(index)) or {}
+        if any(name in by_family for name in wanted):
+            return True
+    return False
+
+
+def _point_for(
+    rule: PointRule,
+    coordinates: np.ndarray,
+    observation: Observation,
+    is_hydrogen: np.ndarray,
+    features_by_atom: dict[int, dict[str, FdefFeature]] | None = None,
+    family: str = "",
+) -> tuple[np.ndarray, str] | None:
+    """1 フレームぶんの点と、**その座標を計算した fdef の族**。
+
+    族を返すのは、対応表の族と違うことがあるため（疎水は
+    `LumpedHydrophobe`）。**座標と族名が食い違うとクエリが成立しない**ので、
+    出力にはこちらを載せる。`""` は対応表の族をそのまま使う意味。
+    """
+    # **fdef を使うのは「基そのものの点」を出す 2 つの規則だけ。**
+    #
+    # `HEAVY_ATOM`（水素結合）はドナー重原子そのものが点で、これは意図した
+    # 定義である（計画 §3.2。H の位置ではない）。`RING_CENTROID` は ProLIF が
+    # **スタックした環の原子**を返すので既に環重心であり、fdef に寄せると
+    # 縮環（インドールなど）で 2 つの環が混ざって別の点になる。
+    if rule in (PointRule.FEATURE_CENTROID, PointRule.GROUP_CENTROID) and features_by_atom:
+        found = _fdef_point(coordinates, observation, features_by_atom, family)
+        if found is not None:
+            return found
+        # **fdef に合う族が無い。** 接触原子の重心に落ちるが、族名を返さない
+        # ことで「fdef の定義から出した点ではない」と伝える（呼び出し側が
+        # 検索用の点から外す）。
+    # `HEAVY_ATOM`（H 結合のドナー／アクセプタ重原子）と `RING_CENTROID`
+    # （ProLIF が返すスタック環の原子）は、**座標の取り方**は fdef と一致する
+    # （前者は単原子フィーチャの位置そのもの、後者は一様重みの環重心）。
+    #
+    # **ただし「その族が存在するか」は別の問いである。**
+    #
+    # レビュー指摘 [P1]: 以前は定義が一致するからと族名を無条件に返していた。
+    # 実測 — 中性メチルアミン `CN` の N は ProLIF の `HBAcceptor` に一致するが、
+    # **RDKit の fdef には同じ原子に `Acceptor` が 0 件**（あるのは `Donor` と
+    # `PosIonizable`）。kagiana は同じ fdef で候補分子を探すので、
+    # **その族が無い化学には原理的に当たらない点**を必須条件にしていた。
+    # 接触は実在するので行は残し、検索用の点から外す。
+    definitional = rule in (PointRule.HEAVY_ATOM, PointRule.RING_CENTROID) and _family_present(
+        observation, features_by_atom, family
+    )
+    try:
+        return (
+            point_from_atoms(
+                coordinates,
+                observation.ligand_atoms,
+                rule,
+                is_hydrogen=is_hydrogen,
+                feature_indices=observation.ligand_atoms,
+            ),
+            family if definitional else "",
+        )
+    except ValueError:
+        # 原子が足りないなどで点が作れない。黙って誤った点を作らない。
+        return None

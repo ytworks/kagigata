@@ -714,28 +714,29 @@ def test_the_pooled_lifetime_uses_kaplan_meier_not_a_plain_mean() -> None:
     )
 
 
-def test_lifetime_is_not_called_a_lower_bound_when_some_runs_finished() -> None:
-    """**1 本でも打ち切りがあれば下限、は強すぎる。**
+def test_the_mean_is_a_lower_bound_exactly_when_the_curve_has_not_reached_zero() -> None:
+    """**制限平均かどうかは生存曲線で決まる。**
 
-    他の run で終わりまで観測できていれば、Kaplan-Meier の平均は定義できる。
-    以前は run ごとの判定を or で束ねていたので、**定義できる平均まで
-    「下限値」と報告していた**。
+    レビュー指摘 [P2]: 「0.67 ns は 1 ns までの制限平均です。積分上限を出力し、
+    観測期間を超える平均を確定値として表示しないようにしてください」。
+
+    `S(最長) > 0` なら真の平均はそれ以上なので下限値。打ち切りのあとに
+    **より長い完了イベント**があれば曲線は 0 に届くので、平均は確定する。
+    「1 本でも打ち切りがあれば下限」は強すぎ、「打ち切りを無視」は弱すぎる。
     """
-    import numpy as np
+    from kagigata.stats.lifetimes import kaplan_meier_mean
 
-    from kagigata.stats.lifetimes import lifetimes_across_runs
+    # 打ち切りが最長 → 制限平均。
+    _mean, restricted = kaplan_meier_mean([0.04, 0.07], [False, True])
+    assert restricted is True
 
-    # r0: 途中で始まり途中で終わる（打ち切りなし）。r1: 最後まで続く（打ち切り）。
-    finished = np.array([False] * 3 + [True] * 4 + [False] * 3)
-    censored = np.array([False] * 3 + [True] * 7)
-    result = lifetimes_across_runs(
-        {"r0": finished, "r1": censored}, frame_interval_ns=0.01, flicker_frames=1
-    )
-    assert result["n_events"] == 2
-    assert result["censored_fraction"] == pytest.approx(0.5)
-    assert result["lifetime_is_lower_bound"] is False, (
-        "終わりまで観測できた run があるのに下限値だと言っている"
-    )
+    # 打ち切りのあとに長い完了がある → 曲線が 0 に届くので確定。
+    _mean, restricted = kaplan_meier_mean([0.04, 0.07, 0.20], [False, True, False])
+    assert restricted is False, "曲線が 0 に届いているのに下限値だと言っている"
+
+    # 全部完了 → 確定。
+    _mean, restricted = kaplan_meier_mean([0.04, 0.07, 0.20], [False, False, False])
+    assert restricted is False
 
 
 def test_representative_sampling_does_not_sync_with_the_input_order() -> None:

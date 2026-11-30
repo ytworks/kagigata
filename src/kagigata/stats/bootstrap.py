@@ -68,6 +68,41 @@ def _is_constant(values: np.ndarray) -> bool:
     return bool(values.size >= 1 and values.var() <= 0.0)
 
 
+#: 区間の幅がこれ未満なら「幅ゼロ」と見なす（Å ではなく占有率の単位）。
+DEGENERATE_CI_WIDTH = 1e-9
+
+
+def _exact_binomial_interval(
+    occupancy: float, n_independent: float, confidence: float
+) -> tuple[float, float]:
+    """独立標本数だけから出す厳密な二項区間（Clopper-Pearson）。
+
+    **幅ゼロの区間を出さないための受け皿。** 再標本化した分布が退化すると
+    （周期的な列では、どのブロックも同じ占有率になるので起こる）
+    パーセンタイルが 1 点に潰れ、**0 < p < 1 なのに幅 0 の 95% 区間**という
+    あり得ない値が出る。標本数が許す精度を素直に出すのが正しい。
+
+    `scipy` が無ければ正規近似に落ちる（幅が 0 にならないことが目的なので、
+    近似でも目的は果たす）。
+    """
+    n = max(1.0, float(n_independent))
+    successes = occupancy * n
+    alpha = 1.0 - confidence
+    try:
+        from scipy.stats import beta
+
+        lo = 0.0 if successes <= 0 else float(beta.ppf(alpha / 2.0, successes, n - successes + 1))
+        hi = (
+            1.0
+            if successes >= n
+            else float(beta.ppf(1.0 - alpha / 2.0, successes + 1, n - successes))
+        )
+    except ImportError:  # pragma: no cover - scipy は MDAnalysis が連れてくる
+        spread = 1.96 * (occupancy * (1.0 - occupancy) / n) ** 0.5
+        lo, hi = occupancy - spread, occupancy + spread
+    return max(0.0, min(1.0, lo)), max(0.0, min(1.0, hi))
+
+
 def _constant_series_interval(
     values: np.ndarray,
     *,
@@ -257,6 +292,7 @@ def iid_bootstrap(
 
 __all__ = [
     "BLOCK_LENGTH_FACTOR",
+    "DEGENERATE_CI_WIDTH",
     "MIN_BLOCK_LENGTH",
     "block_length_for",
     "effective_sample_size",
@@ -383,8 +419,21 @@ def occupancy_with_ci_by_run(
         result["ci_hi"] = float(np.percentile(samples, 100.0 - tail))
         return result
 
-    # **run 内の自己相関を保ったまま、run を等重みに集計する。**
+    # **二段の再標本化。外側で run、内側で時間ブロック。**
+    #
+    # レビュー指摘 [P1]: 以前は毎回**すべての run**を使って内側だけ再標本化して
+    # いたので、run 間のばらつきが区間に入らなかった。実測の反例 — 周期的に
+    # 観測して 90% と 10% になる独立 2 本で、等重みの推定値 0.50 に対し
+    # 95% 区間が **[0.50, 0.50]**（幅ゼロ）。2 本が真っ二つに割れているのに
+    # 「0.50 で確実」と言っていたことになる。
+    #
+    # 外側で run を復元抽出すれば、run 間のばらつきがそのまま区間に出る
+    # （上の例なら [0.1, 0.9]。幅が最大なのは「どちらとも言えない」の正直な
+    # 表現で、`ci_lo=0.1` なので `core` には入らない）。run が 1 本のときは
+    # 外側が退化するので、根拠は時間ブロックだけになる（`n_time_blocks` 列と
+    # `reproducibility_basis` でそれが分かる）。
     rng = np.random.default_rng(seed)
+    names = list(usable)
     lengths = {
         name: max(
             MIN_BLOCK_LENGTH,
@@ -392,16 +441,24 @@ def occupancy_with_ci_by_run(
         )
         for name, series in usable.items()
     }
+
+    def block_mean(name: str) -> float:
+        """run 内の自己相関を保った再標本の平均。"""
+        series = usable[name]
+        length = min(lengths[name], series.size)
+        n_blocks = int(np.ceil(series.size / length))
+        starts = rng.integers(0, series.size - length + 1, size=n_blocks)
+        picked = np.concatenate([series[s : s + length] for s in starts])[: series.size]
+        return float(picked.mean())
+
     samples = np.empty(n_resamples, dtype=float)
     for index in range(n_resamples):
-        means = []
-        for name, series in usable.items():
-            length = min(lengths[name], series.size)
-            n_blocks = int(np.ceil(series.size / length))
-            starts = rng.integers(0, series.size - length + 1, size=n_blocks)
-            picked = np.concatenate([series[s : s + length] for s in starts])[: series.size]
-            means.append(float(picked.mean()))
-        samples[index] = float(np.mean(means))  # **run 等重み**
+        drawn = (
+            [names[0]]
+            if len(names) == 1
+            else [names[position] for position in rng.integers(0, len(names), size=len(names))]
+        )
+        samples[index] = float(np.mean([block_mean(name) for name in drawn]))
 
     # 有効標本数は「独立な run 数」と「物理時間ブロック数」の小さい方に寄せる。
     # run が 1 本しか無いなら、時間ブロックだけが根拠である。
@@ -416,11 +473,22 @@ def occupancy_with_ci_by_run(
         "n_runs": len(usable),
         "n_time_blocks": round(n_time_blocks, 3),
         "occupancy_per_run": {name: round(value, 4) for name, value in per_run.items()},
-        "ci_basis": "moving_block_by_run",
+        "ci_basis": "nested_run_then_block",
     }
     if n_eff < min_n_eff:
         return result
     tail = (1.0 - confidence) / 2.0 * 100.0
-    result["ci_lo"] = float(np.percentile(samples, tail))
-    result["ci_hi"] = float(np.percentile(samples, 100.0 - tail))
+    lo = float(np.percentile(samples, tail))
+    hi = float(np.percentile(samples, 100.0 - tail))
+    # **幅ゼロの区間は出さない。**
+    #
+    # 再標本化した分布が退化すると（周期的な列では、どのブロックも同じ
+    # 占有率になるので起こる）パーセンタイルが 1 点に潰れ、**0 < p < 1 なのに
+    # 幅 0 の 95% 区間**になる。どの標本モデルでもあり得ない値なので、
+    # 標本数だけから出る厳密な二項区間に落とす。
+    if hi - lo < DEGENERATE_CI_WIDTH and 0.0 < occupancy < 1.0:
+        lo, hi = _exact_binomial_interval(occupancy, n_eff, confidence)
+        result["ci_basis"] = "exact_binomial_degenerate_resample"
+    result["ci_lo"] = lo
+    result["ci_hi"] = hi
     return result

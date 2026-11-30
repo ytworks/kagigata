@@ -37,6 +37,7 @@ from .restore import (
     _anchor_for,
     _box_of,
     _frame_for_subset,
+    _input_conformer_for,
     _ligand_sdf_for,
 )
 from .rundir import RunDir
@@ -205,6 +206,8 @@ def trajectory_inputs(
                 ligand_sdf=_ligand_sdf_for(pose),
                 # **低分子はアンカーを渡さないと参照座標が全 NaN になる。**
                 anchor_positions=_anchor_for(pose),
+                # **投入ポーズの座標**（ポーズ品質管理の基準）。
+                input_conformer=_input_conformer_for(pose),
             )
         )
     _ = config
@@ -275,7 +278,7 @@ def analyse_and_export(
     並べて比べることになるので付けない（`rank` は各モード内の値）。
     """
     from ..exports.csv_out import rows_for, write_csv
-    from ..exports.kagiana_query import write_queries_per_mode
+    from ..exports.kagiana_query import cooccurrence_from_records, write_queries_per_mode
     from ..exports.pymol_out import write_pymol
     from ..exports.sidecar import build_provenance, write_provenance
     from ..io.frames import (
@@ -301,6 +304,10 @@ def analyse_and_export(
     versions: dict[str, str] = {}
     # run ごとに解析したフレーム数。 に書く。
     coverage: dict[str, int] = {}
+    # QC で棄却された run と、データが残ったポーズの数。**全棄却を
+    # 「結果 0 件の成功」として扱わない**ため（レビュー指摘 [P1]）。
+    rejected: list[dict[str, Any]] = []
+    n_poses_with_data = 0
     n_ranked = 0
     n_runs_analyzed = 0
     for pose_index in sorted(inputs_by_pose):
@@ -326,6 +333,9 @@ def analyse_and_export(
         rows.extend(pose_rows)
         frame_records.extend(frame_rows([item.group for item in analysis.ranked]))
         coverage.update(analysis.frames_by_run)
+        rejected.extend(analysis.rejected_runs)
+        if analysis.frames_by_run:
+            n_poses_with_data += 1
     analysis_versions = versions
     csv_path = write_csv(exports / "pharmacophores.csv", rows)
     pml_path = write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
@@ -345,7 +355,14 @@ def analyse_and_export(
     # ポーズごとに 1 から振り直した順位が混ざり、**実際には共存しなかった点が
     # 同一分子への必須条件になる**（kagiana は全点一致を要求する。
     # レビュー指摘 [P1]）。
-    queries = write_queries_per_mode(exports, rows_by_pose, top_k=config.output.kagiana_top_k)
+    # **共起を確かめてからクエリに入れる。** 同じポーズでも、一度も同時に
+    # 成立しなかった点の組は kagiana の全点一致を満たせない（レビュー指摘 [P1]）。
+    queries = write_queries_per_mode(
+        exports,
+        rows_by_pose,
+        top_k=config.output.kagiana_top_k,
+        cooccurrence=cooccurrence_from_records(frame_records),
+    )
     query_path = queries[0]["path"] if queries else ""
     n_points = sum(int(entry["n_points"]) for entry in queries)
     provenance = build_provenance(
@@ -365,6 +382,30 @@ def analyse_and_export(
     )
     provenance_path = write_provenance(exports / "provenance.json", provenance)
 
+    # **全棄却は「判定不能」である。** 結果 0 件を科学的な結論（この行には
+    # 重要な相互作用が無い）として読まれてはいけない。
+    #
+    # レビュー指摘 [P1]: 全 run が QC 棄却された行が `row_done`・解析 run 数 1・
+    # 出力 0 件になっていた。棄却の理由は残っているのに、呼び出し側からは
+    # 「空の結果」と区別が付かなかった。
+    if rejected and n_poses_with_data == 0:
+        raise PipelineError(
+            ErrorCode.NO_STABLE_POSE,
+            f"{row.row_id}: 解析できる run が無い"
+            f"（{len(rejected)} 本すべてがポーズ品質管理で棄却された）。"
+            "**これは「重要な相互作用が無い」という科学的な結論ではなく、"
+            "判定不能である**",
+            "棄却の理由を見ること（リガンドが投入ポーズから離れた／接触ゼロが"
+            "多い／ボックスの外へ出た）。ドッキングのボックスとポーズを"
+            "確かめ、必要なら `--force-rerun dock` でやり直すこと",
+            locus={
+                "row": row.row_id,
+                "rejected": [
+                    {"run_id": item["run_id"], "reasons": item["reasons"]} for item in rejected[:4]
+                ],
+            },
+        )
+
     jsonio.progress(
         "row_done",
         row=row.row_id,
@@ -379,6 +420,9 @@ def analyse_and_export(
         "n_poses": len(poses),
         "n_binding_modes": len(inputs_by_pose),
         "n_runs_analyzed": n_runs_analyzed,
+        # **棄却を黙って母数から外さない**（計画 §5）。
+        "n_runs_rejected": len(rejected),
+        "rejected_runs": rejected,
         "n_ranked": n_ranked,
         "n_csv_rows": len(rows),
         "md": md_summary,

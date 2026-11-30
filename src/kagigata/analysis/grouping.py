@@ -20,9 +20,16 @@ import numpy as np
 
 from .. import jsonio
 from ..config.schema import Config
-from ..pharm.mapping import DirectionKind, PointRule, mapping_for, residue_group
-from ..pharm.points import orient_towards, point_from_atoms, ring_normal
+from ..pharm.mapping import DirectionKind, mapping_for, residue_group
+from ..pharm.points import orient_towards, ring_normal
 from ..prep.membrane import is_lipid
+from .fdef_points import (
+    GEOMETRY_FAMILIES,
+    FdefFeature,
+    _fdef_features_by_atom,
+    _fdef_point,
+    _point_for,
+)
 from .fingerprint import FingerprintResult, Observation
 from .rank import FrameRecord, GroupedObservations
 from .residue_metrics import _element_of
@@ -135,7 +142,7 @@ def _group_observations(
             if inputs.ligand_is_protein
             else ""
         )
-        feature_id = _feature_id(observation, inputs, classes_by_atom, suffix)
+        feature_id = _feature_id(observation, inputs, classes_by_atom, suffix, is_hydrogen)
         key = (
             observation.protein_chain,
             observation.protein_resseq,
@@ -343,6 +350,7 @@ def _feature_id(
     inputs: Any,
     classes_by_atom: dict[int, int] | None = None,
     group_suffix: str = "",
+    is_hydrogen: Any = None,
 ) -> str:
     """リガンド側フィーチャの識別子。
 
@@ -356,6 +364,20 @@ def _feature_id(
     下限 0.5 に届かずに消える** — まさにトリプシンの S1 塩橋で起こる形である
     （計画 §3.3 が「対称等価原子の統合が必須」と書いているのはこれ）。
 
+    **識別子は供与重原子だけから作る。水素は入れない。**
+
+    レビュー指摘 [P1]: ProLIF のドナー観測には**水素が含まれる**。ベンザミジ
+    ニウムでは 2 つの NH2 の窒素は共鳴等価に畳まれるのに（どちらもクラス 0）、
+    **水素は畳まれない**（`=NH2+` と `-NH2` はグラフ上は非等価なので canonical
+    rank が違う。共鳴の表は窒素しか併合していない）。その結果、実データで
+    `c0-6`（H10;N1）と `c0-7`（H12;N3）の 2 群に割れていた — 100 ns の
+    トリプシンで実測。
+
+    ファーマコフォアは重原子で定義される（計画 §3.2: Donor の点は
+    「ドナー重原子。H の位置ではない」）。D–H の対は距離と角度の計測に残る
+    （`observation.ligand_atoms` はそのまま）。回転するメチルも同じ理由で
+    割れなくなる。
+
     畳めないときは原子番号に落ちる（`a` 接頭辞）。畳めたかどうかは接頭辞で
     区別が付くようにしてある — 黙って畳めたふりをしない。
     """
@@ -364,15 +386,19 @@ def _feature_id(
             f"{observation.ligand_resname}{observation.ligand_resseq}.{observation.ligand_chain}"
         )
         return f"{residue}:{group_suffix}" if group_suffix else residue
+    # 水素を外す。外した結果が空になる種は無い（水素だけの相互作用はあり得ない）。
+    heavy_atoms = [
+        int(index)
+        for index in observation.ligand_atoms
+        if is_hydrogen is None
+        or not (0 <= int(index) < len(is_hydrogen) and bool(is_hydrogen[int(index)]))
+    ]
+    chosen = heavy_atoms or [int(index) for index in observation.ligand_atoms]
     if classes_by_atom:
-        numbers = [
-            classes_by_atom[int(index)]
-            for index in observation.ligand_atoms
-            if int(index) in classes_by_atom
-        ]
-        if len(numbers) == len(observation.ligand_atoms) and numbers:
+        numbers = [classes_by_atom[index] for index in chosen if index in classes_by_atom]
+        if len(numbers) == len(chosen) and numbers:
             return "c" + "-".join(str(number) for number in sorted(numbers))
-    return "a" + "-".join(str(index) for index in sorted(observation.ligand_atoms))
+    return "a" + "-".join(str(index) for index in sorted(chosen))
 
 
 def _extra_for(observation: Observation, inputs: Any) -> dict[str, Any]:
@@ -386,152 +412,6 @@ def _extra_for(observation: Observation, inputs: Any) -> dict[str, Any]:
         "ligand_resname": observation.ligand_resname,
         "ligand_group": group,
     }
-
-
-#: fdef のフィーチャ 1 つ: (原子, 正規化した重み)。
-FdefFeature = tuple[tuple[int, ...], tuple[float, ...]]
-
-
-def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, FdefFeature]]:
-    """リガンドの原子番号（部分集合トポロジ）→ {feature family: (原子, 重み)}。
-
-    **点の座標を kagiana と一致させるためのもの。** レビュー指摘 [P1]:
-    `PointRule.FEATURE_CENTROID` は「その原子が属する RDKit フィーチャ全体の
-    重心」と定義されているのに、渡していたのは **ProLIF が報告した接触原子
-    そのまま**だった。つまり規則が何もしておらず、参加原子の重心（=
-    `GROUP_CENTROID`）と同じだった。多原子の荷電基でも、ProLIF が返した
-    1 原子が点になっていた。
-
-    害は 2 つ。
-
-    1. **点が飛ぶ。** フェニル環の疎水接触ではフレームごとに近づいた炭素が
-       違う（ProLIF は接触した 1〜2 原子を返す）。接触原子の重心は環の縁を
-       回るので `r68` が広がり、出てくるのは「環がどこかにある」という弱い
-       制約になる。
-    2. **kagiana と座標が合わない。** あちらは fdef の定義（原子と**重み**）
-       から点を置く。族名が同じでも座標が違えば、全点一致を要求するクエリは
-       当たらない。
-
-    重みを無視できないことは実測で確かめた: 酢酸イオンの `ZnBinder5` は
-    4 原子のうち酸素 2 つにだけ重み 0.5 を持ち、素の重心とは **0.70 Å** ずれる。
-
-    fdef は RDKit 同梱の `BaseFeatures.fdef`（kagiana と同じ）。
-    **1 本の軌道につき 1 回だけ作る**（フィーチャ探索と重みの復元は安くない）。
-    """
-    molecule = getattr(ligand_template, "molecule", None)
-    parents = getattr(ligand_template, "parent_indices", None)
-    if molecule is None or parents is None:
-        return {}
-    try:
-        from ..pharm.features import fdef_feature_weights
-
-        local = fdef_feature_weights(molecule)
-    except Exception:  # pragma: no cover - フィーチャが引けないことは致命ではない
-        return {}
-    if molecule.GetNumAtoms() != len(parents):
-        return {}
-    to_parent = [int(value) for value in parents]
-    return {
-        to_parent[index]: {
-            family: (tuple(to_parent[atom] for atom in atoms), weights)
-            for family, (atoms, weights) in by_family.items()
-            if all(atom < len(to_parent) for atom in atoms)
-        }
-        for index, by_family in local.items()
-        if index < len(to_parent)
-    }
-
-
-#: 幾何に使う fdef 族の優先順。出力の語彙は変えない（kagiana が読む族名のまま）。
-#:
-#: **`Hydrophobe` では点が飛ぶ。** RDKit の fdef は `Hydrophobe` を**原子 1 個**
-#: として定義し、環や脂肪鎖の全体は `LumpedHydrophobe` に入れる（実測:
-#: ベンゼンの炭素は `Hydrophobe: (0,)` と `LumpedHydrophobe: (0..5)` の両方）。
-#: 点が動かないことが目的なので、あるなら lumped を使う。
-GEOMETRY_FAMILIES: dict[str, tuple[str, ...]] = {
-    "Hydrophobe": ("LumpedHydrophobe", "Hydrophobe"),
-}
-
-
-def _fdef_point(
-    coordinates: np.ndarray,
-    observation: Observation,
-    features_by_atom: dict[int, dict[str, FdefFeature]],
-    family: str,
-) -> tuple[np.ndarray, str] | None:
-    """fdef のフィーチャから点を出す。合うフィーチャが無ければ None。
-
-    族を照合するのは、1 原子が複数のフィーチャに属するため（芳香環の炭素は
-    `Aromatic` と `Hydrophobe` の両方）。合わないものに広げると疎水の点が
-    芳香環の重心になり、意味が変わる。
-
-    参加原子が複数のフィーチャにまたがるときは**最も原子数の多いもの**を採る。
-    2 つを混ぜて平均すると、どちらのフィーチャの位置でもない点になる。
-    """
-    wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
-    chosen: FdefFeature | None = None
-    chosen_family = ""
-    for index in observation.ligand_atoms:
-        by_family = features_by_atom.get(int(index)) or {}
-        for name in wanted:
-            found = by_family.get(name)
-            if found and (chosen is None or len(found[0]) > len(chosen[0])):
-                chosen, chosen_family = found, name
-                break
-    if chosen is None:
-        return None
-    atoms, weights = chosen
-    if not atoms or len(atoms) != len(weights):
-        return None
-    points = np.asarray(coordinates, dtype=float)[list(atoms)]
-    return np.asarray(weights, dtype=float) @ points, chosen_family
-
-
-def _point_for(
-    rule: PointRule,
-    coordinates: np.ndarray,
-    observation: Observation,
-    is_hydrogen: np.ndarray,
-    features_by_atom: dict[int, dict[str, FdefFeature]] | None = None,
-    family: str = "",
-) -> tuple[np.ndarray, str] | None:
-    """1 フレームぶんの点と、**その座標を計算した fdef の族**。
-
-    族を返すのは、対応表の族と違うことがあるため（疎水は
-    `LumpedHydrophobe`）。**座標と族名が食い違うとクエリが成立しない**ので、
-    出力にはこちらを載せる。`""` は対応表の族をそのまま使う意味。
-    """
-    # **fdef を使うのは「基そのものの点」を出す 2 つの規則だけ。**
-    #
-    # `HEAVY_ATOM`（水素結合）はドナー重原子そのものが点で、これは意図した
-    # 定義である（計画 §3.2。H の位置ではない）。`RING_CENTROID` は ProLIF が
-    # **スタックした環の原子**を返すので既に環重心であり、fdef に寄せると
-    # 縮環（インドールなど）で 2 つの環が混ざって別の点になる。
-    if rule in (PointRule.FEATURE_CENTROID, PointRule.GROUP_CENTROID) and features_by_atom:
-        found = _fdef_point(coordinates, observation, features_by_atom, family)
-        if found is not None:
-            return found
-        # **fdef に合う族が無い。** 接触原子の重心に落ちるが、族名を返さない
-        # ことで「fdef の定義から出した点ではない」と伝える（呼び出し側が
-        # 検索用の点から外す）。
-    # `HEAVY_ATOM`（H 結合のドナー／アクセプタ重原子）と `RING_CENTROID`
-    # （ProLIF が返すスタック環の原子）は、fdef を引かなくても**定義そのもの**
-    # が一致する。これらは族名を返して「検索に使える点」と伝える。
-    definitional = rule in (PointRule.HEAVY_ATOM, PointRule.RING_CENTROID)
-    try:
-        return (
-            point_from_atoms(
-                coordinates,
-                observation.ligand_atoms,
-                rule,
-                is_hydrogen=is_hydrogen,
-                feature_indices=observation.ligand_atoms,
-            ),
-            family if definitional else "",
-        )
-    except ValueError:
-        # 原子が足りないなどで点が作れない。黙って誤った点を作らない。
-        return None
 
 
 def _direction_for(
