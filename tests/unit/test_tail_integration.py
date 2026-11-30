@@ -49,7 +49,13 @@ def analysed() -> Any:
             ligand_is_protein=True,
         )
     ]
-    return analyze(runs, Config(), md_ns_per_run=20.0)
+    # **このフィクスチャは品質管理を通らない。** 占有率 0.5 を仕込むために
+    # 後半でリガンドを離しているので、接触ゼロのフレームが 50% ある。製品の規則
+    # （20% 超で棄却）に照らすと**正しく棄却される**が、ここで検証したいのは
+    # 尾部の統計なので、QC だけ外す。棄却そのものは
+    # `test_pose_qc.py` で別に検査している。
+    config = Config(qc={"max_zero_contact_fraction": 1.0})  # type: ignore[arg-type]
+    return analyze(runs, config, md_ns_per_run=20.0)
 
 
 @pytest.fixture(scope="module")
@@ -370,7 +376,15 @@ def test_multiple_segments_are_chained_not_stringified(tmp_path: Path) -> None:
             ligand_is_protein=True,
         )
     ]
-    result = analyze(runs, Config(), md_ns_per_run=20.0)
+    # フィクスチャは後半でリガンドを離すので QC を外す（上の `analysed` と同じ理由）。
+    result = analyze(
+        runs,
+        # **QC を全部外す。** 2 本を連結したフィクスチャは継ぎ目でリガンドが
+        # 戻るので、後半のリガンド RMSD が 4 Å を超えて正しく棄却される。
+        # ここで見たいのはセグメントの連結なので、判定は外す。
+        Config(qc={"max_zero_contact_fraction": 1.0, "max_ligand_rmsd_a": 1e6}),
+        md_ns_per_run=20.0,  # type: ignore[arg-type]
+    )
     frames = {int(item.metrics["n_frames_analyzed"]) for item in result.ranked}
     single = len(mda_frames(TOPOLOGY, TRAJECTORY))
     assert frames, "行が 1 つも出ていない（リストを読めていない）"

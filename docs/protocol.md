@@ -4,7 +4,10 @@
 （`pharmacophores.csv` の先頭コメント、`provenance.json` の `claims`）に同じ本文が
 入っており、`src/kagigata/io/schema.py` の `CLAIMS` が唯一の出所である。
 
-- `ANALYSIS_VERSION` = 6（解析の数値が変わるときに上げる）
+- `ANALYSIS_VERSION` = 7（解析の数値が変わるときに上げる）
+  - 7: **ポーズの品質管理を実際に適用した。** `qc.max_ligand_rmsd_a` /
+    `qc.box_margin_a` / `qc.max_zero_contact_fraction` は設定にあるのに読む経路が
+    無く、離脱した軌道も母数に入って占有率を静かに引き下げていた
   - 6: **統計の 3 件を直した。** strict を原子対・フレーム単位で判定（
     が 1 を超えていた）、寿命を run 内で打ち切り（20 ns 2 本が 40 ns になっていた）、
     信頼区間を run 等重み＋物理時間ブロックに（点推定が区間の外に落ちていた）

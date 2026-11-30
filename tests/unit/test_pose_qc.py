@@ -1,0 +1,134 @@
+"""ポーズの品質管理。**設定にあるのに読む経路が無かった。**
+
+レビュー指摘 [P1] `stages/analyze.py:505`: `qc.max_ligand_rmsd_a` /
+`qc.box_margin_a` / `qc.max_zero_contact_fraction` は設定にあるのに、
+**どこからも読まれていなかった**。完全に離脱した軌道も `n_runs_qc_pass` の母数に
+入り、**結合中の相互作用の占有率を静かに引き下げていた**。
+
+計画 §5 が挙げる 2 つの壊れ方をどちらも止める必要がある:
+
+(a)「リガンドが出て行く前の 2 ns」から自信満々の core ティア表が作られる
+(b) 非結合 run を黙って落とすと見かけの合意が水増しされる
+
+(a) は棄却で、(b) は**母数を残すこと**で止める。
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from kagigata.analysis.pose_qc import (
+    RunVerdict,
+    centre_excursion,
+    judge_run,
+    ligand_rmsd_second_half,
+    summarise,
+)
+from kagigata.config.schema import Config
+
+
+def _positions(n_frames: int, drift_a: float) -> np.ndarray:
+    """1 原子のリガンドが直線的に離れていく軌道。"""
+    steps = np.linspace(0.0, drift_a, n_frames)
+    return np.stack([np.array([[value, 0.0, 0.0]]) for value in steps])
+
+
+def test_a_run_that_leaves_the_pocket_is_rejected() -> None:
+    """**離脱した run を棄却すること。** 放置すると残りの占有率を引き下げる。"""
+    config = Config()
+    verdict = judge_run(
+        "rep0",
+        ligand_positions=_positions(100, drift_a=40.0),
+        zero_contact_fraction=0.0,
+        config=config,
+    )
+    assert verdict.passed is False
+    assert any("RMSD" in reason for reason in verdict.reasons), verdict.reasons
+    assert "ligand_rmsd_second_half_a" in verdict.measured
+
+
+def test_a_stable_run_passes() -> None:
+    """動いていない run は通ること（偽の棄却をしない）。"""
+    verdict = judge_run(
+        "rep0",
+        ligand_positions=_positions(100, drift_a=0.1),
+        zero_contact_fraction=0.0,
+        config=Config(),
+    )
+    assert verdict.passed is True, verdict.reasons
+
+
+def test_too_many_contactless_frames_is_rejected() -> None:
+    """**接触ゼロのフレームが多い run を棄却する。**
+
+    放置すると、その run の相互作用が「本当に存在しない」として扱われ、
+    全占有率を静かに引き下げる。
+    """
+    verdict = judge_run(
+        "rep0",
+        ligand_positions=_positions(100, drift_a=0.1),
+        zero_contact_fraction=0.5,
+        config=Config(),
+    )
+    assert verdict.passed is False
+    assert any("接触ゼロ" in reason for reason in verdict.reasons), verdict.reasons
+
+
+def test_all_criteria_are_measured_even_after_the_first_violation() -> None:
+    """**最初の違反で止めない。** どの基準でどれだけ外れたかを記録に残す。
+
+    「RMSD で落ちた」だけでは、接触ゼロも同時に起きていたのか分からない。
+    """
+    verdict = judge_run(
+        "rep0",
+        ligand_positions=_positions(100, drift_a=40.0),
+        zero_contact_fraction=0.9,
+        config=Config(),
+    )
+    assert len(verdict.reasons) == 2, verdict.reasons
+    assert {"zero_contact_fraction", "ligand_rmsd_second_half_a"} <= set(verdict.measured)
+
+
+def test_the_second_half_reference_is_the_second_half() -> None:
+    """**全体の平均を参照にしてはいけない。**
+
+    前半で抜けた run では参照そのものが中間に寄り、RMSD が小さく出る
+    （抜けたのに通ってしまう）。後半だけで参照を取れば、後半が安定していれば
+    小さく、後半も動いていれば大きく出る。
+    """
+    # 前半で大きく動き、後半は静止。後半基準なら小さいはず。
+    first = np.linspace(0.0, 30.0, 50)
+    second = np.full(50, 30.0)
+    positions = np.stack([np.array([[value, 0.0, 0.0]]) for value in np.r_[first, second]])
+    assert ligand_rmsd_second_half(positions) == pytest.approx(0.0, abs=1e-9)
+
+
+def test_leaving_the_box_is_detected() -> None:
+    """リガンド重心がボックスの外へ出たら、その距離が出ること。"""
+    inside = np.stack([np.array([[0.0, 0.0, 0.0]])] * 10)
+    outside = np.stack([np.array([[20.0, 0.0, 0.0]])] * 10)
+    centre = np.zeros(3)
+    edges = np.array([20.0, 20.0, 20.0])
+    assert centre_excursion(inside, centre, edges) == pytest.approx(0.0)
+    assert centre_excursion(outside, centre, edges) == pytest.approx(10.0)
+
+
+def test_the_rejection_rate_keeps_the_denominator() -> None:
+    """**棄却を黙って母数から外さない。**
+
+    外すと「見かけの合意が水増しされる」（計画 §5）。3 本投入して 1 本棄却したら、
+    母数 3・通過 2・離脱率 1/3 が全部出ること。
+    """
+    summary = summarise(
+        [
+            RunVerdict("r0", passed=True),
+            RunVerdict("r1", passed=True),
+            RunVerdict("r2", passed=False, reasons=("出て行った",)),
+        ]
+    )
+    assert summary["n_runs_submitted"] == 3
+    assert summary["n_runs_qc_pass"] == 2
+    assert summary["n_runs_rejected"] == 1
+    assert summary["rejection_fraction"] == pytest.approx(1 / 3, abs=1e-4)
+    assert any(not entry["passed"] for entry in summary["verdicts"]), "理由が残っていない"

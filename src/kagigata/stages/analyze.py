@@ -23,6 +23,7 @@ from .. import jsonio
 from ..analysis.annotate import annotate, summarise_directions
 from ..analysis.charge_record import _charge_record
 from ..analysis.fingerprint import FingerprintResult, Observation, run_fingerprint
+from ..analysis.pose_qc import pose_qc_of
 from ..analysis.rank import GroupedObservations, RankedInteraction, rank_groups
 from ..analysis.residue_metrics import (
     _annotate_feature_environment,
@@ -280,6 +281,9 @@ def analyze_trajectory(
     # **ポケットの状態。** 出力列 `pocket_state_id` / `n_pocket_states_observed`。
     # fit RMSD が二峰性なら、単一の平均点を出すのは誤りである（計画 §2）。
     diagnostics["pocket_states"] = _pocket_states(fits, config)
+    # **ポーズの品質管理の材料。** 設定にあるのに読む経路が無かった
+    # （レビュー指摘 [P1]）。離脱した軌道が占有率を静かに引き下げていた。
+    diagnostics["qc"] = pose_qc_of(inputs, config, fingerprint, restored, ligand_template)
     groups = _group_observations(fingerprint, restored, universe, inputs, config, reference)
     # **配位子フィーチャの局所環境。** 出力列 `ligand_feature_env_smiles`。
     # どの原子かは `ligand_atom_names` で分かるが、**その原子が何に付いているか**
@@ -505,6 +509,16 @@ def analyze(
             run, config, reference_positions=reference, core=shared_core
         )
         diagnostics[run.run_id] = run_diagnostics
+        # **棄却された run は束に入れない。** 入れると「本当に存在しない」として
+        # 扱われ、残りの run の占有率を引き下げる（計画 §5）。母数は
+        # `qc` の集計に残るので、黙って捨てたことにはならない。
+        if not run_diagnostics.get("qc", {}).get("passed", True):
+            jsonio.progress(
+                "run_rejected",
+                run=run.run_id,
+                reasons=run_diagnostics["qc"].get("reasons", []),
+            )
+            continue
         frames_by_run[run.run_id] = fingerprint.n_frames
         versions = fingerprint.versions
         parameters = fingerprint.parameters

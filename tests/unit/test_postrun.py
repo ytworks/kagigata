@@ -398,7 +398,12 @@ def _synthetic_run(out: Path) -> tuple[Any, str]:
 
     directory = RunDir.create(out)
     directory.prepare()
-    config = Config(md={"replicas": 1})  # type: ignore[arg-type]
+    # **QC を外す。** フィクスチャは後半でリガンドを離す（占有率 0.5 を仕込む
+    # ため）ので、接触ゼロ 50% で正しく棄却される。ここで見たいのは再解析の
+    # 経路なので判定は外す。
+    config = Config(  # type: ignore[arg-type]
+        md={"replicas": 1}, qc={"max_zero_contact_fraction": 1.0}
+    )
     directory.write_resolved_config(config)
 
     row_id = "r1"
