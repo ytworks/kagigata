@@ -921,6 +921,29 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
    `core` に上がれない行が多い。MDM2–p53 の Leu26 を外したのも同じ理由の可能性がある。
    100 ns 1 本なら `n_eff` は増えるが、`reproducibility_basis` が `time_blocks` に
    なるので、**ティアの意味が変わったうえでの比較**になることに注意。
+
+   **2026-11-30 に一度走らせて、途中で止まっている**（成果物は `validation100/`、
+   run は `runs/val100_*`。どちらも追跡しない）。到達点:
+
+   | 系 | 到達点 |
+   |---|---|
+   | trypsin | 解析でセグメント連結の不具合に当たって exit 1。**`e8fe02d` で修正済み**なので流し直すだけ |
+   | barnase | **MD が起動直後に落ちる（下記）。未解決** |
+   | mdm2 | MD は 100 ns 完走（1490 フレーム・2 セグメント）。**解析の途中で中断**（`mdm2.json` が 0 バイト） |
+   | negative | 未実行 |
+
+   **barnase の MD が落ちる理由は分かっていない。** `OpenMMException: Specified a
+   Platform for a Context which does not support all required kernels`
+   （`runs/val100_barnase/rows/bb1/md/pose_0/rep_0/job.log`、系は 37,266 原子、
+   バックエンドは cuPotential）。16,992 原子の mdm2 は同じ既定で完走しているので、
+   大きさではない。**いま出る終了コードは `no_stable_pose` で、これは誤り** —
+   ポーズが不安定だったのではなく、バックエンドが Context を作れていない。
+   プラグインの要求（`docs/plans/` の §6.5: NonbondedForce がちょうど 1 つ・
+   PME・`ewaldErrorTolerance = 5e-4` 厳密・箱の辺がカットオフの 3 倍以上・
+   精度が mixed か single）のどれを満たしていないかを調べ、
+   **満たさないことを投入前に名指しで拒否する**か stock に落とすところまでが要る。
+   `no_stable_pose` を返している限り、環境不備（終了コード 4）が
+   科学的な結論（「安定ポーズなし」）に化ける。
 2. `frame_verdict` の閾値。barnase–barstar の fit RMSD が 0.62 / 0.97 / 1.036 Å で
    **閾値 1.0 Å に重なっている**。剛直な複合体を複数測るまで動かさない。
 4. 低分子の陰性対照（同じサイトにデコイリガンド）、CDK2、HIV-1 プロテアーゼ、
@@ -938,8 +961,10 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
   あるのにテンプレートが無い」実例。拒んで記録するところまでしかやっていない。
   直すなら SMILES/CONECT で化学を外から与える経路が要る（低分子リガンドは
   既に SDF でそうしている）。
-- `kagigata` の未実装サブコマンド: `inspect` / `analyze` / `rank` / `report` /
-  `gc` / `cancel`。`report` は M2 の `exports/` が揃っているので薄く書ける。
+- ~~`kagigata` の未実装サブコマンド~~ **全部実装した**（`cli_postrun.py` に
+  `inspect` / `analyze` / `rank` / `report` / `gc` / `cancel`、`cli_stage.py` に
+  `stage`）。`kagigata --help` が 13 個を返す。レビューも `report --query` と
+  `analyze --reanalyze` を実際に通している。
 - ロックは `micromamba env export --explicit` で作っている（337 パッケージ）。
   `conda-lock` は入れていない。**cuPotential はチャネル外なのでロックに入れず、
   Dockerfile が `@EXPLICIT` で solver を通さずに入れる**（この組み合わせは
