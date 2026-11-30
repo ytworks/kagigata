@@ -25,6 +25,7 @@ from ..pharm.points import orient_towards, ring_normal
 from ..prep.membrane import is_lipid
 from .fdef_points import (
     GEOMETRY_FAMILIES,
+    FdefCandidates,
     FdefFeature,
     _fdef_features_by_atom,
     _fdef_point,
@@ -300,7 +301,7 @@ BACKBONE_ATOM_NAMES = frozenset({"N", "CA", "C", "O", "OXT", "H", "HA", "H1", "H
 def _residue_group_suffix(
     observation: Observation,
     names_of: Any,
-    features_by_atom: dict[int, dict[str, FdefFeature]] | None,
+    features_by_atom: dict[int, dict[str, FdefCandidates]] | None,
     family: str,
     equivalent_in_residue: Any = None,
 ) -> str:
@@ -329,8 +330,13 @@ def _residue_group_suffix(
             by_family = features_by_atom.get(int(index)) or {}
             for name in wanted:
                 found = by_family.get(name)
-                if found and (atoms is None or len(found[0]) > len(atoms)):
-                    atoms = found[0]
+                if not found:
+                    continue
+                # 候補は全部来る（原子順への依存を断つため）。官能基の名前を
+                # 付けるのが目的なので、ここは**広いもの**を採る。
+                widest = max(found, key=lambda candidate: len(candidate[0]))[0]
+                if atoms is None or len(widest) > len(atoms):
+                    atoms = widest
                     break
     chosen = atoms if atoms else tuple(observation.ligand_atoms)
     if equivalent_in_residue is not None:
@@ -451,6 +457,9 @@ def _direction_for(
 
 
 __all__ = [
+    # **`FdefFeature` / `FdefCandidates` は再輸出。** 消すと `grouping` 経由で
+    # 読んでいる呼び出し側（テストを含む）が ImportError で落ちる。
+    "FdefCandidates",
     "FdefFeature",
     "_direction_for",
     "_extra_for",

@@ -60,6 +60,9 @@ def check_reference_unchanged(frame: Any, pdb_path: str | Path, *, row_id: str, 
 #: 指定しても再利用された** — 照合していたのは `prep` の 2 つだけで、
 #: 溶媒化の条件（塩濃度・パディング）を見ていなかった。どちらも
 #: 「設定したつもりの条件で計算していない」という同じ壊れ方である。
+#: `(保存された鍵, 設定での場所, 保存先のパス, どの種別で見るか)`。
+#: 種別は `""`（両方）/ `"water"` / `"membrane"`。**水系と膜系で持っている鍵が
+#: 違う**ので（水は `padding_a`、膜は `padding_nm`）、種別で分ける。
 SYSTEM_CONDITIONS: tuple[tuple[str, str, str], ...] = (
     ("ph", "prep.ph", "prep"),
     ("keep_waters", "prep.keep_waters", "prep"),
@@ -68,7 +71,19 @@ SYSTEM_CONDITIONS: tuple[tuple[str, str, str], ...] = (
     # ていた（0.15 M の系に 0.50 M を指定しても再利用された）。
     # `prep/system.py` が `BuiltSystem.provenance["solvation"]` に入れる。
     ("salt_molar", "md.salt_molar", "provenance.solvation"),
+)
+
+#: 水系だけで見る条件。
+WATER_CONDITIONS: tuple[tuple[str, str, str], ...] = (
     ("padding_a", "md.padding_a", "provenance.solvation"),
+)
+
+#: 膜系だけで見る条件。**脂質と膜用パディングは系の組成を決める。**
+#: レビュー指摘 [P1]: 塩濃度を固定して**膜の指定だけ**を有効にすると、
+#: `has_membrane=False` / `solvation.mode="water"` の系がそのまま再利用された。
+MEMBRANE_CONDITIONS: tuple[tuple[str, str, str], ...] = (
+    ("lipid", "membrane.lipid", "provenance.solvation"),
+    ("padding_nm", "membrane.padding_nm", "provenance.solvation"),
 )
 
 #: 後方互換のために残す（`prep` に入る鍵だけ）。
@@ -78,6 +93,26 @@ PREP_CONDITION_KEYS: tuple[str, ...] = ("ph", "keep_waters")
 def _setting_value(config: Any, dotted: str) -> Any:
     block, _, name = dotted.partition(".")
     return getattr(getattr(config, block), name)
+
+
+def _same_value(was: Any, now: Any) -> bool:
+    """保存した値といまの設定が**同じ条件を指しているか**。
+
+    型ごとに比べる。以前は `bool()` に落としていたので、
+    **`bool("POPC") == bool("POPE")` が真**になって脂質の変更が漏れた。
+
+    数値は許容差で、真偽値は真偽で、それ以外は文字列として比べる
+    （JSON を往復すると `1.5` が `1.5` のまま、`True` が `true` になるなど
+    表現が変わりうるので、素の `==` には頼らない）。
+    """
+    if isinstance(now, bool) or isinstance(was, bool):
+        return bool(was) == bool(now)
+    if isinstance(now, (int, float)) and not isinstance(now, bool):
+        try:
+            return abs(float(was) - float(now)) < 1e-9
+        except (TypeError, ValueError):
+            return False
+    return str(was) == str(now)
 
 
 def _dig(meta: dict[str, Any], dotted: str) -> Any:
@@ -127,10 +162,50 @@ def check_prep_conditions_unchanged(
             "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
             locus={"row": row_id},
         )
+    # **種別（水系 / 膜系）を最初に照合する。**
+    #
+    # レビュー指摘 [P1]: 塩濃度を固定して膜の指定だけを有効にすると、
+    # **`has_membrane=False` / `solvation.mode="water"` の系がそのまま
+    # 再利用された**。種別が違えば箱の形もバロスタットも違うので、
+    # ほかの条件を比べる前にここで落とす（持っている鍵も違う）。
+    wanted_mode = "membrane" if bool(config.membrane.enabled) else "water"
+    stored_mode = _dig(source_meta, "provenance.solvation.mode")
+    stored_has_membrane = _dig(source_meta, "has_membrane")
+    if require_conditions and stored_mode is None:
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 保存した系の種別（水系 / 膜系）が記録されていない。"
+            "**いまの設定で作られたものか確認できない**ので使い回さない",
+            "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
+            locus={"row": row_id},
+        )
+    if stored_mode is not None and str(stored_mode) != wanted_mode:
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 保存した系は {stored_mode} 系で作られている"
+            f"（いまの設定は {wanted_mode} 系）。"
+            "**箱の形もバロスタットも違う**ので使い回せない",
+            "別の出力先を指定するか、`membrane.enabled` を戻すこと。"
+            "意図して作り直すなら `--force-rerun prep` を使うこと",
+            locus={"row": row_id, "stored_mode": stored_mode, "config_mode": wanted_mode},
+        )
+    if stored_has_membrane is not None and bool(stored_has_membrane) != (wanted_mode == "membrane"):
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 保存した系の has_membrane={stored_has_membrane} が"
+            f"いまの設定（membrane.enabled={config.membrane.enabled}）と合わない",
+            "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
+            locus={"row": row_id},
+        )
+
+    conditions = SYSTEM_CONDITIONS + (
+        MEMBRANE_CONDITIONS if wanted_mode == "membrane" else WATER_CONDITIONS
+    )
+
     # **必要な条件が復元できなければ再調製する。** レビュー指摘 [P1]:
     # 「欠けたキーを読み飛ばす」ので、記録に無い条件は照合されなかった。
     missing: list[str] = []
-    for key, dotted, where in SYSTEM_CONDITIONS:
+    for key, dotted, where in conditions:
         source = _dig(source_meta, where)
         if not isinstance(source, dict) or key not in source:
             missing.append(dotted)
@@ -144,19 +219,16 @@ def check_prep_conditions_unchanged(
             locus={"row": row_id, "missing": missing},
         )
 
-    for key, dotted, where in SYSTEM_CONDITIONS:
+    for key, dotted, where in conditions:
         source = _dig(source_meta, where)
         if not isinstance(source, dict) or key not in source:
             continue
         was = source[key]
         now = _setting_value(config, dotted)
-        if isinstance(now, float):
-            try:
-                if abs(float(was) - float(now)) < 1e-9:
-                    continue
-            except (TypeError, ValueError):
-                pass
-        elif bool(was) == bool(now):
+        # **型ごとに正しく比べる。** `bool()` に落として比べていたので、
+        # **`bool("POPC") == bool("POPE")` が真**になり、脂質を変えても
+        # 同じ系が再利用された（レビュー指摘 [P1] の膜条件がこれで漏れた）。
+        if _same_value(was, now):
             continue
         raise ReferenceChanged(
             ErrorCode.MANIFEST_MISMATCH,
@@ -171,8 +243,10 @@ def check_prep_conditions_unchanged(
 
 
 __all__ = [
+    "MEMBRANE_CONDITIONS",
     "PREP_CONDITION_KEYS",
     "SYSTEM_CONDITIONS",
+    "WATER_CONDITIONS",
     "ReferenceChanged",
     "check_prep_conditions_unchanged",
     "check_reference_unchanged",

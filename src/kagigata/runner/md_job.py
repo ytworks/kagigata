@@ -34,7 +34,7 @@ from typing import Any
 from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, ExitCode, KagigataError
-from ..files import quarantine_attempt
+from ..files import quarantine_attempt, read_json
 from ..prep.store import SYSTEM_DIRNAME
 from ..stages.md import run_md
 from .rundir import RunDir
@@ -128,26 +128,73 @@ def _install_sigterm_handler() -> None:
     signal.signal(signal.SIGTERM, handler)
 
 
-def _completion_evidence(job_dir: Path) -> str:
+def _trajectory_frames(job_dir: Path) -> int:
+    """この試行の軌道に**実際に入っているフレーム数**。読めなければ 0。
+
+    ファイルがあるかではなく**中身を数える**。レビュー指摘 [P1]: 目標 5 ns・
+    保存間隔 10 ps（予定 500 フレーム）の失敗ジョブで、**実在する 40 フレームの
+    XTC しかなくても `done / 5.0 ns`** を返していた。0 バイトの XTC だけでも
+    同じだった。
+
+    `previous.<n>/` は数えない（退避した別の試行なので、今回の目標の裏づけに
+    ならない）。
+    """
+    segments = sorted(path for path in job_dir.glob("traj.*.xtc") if path.is_file())
+    if not segments:
+        return 0
+    try:
+        import mdtraj
+
+        topology = job_dir / "subset_topology.pdb"
+        if not topology.exists():
+            return 0
+        total = 0
+        for path in segments:
+            if path.stat().st_size == 0:
+                continue
+            total += int(mdtraj.load(str(path), top=str(topology)).n_frames)
+        return total
+    except Exception:
+        return 0
+
+
+def _completion_evidence(job_dir: Path, target_ns: float, save_interval_ps: float) -> str:
     """「目標 ns に達した」ことの**裏づけ**。無ければ空文字。
 
     レビュー指摘 [P1]: `completed_ns` だけを信じて `done` を返していたので、
-    **軌道もチェックポイントも無いジョブが完了として扱われた**。記録は
-    壊れたり（旧版の `gc`、手で消した、ディスク満杯）嘘になったりするが、
-    **軌道は嘘をつかない**。
+    **軌道もチェックポイントも無いジョブが完了として扱われた**。次の巡では
+    「ファイルがあるか」だけを見ていたので、**40 フレームの XTC が 500 フレームの
+    目標の裏づけになっていた**。記録は壊れたり嘘になったりするが、
+    **軌道の中身は嘘をつかない**。
 
-    裏づけとして認めるのは順に:
+    裏づけとして認めるのは:
 
-    1. 軌道セグメントがある（`traj.*.xtc`）
-    2. 再開用の状態がある（`state.xml.gz`。中断から続ける入力）
-    3. この試行の結果記録がある（`md_result.json`。解析が読む成果）
+    1. **今回の試行の軌道が目標時刻まで読める**（フレーム数が予定に足りる）
+    2. 軌道を捨てたあとなら、**確定した解析記録が目標までを覆っている**
+       （`md_result.json` が中断でなく、目標ぶんのフレーム数を記録している）
+
+    `state.xml.gz` は裏づけにしない。**中断した時点の状態**であって、
+    目標に達した証拠ではない（検証した時点からの再開には使える）。
     """
-    if any(job_dir.glob("traj.*.xtc")):
-        return "traj.*.xtc"
-    if (job_dir / "state.xml.gz").exists():
-        return "state.xml.gz"
-    if (job_dir / "md_result.json").exists():
-        return "md_result.json"
+    planned = round(target_ns * 1e6 / (save_interval_ps * 1000.0)) if save_interval_ps > 0 else 0
+    if planned <= 0:
+        return ""
+
+    frames = _trajectory_frames(job_dir)
+    if frames >= planned:
+        return f"traj.*.xtc（{frames} / {planned} フレーム）"
+
+    # 軌道を捨てたあと（`gc --level results`）は、確定した解析記録で代える。
+    result = job_dir / "md_result.json"
+    if result.exists():
+        try:
+            record = read_json(result)
+        except (OSError, ValueError):
+            record = {}
+        interrupted = bool(record.get("interrupted"))
+        recorded = int(record.get("n_frames") or 0)
+        if not interrupted and recorded >= planned:
+            return f"md_result.json（{recorded} / {planned} フレーム）"
     return ""
 
 
@@ -181,7 +228,7 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
         #
         # 裏づけは「軌道がある」か「解析成果が確定している」のどちらか。
         # どちらも無ければ進捗を 0 に戻して全長を計算し直す（古い試行は退避）。
-        evidence = _completion_evidence(job.job_dir)
+        evidence = _completion_evidence(job.job_dir, target_ns, config.md.save_interval_ps)
         if evidence:
             job.write_state(state=str(JobState.DONE))
             return {

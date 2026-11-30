@@ -85,8 +85,8 @@ def build_feature(
     )
 
 
-def rdkit_features(mol: Any) -> dict[int, dict[str, tuple[int, ...]]]:
-    """原子番号 → {feature family: そのフィーチャの全原子}。
+def rdkit_features(mol: Any) -> dict[int, dict[str, tuple[tuple[int, ...], ...]]]:
+    """原子番号 → {feature family: その族のフィーチャ全部（原子数の多い順）}。
 
     疎水接触で「接触した1原子」ではなく「その疎水基全体」の重心を使うために要る。
     1原子だけを使うと、同じ基の別の原子が接触したフレームで点が飛ぶ。
@@ -109,24 +109,30 @@ def rdkit_features(mol: Any) -> dict[int, dict[str, tuple[int, ...]]]:
 
     path = os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
     factory = ChemicalFeatures.BuildFeatureFactory(path)
-    assigned: dict[int, dict[str, tuple[int, ...]]] = {}
+    assigned: dict[int, dict[str, tuple[tuple[int, ...], ...]]] = {}
     for feature in factory.GetFeaturesForMol(mol):
         family = str(feature.GetFamily())
         atoms = tuple(int(index) for index in feature.GetAtomIds())
         for index in atoms:
-            # 同じ族のフィーチャが 2 つ当たることもある（縮環など）。
-            # そのときは**広い方**を採る（点が飛ばないほうが目的に合う）。
+            # **同じ族のフィーチャが複数当たるときは全部残す。** 以前は
+            # 「広い方」を 1 つだけ残していたが、**同じ大きさの環が複数ある
+            # 縮環では原子順で先に当たったものが枠を取る**（`fdef_feature_weights`
+            # で実測したのと同じ壊れ方。レビュー指摘 [P1]）。選ぶのは呼び出し側。
             current = assigned.setdefault(index, {})
-            if len(atoms) > len(current.get(family, ())):
-                current[family] = atoms
+            found = current.get(family, ())
+            if atoms not in found:
+                current[family] = (*found, atoms)
+    for by_family in assigned.values():
+        for family, found in by_family.items():
+            by_family[family] = tuple(sorted(found, key=lambda atoms: (-len(atoms), atoms)))
     _ = Chem  # import の意図を明示（fdef の読み込みに RDConfig と併せて要る）
     return assigned
 
 
 def fdef_feature_weights(
     mol: Any,
-) -> dict[int, dict[str, tuple[tuple[int, ...], tuple[float, ...]]]]:
-    """原子番号 → {feature family: (そのフィーチャの原子, **正規化した重み**)}。
+) -> dict[int, dict[str, tuple[tuple[tuple[int, ...], tuple[float, ...]], ...]]]:
+    """原子番号 → {feature family: ((そのフィーチャの原子, **正規化した重み**), …)}。
 
     **重みが要るのは kagiana と座標を一致させるため。** fdef のフィーチャは
     原子ごとに重みを持ち、RDKit の `GetPos()` は重み付き重心を返す。kagiana は
@@ -144,10 +150,20 @@ def fdef_feature_weights(
     配座で `GetPos()` を呼ぶと、x 成分がその原子の正規化重みになる。
     復元した重みでの重心は RDKit の `GetPos()` と**完全に一致**した（差 0.0）。
 
-    同じ族のフィーチャが複数当たるときは**原子数の多い方**を採る。
-    ベンザミジンのアミジンは `PosIonizable` として `PosN (3,)` と
-    `Guanidine (0,1,3,2)` の両方に当たるが、欲しいのは荷電基全体の点である
-    （片方の窒素を使うとフレームごとに点が飛ぶ。計画 §3.2）。
+    **同じ族のフィーチャが複数当たるときは全部返す（原子数の多い順）。**
+    どれを採るかは相互作用の種で違うので、ここでは絞らない。
+
+    - 荷電基や疎水基では**広いもの**が欲しい。ベンザミジンのアミジンは
+      `PosIonizable` として `PosN (3,)` と `Guanidine (0,1,3,2)` の両方に
+      当たるが、片方の窒素を使うとフレームごとに点が飛ぶ（計画 §3.2）。
+    - 環の積み重なりでは **ProLIF が返した環と完全一致するもの**が欲しい。
+
+    レビュー指摘 [P1]: ここで `(原子, 族)` ごとに 1 候補へ絞っていたため、
+    **同じ大きさの環が複数ある縮環では原子順で先に当たった環が枠を取った**。
+    実測 — トリフェニレンの同一配座で SDF の原子記載順だけを変えると、
+    中央 6 員環の全原子が外周環に取られて中央環が地図から消え、集合が部分
+    一致する隣接環の中心が出て**観測した環の中心から 2.410 Å ずれた**
+    （8 通りのうち 1 通りで発現。つまり原子順しだいで黙って壊れる）。
     """
     import os
 
@@ -165,40 +181,48 @@ def fdef_feature_weights(
     probe = mol.GetConformer(probe_id)
     origin = (0.0, 0.0, 0.0)
     try:
-        best: dict[tuple[int, str], Any] = {}
+        # **候補は絞らずに全部持つ。** 絞るのは呼び出し側の仕事である（下の
+        # docstring にある芳香環の反例）。
+        candidates: dict[tuple[int, str], list[Any]] = {}
         for feature in features:
             family = str(feature.GetFamily())
             atoms = tuple(int(index) for index in feature.GetAtomIds())
             for index in atoms:
-                key = (index, family)
-                if key not in best or len(atoms) > len(best[key][0]):
-                    best[key] = (atoms, feature)
+                entries = candidates.setdefault((index, family), [])
+                if not any(atoms == known for known, _ in entries):
+                    entries.append((atoms, feature))
 
         weights_of: dict[int, tuple[float, ...]] = {}
-        for atoms, feature in best.values():
-            if id(feature) in weights_of:
-                continue
-            recovered: list[float] = []
-            for target in atoms:
-                for index in range(mol.GetNumAtoms()):
-                    probe.SetAtomPosition(index, origin)
-                probe.SetAtomPosition(target, (1.0, 0.0, 0.0))
-                # **キャッシュを消す。** 消さないと最初の配座の点が返る。
+        for entries in candidates.values():
+            for atoms, feature in entries:
+                if id(feature) in weights_of:
+                    continue
+                recovered: list[float] = []
+                for target in atoms:
+                    for index in range(mol.GetNumAtoms()):
+                        probe.SetAtomPosition(index, origin)
+                    probe.SetAtomPosition(target, (1.0, 0.0, 0.0))
+                    # **キャッシュを消す。** 消さないと最初の配座の点が返る。
+                    feature.ClearCache()
+                    recovered.append(float(feature.GetPos(probe_id).x))
+                total = sum(recovered)
+                weights_of[id(feature)] = (
+                    tuple(value / total for value in recovered)
+                    if total > 1e-9
+                    else tuple(1.0 / len(atoms) for _ in atoms)
+                )
                 feature.ClearCache()
-                recovered.append(float(feature.GetPos(probe_id).x))
-            total = sum(recovered)
-            weights_of[id(feature)] = (
-                tuple(value / total for value in recovered)
-                if total > 1e-9
-                else tuple(1.0 / len(atoms) for _ in atoms)
-            )
-            feature.ClearCache()
     finally:
         mol.RemoveConformer(probe_id)
 
-    assigned: dict[int, dict[str, tuple[tuple[int, ...], tuple[float, ...]]]] = {}
-    for (index, family), (atoms, feature) in best.items():
-        assigned.setdefault(index, {})[family] = (atoms, weights_of[id(feature)])
+    assigned: dict[int, dict[str, tuple[tuple[tuple[int, ...], tuple[float, ...]], ...]]] = {}
+    for (index, family), entries in candidates.items():
+        # **原子数の多い順**に並べる（同数は原子番号順）。呼び出し側が
+        # 「広いものを採る」ときに原子順へ依存しないようにするため。
+        ordered = sorted(entries, key=lambda item: (-len(item[0]), item[0]))
+        assigned.setdefault(index, {})[family] = tuple(
+            (atoms, weights_of[id(feature)]) for atoms, feature in ordered
+        )
     return assigned
 
 

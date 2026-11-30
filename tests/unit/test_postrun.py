@@ -1241,10 +1241,13 @@ def test_a_system_prepared_at_another_ph_is_not_reused(tmp_path: Path) -> None:
     # **実際に保存される形**（`system.json`）で渡す。レビュー指摘 [P1]:
     # 呼び出し側が階層を崩していたので、照合側が鍵を見つけられず
     # 黙って読み飛ばしていた。
+    # `mode` と `has_membrane` も実際に保存される（`prep/system.py`）。水系と
+    # 膜系では持っている鍵が違うので、種別は他の条件より先に照合される。
     meta = {
         "n_atoms": 11535,
+        "has_membrane": False,
         "prep": {"ph": 7.4, "keep_waters": False},
-        "provenance": {"solvation": {"padding_a": 10.0, "salt_molar": 0.15}},
+        "provenance": {"solvation": {"mode": "water", "padding_a": 10.0, "salt_molar": 0.15}},
     }
     stored = meta["prep"]
     # 同じ条件なら通る。

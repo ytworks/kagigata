@@ -141,6 +141,9 @@ def build_system(
             "mode": "membrane",
             "lipid": config.membrane.lipid,
             "padding_nm": config.membrane.padding_nm,
+            # **膜系でも塩濃度を残す。** レビュー指摘 [P1]: 水系だけに
+            # 書いていたので、膜系を使い回すときに照合できなかった。
+            "salt_molar": config.md.salt_molar,
             "equilibration_ns": config.membrane.equilibration_ns,
             "exclude_lipid_interactions": config.membrane.exclude_lipid_interactions,
             "forcefields": list(forcefields),

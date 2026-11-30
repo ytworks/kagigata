@@ -123,21 +123,41 @@ def _trajectories_to_delete(row_dir: Path) -> list[tuple[str, Path]]:
     return found
 
 
-def _same_segment(identity: dict[str, Any], known: list[dict[str, Any]]) -> bool:
-    """解析済みのどれかと**同じファイル**か。
+def _match_index(identity: dict[str, Any], known: list[dict[str, Any]], used: set[int]) -> int:
+    """解析済みの記録のうち、**このファイルに対応する 1 件**の添字。無ければ -1。
 
-    **内容のハッシュで照合する。** レビュー指摘 [P1]: 名前と大きさだけで
-    見ていたので、強制再実行で退避した旧試行と同名・同サイズの現行ファイルを
-    区別できず、**未解析の軌道が消えた**（実測: 40 フレームの 2 本はどちらも
-    122,152 バイトで SHA-256 だけが違う）。
+    **一対一で対応させる。** レビュー指摘 [P1]: ハッシュが 1 件一致すれば
+    複数の削除対象が通っていた。実測 — 解析記録にある 40 フレームの
+    `traj.000.xtc` を**別名の `traj.001.xtc` としてコピー**すると（内容が
+    同じなのでハッシュも同じ）、記録 1 件で 2 本とも消えた。軌道を読む側は
+    延べ 80 フレームなのに、解析したのは 40 フレームである。
 
-    記録にハッシュが無い（この項目より前の run）ときは**照合できないので
-    一致とみなさない** — 消す側に倒さない。
+    照合は (相対パス, SHA-256) の両方で見て、**消費した記録は再利用しない**:
+
+    1. パスと内容がともに一致（本来の対応）
+    2. 内容だけ一致（名前が変わったが同じファイル。まだ使われていない記録）
+
+    記録にハッシュが無い（この項目より前の run）ときは照合できないので
+    一致とみなさない — **消す側に倒さない**。
     """
     digest = str(identity.get("sha256") or "")
     if not digest:
-        return False  # 現物が読めない。消さない。
-    return any(str(item.get("sha256") or "") == digest for item in known)
+        return -1  # 現物が読めない。消さない。
+    path = str(identity.get("path") or identity.get("name") or "")
+    for index, item in enumerate(known):
+        if index in used:
+            continue
+        if (
+            str(item.get("sha256") or "") == digest
+            and str(item.get("path") or item.get("name") or "") == path
+        ):
+            return index
+    for index, item in enumerate(known):
+        if index in used:
+            continue
+        if str(item.get("sha256") or "") == digest:
+            return index
+    return -1
 
 
 def _unanalysed_segments(row_dir: Path, coverage: dict[str, Any]) -> list[str]:
@@ -151,17 +171,26 @@ def _unanalysed_segments(row_dir: Path, coverage: dict[str, Any]) -> list[str]:
     """
     declared = coverage.get("segments") or {}
     problems: list[str] = []
+    # **記録は一度しか使えない。** run ごとに「使った記録の添字」を持ち、
+    # 同じ記録で 2 本目を通さない（レビュー指摘 [P1]: 同内容の別名コピーで
+    # 延べ 80 フレームの軌道が 40 フレームの記録 1 件で消えた）。
+    used_by_run: dict[str, set[int]] = {}
     for run_id, path in _trajectories_to_delete(row_dir):
         known = declared.get(run_id)
         if not known:
             problems.append(f"{run_id}/{path.name}: このセグメントは解析していない")
             continue
         identity = segment_identity(path, row_dir)
-        if not _same_segment(identity, known):
+        used = used_by_run.setdefault(run_id, set())
+        index = _match_index(identity, known, used)
+        if index < 0:
             problems.append(
-                f"{run_id}/{identity.get('path', path.name)}: 解析したセグメントと一致しない"
-                "（名前と大きさが同じでも内容が違えば別のファイルである）"
+                f"{run_id}/{identity.get('path', path.name)}: 解析した"
+                "セグメントと一対一で対応しない"
+                "（内容が同じでも、記録 1 件で 2 本を消すことはできない）"
             )
+            continue
+        used.add(index)
     return problems
 
 

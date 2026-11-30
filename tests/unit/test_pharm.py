@@ -727,7 +727,8 @@ def test_the_weighted_point_differs_from_the_plain_centroid() -> None:
     found = next(
         by_family["ZnBinder"] for by_family in features.values() if "ZnBinder" in by_family
     )
-    atoms, weights = found
+    # 候補は原子数の多い順に全部来る（原子順への依存を断つため）。
+    atoms, weights = found[0]
 
     weighted = np.asarray(weights) @ coordinates[list(atoms)]
     plain = coordinates[list(atoms)].mean(axis=0)
@@ -1583,3 +1584,142 @@ def test_cooccurrence_does_not_leak_across_poses() -> None:
     )
     # pose_1 の表では 2 点（共起する）。
     assert len(select_points(rows, 4, cooccurrence_from_records(everything, "pose_1"))) == 2
+
+
+def test_the_ring_point_does_not_depend_on_the_sdf_atom_order() -> None:
+    """**退行テスト。原子記載順しだいで隣の環の中心が出ていた。**
+
+    レビュー指摘 [P1]: トリフェニレンの同一配座で SDF の原子記載順だけを
+    変えると、中央 6 員環への `FaceToFace` 接触で**隣接環の中心が出力され、
+    観測した環の中心から 2.410 Å ずれた**。
+
+    原因は `pharm/features.py` が `(原子, 族)` ごとに 1 候補へ絞っていたこと。
+    トリフェニレンの芳香環は 4 つとも 6 原子なので「広い方を採る」が効かず、
+    **原子順で先に当たった環が枠を取る**。中央環の全原子が外周環に取られると
+    中央環が地図から消え、集合が部分一致する隣接環が選ばれる。
+
+    直し方は 2 つで対になっている: 候補を全部持ち、**完全一致するものだけ**
+    から座標を出す。だから原子順を変えても同じ中心が出る。
+    """
+    import os
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.fdef_points import _fdef_features_by_atom, _point_for
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.pharm.mapping import PointRule
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    base = Chem.AddHs(Chem.MolFromSmiles("c1ccc2c(c1)c1ccccc1c1ccccc21"))
+    assert AllChem.EmbedMolecule(base, randomSeed=11) == 0
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    # 原子順だけが違う同じ配座を並べる。**順 1 が修正前の反例**（2.410 Å）。
+    for seed in range(8):
+        order = list(range(base.GetNumAtoms()))
+        np.random.default_rng(seed).shuffle(order)
+        molecule = Chem.RenumberAtoms(base, order)
+        coordinates = molecule.GetConformer().GetPositions()
+
+        aromatic = [f for f in factory.GetFeaturesForMol(molecule) if f.GetFamily() == "Aromatic"]
+        assert len(aromatic) == 4
+        # 中央環 = 他の環と共有する原子が最も多いもの。
+        rings = [set(f.GetAtomIds()) for f in aromatic]
+        central = max(
+            aromatic,
+            key=lambda f: sum(
+                len(set(f.GetAtomIds()) & ring) for ring in rings if ring != set(f.GetAtomIds())
+            ),
+        )
+
+        template = _Template()
+        template.molecule = molecule
+        template.parent_indices = np.arange(molecule.GetNumAtoms())
+        features = _fdef_features_by_atom(template)
+
+        # ProLIF は積み重なった環の全原子を返す。
+        observation = Observation(
+            frame=0,
+            interaction="FaceToFace",
+            protein_chain="A",
+            protein_resseq=56,
+            protein_resname="PHE",
+            ligand_atoms=tuple(int(index) for index in central.GetAtomIds()),
+            protein_atoms=(0,),
+        )
+        is_hydrogen = np.array([a.GetSymbol() == "H" for a in molecule.GetAtoms()])
+        found = _point_for(
+            PointRule.RING_CENTROID, coordinates, observation, is_hydrogen, features, "Aromatic"
+        )
+        assert found is not None
+        point, family = found
+        assert family == "Aromatic"
+        gap = float(np.linalg.norm(np.asarray(point) - np.array(list(central.GetPos()))))
+        assert gap < 1e-6, f"原子順 {seed}: 観測した環の中心から {gap:.3f} Å ずれている"
+
+
+def test_a_ring_contact_without_an_exact_fdef_match_leaves_the_query() -> None:
+    """完全一致が無いときは**点を出さない**（接触記録は残る）。
+
+    近さで選ぶと、集合がずれた環でも最良なら通ってしまう。それが上の
+    2.410 Å の反例だったので、一致しないものは族名を返さず、
+    `point_from_fdef=False` として検索用の必須点から外す。
+    """
+    import os
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.fdef_points import _fdef_features_by_atom, _fdef_point, _point_for
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.pharm.mapping import PointRule
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccc2c(c1)c1ccccc1c1ccccc21"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=11) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+
+    rings = [
+        set(f.GetAtomIds())
+        for f in factory.GetFeaturesForMol(molecule)
+        if f.GetFamily() == "Aromatic"
+    ]
+    # 縮環系の全原子 — どの fdef フィーチャとも一致しない集合。
+    fused = tuple(sorted(set().union(*rings)))
+    observation = Observation(
+        frame=0,
+        interaction="FaceToFace",
+        protein_chain="A",
+        protein_resseq=56,
+        protein_resname="PHE",
+        ligand_atoms=fused,
+        protein_atoms=(0,),
+    )
+    assert _fdef_point(coordinates, observation, features, "Aromatic", True) is None
+
+    is_hydrogen = np.array([a.GetSymbol() == "H" for a in molecule.GetAtoms()])
+    found = _point_for(
+        PointRule.RING_CENTROID, coordinates, observation, is_hydrogen, features, "Aromatic"
+    )
+    assert found is not None, "接触は実在するので行は残る"
+    # 族名が空 = fdef 由来ではない = クエリの必須点に入らない。
+    assert found[1] == ""

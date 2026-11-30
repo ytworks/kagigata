@@ -31,9 +31,15 @@ from .fingerprint import Observation
 #: fdef のフィーチャ 1 つ: (原子, 正規化した重み)。
 FdefFeature = tuple[tuple[int, ...], tuple[float, ...]]
 
+#: 1 つの原子・1 つの族に当たるフィーチャ**全部**（原子数の多い順）。
+#:
+#: 1 候補に絞ったものを渡していたとき、トリフェニレンの中央環が原子順しだいで
+#: 落ちた（`pharm/features.py` の反例）。選ぶのはここの仕事である。
+FdefCandidates = tuple[FdefFeature, ...]
 
-def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, FdefFeature]]:
-    """リガンドの原子番号（部分集合トポロジ）→ {feature family: (原子, 重み)}。
+
+def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, FdefCandidates]]:
+    """リガンドの原子番号（部分集合トポロジ）→ {feature family: ((原子, 重み), …)}。
 
     **点の座標を kagiana と一致させるためのもの。** レビュー指摘 [P1]:
     `PointRule.FEATURE_CENTROID` は「その原子が属する RDKit フィーチャ全体の
@@ -71,15 +77,21 @@ def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, FdefFeat
     if molecule.GetNumAtoms() != len(parents):
         return {}
     to_parent = [int(value) for value in parents]
-    return {
-        to_parent[index]: {
-            family: (tuple(to_parent[atom] for atom in atoms), weights)
-            for family, (atoms, weights) in by_family.items()
-            if all(atom < len(to_parent) for atom in atoms)
-        }
-        for index, by_family in local.items()
-        if index < len(to_parent)
-    }
+    mapped: dict[int, dict[str, FdefCandidates]] = {}
+    for index, by_family in local.items():
+        if index >= len(to_parent):
+            continue
+        for family, found in by_family.items():
+            # **候補は全部写す。** ここで落とすと、どれを採るかの判断が
+            # 原子順に左右される（トリフェニレンの中央環）。
+            usable = tuple(
+                (tuple(to_parent[atom] for atom in atoms), weights)
+                for atoms, weights in found
+                if all(atom < len(to_parent) for atom in atoms)
+            )
+            if usable:
+                mapped.setdefault(to_parent[index], {})[family] = usable
+    return mapped
 
 
 #: 幾何に使う fdef 族の優先順。出力の語彙は変えない（kagiana が読む族名のまま）。
@@ -96,7 +108,7 @@ GEOMETRY_FAMILIES: dict[str, tuple[str, ...]] = {
 def _fdef_point(
     coordinates: np.ndarray,
     observation: Observation,
-    features_by_atom: dict[int, dict[str, FdefFeature]],
+    features_by_atom: dict[int, dict[str, FdefCandidates]],
     family: str,
     match_observed_set: bool = False,
 ) -> tuple[np.ndarray, str] | None:
@@ -112,11 +124,19 @@ def _fdef_point(
     疎水・イオン性・アクセプタでは ProLIF が接触した 1〜2 原子を返すので、
     官能基全体に広げるのが目的である（点が飛ばない。計画 §3.2）。
 
-    `match_observed_set=True`: **観測した原子集合に最も近いもの**を採る。
-    環の積み重なりでは ProLIF が**環の全原子**を返すので、原子数で選ぶと
+    `match_observed_set=True`: **観測した原子集合と完全に一致するもの**だけを
+    採る。環の積み重なりでは ProLIF が**環の全原子**を返すので、原子数で選ぶと
     縮環で誤る。実測 — インドールの 5 員環の接触（原子 3,4,5,6,7）に対し、
     6 員環（0,1,2,3,7,8）のほうが原子数が多いので選ばれ、点が**5 員環の
     中心から 2.15 Å**ずれていた（レビュー指摘 [P1]）。
+
+    **近さ（Jaccard）で選ぶのでは足りない。** レビュー指摘 [P1]: 一致度で
+    選ぶようにしたあとも、トリフェニレンの中央 6 員環への接触で**隣接環の
+    中心が出て 2.410 Å ずれた**（SDF の原子記載順を変えたときだけ発現）。
+    部分一致でも最良なら採ってしまうので、集合がずれた環が通る。
+    **完全一致が無いなら点を出さない。** 接触そのものは実在するので記録は
+    残り（呼び出し側が接触原子の重心に落とす）、族名を返さないことで
+    検索用の必須点からは外れる。
     """
     wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
     observed = {int(index) for index in observation.ligand_atoms}
@@ -129,15 +149,17 @@ def _fdef_point(
             found = by_family.get(name)
             if not found:
                 continue
-            atoms = set(found[0])
-            if match_observed_set:
-                # 観測した集合との一致度（Jaccard）。環はこれで選ぶ。
-                union = observed | atoms
-                score = len(observed & atoms) / len(union) if union else 0.0
-            else:
-                score = float(len(atoms))
-            if score > chosen_score:
-                chosen, chosen_family, chosen_score = found, name, score
+            for candidate in found:
+                atoms = set(candidate[0])
+                if match_observed_set:
+                    # **完全一致のみ。** 部分一致を許すと隣の環が通る。
+                    if atoms != observed:
+                        continue
+                    score = 1.0
+                else:
+                    score = float(len(atoms))
+                if score > chosen_score:
+                    chosen, chosen_family, chosen_score = candidate, name, score
             break
     if chosen is None:
         return None
@@ -150,7 +172,7 @@ def _fdef_point(
 
 def _family_present(
     observation: Observation,
-    features_by_atom: dict[int, dict[str, FdefFeature]] | None,
+    features_by_atom: dict[int, dict[str, FdefCandidates]] | None,
     family: str,
 ) -> bool:
     """参加原子のどれかに、**その族の** fdef フィーチャがあるか。
@@ -174,7 +196,7 @@ def _point_for(
     coordinates: np.ndarray,
     observation: Observation,
     is_hydrogen: np.ndarray,
-    features_by_atom: dict[int, dict[str, FdefFeature]] | None = None,
+    features_by_atom: dict[int, dict[str, FdefCandidates]] | None = None,
     family: str = "",
 ) -> tuple[np.ndarray, str] | None:
     """1 フレームぶんの点と、**その座標を計算した fdef の族**。
