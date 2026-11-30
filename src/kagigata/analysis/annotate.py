@@ -86,12 +86,15 @@ def annotate(
     # 補った証拠」にしていたので、旧形式（対応表が無く対応が曖昧）のレプリカを
     # 先にするだけで `rebuilt_region` が付いた（入力重原子も調製内容も同じ）。
     # 曖昧な run は証拠にしない。どの run も裏づけられなければ印を付けない。
-    trusted = _run_with_trusted_map(runs if runs is not None else [first_run])
-    rebuilt = (
-        _rebuilt_residues(trusted, chain_of, element_of, identity_of)
-        if trusted is not None
-        else set()
-    )
+    #
+    # **採用した run を全部見て、確定した分を入力残基 ID で束ねる。**
+    # レビュー指摘 [P2]: 裏づけのある run の**先頭 1 本**で決めていたので、
+    # 原子番号表だけの旧形式 v1 を先に読むと、v2 が確定している補完 SG の印が
+    # 消えた（実測: `R:CYS106A–L:CYS507` の行が v2→v1 で True、v1→v2 で
+    # False。後者は `rebuilt_region=True` が 0 行）。
+    rebuilt: set[str] = set()
+    for trusted in _runs_with_trusted_map(runs if runs is not None else [first_run]):
+        rebuilt |= _rebuilt_residues(trusted, chain_of, element_of, identity_of)
     terminals, titratable = _residue_context(first_run, chain_of, identity_of)
 
     for item in ranked:
@@ -360,13 +363,19 @@ def _input_chain_terminals(run: Any) -> set[str]:
     return found
 
 
-def _run_with_trusted_map(runs: list[Any]) -> Any | None:
-    """原子対応が**曖昧でない** run。無ければ `None`。
+def _runs_with_trusted_map(runs: list[Any]) -> list[Any]:
+    """原子対応が**曖昧でない** run を全部返す。無ければ空。
 
     `runner/restore.py` が `provenance` に残す記録で判断する。対応表
     （`subset_atoms.json`）を継いだ run は全原子が一意に対応する。鍵で
     引き直した run は曖昧な原子があり得るので、補完の証拠には使わない。
+
+    **調製時の所属を記録した run（`prep_residues`）を優先する。**
+    レビュー指摘 [P2]: 原子番号表だけの旧形式 v1 も「裏づけのある run」なので、
+    v1 を先に読むと、所属まで記録した v2 の確定内容が使われなかった。
+    所属の記録は、番号表だけでは決まらない補完原子の帰属を決められる。
     """
+    found: list[Any] = []
     for run in runs:
         frame = getattr(run, "input_frame", None)
         if frame is None:
@@ -375,8 +384,9 @@ def _run_with_trusted_map(runs: list[Any]) -> Any | None:
         if int(provenance.get("n_subset_ambiguous") or 0):
             continue
         if "subset_atoms.json" in str(provenance.get("note") or ""):
-            return run
-    return None
+            found.append(run)
+    recorded = [run for run in found if _prep_identities_of(run)]
+    return recorded or found
 
 
 def _residue_key_in_residue(

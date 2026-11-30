@@ -1142,7 +1142,7 @@ def test_the_rebuilt_flag_does_not_depend_on_the_replica_order() -> None:
     """
     import numpy as np
 
-    from kagigata.analysis.annotate import _run_with_trusted_map
+    from kagigata.analysis.annotate import _runs_with_trusted_map
     from kagigata.frame.inputframe import InputFrame
 
     def run(name: str, note: str, ambiguous: int) -> Any:
@@ -1160,10 +1160,10 @@ def test_the_rebuilt_flag_does_not_depend_on_the_replica_order() -> None:
     legacy = run("old", "記録が無いので鍵で引き直した（…2 原子は対応させていない）", 2)
 
     # どちらの順でも、裏づけのある run が選ばれる。
-    assert _run_with_trusted_map([trusted, legacy]) is trusted
-    assert _run_with_trusted_map([legacy, trusted]) is trusted
-    # 裏づけのある run が無ければ `None`（印を付けない）。
-    assert _run_with_trusted_map([legacy]) is None
+    assert _runs_with_trusted_map([trusted, legacy]) == [trusted]
+    assert _runs_with_trusted_map([legacy, trusted]) == [trusted]
+    # 裏づけのある run が無ければ空（印を付けない）。
+    assert _runs_with_trusted_map([legacy]) == []
 
 
 def test_both_sides_of_a_query_point_are_checked_against_the_input(tmp_path: Path) -> None:
@@ -1346,21 +1346,54 @@ def test_an_old_record_without_icodes_does_not_pick_the_same_numbered_neighbour(
         {**old, "protein_icode": "", "ligand_icode": ""}, table, icode_trusted=False
     )
 
-    # 同じ番号に候補が 1 つだけなら、旧成果物でも確定できる。
-    single = tmp_path / "single.pdb"
-    single.write_text(
+    # **候補が 1 つに絞れても、それが表示している残基でなければ認めない。**
+    #
+    # レビュー指摘 [P1]（15 巡目）: 候補が一意なら通す実装にしたので、入力が
+    # `L:GLU521` と `L:ARG521A` のとき、一意に照合できたのは 521A なのに
+    # 対応表には旧行のまま **`ARG521`** と書いた（入力の 521 は GLU）。
+    unique = tmp_path / "unique.pdb"
+    unique.write_text(
         _pdb_lines(
             [
-                ("R", 119, " ", "TYR", "OH"),
-                ("L", 524, "A", "PHE", "N"),
-                ("L", 524, "A", "PHE", "H"),
+                ("R", 121, " ", "ASN", "ND2"),
+                ("L", 521, " ", "GLU", "OE1"),
+                ("L", 521, "A", "ARG", "NE"),
+                ("L", 521, "A", "ARG", "NH1"),
             ]
         ),
         encoding="utf-8",
     )
-    only = input_atoms_of(str(single))
+    only = input_atoms_of(str(unique))
     assert only is not None
-    assert _atoms_exist_in_input(old, only)
+    arg = {
+        "protein_chain": "R",
+        "protein_resseq": 121,
+        "protein_resname": "ASN",
+        "protein_atoms": "ND2",
+        "ligand_chain": "L",
+        "ligand_resseq": 521,
+        "ligand_resname": "ARG",
+        "ligand_atom_names": "NE;NH1",
+    }
+    assert not _atoms_exist_in_input(arg, only), "表示が ARG521 のまま通っている"
+    # 挿入コードまで表示している現行版の行は通る（同じ点が 521A として残る）。
+    assert _atoms_exist_in_input({**arg, "protein_icode": "", "ligand_icode": "A"}, only)
+
+    # 挿入コードの違う候補が無ければ、旧成果物でも表示どおりに確定できる。
+    plain = tmp_path / "plain.pdb"
+    plain.write_text(
+        _pdb_lines(
+            [
+                ("R", 119, " ", "TYR", "OH"),
+                ("L", 524, " ", "PHE", "N"),
+                ("L", 524, " ", "PHE", "H"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    without_icodes = input_atoms_of(str(plain))
+    assert without_icodes is not None
+    assert _atoms_exist_in_input(old, without_icodes)
 
     # 挿入コードを記録する現行版では、列の値をそのまま使う（絞り込みに落ちない）。
     new = {**old, "protein_icode": "", "ligand_icode": "A"}
@@ -1507,3 +1540,105 @@ def test_the_rebuilt_flag_follows_the_prep_record_of_the_judged_replica(tmp_path
         f"補完の印が隣の残基に付いている: {sorted(rebuilt)}"
     )
     assert residue_key("R", 106) not in rebuilt
+
+
+def test_the_rebuilt_flag_survives_a_v1_record_read_first(tmp_path: Path) -> None:
+    """**退行テスト。原子番号表だけの旧 v1 を先に読むと補完の印が消えた。**
+
+    レビュー指摘 [P2]（15 巡目）: 裏づけのある run の**先頭 1 本**で決めて
+    いたので、`prep_residues` を持たない旧形式 v1（`system_indices` だけ）が
+    先に来ると、所属まで記録した v2 の確定内容が使われなかった。実測 —
+    `R:CYS106A–L:CYS507` の行は **v2→v1 で True、v1→v2 で False**
+    （後者は `rebuilt_region=True` が 0 行）。隣の CYS106 はどちらも False。
+
+    この対照を手元で再現したときの値（`spikes/out/r15_p2.py`）:
+    修正前は `v1→v2` で採用が v1・補完残基が空、修正後は両順序で
+    採用が v2・`R:106A` のみ。
+
+    直し方は、採用した run を**全部**見て、それぞれの記録から確定した分を
+    入力残基 ID で束ねること。所属を記録した run を優先する。
+    """
+    import json
+
+    import numpy as np
+
+    from kagigata.analysis.annotate import _rebuilt_residues, _runs_with_trusted_map
+    from kagigata.analysis.residue_metrics import residue_key
+    from kagigata.frame.inputframe import InputFrame
+    from kagigata.frame.subset import SUBSET_ATOMS_JSON
+
+    # 入力 PDB: 106A の SG だけが無い（調製で補われる原子）。
+    input_pdb = tmp_path / "input.pdb"
+    input_pdb.write_text(
+        _pdb_lines(
+            [
+                ("R", 106, " ", "CYS", "CA"),
+                ("R", 106, " ", "CYS", "SG"),
+                ("R", 106, "A", "CYS", "CA"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    # 部分集合トポロジ: 挿入コードが落ちるので 4 原子が 1 残基に見える。
+    subset_text = _pdb_lines(
+        [
+            ("R", 106, " ", "CYS", "CA"),
+            ("R", 106, " ", "CYS", "SG"),
+            ("R", 106, " ", "CYS", "CA"),
+            ("R", 106, " ", "CYS", "SG"),
+        ]
+    )
+
+    def replica(name: str, *, with_prep: bool) -> Any:
+        job = tmp_path / name
+        job.mkdir()
+        (job / "subset.pdb").write_text(subset_text, encoding="utf-8")
+        payload: dict[str, Any] = {
+            "format": 2 if with_prep else 1,
+            "n_atoms": 4,
+            "system_indices": [0, 1, 2, 3],
+        }
+        if with_prep:
+            payload["prep_residues"] = [
+                ["R", 106, "", "CYS", "CA"],
+                ["R", 106, "", "CYS", "SG"],
+                ["R", 106, "A", "CYS", "CA"],
+                ["R", 106, "A", "CYS", "SG"],
+            ]
+        (job / SUBSET_ATOMS_JSON).write_text(json.dumps(payload), encoding="utf-8")
+        frame = InputFrame(
+            input_pdb=str(input_pdb),
+            input_pdb_sha256="",
+            atom_map={0: 0, 1: 1, 2: 2},
+            input_positions=np.zeros((3, 3)),
+            n_topology_atoms=4,
+            provenance={
+                "note": "subset_atoms.json と調製時の対応を継いだ",
+                "n_subset_ambiguous": 0,
+            },
+        )
+        return type(
+            "R",
+            (),
+            {"run_id": name, "input_frame": frame, "topology": str(job / "subset.pdb")},
+        )()
+
+    v1, v2 = replica("v1", with_prep=False), replica("v2", with_prep=True)
+
+    def rebuilt_for(order: list[Any]) -> set[str]:
+        """`annotate` が行う束ね方（採用した run の論理和）。"""
+        found: set[str] = set()
+        for run in _runs_with_trusted_map(order):
+            found |= _rebuilt_residues(
+                run,
+                chain_of=lambda atom: "R",
+                element_of=lambda atom: str(getattr(atom, "name", ""))[:1],
+            )
+        return found
+
+    for order, label in (([v2, v1], "v2→v1"), ([v1, v2], "v1→v2")):
+        found = rebuilt_for(order)
+        assert found == {residue_key("R", 106, "A")}, f"{label}: {sorted(found)}"
+    # 所属を記録した run を優先する（どちらの順でも）。
+    assert [run.run_id for run in _runs_with_trusted_map([v1, v2])] == ["v2"]
+    assert [run.run_id for run in _runs_with_trusted_map([v2, v1])] == ["v2"]

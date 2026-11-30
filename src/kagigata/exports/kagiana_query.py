@@ -111,12 +111,21 @@ def _side_exists_in_input(
 ) -> bool:
     """片側（受容体またはリガンド）の残基と構成原子が入力 PDB に実在するか。
 
-    `icode_known` が偽のとき、空の挿入コードは「無い」ではなく **「不明」**
-    として扱う。レビュー指摘 [P1]: 挿入コードを記録しない旧成果物
-    （解析版 18・フレーム形式 v6）の `L:PHE524, H;N` を空欄として引くと、
-    同名・同構成の `L:524` で照合が通った。点から入力 PDB の N までの距離は
-    表示した **524 で 3.6612 Å**、**524A で 0.0024 Å**（実測）。同じ鎖・番号の
-    候補を残基名と重原子で絞り、**一意に決まるときだけ**認める。
+    照合するのは**行が表示している残基 ID そのもの**で、`icode_known` が偽の
+    ときはさらに「同じ鎖・番号の他の挿入コードでは通らない」ことを要求する。
+
+    レビュー指摘 [P1]: 挿入コードを記録しない旧成果物（解析版 18・フレーム
+    形式 v6）の `L:PHE524, H;N` を空欄として引くと、同名・同構成の `L:524` で
+    照合が通った。点から入力 PDB の N までの距離は、表示した **524 で
+    3.6612 Å**、**524A で 0.0024 Å**（実測）。
+
+    **候補の絞り込みを「表示する ID の照合」の代わりにしてはいけない。**
+    同指摘（続き）: 候補が一意に決まれば通す実装にしたので、入力が
+    `L:GLU521` と `L:ARG521A` のとき、一意に照合できたのは 521A なのに
+    対応表には旧行のまま **`ARG521`** と書いた（入力の 521 は GLU）。
+    一意に決まった ID と表示する ID が**一致する**候補だけを認める。
+    旧成果物の帰属を書き換えて「直した」ように見せることはしない — 束ね方も
+    占有率もその誤った帰属の下で計算されているので、案内するのは再解析である。
     """
     try:
         number = int(str(resseq or "0"))
@@ -136,10 +145,6 @@ def _side_exists_in_input(
         for name in str(atom_names or "").split(";")
         if name.strip() and not _is_hydrogen_name(name, wanted_resname)
     ]
-    if icode_known:
-        keys = [(chain_id, number, str(icode or "").strip())]
-    else:
-        keys = [key for key in input_atoms if key[0] == chain_id and key[1] == number]
 
     def matches(key: tuple[str, int, str]) -> bool:
         entry = input_atoms.get(key)
@@ -150,8 +155,18 @@ def _side_exists_in_input(
             return False  # 残基の種類が違う（`L:521` は GLU、点は ARG と言っている）
         return all(name in present for name in names)
 
-    # 候補が 2 つ以上通るのは「どちらか決まらない」ことで、実在の証明ではない。
-    return sum(1 for key in keys if matches(key)) == 1
+    # **行が表示している残基でまず照合する。** ここを候補検索に置き換えると、
+    # 別の挿入コードの残基で通ったことを、表示した残基の裏づけにしてしまう。
+    shown = (chain_id, number, str(icode or "").strip())
+    if not matches(shown):
+        return False
+    if icode_known:
+        return True
+    # 挿入コードが不明なら、他の挿入コードでも通る時点で「どちらか決まらない」。
+    return not any(
+        key != shown and key[0] == chain_id and key[1] == number and matches(key)
+        for key in input_atoms
+    )
 
 
 def _atoms_exist_in_input(
