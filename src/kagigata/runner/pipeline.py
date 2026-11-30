@@ -179,7 +179,17 @@ def trajectory_inputs(
                 run_id=job.job_id,
                 topology=topology,
                 # MDAnalysis は軌道のリストを受けるので、セグメントは論理的に連結できる。
-                trajectory=segments[0] if len(segments) == 1 else segments,  # type: ignore[arg-type]
+                #
+                # **`str` に直して渡す。** `Path` のリストを渡すと MDAnalysis が
+                # 形式を判定できず落ちる（実測: `Cannot find an appropriate
+                # coordinate reader for file '[PosixPath(...), PosixPath(...)]'`）。
+                # 1 本のときは `Path` でも通るので、**再開してセグメントが 2 本に
+                # なった run だけが落ちていた** — つまりこの経路は一度も通って
+                # いなかった。中断・再開は製品の中核機能なので、そこが解析できない
+                # のは致命的だった。
+                trajectory=(
+                    str(segments[0]) if len(segments) == 1 else [str(path) for path in segments]
+                ),  # type: ignore[arg-type]
                 ligand_chains=pose.ligand_chains,
                 protein_chains=pose.receptor_chains,
                 ligand_is_protein=pose.ligand.is_protein,
@@ -281,20 +291,108 @@ def run_row(
 
     inputs = trajectory_inputs(poses, jobs, config)
     if not inputs:
-        # **科学的に空とクラッシュを区別する。** 呼び出し側が分岐できる必要がある。
-        raise PipelineError(
-            ErrorCode.NO_STABLE_POSE,
-            f"{row.row_id}: 解析できる MD が 1 本も無い"
-            f"（完了 {md_summary['n_done']} / 失敗 {md_summary['n_failed']} /"
-            f" 中断 {md_summary['n_interrupted']}）",
-            "ジョブのログ（`kagigata status --output DIR` が場所を返す）を見ること。"
-            "中断なら同じコマンドで再開できる",
-            details={"md": md_summary},
-        )
+        raise _no_inputs_error(row, md_summary)
 
     result = analyse_and_export(row, poses, inputs, config, run_dir, md_summary)
     result["seconds"] = round(time.perf_counter() - started, 1)
     return result
+
+
+#: ジョブのログに出たら「環境の失敗」と見なす文字列。
+#:
+#: **全部実測で踏んだ。** barnase の検証中に GPU 7 が使用率 100%・メモリ 0 MiB・
+#: プロセス 0 で固まり（`PROGRESS.md` が記録している Xid 後の症状）、
+#: cuPotential のカーネルが `unspecified launch failure` で落ちた。
+CUDA_FAILURE_SIGNATURES = (
+    "unspecified launch failure",
+    "CUDA_ERROR_LAUNCH_FAILED",
+    "CUDA_ERROR_ILLEGAL_ADDRESS",
+    "CUDA_ERROR_OUT_OF_MEMORY",
+    "does not support all required kernels",
+    "CUDA error",
+    "cuStreamSynchronize",
+    "no CUDA-capable device",
+)
+
+
+def _job_log_tail(entry: dict[str, Any], limit: int = 4000) -> str:
+    """失敗したジョブのログの末尾。分類の根拠にする。"""
+    path = entry.get("log")
+    if not path:
+        return ""
+    try:
+        text = Path(str(path)).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[-limit:]
+
+
+def _no_inputs_error(row: Row, md_summary: dict[str, Any]) -> PipelineError:
+    """解析できる軌道が無いときのエラー。**理由で分類する。**
+
+    計画 §5 が要求しているのはこれである —「全ポーズ棄却時は専用終了コードで
+    『安定ポーズなし』を返す。**AI 呼び出し側が「クラッシュ」と「科学的に空」を
+    区別できる必要がある**」。
+
+    **実測で踏んだ症状。** GPU が固まって MD が落ちたのに `no_stable_pose` と
+    報告された。barnase–barstar は**剛直界面の陽性対照**なので、エージェントが
+    読めば「安定な複合体を作らない」と結論する — 真実の逆である。
+
+    したがって:
+
+    - ジョブが CUDA / ドライバの失敗で落ちた → **環境の失敗**（科学的結論ではない）
+    - 中断されている → 再開できる（科学的結論ではない）
+    - ジョブは完走したが解析できる軌道が無い → **ここで初めて** `no_stable_pose`
+    """
+    failed = list(md_summary.get("failed") or [])
+    n_done = int(md_summary.get("n_done") or 0)
+    n_interrupted = int(md_summary.get("n_interrupted") or 0)
+    counts = f"（完了 {n_done} / 失敗 {md_summary.get('n_failed')} / 中断 {n_interrupted}）"
+
+    cuda_hits: list[str] = []
+    for entry in failed:
+        tail = _job_log_tail(entry)
+        for signature in CUDA_FAILURE_SIGNATURES:
+            if signature in tail:
+                cuda_hits.append(f"{entry.get('job_id')}: {signature}")
+                break
+    if cuda_hits:
+        return PipelineError(
+            ErrorCode.CUDA_PLATFORM_UNAVAILABLE,
+            f"{row.row_id}: MD が CUDA の失敗で落ちた{counts}。"
+            f"**これは科学的な結論ではない** — {'; '.join(cuda_hits[:3])}",
+            "GPU が壊れている疑いがある。`kagigata doctor --require-cuda` で"
+            "実際に積分できるかを確かめ、別の GPU を `--gpu-ids` に指定して再実行すること"
+            "（使用率 100% かつメモリ 0 MiB かつプロセス 0 は、固まった GPU の症状）",
+            details={"md": md_summary, "cuda_failures": cuda_hits},
+        )
+
+    if n_interrupted:
+        return PipelineError(
+            ErrorCode.RESUME_STATE_MISSING,
+            f"{row.row_id}: 解析できる MD が無く、{n_interrupted} 本が中断されている"
+            f"{counts}。**これは科学的な結論ではない**",
+            "同じコマンドで再開すること（完了した MD は再実行しない）",
+            details={"md": md_summary},
+        )
+
+    if failed:
+        return PipelineError(
+            ErrorCode.MD_FAILED,
+            f"{row.row_id}: MD が全部失敗した{counts}。**これは科学的な結論ではない**",
+            "ジョブのログ（`kagigata status --output DIR` が場所を返す）を見ること",
+            details={"md": md_summary},
+        )
+
+    # ここまで来たら、ジョブは完走したのに解析できる軌道が無い。**科学的に空**。
+    return PipelineError(
+        ErrorCode.NO_STABLE_POSE,
+        f"{row.row_id}: MD は完走したが、解析できる軌道が 1 本も無い{counts}。"
+        "ポーズが品質管理で棄却されたか、軌道が捨てられている",
+        "`kagigata status --output DIR` で棄却の理由を見ること。"
+        "`gc --level results` で軌道を捨てていないかも確かめること",
+        details={"md": md_summary},
+    )
 
 
 def analyse_and_export(

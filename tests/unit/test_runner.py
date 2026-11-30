@@ -760,3 +760,128 @@ def test_more_gpus_still_help_when_there_are_more_jobs() -> None:
     assert two.hours == pytest.approx(one.hours / 2, rel=0.01), (
         f"GPU を 2 倍にしたのに {one.hours} h → {two.hours} h"
     )
+
+
+# --------------------------------------------------------------------------
+# 再開した run の解析 — セグメントが 2 本になる経路
+# --------------------------------------------------------------------------
+def test_multi_segment_trajectories_are_passed_as_strings(tmp_path: Path) -> None:
+    """**退行テスト。再開した run が解析できなかった。**
+
+    `Path` のリストを MDAnalysis に渡すと形式を判定できずに落ちる（実測:
+    `Cannot find an appropriate coordinate reader for file
+    '[PosixPath(...), PosixPath(...)]'`）。1 本のときは `Path` でも通るので、
+    **中断・再開してセグメントが 2 本になった run だけが落ちていた**。
+
+    つまりこの経路は一度も通っていなかった。中断・再開は製品の中核機能なので、
+    そこが解析できないのは致命的だった（実測で、100 ns を 4 本完走させた
+    あとに解析だけが落ちた）。
+    """
+    import numpy as np
+
+    from kagigata.frame.inputframe import InputFrame
+    from kagigata.runner.md_job import SYSTEM_DIRNAME, MDJob
+    from kagigata.runner.pipeline import trajectory_inputs
+    from kagigata.runner.rundir import RunDir
+    from kagigata.runner.supervisor import JobState
+    from kagigata.specs import LigandSpec, PoseSpec
+
+    (tmp_path / "x.pdb").write_text("END\n", encoding="utf-8")
+    directory = RunDir.create(tmp_path / "out")
+    system_dir = directory.row_dir("r1") / "md" / "pose_0" / SYSTEM_DIRNAME
+    system_dir.mkdir(parents=True, exist_ok=True)
+    InputFrame(
+        input_pdb=str(tmp_path / "x.pdb"),
+        input_pdb_sha256="0" * 64,
+        atom_map={0: 0},
+        input_positions=np.zeros((1, 3)),
+        n_topology_atoms=1,
+    ).save(system_dir)
+
+    job_dir = directory.md_dir("r1", 0, 0)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "subset_topology.pdb").write_text("END\n", encoding="utf-8")
+    # **2 本のセグメント。** 再開した run の形。
+    for name in ("traj.000.xtc", "traj.001.xtc"):
+        (job_dir / name).write_bytes(b"")
+    MDJob(row_id="r1", pose=0, replica=0, target_ns=1.0, seed=1, job_dir=job_dir).write_state(
+        state=str(JobState.DONE), completed_ns=1.0
+    )
+
+    pose = PoseSpec(
+        row_id="r1",
+        pose_index=0,
+        receptor_chains=("A",),
+        ligand=LigandSpec(kind="chain", chains=("B",)),
+        system_dir=system_dir,
+        frame_dir=system_dir,
+    )
+    job = MDJob(row_id="r1", pose=0, replica=0, target_ns=1.0, seed=1, job_dir=job_dir)
+    inputs = trajectory_inputs([pose], [job], Config())
+    trajectory = inputs[0][0].trajectory
+    assert isinstance(trajectory, list), f"2 本なのにリストでない: {trajectory!r}"
+    assert all(isinstance(item, str) for item in trajectory), (
+        f"MDAnalysis は Path のリストを読めない: {trajectory!r}"
+    )
+
+
+# --------------------------------------------------------------------------
+# 「クラッシュ」と「科学的に空」の区別
+# --------------------------------------------------------------------------
+def test_a_cuda_failure_is_not_reported_as_an_absent_pose(tmp_path: Path) -> None:
+    """**退行テスト。壊れた GPU が `no_stable_pose` として報告された。**
+
+    計画 §5 が要求しているのはこれである —「全ポーズ棄却時は専用終了コードで
+    『安定ポーズなし』を返す。**AI 呼び出し側が「クラッシュ」と「科学的に空」を
+    区別できる必要がある**」。
+
+    実測で踏んだ症状: barnase の検証中に GPU が使用率 100%・メモリ 0 MiB・
+    プロセス 0 で固まり、cuPotential のカーネルが `unspecified launch failure`
+    で落ちた。それが `no_stable_pose` と報告された。**barnase–barstar は剛直
+    界面の陽性対照**なので、エージェントが読めば「安定な複合体を作らない」と
+    結論する — 真実の逆である。
+    """
+    from kagigata.errors import ErrorCode
+    from kagigata.runner.pipeline import _no_inputs_error
+
+    log = tmp_path / "job.log"
+    log.write_text(
+        "[nv-plugin cupo] CUDA error CudaNonbondedKernels.cu:676: unspecified launch failure\n",
+        encoding="utf-8",
+    )
+    summary = {
+        "n_done": 0,
+        "n_failed": 1,
+        "n_interrupted": 0,
+        "failed": [{"job_id": "bb1/pose_0/rep_0", "log": str(log)}],
+    }
+    error = _no_inputs_error(ppi("bb1"), summary)
+    assert error.code == ErrorCode.CUDA_PLATFORM_UNAVAILABLE, error.code
+    assert "科学的な結論ではない" in error.message
+    assert "doctor" in error.hint, "どう確かめればよいかを言っていない"
+
+
+def test_an_interrupted_row_is_not_reported_as_an_absent_pose(tmp_path: Path) -> None:
+    """中断も科学的な結論ではない。再開できると言うこと。"""
+    from kagigata.errors import ErrorCode
+    from kagigata.runner.pipeline import _no_inputs_error
+
+    summary = {"n_done": 0, "n_failed": 0, "n_interrupted": 2, "failed": []}
+    error = _no_inputs_error(ppi("x"), summary)
+    assert error.code == ErrorCode.RESUME_STATE_MISSING
+    assert "再開" in error.hint
+
+
+def test_completed_jobs_without_trajectories_are_a_scientific_result(tmp_path: Path) -> None:
+    """**ジョブが完走したのに軌道が無いときだけ** `no_stable_pose` になること。
+
+    これが本来の意味（ポーズが品質管理で棄却された）。区別が逆になると、
+    呼び出し側の分岐が全部狂う。
+    """
+    from kagigata.errors import ErrorCode
+    from kagigata.runner.pipeline import _no_inputs_error
+
+    summary = {"n_done": 3, "n_failed": 0, "n_interrupted": 0, "failed": []}
+    error = _no_inputs_error(ppi("x"), summary)
+    assert error.code == ErrorCode.NO_STABLE_POSE
+    assert "完走した" in error.message
