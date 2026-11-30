@@ -650,3 +650,89 @@ def test_chunked_diameter_matches_the_direct_computation() -> None:
     points = rng.normal(0.0, 1.0, (300, 3))
     direct = float(np.sqrt(((points[:, None, :] - points[None, :, :]) ** 2).sum(axis=-1)).max())
     assert _pairwise_max_distance(points) == pytest.approx(direct)
+
+
+# --------------------------------------------------------------------------
+# run をまたぐ寿命の集計
+# --------------------------------------------------------------------------
+def test_a_single_frame_episode_lasts_one_save_interval() -> None:
+    """**退行テスト。1 フレームのイベントが寿命 0 ns になっていた。**
+
+    レビュー指摘 [P1] `stats/lifetimes.py:218`: `(stop - start)` で長さを
+    計算していたが、`episodes` が返す区間は**終了を含む**。10 ps 間隔の
+    `OFF, ON, OFF` で寿命 0 ns になった。
+
+    **保存間隔が寿命の分解能の床である。** 1 フレーム成立したなら、観測できる
+    最短の持続は 1 保存間隔であって 0 ではない（0 ns の接触は存在しない）。
+    `lifetime_stats` の中では `+1` していたのに、run をまたぐ経路だけ落ちていた。
+    """
+    import numpy as np
+
+    from kagigata.stats.lifetimes import lifetimes_across_runs
+
+    result = lifetimes_across_runs(
+        {"r0": np.array([False, True, False])}, frame_interval_ns=0.01, flicker_frames=1
+    )
+    assert result["n_events"] == 1
+    assert result["mean_lifetime_ns"] == pytest.approx(0.01), result["mean_lifetime_ns"]
+    assert result["max_lifetime_ns"] == pytest.approx(0.01)
+    # 両端に OFF があるので打ち切られていない。
+    assert result["censored_fraction"] == pytest.approx(0.0)
+    assert result["lifetime_is_lower_bound"] is False
+
+
+def test_the_pooled_lifetime_uses_kaplan_meier_not_a_plain_mean() -> None:
+    """**退行テスト。run をまたぐ平均が単純平均だった。**
+
+    レビュー指摘 [P1]: `lifetime_stats` は `kaplan_meier_mean` を使うのに、
+    `lifetimes_across_runs` は長さの単純平均を取っていた。
+
+    **打ち切り寿命の単純平均は最も強い相互作用を系統的に不利にする** —
+    全期間続いた接触は必ず打ち切られるので、観測長で頭を打つ。計画 §4.2 が
+    Kaplan-Meier を指定しているのはそのため。
+
+    ここでは「全部打ち切り」の場合に下限値として報告されることを見る
+    （単純平均なら黙って「平均 20 ns」と言ってしまう）。
+    """
+    import numpy as np
+
+    from kagigata.stats.lifetimes import lifetimes_across_runs
+
+    result = lifetimes_across_runs(
+        {"r0": np.ones(2000, dtype=bool), "r1": np.ones(2000, dtype=bool)},
+        frame_interval_ns=0.01,
+        flicker_frames=1,
+    )
+    # 独立な軌道 2 本なので 2 イベント（境界をまたいだ 1 件ではない）。
+    assert result["n_events"] == 2
+    # 連続して観測した最長は 20 ns。40 ns ではない。
+    assert result["max_lifetime_ns"] == pytest.approx(20.0)
+    assert result["mean_lifetime_ns"] == pytest.approx(20.0)
+    assert result["censored_fraction"] == pytest.approx(1.0)
+    assert result["lifetime_is_lower_bound"] is True, (
+        "全部打ち切りなのに下限値だと言っていない（平均が定義できない場合）"
+    )
+
+
+def test_lifetime_is_not_called_a_lower_bound_when_some_runs_finished() -> None:
+    """**1 本でも打ち切りがあれば下限、は強すぎる。**
+
+    他の run で終わりまで観測できていれば、Kaplan-Meier の平均は定義できる。
+    以前は run ごとの判定を or で束ねていたので、**定義できる平均まで
+    「下限値」と報告していた**。
+    """
+    import numpy as np
+
+    from kagigata.stats.lifetimes import lifetimes_across_runs
+
+    # r0: 途中で始まり途中で終わる（打ち切りなし）。r1: 最後まで続く（打ち切り）。
+    finished = np.array([False] * 3 + [True] * 4 + [False] * 3)
+    censored = np.array([False] * 3 + [True] * 7)
+    result = lifetimes_across_runs(
+        {"r0": finished, "r1": censored}, frame_interval_ns=0.01, flicker_frames=1
+    )
+    assert result["n_events"] == 2
+    assert result["censored_fraction"] == pytest.approx(0.5)
+    assert result["lifetime_is_lower_bound"] is False, (
+        "終わりまで観測できた run があるのに下限値だと言っている"
+    )

@@ -22,6 +22,7 @@ from kagigata.analysis.pose_qc import (
     RunVerdict,
     centre_excursion,
     judge_run,
+    ligand_rmsd_from_start,
     ligand_rmsd_second_half,
     summarise,
 )
@@ -86,8 +87,13 @@ def test_all_criteria_are_measured_even_after_the_first_violation() -> None:
         zero_contact_fraction=0.9,
         config=Config(),
     )
-    assert len(verdict.reasons) == 2, verdict.reasons
-    assert {"zero_contact_fraction", "ligand_rmsd_second_half_a"} <= set(verdict.measured)
+    # 接触ゼロ・投入ポーズからのずれ・後半の落ち着き、の 3 件が出る。
+    assert len(verdict.reasons) == 3, verdict.reasons
+    assert {
+        "zero_contact_fraction",
+        "ligand_rmsd_from_start_a",
+        "ligand_rmsd_second_half_a",
+    } <= set(verdict.measured)
 
 
 def test_the_second_half_reference_is_the_second_half() -> None:
@@ -132,3 +138,87 @@ def test_the_rejection_rate_keeps_the_denominator() -> None:
     assert summary["n_runs_rejected"] == 1
     assert summary["rejection_fraction"] == pytest.approx(1 / 3, abs=1e-4)
     assert any(not entry["passed"] for entry in summary["verdicts"]), "理由が残っていない"
+
+
+def test_a_run_that_moves_to_another_site_and_settles_is_rejected() -> None:
+    """**退行テスト。別の場所へ 12 Å 動いて安定した run が 0 Å で合格していた。**
+
+    レビュー指摘 [P1] `analysis/pose_qc.py:163`: 基準が後半の自分の平均だけ
+    だったので、「落ち着いているか」は測れても「**投入したポーズに居るか**」は
+    測れていなかった。別のサイトへ移って別の接触を保つ run は、そこで静止して
+    いれば RMSD 0 Å で通る。
+
+    計画 §5 が言う基準は入力ポーズに対する RMSD である。
+    """
+    config = Config()
+    # 前半で 12 Å 移動し、後半は静止。
+    first = np.linspace(0.0, 12.0, 50)
+    positions = np.stack(
+        [np.array([[value, 0.0, 0.0]]) for value in np.r_[first, np.full(50, 12.0)]]
+    )
+
+    # 後半基準では落ち着いている（これが通っていた）。
+    assert ligand_rmsd_second_half(positions) == pytest.approx(0.0, abs=1e-9)
+    # 投入ポーズ基準では 12 Å 動いている。
+    assert ligand_rmsd_from_start(positions) == pytest.approx(12.0, abs=1e-6)
+
+    verdict = judge_run(
+        "rep0", ligand_positions=positions, zero_contact_fraction=0.0, config=config
+    )
+    assert verdict.passed is False, "別のサイトへ移った run が合格している"
+    assert any("投入ポーズ" in reason for reason in verdict.reasons), verdict.reasons
+    assert verdict.measured["ligand_rmsd_from_start_a"] == pytest.approx(12.0, abs=1e-4)
+
+
+def test_the_box_check_runs_in_the_production_path() -> None:
+    """**退行テスト。本番経路がボックスを判定器に渡していなかった。**
+
+    レビュー指摘 [P1]: `qc.box_margin_a` は設定にあるのに、`pose_qc_of` が
+    `box_centre` / `box_edges` を渡していなかったので検査が死んでいた
+    （設定にあるのに効かない、というこの製品で繰り返し出ている形）。
+    """
+    from kagigata.analysis.pose_qc import pose_qc_of
+
+    class _Fingerprint:
+        n_frames = 10
+        observations = ()
+
+    class _Inputs:
+        run_id = "rep0"
+        box_centre = (0.0, 0.0, 0.0)
+        box_edges = (10.0, 10.0, 10.0)
+
+    class _Template:
+        parent_indices = np.array([0])
+        molecule = None
+
+    # ボックス（辺 10 Å、中心 0）の外、x = 30 Å にリガンドが居る。
+    restored = {index: np.array([[30.0, 0.0, 0.0]]) for index in range(10)}
+    result = pose_qc_of(_Inputs(), Config(), _Fingerprint(), restored, _Template())
+    assert "box_excursion_a" in result["measured"], (
+        "ボックスの検査を通っていない（設定にあるのに効かない）"
+    )
+    assert result["measured"]["box_excursion_a"] == pytest.approx(25.0)
+    assert result["passed"] is False
+    assert any("ボックス" in reason for reason in result["reasons"]), result["reasons"]
+
+
+def test_a_flipped_symmetric_group_does_not_fail_qc() -> None:
+    """**対称等価な原子の入れ替わりで偽の棄却をしない**（計画 §5）。
+
+    反転するフェニルや回転するメチルは、素朴な RMSD では動いたように見える。
+    クラス内の置換で最小化すれば 0 になる。
+    """
+    # 2 原子が入れ替わるだけの軌道（同じクラス）。
+    start = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    swapped = np.array([[3.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    positions = np.stack([start, start, swapped, swapped])
+    heavy = np.array([True, True])
+
+    naive = ligand_rmsd_from_start(positions, heavy=heavy, classes=None)
+    assert naive > 2.0, f"素朴な RMSD が動いて見えない（{naive}）。この検査の前提が崩れている"
+
+    corrected = ligand_rmsd_from_start(positions, heavy=heavy, classes=np.array([0, 0]))
+    assert corrected == pytest.approx(0.0, abs=1e-9), (
+        f"対称等価な入れ替わりで RMSD {corrected} が出ている（偽の棄却になる）"
+    )

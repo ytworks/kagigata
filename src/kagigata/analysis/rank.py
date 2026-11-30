@@ -485,6 +485,17 @@ def rank_groups(
             # **再現性だけは軸を差し替える。** 収束列（前半・後半）は run 内の
             # 時間依存性を見るものなので、こちらは実際の run のまま。
             **reproducibility(repro_series),
+            # **`n_runs_qc_pass` は実 run の数にする。**
+            #
+            # レビュー指摘 [P1]: `reproducibility()` に渡すのは時間ブロックで
+            # 代用した列なので（1 run のとき）、そのままだと**実 run 1 本の
+            # 軌道に `n_runs_qc_pass=3` と出た**。「品質管理を通った run の数」
+            # という列の意味と食い違う。
+            #
+            # ブロックの数は `n_time_blocks` に、観測されたブロック／run の数は
+            # `n_runs_observed` に出る（後者はティア判定の入力なので代用の値で
+            # 正しい。`reproducibility_basis` でどちらかが分かる）。
+            "n_runs_qc_pass": len([s for s in group.series_by_run.values() if len(s)]),
             "reproducibility_basis": basis,
             **convergence(group.series_by_run),
             **lifetime,

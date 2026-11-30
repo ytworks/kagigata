@@ -104,6 +104,7 @@ FROZEN: tuple[str, ...] = (
     "reproducibility_basis",
     "n_runs_observed",
     "n_runs_qc_pass",
+    "n_time_blocks",
     "occupancy_between_run_sd",
     "n_events_raw",
     "n_events",

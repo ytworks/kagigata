@@ -208,30 +208,50 @@ def lifetimes_across_runs(
             flicker_frames=flicker_frames,
         )
 
-    # **イベント長は run 内で取る。** `episodes` は連続区間を返すので、
+    # **イベント長と打ち切りを run 内で取る。** `episodes` は連続区間を返すので、
     # run ごとに掛ければ境界をまたがない。
+    #
+    # 長さは `(end - start + 1)` フレーム。**`end - start` では 1 フレームの
+    # イベントが 0 ns になる**（レビュー指摘 [P1]: 10 ps 間隔の
+    # `OFF, ON, OFF` で寿命 0 ns。保存間隔が寿命の分解能の床なので、
+    # 1 フレーム成立したなら 1 保存間隔である）。`lifetime_stats` の中では
+    # 正しく `+1` していたのに、こちらの経路だけ落ちていた。
     lengths: list[float] = []
+    censored_flags: list[bool] = []
     for series in series_by_run.values():
-        if not len(series):
+        values = np.asarray(series, dtype=bool)
+        if not values.size:
             continue
-        filtered = debounce(np.asarray(series, dtype=bool), max_gap=flicker_frames)
-        lengths.extend((stop - start) * frame_interval_ns for start, stop in episodes(filtered))
+        filtered = debounce(values, max_gap=flicker_frames)
+        last = values.size - 1
+        for start, end in episodes(filtered):
+            lengths.append((end - start + 1) * frame_interval_ns)
+            # **軌道の端にかかった区間は右打ち切り**（まだ続いていた）。
+            censored_flags.append(start == 0 or end == last)
 
     n_events = sum(int(record["n_events"]) for record in per_run)
-    censored = sum(
-        float(record["censored_fraction"]) * int(record["n_events"]) for record in per_run
+    # **仕様どおり Kaplan-Meier で集計する。** 以前は run をまたいだ長さの
+    # 単純平均だった（レビュー指摘 [P1]）。打ち切り寿命の単純平均は
+    # **最も強い相互作用を系統的に不利にする** — 全期間続いた接触は必ず
+    # 打ち切られるので、観測長で頭を打つ。計画 §4.2 が Kaplan-Meier を
+    # 指定しているのはそのため。
+    mean, is_lower_bound = (
+        kaplan_meier_mean(np.array(lengths), np.array(censored_flags, dtype=bool))
+        if lengths
+        else (0.0, False)
     )
     return {
         "n_frames": sum(int(record["n_frames"]) for record in per_run),
         "n_events_raw": sum(int(record["n_events_raw"]) for record in per_run),
         "n_events": n_events,
-        "mean_lifetime_ns": round(float(np.mean(lengths)), 4) if lengths else 0.0,
+        "mean_lifetime_ns": round(float(mean), 4),
         "median_lifetime_ns": round(float(np.median(lengths)), 4) if lengths else 0.0,
         "max_lifetime_ns": round(max(lengths), 4) if lengths else 0.0,
-        "censored_fraction": round(censored / n_events, 4) if n_events else 0.0,
-        "lifetime_is_lower_bound": any(
-            bool(record["lifetime_is_lower_bound"]) for record in per_run
-        ),
+        "censored_fraction": (round(float(np.mean(censored_flags)), 4) if censored_flags else 0.0),
+        # **打ち切りが全部なら下限値である。** run ごとの判定を or で束ねると
+        # 「1 本でも打ち切りがあれば下限」になり、強すぎる（他の run で
+        # 終わりまで観測できていれば平均は定義できる）。集計した側で決める。
+        "lifetime_is_lower_bound": bool(is_lower_bound),
         # **run の数も出す。** 1 本の軌道から出た寿命と、複数本から出た寿命は
         # 読み方が違う。
         "n_runs_for_lifetime": len(per_run),

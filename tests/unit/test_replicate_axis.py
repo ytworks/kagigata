@@ -234,3 +234,62 @@ def test_runs_that_agree_still_get_the_exact_bound() -> None:
     assert result["ci_lo"] is not None, "全 run 一致なのに区間が出ない"
     assert result["ci_lo"] <= 1.0 and result["ci_lo"] > 0.5, result["ci_lo"]
     assert result["ci_basis"] == "zero_failure_exact", result["ci_basis"]
+
+
+def test_one_real_run_is_reported_as_one_run_not_three_blocks() -> None:
+    """**退行テスト。実 run 1 本の軌道に `n_runs_qc_pass=3` と出ていた。**
+
+    レビュー指摘 [P1] `analysis/rank.py:421`: `reproducibility()` に渡すのは
+    時間ブロックで代用した列なので（1 run のとき）、そのままだと「品質管理を
+    通った run の数」という列が**ブロックの数**を報告していた。
+
+    ブロック数は `n_time_blocks` に出す。`n_runs_observed` は代用の値で正しい
+    （ティア判定の入力であり、`reproducibility_basis` でどちらかが分かる）。
+    """
+    import numpy as np
+
+    from kagigata.analysis.rank import GroupedObservations, rank_groups
+    from kagigata.config import Config
+
+    series = np.ones(10000, dtype=bool)
+    group = GroupedObservations(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction="HBDonor",
+        ligand_feature_id="c0",
+    )
+    group.series_by_run = {"r0": series}
+
+    ranked = rank_groups([group], Config(), frame_interval_ns=0.01, md_ns_per_run=100.0)[0]
+    metrics = ranked.metrics
+
+    assert metrics["reproducibility_basis"] == "time_blocks"
+    assert metrics["n_runs_qc_pass"] == 1, (
+        f"実 run は 1 本なのに n_runs_qc_pass={metrics['n_runs_qc_pass']}"
+    )
+    # ブロック数は別の列に、実際の値で出る。
+    assert float(metrics["n_time_blocks"]) == pytest.approx(10.0), metrics["n_time_blocks"]
+    # ティア判定の入力はブロックの数（代用）。
+    assert metrics["n_runs_observed"] == 3
+
+
+def test_two_real_runs_report_two_runs() -> None:
+    """独立 run が 2 本なら、代用を使わないので両方 2 になる。"""
+    import numpy as np
+
+    from kagigata.analysis.rank import GroupedObservations, rank_groups
+    from kagigata.config import Config
+
+    group = GroupedObservations(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction="HBDonor",
+        ligand_feature_id="c0",
+    )
+    group.series_by_run = {"r0": np.ones(5000, dtype=bool), "r1": np.ones(5000, dtype=bool)}
+    metrics = rank_groups([group], Config(), frame_interval_ns=0.01, md_ns_per_run=50.0)[0].metrics
+    assert metrics["reproducibility_basis"] == "runs"
+    assert metrics["n_runs_qc_pass"] == 2
+    assert metrics["n_runs_observed"] == 2

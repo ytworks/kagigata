@@ -457,7 +457,8 @@ def _synthetic_run(out: Path) -> tuple[Any, str]:
     # ため）ので、接触ゼロ 50% で正しく棄却される。ここで見たいのは再解析の
     # 経路なので判定は外す。
     config = Config(  # type: ignore[arg-type]
-        md={"replicas": 1}, qc={"max_zero_contact_fraction": 1.0}
+        md={"replicas": 1},
+        qc={"max_zero_contact_fraction": 1.0, "max_ligand_rmsd_a": 1e6},
     )
     directory.write_resolved_config(config)
 

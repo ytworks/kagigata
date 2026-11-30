@@ -76,6 +76,11 @@ class TrajectoryInput:
     #: ドナーが**断片の設計制約として出ていた**（19-26 を指定しても 18 や 27 の
     #: 相互作用が出る）。
     ligand_resid_range: tuple[int, int] | None = None
+    #: 低分子モードのドッキングボックス（中心・辺長、Å）。**ポーズ品質管理の
+    #: `qc.box_margin_a` に要る。** 渡さないとボックス逸脱の検査が死ぬ
+    #: （設定にあるのに効かない。レビュー指摘 [P1]）。
+    box_centre: tuple[float, float, float] | None = None
+    box_edges: tuple[float, float, float] | None = None
 
 
 @dataclass
@@ -379,6 +384,16 @@ def analyze(
             existing.protein_atom_names |= group.protein_atom_names
             existing.ligand_atom_names |= group.ligand_atom_names
             existing.ligand_atom_indices |= group.ligand_atom_indices
+            # **観測単位の生記録も合流させる。** 合流させないと
+            # `frames.parquet` に 1 本目の run しか入らず、`gc --level results`
+            # が「記録に無い run の軌道がある」と言って拒否する
+            # （そして記録自体も「全ての統計を再計算できる」を満たさない）。
+            existing.records.extend(group.records)
+            # 幾何に使った族と、fdef 由来かどうか。**どの run で測っても
+            # 同じ化学なので同じ値になる**が、1 本目が点を作れなかった場合に
+            # 落ちないよう or で束ねる。
+            existing.geometry_family = existing.geometry_family or group.geometry_family
+            existing.point_from_fdef = existing.point_from_fdef or group.point_from_fdef
 
     # **観測されなかった run を 0 で埋める。** これをしないと、
     # `series_by_run` に「見えた run だけ」が入り:

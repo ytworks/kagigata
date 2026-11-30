@@ -58,6 +58,82 @@ def ligand_rmsd_second_half(positions: np.ndarray) -> float:
     return float(per_frame.mean())
 
 
+def ligand_rmsd_from_start(
+    positions: np.ndarray,
+    *,
+    heavy: np.ndarray | None = None,
+    classes: np.ndarray | None = None,
+) -> float:
+    """**投入したポーズからの**リガンド RMSD（Å）。後半 50% の平均。
+
+    レビュー指摘 [P1]: 基準が後半の自分の平均だけだったので、**別の場所へ
+    12 Å 動いて、そこで安定した run が RMSD 0 Å で合格した**。「落ち着いて
+    いるか」は測れても「投入したポーズに居るか」は測れていなかった。
+    計画 §5 が言う「ポケット局所フィット後の対称性補正済みリガンド重原子
+    RMSD」はこちらである（参照は入力ポーズ）。
+
+    参照はフレーム 0。重ね合わせ済みの軌道なので、フレーム 0 は**平衡化を
+    終えた投入ポーズ**を入力 PDB の座標系で表している。
+
+    **重原子だけを見る**（水素は位置の揺らぎが大きく、情報を薄める）。
+
+    `classes` に対称等価クラスを渡すと**クラス内の置換で最小化する**
+    （計画 §5: 反転するフェニルが 1.5 Å のドリフトに見えて偽の QC 失敗を
+    起こすため、素朴な RMSD は使わない）。置換は RMSD を下げる方向しか
+    動かさないので、素朴な値が閾値を下回っているフレームでは計算しない
+    （1 万フレームの軌道で割り当て問題を毎フレーム解くのは高い）。
+    """
+    if positions.ndim != 3 or positions.shape[0] < 2:
+        return 0.0
+    chosen = positions
+    if heavy is not None and heavy.size == positions.shape[1] and heavy.any():
+        chosen = positions[:, heavy, :]
+        classes = None if classes is None else classes[heavy]
+    reference = chosen[0]
+    half = chosen[chosen.shape[0] // 2 :]
+    naive = np.sqrt(np.mean(np.sum((half - reference) ** 2, axis=2), axis=1))
+    if classes is None or len(set(classes.tolist())) == classes.size:
+        return float(naive.mean())
+    corrected = np.array(
+        [
+            _symmetry_corrected_rmsd(frame, reference, classes, naive_value)
+            for frame, naive_value in zip(half, naive, strict=True)
+        ]
+    )
+    return float(corrected.mean())
+
+
+#: クラス内の置換で最小化するフレームの下限（Å）。これ未満は素朴な値で足りる
+#: （置換は RMSD を下げる方向しか動かさないので、判定が変わらない）。
+SYMMETRY_CORRECTION_FLOOR_A = 1.0
+
+
+def _symmetry_corrected_rmsd(
+    frame: np.ndarray, reference: np.ndarray, classes: np.ndarray, naive: float
+) -> float:
+    """対称等価クラスの中で原子を割り当て直した RMSD。
+
+    クラスをまたぐ置換はしない（化学が違う原子を入れ替えるのは意味が無い）。
+    クラス内の最適割り当ては線形割り当て問題で、クラスは小さいので安い。
+    """
+    if naive < SYMMETRY_CORRECTION_FLOOR_A:
+        return float(naive)
+    try:
+        from scipy.optimize import linear_sum_assignment
+    except ImportError:  # pragma: no cover - scipy は MDAnalysis が連れてくる
+        return float(naive)
+    total = 0.0
+    for number in np.unique(classes):
+        members = np.flatnonzero(classes == number)
+        if members.size == 1:
+            total += float(np.sum((frame[members[0]] - reference[members[0]]) ** 2))
+            continue
+        cost = np.sum((frame[members][:, None, :] - reference[members][None, :, :]) ** 2, axis=2)
+        rows, columns = linear_sum_assignment(cost)
+        total += float(cost[rows, columns].sum())
+    return float(np.sqrt(total / classes.size))
+
+
 def centre_excursion(positions: np.ndarray, box_centre: np.ndarray, box_edges: np.ndarray) -> float:
     """リガンド重心がボックスの面からどれだけ外へ出たか（Å）。内側なら 0。"""
     if positions.ndim != 3 or positions.shape[0] == 0:
@@ -76,6 +152,8 @@ def judge_run(
     config: Any,
     box_centre: np.ndarray | None = None,
     box_edges: np.ndarray | None = None,
+    heavy: np.ndarray | None = None,
+    symmetry_classes: np.ndarray | None = None,
 ) -> RunVerdict:
     """1 本の run を判定する。**全部の基準を測ってから返す**（最初の違反で止めない）。
 
@@ -92,6 +170,19 @@ def judge_run(
         )
 
     if ligand_positions is not None and ligand_positions.size:
+        # (1) **投入したポーズからのずれ。** これが計画 §5 の基準である。
+        #
+        # レビュー指摘 [P1]: 以前は (2) だけだったので、**別の場所へ 12 Å
+        # 動いて、そこで安定した run が RMSD 0 Å で合格した**。
+        drift = ligand_rmsd_from_start(ligand_positions, heavy=heavy, classes=symmetry_classes)
+        measured["ligand_rmsd_from_start_a"] = round(drift, 4)
+        if drift > config.qc.max_ligand_rmsd_a:
+            reasons.append(
+                f"投入ポーズからのリガンド RMSD が {drift:.2f} Å で上限 "
+                f"{config.qc.max_ligand_rmsd_a:.2f} Å を超えた"
+            )
+        # (2) **後半で落ち着いているか。** 別の量なので両方出す（投入ポーズの
+        # 近くで暴れている run と、別の場所で静止している run は違う）。
         rmsd = ligand_rmsd_second_half(ligand_positions)
         measured["ligand_rmsd_second_half_a"] = round(rmsd, 4)
         if rmsd > config.qc.max_ligand_rmsd_a:
@@ -160,19 +251,55 @@ def pose_qc_of(
         if restored and indices.size
         else None
     )
+    # **ボックスを判定器に渡す。** レビュー指摘 [P1]: 本番経路が渡していな
+    # かったので、`qc.box_margin_a` の検査が死んでいた（設定にあるのに効かない）。
+    box_centre = getattr(inputs, "box_centre", None)
+    box_edges = getattr(inputs, "box_edges", None)
+    heavy, symmetry_classes = _ligand_atom_properties(ligand_template)
     verdict = judge_run(
         inputs.run_id,
         ligand_positions=positions,
         zero_contact_fraction=zero_fraction,
         config=config,
+        box_centre=None if box_centre is None else np.asarray(box_centre, dtype=float),
+        box_edges=None if box_edges is None else np.asarray(box_edges, dtype=float),
+        heavy=heavy,
+        symmetry_classes=symmetry_classes,
     )
     return verdict.to_payload() | {"n_frames": n_frames}
+
+
+def _ligand_atom_properties(ligand_template: Any) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """リガンドの (重原子マスク, 対称等価クラス)。引けなければ None。
+
+    どちらも RMSD の測り方を計画どおりにするために要る（重原子だけ・
+    対称性補正済み）。引けないときは素朴な RMSD に落ちるが、**落ちたことが
+    判定を緩める方向にしか効かない**ので安全側である（置換は RMSD を
+    下げる方向にしか動かない）。
+    """
+    molecule = getattr(ligand_template, "molecule", None)
+    if molecule is None:
+        return None, None
+    try:
+        heavy = np.array([atom.GetAtomicNum() > 1 for atom in molecule.GetAtoms()], dtype=bool)
+    except Exception:  # pragma: no cover
+        return None, None
+    try:
+        from ..pharm.symmetry import equivalence_classes
+
+        classes = np.array(equivalence_classes(molecule), dtype=int)
+    except Exception:  # pragma: no cover - 畳めないことは致命ではない
+        classes = None
+    if classes is not None and classes.size != heavy.size:
+        classes = None
+    return heavy, classes
 
 
 __all__ = [
     "RunVerdict",
     "centre_excursion",
     "judge_run",
+    "ligand_rmsd_from_start",
     "ligand_rmsd_second_half",
     "pose_qc_of",
     "summarise",

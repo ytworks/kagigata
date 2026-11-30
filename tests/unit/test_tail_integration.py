@@ -50,11 +50,13 @@ def analysed() -> Any:
         )
     ]
     # **このフィクスチャは品質管理を通らない。** 占有率 0.5 を仕込むために
-    # 後半でリガンドを離しているので、接触ゼロのフレームが 50% ある。製品の規則
-    # （20% 超で棄却）に照らすと**正しく棄却される**が、ここで検証したいのは
-    # 尾部の統計なので、QC だけ外す。棄却そのものは
-    # `test_pose_qc.py` で別に検査している。
-    config = Config(qc={"max_zero_contact_fraction": 1.0})  # type: ignore[arg-type]
+    # 後半でリガンドを離しているので、接触ゼロのフレームが 50% あり、
+    # **投入ポーズからの RMSD も 8 Å 出る**（実測）。製品の規則に照らすと
+    # どちらも**正しく棄却される**が、ここで検証したいのは尾部の統計なので
+    # QC だけ外す。棄却そのものは `test_pose_qc.py` で別に検査している。
+    config = Config(
+        qc={"max_zero_contact_fraction": 1.0, "max_ligand_rmsd_a": 1e6}  # type: ignore[arg-type]
+    )
     return analyze(runs, config, md_ns_per_run=20.0)
 
 
@@ -538,7 +540,12 @@ def test_the_ligand_residue_range_limits_the_output() -> None:
         ]
         result = analyze(
             runs,
-            Config(qc={"max_zero_contact_fraction": 1.0}),  # type: ignore[arg-type]
+            Config(
+                qc={  # type: ignore[arg-type]
+                    "max_zero_contact_fraction": 1.0,
+                    "max_ligand_rmsd_a": 1e6,
+                }
+            ),
             md_ns_per_run=20.0,
         )
         out = rows_for(
@@ -654,3 +661,41 @@ def test_two_observations_in_one_frame_both_survive() -> None:
     # 成立しなかったフレームは 1 行だけ。
     absent = [row for row in rows if not row["present"]]
     assert len(absent) == 1 and absent[0]["frame"] == 1
+
+
+def test_frame_records_from_every_run_survive_the_merge(tmp_path: Path) -> None:
+    """**run をまたいだ生記録が合流すること。**
+
+    束は run ごとに作って合流させるが、`records` を合流し忘れると
+    `frames.parquet` に **1 本目の run しか入らない**。すると
+    `gc --level results` が「記録に無い run の軌道がある」と言って拒否し
+    （それ自体は正しい番だが）、記録は「全ての統計を再計算できる」を
+    満たさない。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.io.frames import frame_rows
+    from kagigata.stages.analyze import TrajectoryInput, analyze
+
+    def run_input(run_id: str) -> TrajectoryInput:
+        return TrajectoryInput(
+            run_id=run_id,
+            topology=TOPOLOGY,
+            trajectory=TRAJECTORY,
+            ligand_chains=("B",),
+            protein_chains=("A",),
+            ligand_is_protein=True,
+        )
+
+    result = analyze(
+        [run_input("rep0"), run_input("rep1")],
+        Config(
+            qc={  # type: ignore[arg-type]
+                "max_zero_contact_fraction": 1.0,
+                "max_ligand_rmsd_a": 1e6,
+            }
+        ),
+        md_ns_per_run=20.0,
+    )
+    rows = frame_rows([item.group for item in result.ranked])
+    runs = {row["run_id"] for row in rows if row["present"]}
+    assert runs == {"rep0", "rep1"}, f"合流で run が落ちている: {sorted(runs)}"

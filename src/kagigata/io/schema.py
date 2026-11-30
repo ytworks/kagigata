@@ -397,7 +397,22 @@ _METRICS: Final[tuple[Column, ...]] = (
         "`reproducibility_basis` が `time_blocks` のときは**ブロックの数**",
     ),
     _c(
-        "n_runs_qc_pass", "int", "metrics", "品質管理を通った run の数。棄却された run は除外される"
+        "n_runs_qc_pass",
+        "int",
+        "metrics",
+        "品質管理を通った**実 run** の数。棄却された run は除外される。"
+        "`reproducibility_basis` が `time_blocks` でも、ここは実 run の数である"
+        "（ブロック数は `n_time_blocks`）",
+    ),
+    _c(
+        "n_time_blocks",
+        "float",
+        "metrics",
+        "独立標本として数えた**物理時間ブロック**の数"
+        "（`analysis.independent_block_ns` で割った長さ）。"
+        "**フレーム数ではない** — 保存間隔を細かくしても増えない。"
+        "信頼区間の `n_eff` はこれと実 run 数から決まる",
+        nullable=True,
     ),
     _c("occupancy_between_run_sd", "float", "metrics", "run 間の占有率の標準偏差"),
     _c(

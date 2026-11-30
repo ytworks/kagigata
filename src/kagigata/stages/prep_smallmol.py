@@ -318,6 +318,11 @@ def _spec(
             # 剛直コアの選択にはこれを渡す（`frame/rigidcore.py`）。
             "anchor_from": "docked_pose",
             "n_anchor_atoms": len(anchor),
+            # **ドッキングボックスを残す。** ポーズ品質管理の `qc.box_margin_a`
+            # はこれが無いと検査できない（設定にあるのに効かない状態だった。
+            # レビュー指摘 [P1]）。`pose.json` に入るので再解析でも効く。
+            "box_center": list(row.box.center),
+            "box_size": list(row.box.size),
         },
     )
 

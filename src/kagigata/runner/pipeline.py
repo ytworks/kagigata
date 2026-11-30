@@ -192,6 +192,9 @@ def trajectory_inputs(
                 ligand_is_protein=pose.ligand.is_protein,
                 # **出力をペプチド断片に限る**（`LIGAND_RESID_RANGE`）。
                 ligand_resid_range=pose.ligand.resid_range,
+                # **ボックスを渡す**（`qc.box_margin_a` の検査に要る）。
+                box_centre=_box_of(pose, "center"),
+                box_edges=_box_of(pose, "size"),
                 input_frame=_frame_for_subset(frame, topology),
                 ligand_sdf=_ligand_sdf_for(pose),
                 # **低分子はアンカーを渡さないと参照座標が全 NaN になる。**
@@ -200,6 +203,22 @@ def trajectory_inputs(
         )
     _ = config
     return inputs
+
+
+def _box_of(pose: Any, which: str) -> tuple[float, float, float] | None:
+    """ポーズの provenance からドッキングボックスを読む。
+
+    **`pose.json` から読む**ので、`analyze --reanalyze` でも効く（低分子の
+    ボックスは入力 CSV にしか無いが、再解析は CSV を読み直さない経路もある）。
+    PPI にはボックスが無いので None。
+    """
+    values = (pose.provenance or {}).get(f"box_{which}")
+    if not values or len(values) != 3:
+        return None
+    try:
+        return (float(values[0]), float(values[1]), float(values[2]))
+    except (TypeError, ValueError):
+        return None
 
 
 def _anchor_for(pose: PoseSpec) -> Any:
