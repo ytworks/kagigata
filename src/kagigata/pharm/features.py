@@ -85,11 +85,19 @@ def build_feature(
     )
 
 
-def rdkit_features(mol: Any) -> dict[int, tuple[str, tuple[int, ...]]]:
-    """原子番号 → (feature family, そのフィーチャの全原子)。
+def rdkit_features(mol: Any) -> dict[int, dict[str, tuple[int, ...]]]:
+    """原子番号 → {feature family: そのフィーチャの全原子}。
 
     疎水接触で「接触した1原子」ではなく「その疎水基全体」の重心を使うために要る。
     1原子だけを使うと、同じ基の別の原子が接触したフレームで点が飛ぶ。
+
+    **族ごとに持つ。** 1 原子は複数のフィーチャに属する — 芳香環の炭素は
+    `Aromatic` と `Hydrophobe` の両方である。以前は `setdefault` で最初に
+    当たった族だけを残していたので、**ベンゼンの炭素からは `Hydrophobe` が
+    引けなかった**（`Aromatic` が先に当たる）。疎水接触の点をフィーチャ全体に
+    広げる経路がそこで黙って無効になっていた（レビュー指摘 [P1]）。
+    docstring は「相互作用の種に合うものは呼び出し側が選ぶ」と書いていたが、
+    **選べるデータが入っていなかった**。
 
     fdef は RDKit に同梱の `BaseFeatures.fdef`。**kagiana も同じ fdef を使う**ので、
     語彙が自動的に揃う。
@@ -101,15 +109,16 @@ def rdkit_features(mol: Any) -> dict[int, tuple[str, tuple[int, ...]]]:
 
     path = os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
     factory = ChemicalFeatures.BuildFeatureFactory(path)
-    assigned: dict[int, tuple[str, tuple[int, ...]]] = {}
+    assigned: dict[int, dict[str, tuple[int, ...]]] = {}
     for feature in factory.GetFeaturesForMol(mol):
         family = str(feature.GetFamily())
         atoms = tuple(int(index) for index in feature.GetAtomIds())
         for index in atoms:
-            # 1 原子が複数のフィーチャに属することがある（芳香環の炭素は
-            # Aromatic と Hydrophobe の両方）。最初に当たったものを保持し、
-            # 相互作用の種に合うものは呼び出し側が選ぶ。
-            assigned.setdefault(index, (family, atoms))
+            # 同じ族のフィーチャが 2 つ当たることもある（縮環など）。
+            # そのときは**広い方**を採る（点が飛ばないほうが目的に合う）。
+            current = assigned.setdefault(index, {})
+            if len(atoms) > len(current.get(family, ())):
+                current[family] = atoms
     _ = Chem  # import の意図を明示（fdef の読み込みに RDConfig と併せて要る）
     return assigned
 

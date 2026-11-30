@@ -482,3 +482,145 @@ def test_the_feature_id_falls_back_visibly_when_it_cannot_fold() -> None:
     assert _feature_id(observation, inputs, {}).startswith("a")
     # 写像に無い原子が混ざっているときも落ちる（半分だけ畳むと嘘になる）。
     assert _feature_id(observation, inputs, {9: 0}).startswith("a")
+
+
+def test_the_hydrophobic_point_is_the_whole_feature_not_the_contacting_atom() -> None:
+    """**退行テスト。`FEATURE_CENTROID` が何もしていなかった。**
+
+    レビュー指摘 [P1]: 規則は「その原子が属する RDKit フィーチャ全体の重心」と
+    定義されているのに、渡していたのは **ProLIF が報告した接触原子そのまま**
+    だった。つまり参加原子の重心（= `GROUP_CENTROID`）と同じで、規則が
+    無効だった。
+
+    害は**点が環の縁を回ること**。フェニル環の疎水接触では、フレームごとに
+    近づいた炭素が違う。環全体の重心なら動かないが、接触原子の重心は
+    半径ぶん動く。`r68` が広がり、出てくるのは「環がどこかにある」という
+    弱い制約になる。
+
+    ベンゼンを平面に置いて、別の炭素が接触した 2 フレームで**同じ点**が
+    出ることを見る。
+    """
+    from dataclasses import dataclass
+
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _fdef_features_by_atom, _point_for
+    from kagigata.pharm.mapping import PointRule
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1"))
+    AllChem.EmbedMolecule(molecule, randomSeed=0xF00D)
+    coordinates = molecule.GetConformer().GetPositions()
+
+    @dataclass
+    class _Template:
+        molecule: object
+        parent_indices: np.ndarray
+
+    template = _Template(molecule=molecule, parent_indices=np.arange(molecule.GetNumAtoms()))
+    features = _fdef_features_by_atom(template)
+    assert features, "fdef のフィーチャが引けていない"
+
+    carbons = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "C"]
+    is_hydrogen = np.array([atom.GetSymbol() == "H" for atom in molecule.GetAtoms()])
+
+    def point(contacting: int) -> np.ndarray:
+        observation = Observation(
+            frame=0,
+            interaction="Hydrophobic",
+            protein_chain="A",
+            protein_resseq=220,
+            protein_resname="CYS",
+            ligand_atoms=(contacting,),
+            protein_atoms=(0,),
+        )
+        result = _point_for(
+            PointRule.FEATURE_CENTROID,
+            coordinates,
+            observation,
+            is_hydrogen,
+            features,
+            "Hydrophobe",
+        )
+        assert result is not None
+        return result
+
+    # 環の反対側の炭素が接触した 2 フレーム。環全体の重心なら同じ点になる。
+    near, far = point(carbons[0]), point(carbons[3])
+    assert np.allclose(near, far, atol=1e-6), (
+        f"接触した原子で点が動いている（{near} と {far}）。"
+        "フレームごとに環の縁を回るので r68 が広がる"
+    )
+
+    # **広げないとどうなるか**を同時に固定する（この差が退行の中身）。
+    without = _point_for(
+        PointRule.FEATURE_CENTROID,
+        coordinates,
+        Observation(
+            frame=0,
+            interaction="Hydrophobic",
+            protein_chain="A",
+            protein_resseq=220,
+            protein_resname="CYS",
+            ligand_atoms=(carbons[0],),
+            protein_atoms=(0,),
+        ),
+        is_hydrogen,
+        None,
+        "Hydrophobe",
+    )
+    assert without is not None
+    assert not np.allclose(without, near, atol=1e-6), (
+        "フィーチャに広げても結果が変わらない。この検査が何も守っていない"
+    )
+
+
+def test_the_feature_centroid_does_not_cross_families() -> None:
+    """**族の合わないフィーチャに広げない。**
+
+    芳香環の炭素は `Aromatic` と `Hydrophobe` の両方に属する。族を見ずに
+    広げると、疎水の点が別の族のフィーチャの重心になり**意味が変わる**。
+    ここでは存在しない族を要求して、広がらないことを見る。
+    """
+    from dataclasses import dataclass
+
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _fdef_features_by_atom, _point_for
+    from kagigata.pharm.mapping import PointRule
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1"))
+    AllChem.EmbedMolecule(molecule, randomSeed=0xF00D)
+    coordinates = molecule.GetConformer().GetPositions()
+
+    @dataclass
+    class _Template:
+        molecule: object
+        parent_indices: np.ndarray
+
+    template = _Template(molecule=molecule, parent_indices=np.arange(molecule.GetNumAtoms()))
+    features = _fdef_features_by_atom(template)
+    is_hydrogen = np.array([atom.GetSymbol() == "H" for atom in molecule.GetAtoms()])
+    carbon = next(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "C")
+    observation = Observation(
+        frame=0,
+        interaction="Hydrophobic",
+        protein_chain="A",
+        protein_resseq=220,
+        protein_resname="CYS",
+        ligand_atoms=(carbon,),
+        protein_atoms=(0,),
+    )
+    # ベンゼンに `ZnBinder` のフィーチャは無いので、広がらずに接触原子のまま。
+    unchanged = _point_for(
+        PointRule.FEATURE_CENTROID, coordinates, observation, is_hydrogen, features, "ZnBinder"
+    )
+    assert unchanged is not None
+    assert np.allclose(unchanged, coordinates[carbon], atol=1e-6), (
+        "族が合わないフィーチャに広げている"
+    )

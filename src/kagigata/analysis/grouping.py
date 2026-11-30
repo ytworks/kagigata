@@ -44,6 +44,8 @@ def _group_observations(
     is_hydrogen = np.array([_element_of(atom).upper() == "H" for atom in universe.atoms])
     # **対称等価クラスは 1 回だけ作る**（観測ごとに作ると数万回走る）。
     classes_by_atom = {} if ligand_template is None else _symmetry_classes_by_atom(ligand_template)
+    # **fdef フィーチャも 1 回だけ作る**（`PointRule.FEATURE_CENTROID` 用）。
+    features_by_atom = {} if ligand_template is None else _fdef_features_by_atom(ligand_template)
     groups: dict[tuple[str, int, str, str], GroupedObservations] = {}
 
     excluded_lipids = 0
@@ -99,7 +101,14 @@ def _group_observations(
         )
         series[observation.frame] = True
 
-        point = _point_for(mapping.point_rule, coordinates, observation, is_hydrogen)
+        point = _point_for(
+            mapping.point_rule,
+            coordinates,
+            observation,
+            is_hydrogen,
+            features_by_atom,
+            mapping.pharmacophore_type,
+        )
         if point is not None:
             group.points.append(point)
             # run ごとにも持つ（`sigma_between_run` の分離に要る）。
@@ -225,19 +234,94 @@ def _extra_for(observation: Observation, inputs: Any) -> dict[str, Any]:
     }
 
 
+def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, tuple[int, ...]]]:
+    """リガンドの原子番号（部分集合トポロジ）→ {feature family: その全原子}。
+
+    **`PointRule.FEATURE_CENTROID` に渡すためのもの。** レビュー指摘 [P1]:
+    その規則は「その原子が属する RDKit フィーチャ全体の重心」と定義されているのに、
+    渡していたのは **ProLIF が報告した接触原子そのまま**だった。つまり規則が
+    何もしておらず、参加原子の重心（= `GROUP_CENTROID`）と同じだった。
+
+    害は点が飛ぶこと。フェニル環の疎水接触では、フレームごとに近づいた炭素が
+    違う（ProLIF は接触した 1〜2 原子を返す）。環全体の重心なら動かないが、
+    接触原子の重心は**環の縁を回る**。`r68` が広がり、出てくるのは
+    「環がどこかにある」という弱い制約になる。`pharm/features.rdkit_features`
+    の docstring が最初からそう書いていた — 呼ばれていなかっただけ。
+
+    fdef は RDKit 同梱の `BaseFeatures.fdef`（kagiana と同じ）。
+    **1 本の軌道につき 1 回だけ作る**（`GetFeaturesForMol` は安くない）。
+    """
+    molecule = getattr(ligand_template, "molecule", None)
+    parents = getattr(ligand_template, "parent_indices", None)
+    if molecule is None or parents is None:
+        return {}
+    try:
+        from ..pharm.features import rdkit_features
+
+        local = rdkit_features(molecule)
+    except Exception:  # pragma: no cover - フィーチャが引けないことは致命ではない
+        return {}
+    if molecule.GetNumAtoms() != len(parents):
+        return {}
+    to_parent = [int(value) for value in parents]
+    return {
+        to_parent[index]: {
+            family: tuple(to_parent[atom] for atom in atoms)
+            for family, atoms in by_family.items()
+            if all(atom < len(to_parent) for atom in atoms)
+        }
+        for index, by_family in local.items()
+        if index < len(to_parent)
+    }
+
+
+#: 幾何に使う fdef 族の優先順。出力の語彙は変えない（kagiana が読む族名のまま）。
+#:
+#: **`Hydrophobe` では点が飛ぶ。** RDKit の fdef は `Hydrophobe` を**原子 1 個**
+#: として定義し、環や脂肪鎖の全体は `LumpedHydrophobe` に入れる（実測:
+#: ベンゼンの炭素は `Hydrophobe: (0,)` と `LumpedHydrophobe: (0..5)` の両方）。
+#: 点が動かないことが目的なので、あるなら lumped を使う。
+GEOMETRY_FAMILIES: dict[str, tuple[str, ...]] = {
+    "Hydrophobe": ("LumpedHydrophobe", "Hydrophobe"),
+}
+
+
 def _point_for(
     rule: PointRule,
     coordinates: np.ndarray,
     observation: Observation,
     is_hydrogen: np.ndarray,
+    features_by_atom: dict[int, dict[str, tuple[int, ...]]] | None = None,
+    family: str = "",
 ) -> np.ndarray | None:
+    feature_indices: tuple[int, ...] = tuple(observation.ligand_atoms)
+    if rule is PointRule.FEATURE_CENTROID and features_by_atom:
+        # 参加原子のどれかが属する、**その族の**フィーチャ全体に広げる。
+        # 族を照合するのは、1 原子が複数のフィーチャに属するため（芳香環の
+        # 炭素は Aromatic と Hydrophobe の両方）。合わないものに広げると
+        # 疎水の点が芳香環の重心になり、意味が変わる。
+        wanted = GEOMETRY_FAMILIES.get(family, (family,) if family else ())
+        expanded: set[int] = set()
+        for index in observation.ligand_atoms:
+            by_family = features_by_atom.get(int(index)) or {}
+            atoms: tuple[int, ...] | None = None
+            for name in wanted:
+                atoms = by_family.get(name)
+                if atoms:
+                    break
+            if not atoms and not wanted:
+                atoms = next(iter(by_family.values()), None)
+            if atoms:
+                expanded.update(atoms)
+        if expanded:
+            feature_indices = tuple(sorted(expanded))
     try:
         return point_from_atoms(
             coordinates,
             observation.ligand_atoms,
             rule,
             is_hydrogen=is_hydrogen,
-            feature_indices=observation.ligand_atoms,
+            feature_indices=feature_indices,
         )
     except ValueError:
         # 原子が足りないなどで点が作れない。黙って誤った点を作らない。
@@ -279,6 +363,7 @@ def _direction_for(
 __all__ = [
     "_direction_for",
     "_extra_for",
+    "_fdef_features_by_atom",
     "_feature_id",
     "_group_observations",
     "_point_for",
