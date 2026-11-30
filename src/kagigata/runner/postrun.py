@@ -32,9 +32,8 @@ from typing import Any
 
 from ..analysis.rank import TIER_ORDER, score_of, tier_of
 from ..config.schema import Config
-from ..errors import ExitCode, KagigataError
-from ..exports import write_csv, write_pymol, write_query
-from ..io.frames import FRAMES_NAME
+from ..exports import write_csv, write_pymol
+from ..exports.kagiana_query import write_queries_per_mode
 from ..io.schema import RANKING_VERSION
 
 #: 出力が置かれる場所（run ディレクトリから見た相対）。
@@ -44,24 +43,16 @@ CSV_NAME = "pharmacophores.csv"
 PYMOL_NAME = "pharmacophores.pml"
 QUERY_NAME = "kagiana_query.csv"
 
-#: `gc --level` が消すもの。**軽い方へ向かって消す。**
-#:
-#: `all` は何も消さない（「全部残す」の意味。`output.keep` と同じ語彙）。
-#: `analysis` は再開用の全系状態を捨てる（解析には要らない）。
-#: `results` はさらに軌道を捨てる（統計は parquet から再計算できる）。
-GC_LEVELS = ("all", "analysis", "results")
 
-#: `analysis` で消すファイル名のパターン。再開はできなくなるが解析は通る。
-CHECKPOINT_GLOBS = ("state.xml.gz", "checkpoint.chk")
-
-#: `results` でさらに消すパターン。
-TRAJECTORY_GLOBS = ("traj.*.xtc", ".traj.*.xtc_offsets.npz", ".traj.*.xtc_offsets.lock")
-
-
-class PostRunError(KagigataError):
-    """後処理ができない。"""
-
-    exit_code = ExitCode.RESOURCE
+# **掃除は `retention.py` が持つ。** ここから再公開して、呼び出し側が
+# どちらを import しても同じものを指すようにする（`PostRunError` は
+# 両方が投げるので、型が分かれると `except` が片方を取り落とす）。
+from .retention import (  # noqa: E402
+    GC_LEVELS,
+    PostRunError,
+    collect_garbage,
+    collect_garbage_for_rows,
+)
 
 
 @dataclass(frozen=True)
@@ -245,14 +236,52 @@ def report(
         rows = read_rows(row_output.csv_path)
         entry: dict[str, Any] = {"row_id": row_output.row_id, "n_interactions": len(rows)}
         if query:
-            path, n_points = write_query(row_output.exports_dir / QUERY_NAME, rows, top_k=top_k)
-            entry["query"] = {"path": str(path), "n_points": n_points, "top_k": top_k}
+            # **`run` と同じ選択処理を通す。** レビュー指摘 [P1]: `run` は
+            # 結合モードごとに出すのに、`report --query` は全ポーズの行を
+            # 1 つの `write_query` に渡していた。順位はポーズごとに 1 から
+            # 振り直されるので、**別々のポーズの 1 位が同じ必須クエリに入る** —
+            # kagiana は全点一致を要求するので、実際には共存しなかった 2 点が
+            # 同一分子への必須条件になる。
+            #
+            # ポーズは CSV の `binding_mode_id`（`pose_<n>`）から復元する。
+            written_queries = write_queries_per_mode(
+                row_output.exports_dir, _rows_by_mode(rows), top_k=top_k
+            )
+            entry["query"] = {
+                "path": written_queries[0]["path"] if written_queries else "",
+                "n_points": sum(int(item["n_points"]) for item in written_queries),
+                "top_k": top_k,
+                "per_mode": written_queries,
+            }
         if pymol:
             reference = rows[0].get("reference_pdb", "") if rows else ""
             path = write_pymol(row_output.exports_dir / PYMOL_NAME, rows, reference)
             entry["pymol"] = {"path": str(path), "reference_pdb": reference}
         written.append(entry)
     return {"rows": written, "csv_only": not (pymol or query)}
+
+
+def _rows_by_mode(rows: list[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
+    """出力 CSV の行を**結合モードごと**に分ける。
+
+    鍵は `binding_mode_id`（`pose_<n>`）。無い行は 0 に寄せる（PPI は
+    ポーズが 1 つなので常に `pose_0`）。読めない綴りも 0 に寄せるが、
+    **別のポーズと混ぜない**ことが目的なので、数字が取れないものを
+    まとめて 0 にするのは危ない — そこで、取れないものは綴りごとに
+    別の鍵にする（負の連番）。
+    """
+    by_mode: dict[int, list[dict[str, Any]]] = {}
+    unknown: dict[str, int] = {}
+    for row in rows:
+        raw = str(row.get("binding_mode_id") or "pose_0")
+        try:
+            index = int(raw.split("_")[-1])
+        except ValueError:
+            if raw not in unknown:
+                unknown[raw] = -(len(unknown) + 1)
+            index = unknown[raw]
+        by_mode.setdefault(index, []).append(row)
+    return by_mode
 
 
 def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]:
@@ -389,160 +418,6 @@ def collect(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]
     return {"rows": out}
 
 
-def collect_garbage_for_rows(
-    run_dir: str | Path, level: str, *, row_ids: list[str], dry_run: bool = False
-) -> dict[str, Any]:
-    """**指定した行だけ**を掃除する。`--keep` が使う。
-
-    run ディレクトリ全体に掛けると、MD が完了して解析だけ失敗した行の軌道まで
-    消える（レビュー指摘 [P1]）。**中断・失敗した行は触らない** — 修正して
-    再解析するのに軌道が要る。
-
-    行を 1 つも渡されなければ何もしない（全部失敗した run で全部消すのが
-    最悪の挙動なので、空は「何もしない」に倒す）。
-    """
-    root = Path(run_dir)
-    if not row_ids:
-        return {
-            "level": level,
-            "dry_run": dry_run,
-            "n_files": 0,
-            "freed_bytes": 0,
-            "freed_gb": 0.0,
-            "files": [],
-            "n_files_listed": 0,
-            "skipped_rows": "成果物が確定した行が無いので何も消していない",
-            "note": "中断・失敗した行の軌道とチェックポイントは残す",
-        }
-    summaries = [
-        collect_garbage(
-            root / ROWS_DIRNAME / row_id,
-            level,
-            dry_run=dry_run,
-            _root=root,
-            _only_row=row_id,
-        )
-        for row_id in row_ids
-        if (root / ROWS_DIRNAME / row_id).is_dir()
-    ]
-    return {
-        "level": level,
-        "dry_run": dry_run,
-        "rows": row_ids,
-        "n_files": sum(int(entry["n_files"]) for entry in summaries),
-        "freed_bytes": sum(int(entry["freed_bytes"]) for entry in summaries),
-        "freed_gb": round(sum(float(entry["freed_gb"]) for entry in summaries), 4),
-        "note": (
-            "成果物が確定した行だけを掃除した。中断・失敗した行の軌道と"
-            "チェックポイントは残してある（修正後の再解析に要る）"
-        ),
-    }
-
-
-def _rows_without_frame_records(root: Path, only: str | None = None) -> list[str]:
-    """フレーム単位の記録が無い行の ID。`gc --level results` の番として使う。
-
-    parquet が無い環境では CSV に落としているので、どちらかがあればよい。
-    """
-    missing: list[str] = []
-    for row_dir in sorted((root / ROWS_DIRNAME).glob("*")):
-        if not row_dir.is_dir():
-            continue
-        # 行を指定されたときはその行だけを見る（`--keep` は行単位で掃除する）。
-        if only is not None and row_dir.name != only:
-            continue
-        exports = row_dir / EXPORTS_DIRNAME
-        if (
-            not (exports / FRAMES_NAME).exists()
-            and not (exports / FRAMES_NAME).with_suffix(".csv").exists()
-        ):
-            missing.append(row_dir.name)
-    return missing
-
-
-def _matching(root: Path, patterns: tuple[str, ...]) -> list[Path]:
-    found: list[Path] = []
-    for pattern in patterns:
-        found.extend(path for path in root.rglob(pattern) if path.is_file())
-    return found
-
-
-def collect_garbage(
-    run_dir: str | Path,
-    level: str,
-    *,
-    dry_run: bool = False,
-    _root: Path | None = None,
-    _only_row: str | None = None,
-) -> dict[str, Any]:
-    """保持レベルに応じて消す。**`--dry-run` なら数えるだけ。**
-
-    消すのは中間生成物だけで、**出力 CSV と副産物には触らない**。
-    レベルの語彙は `output.keep` と同じ（`all` / `analysis` / `results`）。
-    """
-    if level not in GC_LEVELS:
-        raise PostRunError(
-            "bad_gc_level",
-            f"保持レベル {level!r} は無い",
-            f"{' / '.join(GC_LEVELS)} のいずれかを渡すこと",
-        )
-    root = Path(run_dir)
-    if not root.is_dir():
-        raise PostRunError(
-            "no_run_dir",
-            f"{root} が無い",
-            "`kagigata run --output` で作ったディレクトリを渡すこと",
-        )
-
-    targets: list[Path] = []
-    if level in ("analysis", "results"):
-        targets.extend(_matching(root, CHECKPOINT_GLOBS))
-    if level == "results":
-        # **フレーム単位の記録が無い run の軌道は消さない。**
-        #
-        # `results` の前提は「統計は `frames.parquet` から再計算できるので
-        # 軌道は捨ててよい」である（計画 §7）。その parquet が無いまま消すと、
-        # **共起・寿命・別のブロック長での信頼区間が復元不能になる**
-        # （レビュー指摘 [P1]: 書き出す経路自体が無かった）。前提が成り立って
-        # いないときに前提つきの操作をしてはいけない。
-        missing = _rows_without_frame_records(_root or root, only=_only_row)
-        if missing:
-            raise PostRunError(
-                "frame_records_missing",
-                f"{len(missing)} 行に {FRAMES_NAME} が無いので軌道を消さない"
-                f"（例: {', '.join(missing[:3])}）。"
-                "消すと共起・寿命・別のブロック長での信頼区間が復元できなくなる",
-                f"`kagigata analyze --output {root} --reanalyze` で生記録を作ってから"
-                "もう一度実行するか、`--level analysis` で止めること",
-            )
-        targets.extend(_matching(root, TRAJECTORY_GLOBS))
-
-    freed = sum(path.stat().st_size for path in targets)
-    removed: list[str] = []
-    if not dry_run:
-        for path in targets:
-            path.unlink(missing_ok=True)
-            removed.append(str(path.relative_to(root)))
-    else:
-        removed = [str(path.relative_to(root)) for path in targets]
-
-    return {
-        "level": level,
-        "dry_run": dry_run,
-        "n_files": len(targets),
-        # **バイトも出す。** GB を 4 桁で丸めると 0.5 MB 未満が 0.0 になり、
-        # `--dry-run` が「消しても何も空かない」と嘘をつく。
-        "freed_bytes": freed,
-        "freed_gb": round(freed / 1024**3, 4),
-        "files": removed[:50],
-        "n_files_listed": min(len(removed), 50),
-        "note": (
-            "出力 CSV と副産物には触らない。`results` は軌道も消すので、"
-            "別の相互作用検出スキームで再解析はできなくなる"
-        ),
-    }
-
-
 __all__ = [
     "CSV_NAME",
     "GC_LEVELS",
@@ -550,8 +425,10 @@ __all__ = [
     "RowOutputs",
     "collect",
     "collect_garbage",
+    "collect_garbage_for_rows",
     "find_rows",
     "read_rows",
+    "reanalyze",
     "report",
     "rerank",
 ]

@@ -23,6 +23,31 @@ from ..stats.cluster import ClusterResult, split_point_cloud
 from ..stats.lifetimes import lifetimes_across_runs
 
 
+@dataclass(frozen=True)
+class FrameRecord:
+    """**1 観測**ぶんの生記録。`frames.parquet` の 1 行になる。
+
+    レビュー指摘 [P1]: 以前は `(run, frame)` を鍵にした辞書から書いていたので、
+    (a) 距離と角度が常に空で、(b) **同一 run・同一フレームに 2 つの原子対が
+    あると最後の 1 件だけが残った**。`gc --level results` はファイルの存在だけで
+    XTC を消すので、消えたあとに幾何統計を再現できない — 「統計は全てここから
+    再計算できる」（計画 §1.3）が嘘になっていた。
+
+    だから**観測を単位にする**。同じフレームに何件あっても全部残る。
+    """
+
+    run_id: str
+    frame: int
+    distance_a: float
+    angle_deg: float
+    strict: bool
+    #: 参照座標系に戻した点。定義できない観測では None。
+    point: tuple[float, float, float] | None
+    #: 関与した原子名（部分集合トポロジ）。別のカットオフでの再解析に要る。
+    protein_atoms: str = ""
+    ligand_atoms: str = ""
+
+
 @dataclass
 class GroupedObservations:
     """同じグルーピングキーに属する観測の束。
@@ -49,6 +74,11 @@ class GroupedObservations:
     directions: list[np.ndarray] = field(default_factory=list)
     distances: list[float] = field(default_factory=list)
     angles: list[float] = field(default_factory=list)
+    #: **観測単位の生記録。** `frames.parquet` の素。`distances` / `angles` と
+    #: 重複するが、あちらは集計用の平坦な列で、こちらは (run, frame) に紐づく。
+    #: 紐づけが無いと「どのフレームのどの原子対が何 Å だったか」が復元できず、
+    #: 軌道を消したあとで別のカットオフを当てられない。
+    records: list[FrameRecord] = field(default_factory=list)
     #: strict でも成立したフレーム数。
     #: strict でも成立した **(run, frame)** の集合。
     #:
@@ -129,6 +159,31 @@ def pooled_occupancy(series_by_run: dict[str, np.ndarray]) -> tuple[float, np.nd
     per_run = [float(np.mean(series)) for series in series_by_run.values() if len(series)]
     joined = np.concatenate([series for series in series_by_run.values() if len(series)])
     return (float(np.mean(per_run)) if per_run else 0.0), joined
+
+
+def strict_occupancy_by_run(group: GroupedObservations) -> float:
+    """strict な占有率。**`occupancy` と同じ run 等重みで集計する。**
+
+    レビュー指摘 [P1]: 以前は `len(strict_frames) / 全フレーム数` だった。
+    つまり `occupancy` は run 等重み、`occupancy_strict` はフレーム重みで、
+    **2 つの数が別の重み付けで並んでいた**。実測の反例 — 1 万フレームで 90%、
+    1,000 フレームで 10%、どちらも全部 strict という 2 run で
+    `occupancy=0.500` に対し `occupancy_strict=0.827`。
+
+    strict は presence の部分集合なので `strict <= presence` は保たれるべき
+    性質だが、重み付けが違うと**その保証が壊れる**（上の例がまさにそれ）。
+    """
+    if not group.series_by_run:
+        return 0.0
+    strict_per_run: dict[str, int] = {}
+    for run_id, _frame in group.strict_frames:
+        strict_per_run[run_id] = strict_per_run.get(run_id, 0) + 1
+    fractions = [
+        strict_per_run.get(run_id, 0) / len(series)
+        for run_id, series in group.series_by_run.items()
+        if len(series)
+    ]
+    return float(np.mean(fractions)) if fractions else 0.0
 
 
 def replicate_axis(group: GroupedObservations, n_blocks: int) -> tuple[dict[str, np.ndarray], str]:
@@ -400,7 +455,7 @@ def rank_groups(
         metrics: dict[str, Any] = {
             "interaction_type": group.interaction,
             "occupancy": occupancy,
-            "occupancy_strict": (group.n_strict / len(joined)) if len(joined) else 0.0,
+            "occupancy_strict": strict_occupancy_by_run(group),
             "occupancy_ci95_lo": ci["ci_lo"],
             "occupancy_ci95_hi": ci["ci_hi"],
             "tau_int_ns": (ci["tau_int"] or 0.0) * frame_interval_ns,

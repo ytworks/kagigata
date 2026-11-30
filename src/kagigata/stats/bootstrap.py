@@ -325,8 +325,12 @@ def occupancy_with_ci_by_run(
     ]
     tau = max(taus) if taus else None
 
-    if all(_is_constant(series) for series in usable.values()):
-        # 全部が定数列。**物理時間ブロックだけが独立性の根拠**になる。
+    all_constant = all(_is_constant(series) for series in usable.values())
+    runs_agree = len({round(value, 12) for value in per_run.values()}) == 1
+
+    if all_constant and runs_agree:
+        # **全 run が定数で、しかも同じ値**。ゼロ失敗（または全失敗）の厳密な
+        # 境界が使える。物理時間ブロックだけが独立性の根拠になる。
         result = _constant_series_interval(
             np.concatenate(list(usable.values())),
             occupancy=occupancy,
@@ -336,6 +340,47 @@ def occupancy_with_ci_by_run(
         )
         result["n_runs"] = len(usable)
         result["n_time_blocks"] = round(n_time_blocks, 3)
+        result["ci_basis"] = "zero_failure_exact"
+        return result
+
+    if all_constant:
+        # **run ごとに定数だが、run 間で値が違う。**
+        #
+        # レビュー指摘 [P1]: ここを定数列として扱っていたので、全 ON の run と
+        # 全 OFF の run を渡すと**占有率 0.50 に対して CI [0, 0.139]** が出た
+        # （全 OFF 用のゼロ失敗上限を 0.50 の点推定に当てていた。実測で再現）。
+        # **点推定が区間の外にある**のは、どの区間の定義を採っても擁護できない。
+        #
+        # この入力では run 内に情報が無い（各 run は定数）。不確かさは
+        # **run 間のばらつきだけ**から来る。だから run を単位に再標本化する
+        # （run のブートストラップ）。独立標本は run の数であって、
+        # フレーム数でも時間ブロック数でもない — 1 本の run が全期間 ON でも、
+        # それは「1 つの独立な観測」である。
+        values = np.array(list(per_run.values()), dtype=float)
+        n_eff = float(len(values))
+        result = {
+            "occupancy": occupancy,
+            "tau_int": None,
+            "n_eff": n_eff,
+            "block_length": None,
+            "ci_lo": None,
+            "ci_hi": None,
+            "n_runs": len(usable),
+            "n_time_blocks": round(n_time_blocks, 3),
+            "occupancy_per_run": {name: round(value, 4) for name, value in per_run.items()},
+            "ci_basis": "between_run_only",
+        }
+        if n_eff < min_n_eff:
+            # **区間を出さない。** 2 本の run が 0 と 1 に割れているとき、
+            # 「0.50 ± 何か」と言える根拠は無い。`n_eff` と
+            # `occupancy_per_run` を見れば、割れていること自体は分かる。
+            return result
+        rng = np.random.default_rng(seed)
+        draws = rng.integers(0, values.size, size=(n_resamples, values.size))
+        samples = values[draws].mean(axis=1)
+        tail = (1.0 - confidence) / 2.0 * 100.0
+        result["ci_lo"] = float(np.percentile(samples, tail))
+        result["ci_hi"] = float(np.percentile(samples, 100.0 - tail))
         return result
 
     # **run 内の自己相関を保ったまま、run を等重みに集計する。**
@@ -371,6 +416,7 @@ def occupancy_with_ci_by_run(
         "n_runs": len(usable),
         "n_time_blocks": round(n_time_blocks, 3),
         "occupancy_per_run": {name: round(value, 4) for name, value in per_run.items()},
+        "ci_basis": "moving_block_by_run",
     }
     if n_eff < min_n_eff:
         return result

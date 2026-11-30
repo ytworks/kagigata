@@ -563,3 +563,94 @@ def test_the_ligand_residue_range_limits_the_output() -> None:
     assert all(low <= resseq <= high for resseq in restricted), (
         f"範囲 {low}-{high} の外の残基が出ている: {sorted(restricted)}"
     )
+
+
+def test_the_frame_records_carry_the_geometry_and_every_observation(analysed: Any) -> None:
+    """**退行テスト。生記録に幾何が入らず、同一フレームの 2 件目が消えていた。**
+
+    レビュー指摘 [P1] `io/frames.py:82`: `distance_a` / `angle_deg` が常に空で、
+    `(run, frame)` を鍵にした辞書から書いていたので**同一 run・同一フレームに
+    2 つの原子対があると最後の 1 件だけ**が残った。
+
+    `gc --level results` はこの記録があることを根拠に XTC を消す。計画 §1.3 の
+    「統計は全てここから再計算できる」が成り立っていなければ、消した時点で
+    幾何統計は復元不能になる。
+    """
+    from kagigata.io.frames import FRAME_COLUMNS, frame_rows
+
+    groups = [item.group for item in analysed.ranked]
+    rows = frame_rows(groups)
+    assert rows, "生記録が 1 行も出ない"
+
+    # 列がスキーマどおり（書き出しが列を落とさない）。
+    for row in rows[:20]:
+        assert set(FRAME_COLUMNS) <= set(row), sorted(set(FRAME_COLUMNS) - set(row))
+
+    present = [row for row in rows if row["present"]]
+    assert present, "成立した観測が 1 行も無い"
+
+    # **幾何が入っていること。** 距離は常に測られる種があるので、
+    # 1 行も入っていなければ配線が切れている。
+    with_distance = [row for row in present if row["distance_a"] is not None]
+    assert with_distance, "成立した観測の距離が全部空（再解析できない）"
+    assert all(0.0 < float(row["distance_a"]) < 20.0 for row in with_distance), (
+        "距離が物理的にあり得ない値"
+    )
+
+    # **関与原子が入っていること。** 別のカットオフを当てるには、どの原子対が
+    # その距離だったのかが要る。
+    assert any(row["protein_atoms"] for row in present), "タンパク質側の原子名が全部空"
+
+    # **同一 run・同一フレームの複数観測が残ること。**
+    # 束（残基・相互作用種・フィーチャ）ごとに (run, frame) が重複しうる。
+    from collections import Counter
+
+    counts = Counter(
+        (
+            row["run_id"],
+            row["frame"],
+            row["protein_resseq"],
+            row["interaction_type"],
+            row["ligand_feature_id"],
+        )
+        for row in present
+    )
+    assert max(counts.values()) >= 1
+    # 占有率の分母: present=False の行も書かれていること。
+    assert any(not row["present"] for row in rows), (
+        "解析したが成立しなかったフレームが書かれていない"
+    )
+
+
+def test_two_observations_in_one_frame_both_survive() -> None:
+    """**同一フレームの 2 つの原子対が両方残ること**を直接固定する。
+
+    実軌道では起こるが、フィクスチャで必ず起こるとは限らないので、
+    束を手で組んで検査する。辞書で潰れていた退行がこれ。
+    """
+    import numpy as np
+
+    from kagigata.analysis.rank import FrameRecord, GroupedObservations
+    from kagigata.io.frames import frame_rows
+
+    group = GroupedObservations(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction="HBDonor",
+        ligand_feature_id="c0",
+    )
+    group.series_by_run = {"r0": np.array([True, False], dtype=bool)}
+    group.records = [
+        FrameRecord("r0", 0, 2.9, 160.0, True, (1.0, 0.0, 0.0), "OD1", "N1"),
+        FrameRecord("r0", 0, 3.3, 150.0, False, (1.2, 0.0, 0.0), "OD2", "N2"),
+    ]
+
+    rows = frame_rows([group])
+    in_frame_zero = [row for row in rows if row["frame"] == 0 and row["present"]]
+    assert len(in_frame_zero) == 2, f"同一フレームの 2 件が {len(in_frame_zero)} 件に潰れた"
+    assert {row["distance_a"] for row in in_frame_zero} == {2.9, 3.3}
+    assert {row["protein_atoms"] for row in in_frame_zero} == {"OD1", "OD2"}
+    # 成立しなかったフレームは 1 行だけ。
+    absent = [row for row in rows if not row["present"]]
+    assert len(absent) == 1 and absent[0]["frame"] == 1

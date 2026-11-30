@@ -24,7 +24,7 @@ from ..pharm.mapping import DirectionKind, PointRule, mapping_for, residue_group
 from ..pharm.points import orient_towards, point_from_atoms, ring_normal
 from ..prep.membrane import is_lipid
 from .fingerprint import FingerprintResult, Observation
-from .rank import GroupedObservations
+from .rank import FrameRecord, GroupedObservations
 from .residue_metrics import _element_of
 
 
@@ -109,8 +109,10 @@ def _group_observations(
             features_by_atom,
             mapping.pharmacophore_type,
         )
+        record_point: tuple[float, float, float] | None = None
         if found is not None:
             point, geometry_family = found
+            record_point = (float(point[0]), float(point[1]), float(point[2]))
             # 幾何に使った族を束に残す（出力する族名がこれになる）。
             if geometry_family and geometry_family != mapping.pharmacophore_type:
                 group.geometry_family = geometry_family
@@ -142,6 +144,34 @@ def _group_observations(
             # **フレームを単位にする。** 同一フレームの別の原子対を二重に
             # 数えると占有率が 1 を超える（レビュー指摘 [P1]）。
             group.strict_frames.add((inputs.run_id, int(observation.frame)))
+
+        # **観測を単位に生記録を残す。** `frames.parquet` の素
+        # （レビュー指摘 [P1]: 以前は `(run, frame)` の辞書から書いていたので
+        # 距離と角度が常に空で、同一フレームの 2 件目以降が消えていた）。
+        group.records.append(
+            FrameRecord(
+                run_id=inputs.run_id,
+                frame=int(observation.frame),
+                distance_a=float(observation.distance),
+                angle_deg=float(observation.angle),
+                strict=bool(observation.strict),
+                point=record_point,
+                protein_atoms=";".join(
+                    sorted(
+                        str(universe.atoms[int(i)].name).strip()
+                        for i in observation.protein_atoms
+                        if 0 <= int(i) < len(universe.atoms)
+                    )
+                ),
+                ligand_atoms=";".join(
+                    sorted(
+                        str(universe.atoms[int(i)].name).strip()
+                        for i in observation.ligand_atoms
+                        if 0 <= int(i) < len(universe.atoms)
+                    )
+                ),
+            )
+        )
 
     if excluded_out_of_range:
         jsonio.progress(

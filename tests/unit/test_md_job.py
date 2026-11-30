@@ -409,6 +409,10 @@ def test_the_staged_restraints_are_actually_applied(tmp_path: Path) -> None:
     built = BuiltSystem(
         system=system, topology=topology, positions=positions, n_atoms=system.getNumParticles()
     )
+    # **拘束は Context を作る前に系へ足す**（再開経路と同じ系にするため）。
+    restraint = _add_position_restraint(system, built)
+    assert restraint is not None and restraint.getNumParticles() > 0, "拘束する原子が無い"
+
     integrator = openmm.LangevinMiddleIntegrator(
         300 * unit.kelvin, 1.0 / unit.picosecond, 2.0 * unit.femtoseconds
     )
@@ -416,9 +420,6 @@ def test_the_staged_restraints_are_actually_applied(tmp_path: Path) -> None:
         topology, system, integrator, openmm.Platform.getPlatformByName("CPU")
     )
     simulation.context.setPositions(positions)
-
-    restraint = _add_position_restraint(simulation, built)
-    assert restraint is not None and restraint.getNumParticles() > 0, "拘束する原子が無い"
 
     shifted = np.array(positions.value_in_unit(unit.nanometer)) + 0.1
     energies = []
@@ -478,3 +479,67 @@ def test_water_and_lipids_are_not_restrained() -> None:
         _Atom(4, "NA", "NA"),  # イオン → しない
     ]
     assert _restrained_indices(_Built(_Topology(atoms))) == [0]
+
+
+def test_a_saved_state_can_be_loaded_into_a_fresh_simulation(tmp_path: Path) -> None:
+    """**退行テスト。中断した run が二度と再開できなかった。**
+
+    レビュー指摘 [P1] `stages/md.py:276`: 拘束を `_equilibrate` の中で足して
+    いたので、**再開経路の系には `k_restraint` が無かった**。平衡化を終えた
+    state には `k_restraint=0.0` が保存されているため、`loadState` がそれを
+    適用しようとして止まる:
+
+        Called setParameter() with invalid parameter name: k_restraint
+
+    中断・再開は製品の中核機能（SIGINT で exit 130、`completed_ns` から継続）
+    なので、ここが落ちるのは致命的だった。
+
+    **別の `Simulation` に読み込んで積分できること**を検査する。同じ
+    `Simulation` に読み戻すだけでは、系に力がある状態しか試していない。
+    """
+    import numpy as np
+    from openmm import app, unit
+
+    from kagigata.prep.system import BuiltSystem
+    from kagigata.stages.md import _add_position_restraint, _set_restraint_strength
+
+    def fresh() -> tuple:
+        system, topology, positions = _vacuum_system()
+        built = BuiltSystem(
+            system=system,
+            topology=topology,
+            positions=positions,
+            n_atoms=system.getNumParticles(),
+        )
+        # `run_md` と同じ順序: 拘束 → Simulation。
+        restraint = _add_position_restraint(system, built)
+        integrator = openmm.LangevinMiddleIntegrator(
+            300 * unit.kelvin, 1.0 / unit.picosecond, 2.0 * unit.femtoseconds
+        )
+        simulation = app.Simulation(
+            topology, system, integrator, openmm.Platform.getPlatformByName("CPU")
+        )
+        return simulation, restraint, positions
+
+    # 1 本目: 平衡化相当（拘束を掛けて抜く）→ 保存。
+    first, restraint, positions = fresh()
+    first.context.setPositions(positions)
+    first.context.setVelocitiesToTemperature(300 * unit.kelvin, 7)
+    for strength in (10.0, 2.0, 0.0):
+        _set_restraint_strength(first, restraint, strength)
+        first.step(2)
+    checkpoint = tmp_path / "state.xml"
+    first.saveState(str(checkpoint))
+    assert "k_restraint" in checkpoint.read_text(encoding="utf-8"), (
+        "state に k_restraint が入っていない（この退行テストの前提が崩れている）"
+    )
+
+    # 2 本目: **別の Simulation** に読み込んで続ける。
+    second, second_restraint, _ = fresh()
+    second.loadState(str(checkpoint))  # 修正前はここで OpenMMException
+    _set_restraint_strength(second, second_restraint, 0.0)
+    second.step(5)
+
+    state = second.context.getState(getPositions=True, getEnergy=True)
+    energy = float(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
+    assert np.isfinite(energy), f"再開後のエネルギーが有限でない: {energy}"

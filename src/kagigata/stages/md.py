@@ -268,6 +268,18 @@ def run_md(
         config.md.timestep_fs * unit.femtoseconds,
         seed=seed,
     )
+
+    # **拘束は Context を作る前に系へ足す。新規でも再開でも。**
+    #
+    # レビュー指摘 [P1]: 以前は `_equilibrate` の中で足していたので、
+    # **再開経路の系には `k_restraint` が無かった**。平衡化を終えた state には
+    # `k_restraint=0.0` が保存されているので、`loadState` がそれを適用しようと
+    # して `Called setParameter() with invalid parameter name: k_restraint` で
+    # 止まる（実測で再現）。つまり**中断した run は二度と再開できなかった** —
+    # 中断・再開は製品の中核機能なので、ここが落ちるのは致命的だった。
+    #
+    # 足すだけなら害は無い（力定数 0 で恒等）。本番に入る前に必ず 0 にする。
+    restraint = _add_position_restraint(system, built)
     simulation = app.Simulation(built.topology, system, integrator)
 
     checkpoint = job_dir / "state.xml.gz"
@@ -276,10 +288,13 @@ def run_md(
     if resume_from_ns > 0 and checkpoint.exists():
         simulation.loadState(str(checkpoint))
         jsonio.progress("md_resume", from_ns=resume_from_ns)
+        # **再開でも拘束は 0 にしておく。** state が平衡化途中の値を持って
+        # いる可能性を残さない（本番は拘束なしで走る）。
+        _set_restraint_strength(simulation, restraint, 0.0)
     else:
         simulation.context.setPositions(built.positions)
         simulation.minimizeEnergy(maxIterations=5000)
-        _equilibrate(simulation, built, config, seed)
+        _equilibrate(simulation, built, config, seed, restraint)
 
     # 部分集合のトポロジを書く。**解析はこれを読む。**
     subset = subset_selection(
@@ -370,7 +385,9 @@ def run_md(
     )
 
 
-def _equilibrate(simulation: Any, built: Any, config: Config, seed: int) -> None:
+def _equilibrate(
+    simulation: Any, built: Any, config: Config, seed: int, restraint: Any = None
+) -> None:
     """拘束を段階的に抜きながら平衡化する。
 
     **膜があるときは長く要る。** 脂質の再配列は遅く、短いと膜の面積が落ち着かない
@@ -382,11 +399,10 @@ def _equilibrate(simulation: Any, built: Any, config: Config, seed: int) -> None
     total = config.membrane.equilibration_ns if built.has_membrane else config.md.equilibration_ns
     scale = total / sum(length for _force, length in EQUILIBRATION_STAGES)
 
-    # **拘束を実際に掛ける。** 以前は 10 / 2 / 0 kcal/mol/Å² が進捗ログにだけ
-    # 出ていて、3 段とも拘束なしで `simulation.step()` が走っていた。
-    # 記録どおりの平衡化をしたと読めるのに、その条件で作った軌道ではなかった。
-    # ドッキング直後のポーズや膜系では、ここが効くかどうかで結果が変わる。
-    restraint = _add_position_restraint(simulation, built)
+    # **拘束は呼び出し側が系に足してある**（Context を作る前。再開経路でも
+    # 同じ系になるようにするため。`run_md` に経緯）。ここは段ごとに力定数を
+    # 変えるだけ。以前は 10 / 2 / 0 kcal/mol/Å² が進捗ログにだけ出ていて、
+    # 3 段とも拘束なしで `simulation.step()` が走っていた。
 
     for force, length in EQUILIBRATION_STAGES:
         steps = round(length * scale * 1e6 / config.md.timestep_fs)
@@ -419,12 +435,16 @@ def _restrained_indices(built: Any) -> list[int]:
     ]
 
 
-def _add_position_restraint(simulation: Any, built: Any) -> Any:
-    """参照位置への調和拘束を足して返す。力定数は段ごとに更新する。
+def _add_position_restraint(system: Any, built: Any) -> Any:
+    """参照位置への調和拘束を**系に**足して返す。力定数は段ごとに更新する。
+
+    **`Context` を作る前に呼ぶ。** Context を作ってから足すと
+    `reinitialize` が要るうえ、**再開経路で系が別物になる** —
+    保存した state が持つ `k_restraint` の行き先が無くなり、`loadState` が
+    `invalid parameter name` で止まる（レビュー指摘 [P1]、実測で再現）。
 
     `CustomExternalForce` にグローバルパラメータ 1 つを持たせ、段の切り替えでは
-    **力を作り直さずパラメータだけ変える**（作り直すと `reinitialize` が要り、
-    速度と状態が失われる）。
+    **力を作り直さずパラメータだけ変える**（作り直すと速度と状態が失われる）。
     """
     import openmm
     from openmm import unit
@@ -452,11 +472,7 @@ def _add_position_restraint(simulation: Any, built: Any) -> Any:
                 point.z if hasattr(point, "z") else point[2],
             ],
         )
-    simulation.system.addForce(force)
-    # **力を足したらコンテキストを作り直す必要がある。** 位置と箱は引き継ぐ。
-    state = simulation.context.getState(getPositions=True, getVelocities=True)
-    simulation.context.reinitialize()
-    simulation.context.setState(state)
+    system.addForce(force)
     _ = unit
     return force
 

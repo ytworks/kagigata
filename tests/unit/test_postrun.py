@@ -41,6 +41,36 @@ def _row(**values: Any) -> dict[str, Any]:
     return row
 
 
+def _frame_records(*run_ids: str) -> list[dict[str, Any]]:
+    """その run を覆うフレーム記録。
+
+    **空の記録では足りない。** `gc --level results` は「消す軌道の run を
+    記録が覆っているか」まで見る（レビュー指摘 [P1]: 以前はファイルの存在
+    だけを見ていたので、1 本しか解析していない記録で 3 本の軌道を消せた）。
+    """
+    return [
+        {
+            "run_id": run_id,
+            "frame": 0,
+            "protein_chain": "A",
+            "protein_resseq": 189,
+            "protein_resname": "ASP",
+            "interaction_type": "HBDonor",
+            "ligand_feature_id": "c0",
+            "present": True,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "OD1",
+            "ligand_atoms": "N1",
+            "x": 1.0,
+            "y": 2.0,
+            "z": 3.0,
+        }
+        for run_id in run_ids
+    ]
+
+
 def _run_dir(tmp_path: Path, rows: list[dict[str, Any]], *, with_frames: bool = True) -> Path:
     """`run` が書いたのと同じ形の run ディレクトリを作る。
 
@@ -54,7 +84,7 @@ def _run_dir(tmp_path: Path, rows: list[dict[str, Any]], *, with_frames: bool = 
     exports.mkdir(parents=True)
     write_csv(exports / "pharmacophores.csv", rows)
     if with_frames:
-        write_frames(exports / FRAMES_NAME, [])
+        write_frames(exports / FRAMES_NAME, _frame_records("r1/pose_0/rep_0"))
     return run_dir
 
 
@@ -288,8 +318,15 @@ def test_report_without_flags_writes_nothing(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # gc
 # --------------------------------------------------------------------------
-def _with_artifacts(run_dir: Path) -> dict[str, Path]:
-    """中間生成物を置く。`gc` が何を消して何を残すかを測るため。"""
+def _with_artifacts(run_dir: Path, *, state: str = "done") -> dict[str, Path]:
+    """中間生成物を置く。`gc` が何を消して何を残すかを測るため。
+
+    `job.json` は**本物の JSON** にする。`gc` はジョブの状態を読んで
+    「成果物が確定していないジョブは触らない」と判断するので（レビュー指摘
+    [P1]）、中身がゴミだと保護側に倒れて検査にならない。
+    """
+    import json
+
     job = run_dir / "rows" / "r1" / "md" / "pose_0" / "rep_0"
     job.mkdir(parents=True)
     paths = {
@@ -300,7 +337,14 @@ def _with_artifacts(run_dir: Path) -> dict[str, Path]:
         "csv": run_dir / "rows" / "r1" / "exports" / "pharmacophores.csv",
     }
     for name, path in paths.items():
-        if name != "csv":
+        if name == "csv":
+            continue
+        if name == "job_record":
+            path.write_text(
+                json.dumps({"state": state, "completed_ns": 100.0, "attempts": 1}),
+                encoding="utf-8",
+            )
+        else:
             path.write_bytes(b"x" * 1024)
     return paths
 
@@ -516,7 +560,10 @@ def test_reanalysis_refuses_a_run_whose_trajectories_were_collected(tmp_path: Pa
     from kagigata.runner.postrun import collect_garbage, reanalyze
 
     directory, row_id = _synthetic_run(tmp_path / "out")
-    write_frames(directory.row_dir(row_id) / "exports" / FRAMES_NAME, [])
+    write_frames(
+        directory.row_dir(row_id) / "exports" / FRAMES_NAME,
+        _frame_records(f"{row_id}/pose_0/rep_0"),
+    )
     collect_garbage(tmp_path / "out", "results")
     with pytest.raises(PostRunError, match="軌道"):
         reanalyze(tmp_path / "out")
@@ -570,7 +617,12 @@ def test_keep_does_not_delete_trajectories_of_failed_rows(tmp_path: Path) -> Non
     failed_job.mkdir(parents=True)
     failed_trajectory = failed_job / "traj.000.xtc"
     failed_trajectory.write_bytes(b"x" * 1024)
-    write_frames(run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, [])
+    (failed_job / "job.json").write_text(
+        '{"state": "done", "completed_ns": 100.0}', encoding="utf-8"
+    )
+    write_frames(
+        run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, _frame_records("r1/pose_0/rep_0")
+    )
 
     collect_garbage_for_rows(run_dir, "results", row_ids=["r1"])
 
@@ -588,3 +640,206 @@ def test_keep_deletes_nothing_when_every_row_failed(tmp_path: Path) -> None:
     assert result["n_files"] == 0
     assert paths["trajectory"].exists()
     assert paths["checkpoint"].exists()
+
+
+def test_gc_refuses_when_the_records_do_not_cover_every_trajectory(tmp_path: Path) -> None:
+    """**退行テスト。記録の「存在」だけを見て軌道を消していた。**
+
+    レビュー指摘 [P1] `io/frames.py:82`: `gc --level results` はファイルが
+    あるかだけを見ていた。**3 本の run のうち 1 本しか解析していない記録でも
+    3 本すべての軌道を消せる** — 残りの 2 本は二度と解析できない。
+
+    記録が覆っていない run の軌道があるなら、消してはいけない。
+    """
+    from kagigata.io.frames import FRAMES_NAME, write_frames
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
+    covered = _with_artifacts(run_dir)
+
+    # 2 本目の run（記録に無い）。
+    other = run_dir / "rows" / "r1" / "md" / "pose_0" / "rep_1"
+    other.mkdir(parents=True)
+    uncovered = other / "traj.000.xtc"
+    uncovered.write_bytes(b"x" * 1024)
+    (other / "job.json").write_text('{"state": "done", "completed_ns": 100.0}', encoding="utf-8")
+
+    # 記録は 1 本目だけを覆う。
+    write_frames(
+        run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, _frame_records("r1/pose_0/rep_0")
+    )
+
+    with pytest.raises(PostRunError, match="記録に無い run"):
+        collect_garbage(run_dir, "results")
+    assert covered["trajectory"].exists(), "拒否したのに軌道を消している"
+    assert uncovered.exists()
+
+    # 両方を覆えば通る（偽の拒否をしない）。
+    write_frames(
+        run_dir / "rows" / "r1" / "exports" / FRAMES_NAME,
+        _frame_records("r1/pose_0/rep_0", "r1/pose_0/rep_1"),
+    )
+    collect_garbage(run_dir, "results")
+    assert not covered["trajectory"].exists()
+    assert not uncovered.exists()
+
+
+def test_gc_refuses_a_record_file_it_cannot_read(tmp_path: Path) -> None:
+    """**途中まで書かれた記録を「完成品」と誤認しない。**
+
+    計画 §7 が挙げる最悪の失敗モードがこれ（ディスク満杯で死んだとき、
+    半端な成果物が残って再開がそれを完成品と誤認する）。読めないファイルは
+    「無い」と同じに扱う。
+    """
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
+    paths = _with_artifacts(run_dir)
+    broken = run_dir / "rows" / "r1" / "exports" / "frames.parquet"
+    broken.write_bytes(b"PAR1 \x00\x01 truncated")
+
+    with pytest.raises(PostRunError, match="読めない"):
+        collect_garbage(run_dir, "results")
+    assert paths["trajectory"].exists()
+
+
+def test_gc_keeps_an_interrupted_replica_in_an_otherwise_done_row(tmp_path: Path) -> None:
+    """**退行テスト。完了レプリカのある行で、中断レプリカの再開状態まで消していた。**
+
+    レビュー指摘 [P1] `cli.py:389`: 掃除の単位が**行**だったので、同じ行に
+    完了レプリカと中断レプリカが混在すると、完了分で行が「成功」になり
+    `--keep results` が中断分の XTC と `state.xml.gz` まで消した。
+    消したあとは `completed_ns` から続けられないので、**その run は最初から
+    やり直し**になる（100 ns なら数時間）。
+
+    掃除の単位はジョブである。
+    """
+    import json
+
+    from kagigata.runner.postrun import collect_garbage_for_rows
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
+    done = _with_artifacts(run_dir, state="done")
+
+    # 同じ行の 2 本目が中断している（`completed_ns` から続けられる）。
+    interrupted = run_dir / "rows" / "r1" / "md" / "pose_0" / "rep_1"
+    interrupted.mkdir(parents=True)
+    keep_traj = interrupted / "traj.000.xtc"
+    keep_state = interrupted / "state.xml.gz"
+    keep_traj.write_bytes(b"x" * 1024)
+    keep_state.write_bytes(b"x" * 1024)
+    (interrupted / "job.json").write_text(
+        json.dumps({"state": "interrupted", "completed_ns": 59.6, "attempts": 1}),
+        encoding="utf-8",
+    )
+
+    from kagigata.io.frames import FRAMES_NAME, write_frames
+
+    write_frames(
+        run_dir / "rows" / "r1" / "exports" / FRAMES_NAME,
+        _frame_records("r1/pose_0/rep_0"),
+    )
+
+    collect_garbage_for_rows(run_dir, "results", row_ids=["r1"])
+
+    assert not done["trajectory"].exists(), "完了したジョブの軌道が残っている"
+    assert keep_traj.exists(), "**中断したレプリカの軌道を消した**（最初からやり直しになる）"
+    assert keep_state.exists(), "**中断したレプリカの再開状態を消した**"
+
+
+def test_gc_protects_a_job_record_it_cannot_read(tmp_path: Path) -> None:
+    """**読めないジョブ記録は「確定していない」に倒す。**
+
+    消す側に倒すと、状態が分からないジョブの再開状態を消す。取り返せない
+    操作なので、分からないときは触らない。
+    """
+    from kagigata.runner.postrun import collect_garbage
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
+    paths = _with_artifacts(run_dir, state="done")
+    paths["job_record"].write_bytes(b"\x00 not json")
+
+    from kagigata.io.frames import FRAMES_NAME, write_frames
+
+    write_frames(
+        run_dir / "rows" / "r1" / "exports" / FRAMES_NAME, _frame_records("r1/pose_0/rep_0")
+    )
+    collect_garbage(run_dir, "results")
+    assert paths["trajectory"].exists(), "状態が読めないジョブの軌道を消した"
+
+
+def test_report_query_does_not_mix_binding_modes(tmp_path: Path) -> None:
+    """**退行テスト。`report --query` が別ポーズの点を 1 ファイルに混ぜていた。**
+
+    レビュー指摘 [P1] `runner/postrun.py:248`: `run` は結合モードごとに出すのに、
+    `report --query` は全ポーズの行を 1 つの `write_query` に渡していた。
+    順位はポーズごとに 1 から振り直されるので、**別々のポーズの 1 位が同じ
+    必須クエリに入る**。kagiana は全点一致を要求するので、**実際には共存
+    しなかった 2 点が同一分子への必須条件になる**（どの分子も満たせない）。
+
+    両方の入口が同じ選択処理を通ること。
+    """
+    from kagigata.runner.postrun import report
+
+    rows = [
+        _row(
+            ID="r1",
+            rank="1",
+            binding_mode_id="pose_0",
+            protein_resseq="189",
+            pharmacophore_type="Donor",
+            x="1.0",
+            y="0.0",
+            z="0.0",
+            ligand_feature_id="c0",
+        ),
+        _row(
+            ID="r1",
+            rank="1",
+            binding_mode_id="pose_1",
+            protein_resseq="220",
+            pharmacophore_type="Acceptor",
+            x="9.0",
+            y="0.0",
+            z="0.0",
+            ligand_feature_id="c1",
+        ),
+    ]
+    run_dir = _run_dir(tmp_path, rows, with_frames=False)
+    result = report(run_dir, query=True, top_k=4)
+
+    exports = run_dir / "rows" / "r1" / "exports"
+    merged = exports / "kagiana_query.csv"
+    assert not merged.exists(), "**全ポーズを 1 ファイルに混ぜている**"
+    per_mode = sorted(path.name for path in exports.glob("kagiana_query.pose_*.csv"))
+    assert per_mode == ["kagiana_query.pose_0.csv", "kagiana_query.pose_1.csv"], per_mode
+
+    # 各ファイルは自分のポーズの点だけを持つ。
+    for name, expected in (("pose_0", "1.000"), ("pose_1", "9.000")):
+        text = (exports / f"kagiana_query.{name}.csv").read_text(encoding="utf-8")
+        body = [line for line in text.splitlines()[1:] if line.strip()]
+        assert len(body) == 1, f"{name} に {len(body)} 点ある（混ざっている）"
+        assert expected in body[0], body[0]
+
+    entry = result["rows"][0]["query"]
+    assert entry["n_points"] == 2
+    assert len(entry["per_mode"]) == 2
+
+
+def test_report_query_keeps_one_file_for_a_single_mode(tmp_path: Path) -> None:
+    """ポーズが 1 つなら従来どおり `kagiana_query.csv`（PPI の経路）。"""
+    from kagigata.runner.postrun import report
+
+    rows = [
+        _row(
+            ID="r1",
+            rank="1",
+            binding_mode_id="pose_0",
+            pharmacophore_type="Donor",
+            x="1.0",
+            y="0.0",
+            z="0.0",
+        )
+    ]
+    run_dir = _run_dir(tmp_path, rows, with_frames=False)
+    report(run_dir, query=True, top_k=4)
+    exports = run_dir / "rows" / "r1" / "exports"
+    assert (exports / "kagiana_query.csv").exists()
+    assert not list(exports.glob("kagiana_query.pose_*.csv"))

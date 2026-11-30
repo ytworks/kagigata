@@ -20,6 +20,7 @@ supporting にも入れない**。ティアは計画 §4.3 の主たる出力な
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from kagigata.analysis.rank import GroupedObservations, replicate_axis, tier_of
 from kagigata.config.schema import Config
@@ -131,3 +132,105 @@ def test_the_default_number_of_blocks_can_reach_the_tier_threshold() -> None:
     assert config.analysis.reproducibility_blocks >= 2, (
         "ブロック数が 2 未満だと 1 レプリカでは全て marginal になる"
     )
+
+
+# --------------------------------------------------------------------------
+# 占有率と strict 占有率の重み付けが揃っていること
+# --------------------------------------------------------------------------
+def test_strict_occupancy_uses_the_same_run_weighting_as_occupancy() -> None:
+    """**退行テスト。2 つの数が別の重み付けで並んでいた。**
+
+    レビュー指摘 [P1] `analysis/rank.py:403`: `occupancy` は run 等重み、
+    `occupancy_strict` は `len(strict_frames) / 全フレーム数`（フレーム重み）
+    だった。実測の反例 — 1 万フレームで 90%、1,000 フレームで 10%、
+    **どちらも全部 strict** という 2 run で `occupancy=0.500` に対し
+    `occupancy_strict=0.827`。
+
+    strict は presence の部分集合なので `strict <= presence` は構造的に
+    保たれるべき性質で、重み付けが違うとその保証が壊れる。
+    """
+    import numpy as np
+
+    from kagigata.analysis.rank import GroupedObservations, rank_groups
+    from kagigata.config import Config
+
+    long_run = np.zeros(10000, dtype=bool)
+    long_run[:9000] = True  # 90%
+    short_run = np.zeros(1000, dtype=bool)
+    short_run[:100] = True  # 10%
+
+    group = GroupedObservations(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction="HBDonor",
+        ligand_feature_id="c0",
+    )
+    group.series_by_run = {"r0": long_run, "r1": short_run}
+    group.strict_frames = {("r0", i) for i in range(9000)} | {("r1", i) for i in range(100)}
+
+    ranked = rank_groups([group], Config(), frame_interval_ns=0.01, md_ns_per_run=100.0)[0]
+    occupancy = ranked.metrics["occupancy"]
+    strict = ranked.metrics["occupancy_strict"]
+
+    assert occupancy == pytest.approx(0.5, abs=1e-9), occupancy
+    # 全フレームが strict なので、同じ重み付けなら両者は一致する。
+    assert strict == pytest.approx(occupancy, abs=1e-9), (
+        f"occupancy={occupancy} に対し occupancy_strict={strict}。重み付けが違う"
+    )
+    assert strict <= occupancy, "strict が presence を超えた（不可能な値）"
+
+
+def test_runs_that_disagree_do_not_get_the_zero_failure_bound() -> None:
+    """**退行テスト。点推定が区間の外に落ちていた。**
+
+    レビュー指摘 [P1] `stats/bootstrap.py:328`: 「全 run が定数列か」だけを
+    見てゼロ失敗の厳密境界を当てていた。全期間 ON の run と全期間 OFF の run を
+    1 本ずつ渡すと、run 等重みの占有率 0.50 に対し **95% CI が [0, 0.139]**
+    になった（全 OFF 用の上限を 0.50 の点推定に当てていた）。
+
+    **点推定が区間の外にあるのは、どの区間の定義を採っても擁護できない。**
+
+    この入力では run 内に情報が無く（各 run は定数）、不確かさは run 間の
+    ばらつきだけから来る。独立標本は run の数（2 本）なので、既定の
+    `min_n_eff_for_ci=10` を下回り **区間は出さない**のが正しい。
+    割れていること自体は `n_eff` と `occupancy_per_run` で分かる。
+    """
+    import numpy as np
+
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
+
+    result = occupancy_with_ci_by_run(
+        {"r0": np.ones(10000, dtype=bool), "r1": np.zeros(10000, dtype=bool)},
+        frame_interval_ns=0.01,
+        independent_block_ns=10.0,
+    )
+    assert result["occupancy"] == pytest.approx(0.5, abs=1e-9)
+    assert result["ci_lo"] is None and result["ci_hi"] is None, (
+        f"2 本の run が 0 と 1 に割れているのに区間を出した: [{result['ci_lo']}, {result['ci_hi']}]"
+    )
+    assert result["n_eff"] == pytest.approx(2.0), result["n_eff"]
+    assert result["ci_basis"] == "between_run_only", result["ci_basis"]
+    assert result["occupancy_per_run"] == {"r0": 1.0, "r1": 0.0}
+
+
+def test_runs_that_agree_still_get_the_exact_bound() -> None:
+    """**全 run が同じ定数なら、ゼロ失敗の厳密境界は正しい。**
+
+    上の修正で「定数列は全部区間なし」にしてしまうと、**100% 成立する接触が
+    `core` に入れない**という以前直した退行（`ANALYSIS_VERSION` 3）に戻る。
+    分けたことをここで固定する。
+    """
+    import numpy as np
+
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
+
+    result = occupancy_with_ci_by_run(
+        {"r0": np.ones(10000, dtype=bool), "r1": np.ones(10000, dtype=bool)},
+        frame_interval_ns=0.01,
+        independent_block_ns=10.0,
+    )
+    assert result["occupancy"] == pytest.approx(1.0)
+    assert result["ci_lo"] is not None, "全 run 一致なのに区間が出ない"
+    assert result["ci_lo"] <= 1.0 and result["ci_lo"] > 0.5, result["ci_lo"]
+    assert result["ci_basis"] == "zero_failure_exact", result["ci_basis"]
