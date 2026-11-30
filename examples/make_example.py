@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""検証系の入力を PDB から再現可能に作る。
+
+    python examples/make_example.py --list
+    python examples/make_example.py cdk2 hivpr bclxl
+
+**なぜスクリプトなのか。** 先に作った例（トリプシン・MDM2・barnase）は
+`input.csv` に箱の数字が直接書いてあるだけで、**その数字がどこから来たのかが
+追えない**。箱の中心は結晶リガンドの重心なのか、目分量なのか、文献値なのか。
+再現できない数字は検証の土台にならないので、ここでは導出を全部コードに置く。
+
+## 何をするか
+
+**低分子の系**: PDB を取り、結晶リガンドの重心を箱の中心にし、リガンドの
+広がり ＋ 余白を箱の辺にする。リガンドと溶媒と凍結保護剤を落として
+`receptor.pdb` を書く。
+
+**PPI の系**: PDB を取り、タンパク質の鎖だけを残して `complex.pdb` を書く。
+
+## SMILES を記憶で書かない
+
+RCSB の `<code>_ideal.sdf` は結合次数を持つので、そこから正規 SMILES を導出する。
+**プロトン化状態だけは判断であって導出ではない**ので、根拠（pKa）を `NOTES` に
+書き、ここのコードにも残す（`PROTONATION` の表）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import sys
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+#: 落とす HETATM。溶媒・凍結保護剤・緩衝剤。
+SOLVENT_RESNAMES = frozenset(
+    {"HOH", "DOD", "SO4", "PO4", "GOL", "EDO", "PEG", "ACY", "ACT", "DMS", "MPD", "TRS", "EPE"}
+)
+
+#: 箱はリガンドの広がりにこれを足す（Å）。ポーズが面に押し付けられないための余白。
+#: 小さすぎる箱はポケット定義がその切り詰めを引き継ぐ（計画 §1.1）。
+BOX_MARGIN_A = 8.0
+
+#: 箱の辺の下限（Å）。小さなリガンドでも探索の自由度を残す。
+BOX_MIN_EDGE_A = 18.0
+
+#: **プロトン化状態は判断である。** 導出ではないので根拠を併記する。
+#: 値は「理想 SDF の SMILES に対して適用する置換」。空なら中性のまま。
+PROTONATION: dict[str, tuple[str, str, str]] = {
+    # スタウロスポリン: 糖環の N-メチルアミン（第二級）。報告 pKa は約 7.3-8.5 で、
+    # pH 7.4 では大きくプロトン化している。CDK2 Asp86 とのイオン性接触は既知。
+    "STU": ("CN[C@@H]1", "C[NH2+][C@@H]1", "第二級アミン pKa 約 7.3-8.5。pH 7.4 で protonated"),
+}
+
+
+@dataclass(frozen=True)
+class SmallMoleculeExample:
+    """低分子経路の検証系。"""
+
+    name: str
+    pdb_id: str
+    ligand_resname: str
+    receptor_chains: tuple[str, ...]
+    note: str
+    #: 期待する結果（`docs/validation.md` の突き合わせに使う）。
+    expected: str = ""
+
+    @property
+    def mode(self) -> str:
+        return "small-molecule"
+
+
+@dataclass(frozen=True)
+class PpiExample:
+    """PPI 経路の検証系。"""
+
+    name: str
+    pdb_id: str
+    ligand_chains: tuple[str, ...]
+    receptor_chains: tuple[str, ...]
+    note: str
+    expected: str = ""
+    #: 残す HETATM の残基名（補因子など）。既定は全部落とす。
+    keep_hetatms: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def mode(self) -> str:
+        return "ppi"
+
+
+#: 計画 §14 の検証系のうち、まだ入力を作っていないもの。
+EXAMPLES: dict[str, SmallMoleculeExample | PpiExample] = {
+    "cdk2": SmallMoleculeExample(
+        name="cdk2",
+        pdb_id="1AQ1",
+        ligand_resname="STU",
+        receptor_chains=("A",),
+        note=(
+            "CDK2（1AQ1）+ スタウロスポリン。ATP 競合阻害剤の陽性対照（計画 §14）。"
+            "SMILES は理想 SDF から導出し、糖環の第二級アミンを pH 7.4 の "
+            "protonated 形にしてある（pKa 約 7.3-8.5）"
+        ),
+        expected=(
+            "ヒンジ主鎖（Leu83）との H 結合が core。背面ポケットの疎水接触。"
+            "protonated アミンと Asp86 のイオン性接触"
+        ),
+    ),
+    "hivpr": SmallMoleculeExample(
+        name="hivpr",
+        pdb_id="2IEN",
+        ligand_resname="017",
+        receptor_chains=("A", "B"),
+        note=(
+            "HIV-1 プロテアーゼ二量体（2IEN）+ ダルナビル。計画 §14。"
+            "ダルナビルは塩基性基を持たないので中性（アニリンの NH2 はスルホンアミドで"
+            "活性化され pKa が低い）。**触媒 Asp25/Asp25' は片方がプロトン化しているのが"
+            "通説だが、PDBFixer は pH 7.4 で両方を脱プロトン化する**。"
+            "プロトン化は仮定であって結果ではないので、"
+            "ambiguous_protonation_nearby に出ることを確かめる系でもある"
+        ),
+        expected="Asp25/Asp25' への二座 H 結合。Val82/Ile84 の疎水接触",
+    ),
+    "bclxl": PpiExample(
+        name="bclxl",
+        pdb_id="1BXL",
+        ligand_chains=("B",),
+        receptor_chains=("A",),
+        note=(
+            "Bcl-xL（鎖 A）- Bak BH3 ペプチド（鎖 B）。計画 §14。"
+            "h1-h4 の疎水残基と Asp83-Arg139 の塩橋が期待値。"
+            "剛直な界面なので frame_verdict の閾値の検討にも使える"
+        ),
+        expected="Bak Leu78 / Ile81 / Ile85 の疎水サブサイト。Asp83-Arg139 の塩橋",
+    ),
+}
+
+
+def fetch(pdb_id: str, destination: Path) -> Path:
+    """PDB を取る。既にあれば取り直さない。"""
+    path = destination / f"{pdb_id}.pdb"
+    if path.exists():
+        return path
+    destination.mkdir(parents=True, exist_ok=True)
+    url = f"https://files.rcsb.org/download/{pdb_id}.pdb"
+    print(f"  取得 {url}", file=sys.stderr)
+    urllib.request.urlretrieve(url, path)
+    return path
+
+
+def ligand_smiles(code: str, destination: Path) -> str:
+    """理想 SDF から正規 SMILES を導出し、必要ならプロトン化を当てる。"""
+    from rdkit import Chem, RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+    path = destination / f"{code}_ideal.sdf"
+    if not path.exists():
+        url = f"https://files.rcsb.org/ligands/download/{code}_ideal.sdf"
+        print(f"  取得 {url}", file=sys.stderr)
+        urllib.request.urlretrieve(url, path)
+    molecule = next(iter(Chem.SDMolSupplier(str(path), removeHs=True)), None)
+    if molecule is None:
+        raise SystemExit(f"{code}: 理想 SDF を RDKit が読めない")
+    smiles = Chem.MolToSmiles(molecule)
+
+    change = PROTONATION.get(code)
+    if change is None:
+        return smiles
+    pattern, replacement, reason = change
+    if pattern not in smiles:
+        raise SystemExit(
+            f"{code}: プロトン化の置換元 {pattern!r} が導出した SMILES に無い"
+            f"（{smiles}）。RCSB の理想構造が変わった可能性がある"
+        )
+    protonated = smiles.replace(pattern, replacement, 1)
+    # 置換後も分子として読めることを確かめる（壊れた SMILES を書かない）。
+    if Chem.MolFromSmiles(protonated) is None:
+        raise SystemExit(f"{code}: プロトン化後の SMILES が読めない: {protonated}")
+    print(f"  {code}: プロトン化を当てた（{reason}）", file=sys.stderr)
+    return protonated
+
+
+def _atom_lines(pdb_path: Path) -> list[str]:
+    """最初の MODEL の ATOM/HETATM 行だけを返す。
+
+    **NMR 構造は複数モデルを持つ。** 連結したまま使うと、同じ原子が何度も
+    出てきて系の組み立てが壊れる（膜の検証で実測で踏んだ）。
+    """
+    lines: list[str] = []
+    for line in pdb_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("ENDMDL"):
+            break
+        if line.startswith(("ATOM", "HETATM")):
+            lines.append(line)
+    return lines
+
+
+def ligand_box(
+    pdb_path: Path, resname: str
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """結晶リガンドの重心と、その広がり＋余白の箱。
+
+    **箱の中心を結晶リガンドの重心にする。** 目分量ではなく導出なので、
+    別の人が同じ数字を出せる。
+    """
+    points = [
+        (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+        for line in _atom_lines(pdb_path)
+        if line.startswith("HETATM") and line[17:20].strip() == resname
+    ]
+    if not points:
+        raise SystemExit(f"{pdb_path.name}: リガンド {resname} が見つからない")
+    centre = tuple(sum(axis) / len(points) for axis in zip(*points, strict=True))
+    extent = tuple(
+        max(axis) - min(axis) + BOX_MARGIN_A * 2 for axis in zip(*points, strict=True)
+    )
+    edges = tuple(max(BOX_MIN_EDGE_A, round(value, 1)) for value in extent)
+    return tuple(round(value, 2) for value in centre), edges  # type: ignore[return-value]
+
+
+def write_receptor(pdb_path: Path, out_path: Path, chains: tuple[str, ...]) -> int:
+    """タンパク質だけの受容体 PDB を書く。リガンドと溶媒を落とす。"""
+    kept = [
+        line
+        for line in _atom_lines(pdb_path)
+        if line.startswith("ATOM")
+        and line[21] in chains
+        and line[17:20].strip() not in SOLVENT_RESNAMES
+    ]
+    out_path.write_text("\n".join(kept) + "\nEND\n", encoding="utf-8")
+    return len(kept)
+
+
+def write_complex(
+    pdb_path: Path, out_path: Path, chains: tuple[str, ...], keep_hetatms: tuple[str, ...]
+) -> int:
+    """複合体 PDB を書く（PPI 用）。指定した鎖のタンパク質と、残す補因子だけ。"""
+    kept: list[str] = []
+    for line in _atom_lines(pdb_path):
+        if line[21] not in chains:
+            continue
+        resname = line[17:20].strip()
+        if line.startswith("ATOM") and resname not in SOLVENT_RESNAMES:
+            kept.append(line)
+        elif line.startswith("HETATM") and resname in keep_hetatms:
+            kept.append(line)
+    out_path.write_text("\n".join(kept) + "\nEND\n", encoding="utf-8")
+    return len(kept)
+
+
+def build(example: SmallMoleculeExample | PpiExample, cache: Path) -> dict[str, object]:
+    """1 つの検証系の入力を作る。"""
+    print(f"== {example.name}（{example.pdb_id}）", file=sys.stderr)
+    pdb_path = fetch(example.pdb_id, cache)
+    out_dir = ROOT / example.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if isinstance(example, SmallMoleculeExample):
+        smiles = ligand_smiles(example.ligand_resname, cache)
+        centre, edges = ligand_box(pdb_path, example.ligand_resname)
+        n_atoms = write_receptor(pdb_path, out_dir / "receptor.pdb", example.receptor_chains)
+        row = {
+            "ID": example.name,
+            "PDB": f"examples/{example.name}/receptor.pdb",
+            "SMILES": smiles,
+            "X": centre[0],
+            "Y": centre[1],
+            "Z": centre[2],
+            "DX": edges[0],
+            "DY": edges[1],
+            "DZ": edges[2],
+            "NOTES": example.note,
+        }
+        print(
+            f"  受容体 {n_atoms} 原子、箱 中心 {centre} 辺 {edges}（結晶リガンドの重心と広がり）",
+            file=sys.stderr,
+        )
+    else:
+        n_atoms = write_complex(
+            pdb_path,
+            out_dir / "complex.pdb",
+            tuple(example.ligand_chains) + tuple(example.receptor_chains),
+            example.keep_hetatms,
+        )
+        row = {
+            "ID": example.name,
+            "PDB": f"examples/{example.name}/complex.pdb",
+            "LIGAND_CHAINS": ",".join(example.ligand_chains),
+            "RECEPTOR_CHAINS": ",".join(example.receptor_chains),
+            "NOTES": example.note,
+        }
+        print(f"  複合体 {n_atoms} 原子", file=sys.stderr)
+
+    with (out_dir / "input.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(row))
+        writer.writeheader()
+        writer.writerow(row)
+    return {"name": example.name, "mode": example.mode, "expected": example.expected}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("names", nargs="*", help="作る系の名前。省くと全部。")
+    parser.add_argument("--list", action="store_true", help="作れる系を一覧する。")
+    parser.add_argument(
+        "--cache",
+        type=Path,
+        default=Path("/tmp/kagigata-pdb-cache"),
+        help="PDB と理想 SDF の置き場。",
+    )
+    arguments = parser.parse_args()
+
+    if arguments.list:
+        for name, example in EXAMPLES.items():
+            print(f"{name:<8} {example.mode:<15} {example.pdb_id}  {example.expected}")
+        return 0
+
+    wanted = arguments.names or list(EXAMPLES)
+    unknown = [name for name in wanted if name not in EXAMPLES]
+    if unknown:
+        print(f"知らない系: {', '.join(unknown)}（--list で一覧）", file=sys.stderr)
+        return 2
+
+    for name in wanted:
+        build(EXAMPLES[name], arguments.cache)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
