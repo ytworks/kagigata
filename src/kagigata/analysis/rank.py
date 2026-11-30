@@ -50,7 +50,19 @@ class GroupedObservations:
     distances: list[float] = field(default_factory=list)
     angles: list[float] = field(default_factory=list)
     #: strict でも成立したフレーム数。
-    n_strict: int = 0
+    #: strict でも成立した **(run, frame)** の集合。
+    #:
+    #: **件数ではなく集合で持つ。** 以前は組み合わせごとに `+= 1` していたので、
+    #: 同一フレームに strict な原子対が 2 組あると `occupancy_strict` が 2.0 に
+    #: なった（占有率が 1 を超えるという不可能な値。レビュー指摘 [P1]）。
+    #: フレームを単位にすれば `0 <= strict <= presence <= 1` が構造的に保たれる。
+    strict_frames: set[tuple[str, int]] = field(default_factory=set)
+
+    @property
+    def n_strict(self) -> int:
+        """strict でも成立したフレーム数（組み合わせ数ではない）。"""
+        return len(self.strict_frames)
+
     #: タンパク質側で関与した原子名。`backbone_mediated` の判定に使う
     #: （主鎖が媒介する H 結合は側鎖の改変では消せないので、設計上の意味が違う）。
     protein_atom_names: set[str] = field(default_factory=set)

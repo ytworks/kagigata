@@ -158,7 +158,8 @@ def run_fingerprint(
                     ligand_resname=ligand_resname if ligand_is_protein else "",
                     distance=float(metadata.get("distance", float("nan"))),
                     angle=_angle_of(metadata),
-                    strict=(interaction, str(ligand_residue), str(protein_residue)) in strict_keys,
+                    strict=_atom_pair_key(interaction, ligand_residue, protein_residue, metadata)
+                    in strict_keys,
                 )
             )
 
@@ -188,12 +189,36 @@ def _entries_of(ifp: Any) -> Any:
                 yield (interaction, ligand_residue, protein_residue), metadata
 
 
-def _keys_of(ifp: Any) -> set[tuple[str, str, str]]:
-    """strict で成立した (種, リガンド残基, タンパク質残基) の集合。"""
+def _atom_pair_key(
+    interaction: Any, ligand_residue: Any, protein_residue: Any, metadata: dict[str, Any]
+) -> tuple[str, str, str, tuple[int, ...], tuple[int, ...]]:
+    """**原子対まで含めた鍵。** strict の照合に使う。
+
+    残基ペアだけで照合すると、同じ残基ペアに角度の足りた 3.0 Å と 3.4 Å の
+    水素結合があるとき、**3.2 Å の strict を満たすのは前者だけなのに両方に
+    strict が付く**（実測で踏んだ指摘）。さらに下流が strict を組み合わせ数で
+    数えるので、同一フレームに strict な原子対が 2 組あると
+    `occupancy=1.0, occupancy_strict=2.0` という**不可能な値**になっていた。
+
+    `parent_indices` は分子の中の番号なので、両側を入れれば原子対が一意に決まる。
+    """
+    parents = metadata.get("parent_indices") or {}
+    return (
+        str(interaction),
+        str(ligand_residue),
+        str(protein_residue),
+        tuple(int(index) for index in parents.get("ligand", ())),
+        tuple(int(index) for index in parents.get("protein", ())),
+    )
+
+
+def _keys_of(ifp: Any) -> set[tuple[str, str, str, tuple[int, ...], tuple[int, ...]]]:
+    """strict で成立した鍵の集合。**原子対まで含める**（`_atom_pair_key`）。"""
     return {
-        (str(interaction), str(ligand_residue), str(protein_residue))
+        _atom_pair_key(interaction, ligand_residue, protein_residue, metadata)
         for (ligand_residue, protein_residue), interactions in ifp.items()
-        for interaction in interactions
+        for interaction, occurrences in interactions.items()
+        for metadata in occurrences
     }
 
 

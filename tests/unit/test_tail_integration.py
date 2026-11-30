@@ -466,3 +466,25 @@ def test_every_output_column_is_either_filled_or_structurally_empty(
     }
     unexpected = sorted(always_empty - structurally_empty)
     assert not unexpected, f"未実装で空の列がある: {unexpected}"
+
+
+def test_strict_occupancy_never_exceeds_presence(rows: list[dict[str, Any]]) -> None:
+    """**退行テスト。`occupancy_strict` が 1.0 を超えていた。**
+
+    レビュー指摘 [P1]: strict の照合が残基ペア単位だったので、同じ残基ペアに
+    角度の足りた 3.0 Å と 3.4 Å の水素結合があると**両方に strict が付き**、
+    さらに下流が組み合わせ数で加算するので、同一フレームに strict な原子対が
+    2 組あると `occupancy=1.0, occupancy_strict=2.0` になった。
+
+    占有率が 1 を超えるのは**不可能な値**である。照合を原子対単位にし、
+    strict をフレームの集合で数えるようにした。
+    `0 <= strict <= presence <= 1` は構造的に保たれるべき性質なので固定する。
+    """
+    for row in rows:
+        presence = float(row["occupancy"])
+        strict = float(row["occupancy_strict"])
+        assert 0.0 <= strict <= presence <= 1.0, (
+            f"0 <= strict <= presence <= 1 が破れている: "
+            f"strict={strict} presence={presence} "
+            f"({row['protein_resname']}{row['protein_resseq']} {row['interaction_type']})"
+        )

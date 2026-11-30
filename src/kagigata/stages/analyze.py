@@ -367,7 +367,9 @@ def _group_observations(
         group.distances.append(observation.distance)
         group.angles.append(observation.angle)
         if observation.strict:
-            group.n_strict += 1
+            # **フレームを単位にする。** 同一フレームの別の原子対を二重に
+            # 数えると占有率が 1 を超える（レビュー指摘 [P1]）。
+            group.strict_frames.add((inputs.run_id, int(observation.frame)))
 
     if excluded_lipids:
         jsonio.progress(
@@ -518,7 +520,7 @@ def analyze(
             existing.directions.extend(group.directions)
             existing.distances.extend(group.distances)
             existing.angles.extend(group.angles)
-            existing.n_strict += group.n_strict
+            existing.strict_frames |= group.strict_frames
             # **原子名を合流させる。** 合流させていなかったので、2 本目以降の
             # run でだけ関与した原子が落ちていた（`protein_atoms` 列も同じ）。
             existing.protein_atom_names |= group.protein_atom_names
