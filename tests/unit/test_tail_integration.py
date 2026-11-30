@@ -332,3 +332,56 @@ def test_a_truncated_run_is_padded_not_dropped() -> None:
     _fill_absent_runs([group], {"r0": 5})
     assert len(group.series_by_run["r0"]) == 5
     assert group.series_by_run["r0"].tolist() == [True, True, False, False, False]
+
+
+def test_multiple_segments_are_chained_not_stringified(tmp_path: Path) -> None:
+    """**退行テスト。再開した run の軌道が読めなかった。**
+
+    `str()` をセグメントのリストに当てると `"['a.xtc', 'b.xtc']"` という 1 個の
+    文字列になり、MDAnalysis が形式を判定できずに落ちる（実測:
+    `Unknown coordinate trajectory format 'XTC')]'`）。
+
+    セグメントが 1 本のときは通るので、**中断・再開して 2 本になった run だけが
+    落ちていた** — この経路は一度も通っていなかった。実測では 100 ns を 4 本
+    完走させたあとに解析だけが落ちた。
+
+    ここでは同じフィクスチャを 2 本に複製して、合計フレーム数になることを見る
+    （`ChainReader` が使われていれば 2 倍になる）。
+    """
+    import shutil
+
+    pytest.importorskip("MDAnalysis")
+    from kagigata.stages.analyze import TrajectoryInput, analyze
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    shutil.copy(TOPOLOGY, job_dir / "subset_topology.pdb")
+    for name in ("traj.000.xtc", "traj.001.xtc"):
+        shutil.copy(TRAJECTORY, job_dir / name)
+
+    runs = [
+        TrajectoryInput(
+            run_id="rep0",
+            topology=job_dir / "subset_topology.pdb",
+            # **リストで渡す。** 再開した run の形。
+            trajectory=[job_dir / "traj.000.xtc", job_dir / "traj.001.xtc"],  # type: ignore[arg-type]
+            ligand_chains=("B",),
+            protein_chains=("A",),
+            ligand_is_protein=True,
+        )
+    ]
+    result = analyze(runs, Config(), md_ns_per_run=20.0)
+    frames = {int(item.metrics["n_frames_analyzed"]) for item in result.ranked}
+    single = len(mda_frames(TOPOLOGY, TRAJECTORY))
+    assert frames, "行が 1 つも出ていない（リストを読めていない）"
+    assert max(frames) == single * 2, (
+        f"2 本を連結できていない（解析したフレーム {max(frames)}、1 本は {single}）"
+    )
+
+
+def mda_frames(topology: Path, trajectory: Path) -> list[int]:
+    """フィクスチャ 1 本のフレーム数を数える補助。"""
+    import MDAnalysis as mda
+
+    universe = mda.Universe(str(topology), str(trajectory))
+    return [int(frame.frame) for frame in universe.trajectory]

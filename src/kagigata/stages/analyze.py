@@ -218,7 +218,19 @@ def analyze_trajectory(
     if inputs.ligand_sdf is not None:
         ligand_template = _with_known_chemistry(ligand_template, inputs.ligand_sdf)
 
-    universe = mda.Universe(str(inputs.topology), str(inputs.trajectory))
+    # **セグメントが複数あるときは `*` で展開する。**
+    #
+    # `str()` をリストに当てると `"['a.xtc', 'b.xtc']"` という 1 個の文字列に
+    # なり、MDAnalysis が形式を判定できずに落ちる（実測:
+    # `Unknown coordinate trajectory format 'XTC')]'`）。セグメントが 1 本の
+    # ときは通るので、**中断・再開して 2 本になった run だけが落ちていた** —
+    # つまりこの経路は一度も通っていなかった。
+    segments = (
+        [str(path) for path in inputs.trajectory]
+        if isinstance(inputs.trajectory, (list, tuple))
+        else [str(inputs.trajectory)]
+    )
+    universe = mda.Universe(str(inputs.topology), *segments)
     reference = (
         reference_positions
         if reference_positions is not None
