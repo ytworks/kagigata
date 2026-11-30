@@ -60,6 +60,9 @@ class GroupedObservations:
     protein_resname: str
     interaction: str
     ligand_feature_id: str
+    #: 挿入コード。**鍵の一部**（`113` と `113A` を混ぜないため）。
+    #: 既定を持つのは、鍵に入れる前に作られたテストと互換にするため。
+    protein_icode: str = ""
     #: run ごとの成立／不成立の列。**run を混ぜない**（run 等重みにするため）。
     series_by_run: dict[str, np.ndarray] = field(default_factory=dict)
     #: 参照座標系に戻した点。

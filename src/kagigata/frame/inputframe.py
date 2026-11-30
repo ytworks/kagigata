@@ -133,6 +133,53 @@ class InputFrame:
         )
 
 
+#: 入力 PDB の原子 1 つの同定: (鎖, 符号付き残基番号, 挿入コード, 残基名, 原子名)。
+AtomIdentity = tuple[str, int, str, str, str]
+
+
+def atom_identities_of_pdb(pdb_path: str | Path) -> list[AtomIdentity]:
+    """入力 PDB の ATOM/HETATM を**同定の組**にする。固定幅で読む。
+
+    `_atoms_of_pdb` の鍵には残基名が入らない（対応を取るのに要らない）。
+    出力に載せる同定にはそれでは足りないので別に読む。
+    """
+    found: list[AtomIdentity] = []
+    for line in Path(pdb_path).read_text(encoding="utf-8").splitlines():
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        found.append(
+            (
+                (line[21:22].strip() or "A"),
+                int(line[22:26]),
+                line[26:27].strip(),
+                line[17:20].strip(),
+                line[12:16].strip(),
+            )
+        )
+    return found
+
+
+def identities_by_topology_atom(frame: Any) -> dict[int, AtomIdentity]:
+    """トポロジの原子番号 → **入力 PDB での同定**。
+
+    部分集合トポロジの番号で引ける形にして返す（`frame.atom_map` が
+    「トポロジ番号 → 入力 PDB の原子番号」なので、それを通す）。
+
+    **これが要るのは、トポロジ側の PDB では同定が壊れているから。**
+    レビュー指摘 [P1]: mdtraj で書いた部分集合 PDB は**挿入コードを落とし、
+    負の残基番号を 9999 にする**。その PDB から残基を同定すると、
+    `113` と `113A` が 1 つの残基に混ざり（実測: 12 行が 11 行に減り、
+    別残基の CB と CE2 が同じ行に入った。`PYTHONHASHSEED` で表示名が変わる）、
+    入力の `-1` が出力で `9999` になる。同定は**入力 PDB から取る**。
+    """
+    identities = atom_identities_of_pdb(frame.input_pdb)
+    found: dict[int, AtomIdentity] = {}
+    for topology_index, input_index in frame.atom_map.items():
+        if 0 <= int(input_index) < len(identities):
+            found[int(topology_index)] = identities[int(input_index)]
+    return found
+
+
 def _key_of(chain: str, resseq: int, icode: str, atom_name: str) -> tuple[str, int, str, str]:
     """対応の鍵。**原子名まで含める。** 残基だけでは原子が決まらない。"""
     return (chain.strip() or "A", int(resseq), icode.strip(), atom_name.strip().upper())

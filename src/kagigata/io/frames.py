@@ -40,6 +40,9 @@ FRAME_COLUMNS: tuple[str, ...] = (
     "binding_mode_id",
     "protein_chain",
     "protein_resseq",
+    # **挿入コード。** これが無いと記録から入力 PDB の残基へ戻れない
+    # （`113` と `113A` が同じ行に見える。レビュー指摘 [P1]）。
+    "protein_icode",
     "protein_resname",
     "interaction_type",
     "ligand_feature_id",
@@ -70,13 +73,15 @@ COVERAGE_NAME = "frames_coverage.json"
 #: `gc` が「古い形式で原子対・幾何の列が足りない記録」や「セグメントの一覧を
 #: 持たない網羅性の記録」を受け取らないようにするための番号（レビュー指摘 [P1]）。
 #:
+#: 6 — フレーム記録に `protein_icode` を足した。無かったので、記録から
+#: 入力 PDB の残基へ戻れなかった（`113` と `113A` が同じ行に見えた）。
 #: 5 — セグメントの同定に SHA-256 と相対パスを足した。**同名・同サイズで
 #: 内容の違うファイル**（強制再実行で退避した旧試行と現行）を区別できて
 #: いなかったので、未解析の軌道が消えていた。
 #: 4 — フレーム記録に `binding_mode_id` を足した（共起の照合をポーズに絞る）。
 #: 3 — 網羅性の記録に `segments`（解析したセグメントの名前と大きさ）を足した。
 #: 2 — フレーム記録に原子対と幾何の列を足した。
-FRAMES_FORMAT = 5
+FRAMES_FORMAT = 6
 
 #: この列が無い記録は使えない。**再解析に必須の列だけ**を挙げる。
 #: 統計を再計算するには (run, frame) と成立・幾何・関与原子が要る。
@@ -205,6 +210,9 @@ def frame_rows(groups: list[Any], binding_mode_id: str = "") -> list[dict[str, A
             "binding_mode_id": binding_mode_id,
             "protein_chain": group.protein_chain,
             "protein_resseq": int(group.protein_resseq),
+            # **挿入コードも残す。** これが無いと Parquet から入力 PDB の
+            # 残基へ戻れない（`113` と `113A` が同じ行に見える）。
+            "protein_icode": group.protein_icode,
             "protein_resname": group.protein_resname,
             "interaction_type": group.interaction,
             "ligand_feature_id": group.ligand_feature_id,

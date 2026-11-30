@@ -150,6 +150,10 @@ def _group_observations(
         key = (
             observation.protein_chain,
             observation.protein_resseq,
+            # **挿入コードも鍵。** レビュー指摘 [P1]: 無かったので
+            # `R:LEU113` と `R:TYR113A` の接触が CSV の 1 行に混ざり、
+            # **Leu に存在しない CE2** が Leu の接触として報告された。
+            observation.protein_icode,
             observation.interaction,
             feature_id,
         )
@@ -159,6 +163,7 @@ def _group_observations(
                 protein_chain=observation.protein_chain,
                 protein_resseq=observation.protein_resseq,
                 protein_resname=observation.protein_resname,
+                protein_icode=observation.protein_icode,
                 interaction=observation.interaction,
                 ligand_feature_id=feature_id,
                 extra=_extra_for(observation, inputs),

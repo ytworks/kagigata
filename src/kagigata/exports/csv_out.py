@@ -52,6 +52,9 @@ def rows_for(
                     "interaction_id": _interaction_id(item, index),
                     "protein_chain": item.group.protein_chain,
                     "protein_resseq": item.group.protein_resseq,
+                    # **挿入コードを出す。** 列はあったが埋めていなかったので、
+                    # `113` と `113A` を見分けられなかった（レビュー指摘 [P1]）。
+                    "protein_icode": item.group.protein_icode,
                     "protein_resname": item.group.protein_resname,
                     "interaction_type": item.group.interaction,
                     "interaction_subtype": mapping.subtype,
@@ -122,7 +125,7 @@ def _interaction_id(item: RankedInteraction, subsite: int) -> str:
     """再順位付けしても安定する識別子。"""
     group = item.group
     return (
-        f"{group.protein_chain}{group.protein_resseq}"
+        f"{group.protein_chain}{group.protein_resseq}{group.protein_icode}"
         f"-{group.interaction}-{group.ligand_feature_id}-s{subsite}"
     )
 

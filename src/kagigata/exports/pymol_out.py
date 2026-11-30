@@ -88,9 +88,13 @@ def write_pymol(path: str | Path, rows: list[dict[str, Any]], reference_pdb: str
         # 相手の残基を選択しておく。どの残基と話しているかが分かる。
         resseq = row.get("protein_resseq")
         chain = row.get("protein_chain")
+        # **挿入コードを付ける。** `resi 113` は 113 と 113A の両方を選ぶので、
+        # 目視確認が別の残基を指す（レビュー指摘 [P1]）。PyMOL は `resi 113A`
+        # の形で挿入コードを受ける。
+        icode = str(row.get("protein_icode") or "").strip()
         if resseq not in ("", None):
             chain_part = f" and chain {chain}" if chain else ""
-            lines.append(f"select {name}_partner, receptor and resi {resseq}{chain_part}")
+            lines.append(f"select {name}_partner, receptor and resi {resseq}{icode}{chain_part}")
             lines.append(f"show sticks, {name}_partner")
 
     for tier, names in selections.items():
@@ -114,10 +118,12 @@ def write_pymol(path: str | Path, rows: list[dict[str, Any]], reference_pdb: str
 
 def _object_name(row: dict[str, Any]) -> str:
     """PyMOL のオブジェクト名。記号を含められないので削る。"""
+    # 挿入コードも入れる（`LEU113` と `LEU113A` で名前が衝突しないように）。
     base = (
         f"ph_{row.get('rank', 0)}_"
         f"{row.get('pharmacophore_type', 'X')}_"
         f"{row.get('protein_resname', '')}{row.get('protein_resseq', '')}"
+        f"{str(row.get('protein_icode') or '').strip()}"
     )
     return "".join(
         character if character.isalnum() or character == "_" else "" for character in base
@@ -129,7 +135,8 @@ def _label(row: dict[str, Any]) -> str:
     occupancy_text = f" occ={float(occupancy):.2f}" if occupancy not in ("", None) else ""
     return (
         f"#{row.get('rank')} {row.get('pharmacophore_type')} "
-        f"{row.get('protein_resname')}{row.get('protein_resseq')}{occupancy_text}"
+        f"{row.get('protein_resname')}{row.get('protein_resseq')}"
+        f"{str(row.get('protein_icode') or '').strip()}{occupancy_text}"
     )
 
 

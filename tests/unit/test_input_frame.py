@@ -207,3 +207,146 @@ def test_a_mismatched_input_pdb_is_refused(prepared: tuple) -> None:
         build_input_frame(built.topology, DATA / "complex_touching.pdb")
     assert caught.value.hint
     assert "鎖" in caught.value.hint or "CHAIN" in caught.value.hint
+
+
+def test_the_subset_mapping_survives_insertion_codes(tmp_path: Path) -> None:
+    """**退行テスト。挿入コードが落ちて別残基の座標を拾っていた。**
+
+    レビュー指摘 [P1]: 復元は部分集合 PDB を読み直し、
+    `(鎖, 残基番号, 挿入コード, 原子名)` の鍵で入力 PDB に当て直していた。
+    ところが mdtraj の PDB 書き出しで**挿入コードが落ち、負の残基番号が
+    9999 になる**（実測）。`14` と `14A` の鍵が衝突するので、復元が
+    **同番号の別残基の座標**を拾う。
+
+    レビューの実測 — ポケットの番号を `13 / 14` から `14 / 14A` に変えるだけで
+    既知のベンゼン環中心が **0.7063 Å** ずれ、参照原子が 9 個未対応・
+    12 個が別残基に対応した。局所フィット 1.0425 Å とポーズ QC を通過するので
+    出力を見ても気付けない。
+
+    直し方は MD が書く `subset_atoms.json`（XTC 内番号 → 全系の原子番号）と
+    調製時の対応（全系 → 入力 PDB）を継ぐこと。記録が無い古い run では鍵で
+    引き直すしかないが、**衝突した鍵は捨てる**（誤対応を作らない）。
+    """
+    import json
+
+    import mdtraj
+    import numpy as np
+
+    from kagigata.frame.inputframe import InputFrame, _atoms_of_pdb
+    from kagigata.runner.restore import _frame_for_subset
+    from kagigata.stages.md import SUBSET_ATOMS_JSON
+
+    atoms = [
+        ("A", -1, " ", "GLY", "N", 0.0),
+        ("A", -1, " ", "GLY", "CA", 1.0),
+        ("A", 14, " ", "LEU", "N", 2.0),
+        ("A", 14, " ", "LEU", "CA", 3.0),
+        ("A", 14, " ", "LEU", "CB", 4.0),
+        ("A", 14, "A", "TYR", "N", 20.0),
+        ("A", 14, "A", "TYR", "CA", 21.0),
+        ("A", 14, "A", "TYR", "CE2", 22.0),
+    ]
+    input_pdb = tmp_path / "input.pdb"
+    input_pdb.write_text(
+        "\n".join(
+            "ATOM  {:5d} {:<4s} {:3s} {:1s}{:4d}{:1s}   {:8.3f}{:8.3f}{:8.3f}"
+            "  1.00  0.00           C".format(
+                serial, (" " + name)[:4], resname, chain, resseq, icode, x, 0.0, 0.0
+            )
+            for serial, (chain, resseq, icode, resname, name, x) in enumerate(atoms, start=1)
+        )
+        + "\nEND\n",
+        encoding="utf-8",
+    )
+    full = InputFrame(
+        input_pdb=str(input_pdb),
+        input_pdb_sha256="",
+        # 全系 = 入力そのまま（この検査では水素の挿入を入れない）。
+        atom_map={index: index for index in range(len(atoms))},
+        input_positions=_atoms_of_pdb(input_pdb)[1],
+        n_topology_atoms=len(atoms),
+    )
+
+    # 部分集合 = LEU14 と TYR14A の 6 原子（全系番号 2..7）。
+    subset = [2, 3, 4, 5, 6, 7]
+    job = tmp_path / "job"
+    job.mkdir()
+    topology = mdtraj.Topology()
+    chain = topology.add_chain()
+    for resseq, resname, names in [
+        (14, "LEU", ("N", "CA", "CB")),
+        (14, "TYR", ("N", "CA", "CE2")),
+    ]:
+        residue = topology.add_residue(resname, chain, resSeq=resseq)
+        for name in names:
+            topology.add_atom(name, mdtraj.element.carbon, residue)
+    mdtraj.Trajectory(np.zeros((1, 6, 3)), topology).save_pdb(str(job / "subset_topology.pdb"))
+
+    # **挿入コードは PDB から消えている**（だから鍵では区別できない）。
+    written = {key[1] for key in _atoms_of_pdb(job / "subset_topology.pdb")[0]}
+    assert written == {14}, "この検査の前提（PDB で挿入コードが落ちる）が崩れている"
+
+    # 記録があれば全部正しく対応する。
+    (job / SUBSET_ATOMS_JSON).write_text(
+        json.dumps({"format": 1, "n_atoms": len(subset), "system_indices": subset}),
+        encoding="utf-8",
+    )
+    mapped = _frame_for_subset(full, job / "subset_topology.pdb").atom_map
+    assert mapped == dict(enumerate(subset)), "記録した写像を使っていない"
+
+    # 記録が無い古い run では、**誤対応を作らず未対応にする**。
+    (job / SUBSET_ATOMS_JSON).unlink()
+    fallback = _frame_for_subset(full, job / "subset_topology.pdb").atom_map
+    wrong = {
+        subset_index: input_index
+        for subset_index, input_index in fallback.items()
+        if input_index != subset[subset_index]
+    }
+    assert not wrong, f"別残基に対応させている: {wrong}"
+
+
+def test_the_residue_identity_comes_from_the_input_pdb(tmp_path: Path) -> None:
+    """同定は**入力 PDB から**取ること（挿入コードと負番号が残る）。
+
+    解析が読む部分集合トポロジは PDB 経由なので、挿入コードが落ち、負の
+    残基番号が 9999 になる（レビュー指摘 [P1]）。ProLIF の残基ラベルはその
+    トポロジ由来なので、入力 PDB の同定で上書きする。
+    """
+    from kagigata.analysis.fingerprint import identified_residue
+    from kagigata.frame.inputframe import InputFrame, identities_by_topology_atom
+
+    atoms = [
+        ("A", -1, " ", "GLY", "N"),
+        ("A", 113, " ", "LEU", "CB"),
+        ("A", 113, "A", "TYR", "CE2"),
+    ]
+    input_pdb = tmp_path / "input.pdb"
+    input_pdb.write_text(
+        "\n".join(
+            "ATOM  {:5d} {:<4s} {:3s} {:1s}{:4d}{:1s}   {:8.3f}{:8.3f}{:8.3f}"
+            "  1.00  0.00           C".format(
+                serial, (" " + name)[:4], resname, chain, resseq, icode, 0.0, 0.0, 0.0
+            )
+            for serial, (chain, resseq, icode, resname, name) in enumerate(atoms, start=1)
+        )
+        + "\nEND\n",
+        encoding="utf-8",
+    )
+    frame = InputFrame(
+        input_pdb=str(input_pdb),
+        input_pdb_sha256="",
+        # 部分集合の番号 0,1,2 が入力の 0,1,2 に対応する例。
+        atom_map={0: 0, 1: 1, 2: 2},
+        input_positions=np.zeros((3, 3)),
+        n_topology_atoms=3,
+    )
+    identities = identities_by_topology_atom(frame)
+    assert identities[0] == ("A", -1, "", "GLY", "N"), "負の残基番号が残らない"
+    assert identities[2] == ("A", 113, "A", "TYR", "CE2"), "挿入コードが残らない"
+
+    # 上書き: トポロジ由来のラベル（9999 / 挿入コードなし）を入力の同定で直す。
+    assert identified_residue(identities, (2,), ("A", 113, "LEU")) == ("A", 113, "A", "TYR")
+    assert identified_residue(identities, (0,), ("A", 9999, "GLY")) == ("A", -1, "", "GLY")
+    # 表が無い／当たらないときは渡されたラベルに倒す（挿入コードは空）。
+    assert identified_residue(None, (2,), ("A", 113, "LEU")) == ("A", 113, "", "LEU")
+    assert identified_residue(identities, (7,), ("A", 113, "LEU")) == ("A", 113, "", "LEU")

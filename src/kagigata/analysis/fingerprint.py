@@ -39,6 +39,14 @@ class Observation:
     ligand_chain: str = ""
     ligand_resseq: int = 0
     ligand_resname: str = ""
+    #: 挿入コード（入力 PDB のもの。無ければ空）。
+    #:
+    #: **グルーピングキーに入る。** レビュー指摘 [P1]: 持っていなかったので
+    #: `R:LEU113` と `R:TYR113A` の接触が CSV の 1 行に混ざり、Leu に存在しない
+    #: CE2 が Leu の接触として報告された（12 行が 11 行に減り、`CB;CE2` が
+    #: 同じ行に入った。表示される残基名は `PYTHONHASHSEED` で変わった）。
+    protein_icode: str = ""
+    ligand_icode: str = ""
     distance: float = float("nan")
     angle: float = float("nan")
     strict: bool = False
@@ -85,6 +93,32 @@ def _residue_of(identifier: Any) -> tuple[str, int, str]:
     )
 
 
+def identified_residue(
+    identity_of: dict[int, tuple[str, int, str, str, str]] | None,
+    atoms: tuple[int, ...],
+    fallback: tuple[str, int, str],
+) -> tuple[str, int, str, str]:
+    """関与原子から**入力 PDB での残基**を決める。(鎖, 番号, 挿入コード, 残基名)。
+
+    `identity_of` が無いか当たらなければ `fallback`（ProLIF のラベル）に倒し、
+    挿入コードは空にする。
+
+    **入力 PDB から取るのは、解析が読むトポロジでは同定が壊れているから。**
+    レビュー指摘 [P1]: 部分集合トポロジは PDB 経由なので挿入コードが落ち、
+    負の残基番号が 9999 になる。`113` と `113A` が混ざり、入力の `-1` が
+    出力で `9999` になっていた。
+
+    関与原子のどれから引いても同じ残基なので、**当たった最初の 1 つ**を使う。
+    """
+    if identity_of:
+        found = next((identity_of[index] for index in atoms if index in identity_of), None)
+        if found is not None:
+            chain, resseq, icode, resname, _name = found
+            return str(chain), int(resseq), str(icode), str(resname)
+    chain, resseq, resname = fallback
+    return str(chain), int(resseq), "", str(resname)
+
+
 def run_fingerprint(
     ligand: ChainTemplate,
     protein: ChainTemplate,
@@ -92,10 +126,21 @@ def run_fingerprint(
     config: Config,
     *,
     ligand_is_protein: bool = False,
+    identity_of: dict[int, tuple[str, int, str, str, str]] | None = None,
 ) -> FingerprintResult:
     """重ね合わせ済みの座標に ProLIF をかける。
 
     `frames` はフレーム番号 → **元のトポロジ全原子の復元座標**。
+
+    `identity_of` は**トポロジ原子番号 → 入力 PDB での同定**
+    （鎖・符号付き残基番号・挿入コード・残基名・原子名）。渡されたら、
+    残基の同定はこちらを使う。
+
+    **渡すのは、解析が読むトポロジでは同定が壊れているから。** レビュー指摘
+    [P1]: 部分集合トポロジは PDB 経由なので**挿入コードが落ち、負の残基番号が
+    9999 になる**。そこから同定すると `113` と `113A` が混ざり、入力の `-1` が
+    出力で `9999` になる。ProLIF の残基ラベルはそのトポロジ由来なので、
+    入力 PDB の同定で上書きする。
     """
     import MDAnalysis
     import prolif
@@ -149,6 +194,12 @@ def run_fingerprint(
             )
             protein_chain, protein_resseq, protein_resname = _residue_of(protein_residue)
             ligand_chain, ligand_resseq, ligand_resname = _residue_of(ligand_residue)
+            protein_chain, protein_resseq, protein_icode, protein_resname = identified_residue(
+                identity_of, protein_atoms, (protein_chain, protein_resseq, protein_resname)
+            )
+            ligand_chain, ligand_resseq, ligand_icode, ligand_resname = identified_residue(
+                identity_of, ligand_atoms, (ligand_chain, ligand_resseq, ligand_resname)
+            )
             observations.append(
                 Observation(
                     frame=int(frame),
@@ -156,6 +207,8 @@ def run_fingerprint(
                     protein_chain=protein_chain or protein.chain,
                     protein_resseq=protein_resseq,
                     protein_resname=protein_resname,
+                    protein_icode=protein_icode,
+                    ligand_icode=ligand_icode if ligand_is_protein else "",
                     protein_atoms=protein_atoms,
                     ligand_atoms=ligand_atoms,
                     ligand_chain=(ligand_chain or ligand.chain) if ligand_is_protein else "",

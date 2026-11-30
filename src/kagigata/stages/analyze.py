@@ -282,12 +282,25 @@ def analyze_trajectory(
         restored[int(frame.frame)] = coordinates
         fits.append(fit)
 
+    # **残基の同定は入力 PDB から取る。** 解析が読む部分集合トポロジは PDB
+    # 経由なので、挿入コードが落ち、負の残基番号が 9999 になる（レビュー指摘
+    # [P1]。`frame/inputframe.py` の `identities_by_topology_atom`）。
+    identity_of = None
+    if inputs.input_frame is not None:
+        from ..frame.inputframe import identities_by_topology_atom
+
+        try:
+            identity_of = identities_by_topology_atom(inputs.input_frame)
+        except (OSError, ValueError):
+            identity_of = None  # 入力 PDB が読めないなら、トポロジの同定に委ねる
+
     fingerprint = run_fingerprint(
         ligand_template,
         protein_template,
         restored,
         config,
         ligand_is_protein=inputs.ligand_is_protein,
+        identity_of=identity_of,
     )
 
     diagnostics = summarise(fits, config.frame.verdict_green_a, config.frame.verdict_amber_a)

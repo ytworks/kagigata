@@ -25,6 +25,7 @@ import numpy as np
 
 from .. import jsonio
 from ..errors import ErrorCode
+from ..files import read_json
 from ..specs import PoseSpec
 from .failure import PipelineError
 
@@ -200,23 +201,82 @@ def _frame_for_subset(frame: Any, subset_topology: Path) -> Any:
     """全系の原子対応を、部分集合トポロジの番号に読み替える。
 
     MD は**リガンド＋ポケット 10 Å の残基だけ**を軌道に書く（計画 §7）。したがって
-    解析が読むトポロジの原子番号は全系の番号ではない。鍵（鎖・残基番号・挿入コード・
-    原子名）で引き直せば、同じ入力 PDB の座標に辿り着く。
+    解析が読むトポロジの原子番号は全系の番号ではない。
+
+    ## 鍵で引き直してはいけない
+
+    レビュー指摘 [P1]: 以前は部分集合 PDB を読み直し、
+    `(鎖, 残基番号, 挿入コード, 原子名)` の鍵で入力 PDB に当て直していた。
+    ところが mdtraj の PDB 書き出しで**挿入コードが落ち、負の残基番号が
+    9999 になる**（実測）。`14` と `14A` の鍵が衝突するので、復元が
+    **同番号の別残基の座標**を拾う。実測 — ポケットの番号を `13 / 14` から
+    `14 / 14A` に変えるだけで、既知のベンゼン環中心が **0.7063 Å** ずれ、
+    参照原子が 9 個未対応・12 個が別残基に対応した。局所フィット 1.0425 Å と
+    ポーズ QC を通過するので、**出力を見ても気付けない**。
+
+    だから MD が書いた `subset_atoms.json`（XTC 内番号 → 全系の原子番号）と
+    調製時の対応（全系 → 入力 PDB）を継ぐ。**複数の部分集合原子が同じ入力
+    原子に当たる場合は、その原子の対応を捨てる**（座標を確定しない）。
+
+    その記録が無い古い run では鍵で引き直すしかないが、**衝突した鍵は捨てる**
+    （黙って最初の 1 つを採ると、上の 0.7063 Å がそのまま起きる）。
     """
     from ..frame.inputframe import InputFrame, _atoms_of_pdb, _key_of
+    from ..stages.md import SUBSET_ATOMS_JSON
 
     subset_keys, _positions = _atoms_of_pdb(subset_topology)
-    # 入力 PDB 側の鍵 → 入力 PDB の原子番号。
-    input_keys, _ = _atoms_of_pdb(frame.input_pdb)
-    by_key: dict[tuple[str, int, str, str], int] = {}
-    for index, key in enumerate(input_keys):
-        by_key.setdefault(key, index)
-
     atom_map: dict[int, int] = {}
-    for subset_index, key in enumerate(subset_keys):
-        found = by_key.get(_key_of(*key))
-        if found is not None:
-            atom_map[subset_index] = found
+    how = ""
+
+    table = subset_topology.parent / SUBSET_ATOMS_JSON
+    system_indices: list[int] = []
+    if table.exists():
+        try:
+            payload = read_json(table)
+            system_indices = [int(value) for value in (payload.get("system_indices") or [])]
+        except (OSError, ValueError, TypeError):
+            system_indices = []
+
+    if system_indices and len(system_indices) == len(subset_keys):
+        # **記録した写像を継ぐ。** 全系 → 入力 PDB は調製時の対応。
+        for subset_index, system_index in enumerate(system_indices):
+            found = frame.atom_map.get(int(system_index))
+            if found is not None:
+                atom_map[subset_index] = int(found)
+        how = "subset_atoms.json と調製時の対応を継いだ"
+    else:
+        # 入力 PDB 側の鍵 → 入力 PDB の原子番号。**衝突した鍵は捨てる。**
+        input_keys, _ = _atoms_of_pdb(frame.input_pdb)
+        by_key: dict[tuple[str, int, str, str], int] = {}
+        collided: set[tuple[str, int, str, str]] = set()
+        for index, key in enumerate(input_keys):
+            if key in by_key:
+                collided.add(key)
+                continue
+            by_key[key] = index
+        for subset_index, key in enumerate(subset_keys):
+            wanted = _key_of(*key)
+            if wanted in collided:
+                continue
+            found = by_key.get(wanted)
+            if found is not None:
+                atom_map[subset_index] = found
+        how = "記録が無いので鍵で引き直した（衝突した鍵は捨てた）"
+
+    # **同じ入力原子に 2 つ以上が当たったら、その対応は使わない。**
+    seen: dict[int, int] = {}
+    duplicated: set[int] = set()
+    for subset_index, input_index in atom_map.items():
+        if input_index in seen:
+            duplicated.add(input_index)
+        else:
+            seen[input_index] = subset_index
+    if duplicated:
+        atom_map = {
+            subset_index: input_index
+            for subset_index, input_index in atom_map.items()
+            if input_index not in duplicated
+        }
 
     return InputFrame(
         input_pdb=frame.input_pdb,
@@ -229,6 +289,7 @@ def _frame_for_subset(frame: Any, subset_topology: Path) -> Any:
             "subset_topology": str(subset_topology),
             "n_subset_atoms": len(subset_keys),
             "n_subset_mapped": len(atom_map),
-            "note": "軌道は部分集合なので、全系の番号から鍵で引き直した",
+            "n_subset_ambiguous": len(duplicated),
+            "note": f"軌道は部分集合なので番号を読み替えた（{how}）",
         },
     )

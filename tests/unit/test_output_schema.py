@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from kagigata.io.schema import (
@@ -348,3 +350,101 @@ def test_the_protocol_document_names_the_versions() -> None:
     assert f"ANALYSIS_VERSION` = {ANALYSIS_VERSION}" in document
     assert f"RANKING_VERSION` = {RANKING_VERSION}" in document
     assert COORD_FRAME in document
+
+
+def test_an_insertion_code_keeps_two_residues_apart_everywhere(tmp_path: Path) -> None:
+    """**退行テスト。`113` と `113A` の接触が 1 行に混ざっていた。**
+
+    レビュー指摘 [P1]: 挿入コードを持っていなかったので、`R:LEU113` と
+    `R:TYR113A` が同じグループになり、**12 行が 11 行に減って別残基の CB と
+    CE2 が同じ行の `CB;CE2` に統合**された。Leu に存在しない CE2 が Leu の
+    接触として報告される。表示される残基名は `PYTHONHASHSEED` で変わり、
+    全行 `GREEN` なので利用者は混同に気付けない。入力の `-1` が出力で
+    `9999` になる例も報告された。
+
+    観測・グループ鍵・CSV・Parquet・PyMOL まで伝搬していることを検査する。
+    """
+    import numpy as np
+
+    from kagigata.analysis.fingerprint import FingerprintResult, Observation
+    from kagigata.analysis.grouping import _group_observations
+    from kagigata.analysis.rank import rank_groups
+    from kagigata.config import Config
+    from kagigata.exports.csv_out import rows_for
+    from kagigata.exports.pymol_out import write_pymol
+    from kagigata.io.frames import frame_rows
+    from kagigata.stages.analyze import TrajectoryInput
+
+    n_frames = 10
+
+    class _Atom:
+        def __init__(self, name: str, symbol: str = "C") -> None:
+            self.name = name
+            self.element = type("E", (), {"symbol": symbol})()
+            self.segid = "L"
+            self.resid = 501
+
+    universe = type("U", (), {"atoms": [_Atom("N1", "N"), _Atom("CB"), _Atom("CE2")]})()
+    coordinates = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 3.0, 0.0]])
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology="x.pdb",
+        trajectory="x.xtc",
+        ligand_chains=("L",),
+        protein_chains=("R",),
+        ligand_is_protein=False,
+    )
+
+    def observe(frame: int, icode: str, resname: str, atom: int) -> Observation:
+        return Observation(
+            frame=frame,
+            interaction="Hydrophobic",
+            protein_chain="R",
+            protein_resseq=113,
+            protein_resname=resname,
+            protein_icode=icode,
+            protein_atoms=(atom,),
+            ligand_atoms=(0,),
+        )
+
+    observations = [observe(f, "", "LEU", 1) for f in range(n_frames)]
+    observations += [observe(f, "A", "TYR", 2) for f in range(n_frames)]
+
+    groups = _group_observations(
+        FingerprintResult(observations=observations, n_frames=n_frames),
+        dict.fromkeys(range(n_frames), coordinates),
+        universe,
+        inputs,
+        Config(),
+        coordinates,
+    )
+    assert len(groups) == 2, "挿入コードの違う 2 残基が 1 群に混ざっている"
+    # **原子名が混ざらないこと**（Leu に CE2 を付けない）。
+    assert sorted(sorted(group.protein_atom_names) for group in groups) == [["CB"], ["CE2"]]
+
+    ranked = rank_groups(groups, Config(), frame_interval_ns=0.01, md_ns_per_run=0.1)
+    rows = rows_for(
+        ranked,
+        source_mode="small-molecule",
+        reference_pdb="ref.pdb",
+        n_poses=1,
+        n_replicas=1,
+        row_id="P1",
+    )
+    assert sorted(str(row["protein_icode"]) for row in rows) == ["", "A"], (
+        "CSV に挿入コードが出ない"
+    )
+    # 行の識別子も分かれること（再順位付けしても混ざらない）。
+    assert len({row["interaction_id"] for row in rows}) == 2
+
+    records = frame_rows([item.group for item in ranked], "pose_0")
+    assert {str(record["protein_icode"]) for record in records} == {"", "A"}, (
+        "Parquet に挿入コードが残らない"
+    )
+
+    script = write_pymol(tmp_path / "x.pml", rows, "ref.pdb").read_text(encoding="utf-8")
+    partners = [line for line in script.splitlines() if "_partner," in line]
+    assert any("resi 113A" in line for line in partners), (
+        "PyMOL が `resi 113` で 113 と 113A の両方を選んでいる"
+    )
+    assert any(line.rstrip().endswith("resi 113 and chain R") for line in partners)

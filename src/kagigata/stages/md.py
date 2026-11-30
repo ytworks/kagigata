@@ -328,6 +328,9 @@ def run_md(
     subset_topology = job_dir / "subset_topology.pdb"
     if not subset_topology.exists():
         _write_subset_topology(subset_topology, simulation, subset)
+    # **「XTC 内番号 → 全系の原子番号」を残す。** PDB では復元できない情報が
+    # あるので、鍵で引き直してはいけない（`SUBSET_ATOMS_JSON` の説明）。
+    _write_subset_atoms(job_dir / SUBSET_ATOMS_JSON, subset)
 
     # **会計に入っていないセグメントを先に消す。** `kill -9` された試行が残した
     # フレームは `completed_ns` に入っていないので、残すと解析が二重に数える。
@@ -512,8 +515,48 @@ def _set_restraint_strength(simulation: Any, restraint: Any, kcal_per_mol_a2: fl
     simulation.context.setParameter("k_restraint", float(kcal_per_mol_a2) * 418.4)
 
 
+#: 部分集合の原子対応表。**PDB では復元できない情報があるので別に残す。**
+#:
+#: レビュー指摘 [P1]: 復元は部分集合 PDB を読み直し、
+#: `(鎖, 残基番号, 挿入コード, 原子名)` の鍵で入力 PDB に当て直していた。
+#: ところが mdtraj の PDB 書き出しで**挿入コードが落ち、負の残基番号が
+#: 9999 になる**（実測）。すると
+#:
+#: - `14` と `14A` の鍵が衝突し、復元が**同番号の別残基の座標**を拾う
+#:   （実測: 既知のベンゼン環中心が **0.7063 Å** ずれ、局所フィット 1.0425 Å と
+#:   ポーズ QC を通過したまま必須クエリに残った）、
+#: - 解析側では 2 つの残基が 1 行に混ざり、**Leu に存在しない CE2** が
+#:   Leu の接触として報告される、
+#: - 入力の `-1` が出力で `9999` になる。
+#:
+#: だから「XTC 内番号 → 全系の原子番号」を書き出しの時点で残す。全系から
+#: 入力 PDB への対応は調製時の `frame.json` が持っているので、2 つを継ぐと
+#: 部分集合の原子を**入力 PDB の原子へ直接**対応付けられる。
+SUBSET_ATOMS_JSON = "subset_atoms.json"
+
+
+def _write_subset_atoms(path: Path, subset: np.ndarray) -> None:
+    """部分集合の原子番号 → 全系の原子番号 を書く（`SUBSET_ATOMS_JSON`）。"""
+    from ..files import atomic_write_json
+
+    atomic_write_json(
+        path,
+        {
+            "format": 1,
+            "n_atoms": len(subset),
+            # 添字が部分集合（XTC）内の番号、値が全系トポロジの番号。
+            "system_indices": [int(index) for index in subset],
+        },
+    )
+
+
 def _write_subset_topology(path: Path, simulation: Any, subset: np.ndarray) -> None:
-    """部分集合のトポロジを PDB で書く。解析がこれを読む。"""
+    """部分集合のトポロジを PDB で書く。解析がこれを読む。
+
+    **原子の同定にこの PDB を使ってはいけない。** 挿入コードが落ち、負の
+    残基番号が 9999 になる（`SUBSET_ATOMS_JSON` の説明）。同定は
+    `subset_atoms.json` と調製時の `frame.json` を継いで行う。
+    """
     import mdtraj
     from openmm import app
 
