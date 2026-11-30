@@ -660,9 +660,7 @@ def test_a_different_mode_on_the_same_run_dir_is_refused(tmp_path: Path) -> None
     csv_path = tmp_path / "in.csv"
     csv_path.write_text("ID\nx\n", encoding="utf-8")
     directory = RunDir.create(tmp_path / "out")
-    Manifest.for_run(
-        mode="small-molecule", input_path=csv_path, config={}
-    ).save(directory.path)
+    Manifest.for_run(mode="small-molecule", input_path=csv_path, config={}).save(directory.path)
 
     with pytest.raises(RunDirConflict, match="--mode"):
         directory.check_compatible("ppi", csv_path)
