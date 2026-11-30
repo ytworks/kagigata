@@ -192,10 +192,32 @@ def trajectory_inputs(
                 ligand_is_protein=pose.ligand.is_protein,
                 input_frame=_frame_for_subset(frame, topology),
                 ligand_sdf=_ligand_sdf_for(pose),
+                # **低分子はアンカーを渡さないと参照座標が全 NaN になる。**
+                anchor_positions=_anchor_for(pose),
             )
         )
     _ = config
     return inputs
+
+
+def _anchor_for(pose: PoseSpec) -> Any:
+    """ドッキングポーズの座標（入力 PDB の座標系）。無ければ `None`。
+
+    低分子は入力 PDB に存在しないので、これが無いとリガンドの参照座標が全部
+    NaN になり、剛直コアの選択が壊れる（レビュー指摘 [P1]）。PPI では
+    リガンド鎖が入力 PDB にあるので要らない。
+    """
+    import numpy as np
+
+    from ..stages.prep_smallmol import ANCHOR_NPY
+
+    path = pose.frame_dir / ANCHOR_NPY
+    if not path.exists():
+        return None
+    try:
+        return np.load(path)
+    except (OSError, ValueError):
+        return None
 
 
 def _ligand_sdf_for(pose: PoseSpec) -> Path | None:

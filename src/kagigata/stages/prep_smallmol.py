@@ -194,6 +194,13 @@ def _build_pose(
     # その状態では `Cationic` / `Aromatic` / `PosIonizable` が原理的に検出されない。
     # 原子の順序は `_add_ligand` が `posed.GetAtoms()` の順に置くので一致する。
     _save_ligand_sdf(posed, system_dir)
+    # **ドッキングポーズの座標を入力 PDB の座標系で残す。**
+    #
+    # 低分子は入力 PDB に存在しないので、残さないと解析でリガンドの参照座標が
+    # **全部 NaN** になる。すると `rigid_core_from_reference` の距離条件が外れ、
+    # 保存した 10 Å 部分集合の受容体主鎖が全部フィット対象になり、
+    # `frame.rigid_core_cutoff_a` を変えても選択が変わらない（レビュー指摘 [P1]）。
+    np.save(system_dir / ANCHOR_NPY, np.asarray(anchor, dtype=float))
     frame = build_input_frame(built.topology, row.pdb_path, sha256=frame.input_pdb_sha256)
     frame.save(system_dir)
 
@@ -218,6 +225,9 @@ def _build_pose(
         docking_provenance,
     )
 
+
+#: ドッキングポーズの座標（入力 PDB の座標系）。剛直コアの選択に要る。
+ANCHOR_NPY = "anchor_positions.npy"
 
 #: 配位子の化学を残すファイル名。解析がこれを読む。
 LIGAND_SDF = "ligand.sdf"

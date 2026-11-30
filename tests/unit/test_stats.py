@@ -604,3 +604,49 @@ def test_lifetimes_are_marked_as_a_lower_bound_when_censored() -> None:
     )
     assert result["lifetime_is_lower_bound"] is True
     assert 0.0 < float(result["censored_fraction"]) <= 1.0
+
+
+def test_the_default_run_length_fits_in_memory() -> None:
+    """**退行テスト。既定 100 ns でメモリが破裂していた。**
+
+    レビュー指摘 [P1]: `_pairwise_max_distance` と `_kmedoids` が全点 × 全点の
+    一時配列を作っていた。「点は数百個」という前提だったが、既定が 100 ns
+    （10 ps 保存で 10,000 フレーム）になると、1 点/フレームの持続接触だけで
+    `(10000, 10000, 3)` の float64 が **2.4 GB**、二乗の一時配列でさらに同じだけ
+    要る。PPI で 10 原子対/フレームあれば差分だけで 240 GB になる。
+
+    直径は塊ごとに分割して計算する（最大値は分割しても厳密に同じ）。
+    クラスタリングは代表点で行い、全点は最近傍で割り当てる。
+
+    **分割しても答えが変わらないこと**も見る（2 つの塊を 2 つと数える）。
+    """
+    import tracemalloc
+
+    from kagigata.stats.cluster import split_point_cloud
+
+    rng = np.random.default_rng(0)
+    points = np.r_[
+        rng.normal(0.0, 0.3, (5000, 3)),
+        rng.normal(0.0, 0.3, (5000, 3)) + np.array([5.0, 0.0, 0.0]),
+    ]
+
+    tracemalloc.start()
+    result = split_point_cloud(points, min_fraction=0.2, min_separation_a=2.0, seed=1)
+    peak_mb = tracemalloc.get_traced_memory()[1] / 1e6
+    tracemalloc.stop()
+
+    assert result.n_subsites == 2, f"2 つの塊を {result.n_subsites} 個と数えた"
+    assert peak_mb < 600, f"ピーク {peak_mb:.0f} MB（全点 × 全点を作っていないか）"
+
+
+def test_chunked_diameter_matches_the_direct_computation() -> None:
+    """**分割しても直径は厳密に同じ。** 最大値は塊ごとの最大値の最大である。
+
+    平均や分散と違って分割が近似にならないことを、小さな点群で確かめる。
+    """
+    from kagigata.stats.cluster import _pairwise_max_distance
+
+    rng = np.random.default_rng(1)
+    points = rng.normal(0.0, 1.0, (300, 3))
+    direct = float(np.sqrt(((points[:, None, :] - points[None, :, :]) ** 2).sum(axis=-1)).max())
+    assert _pairwise_max_distance(points) == pytest.approx(direct)

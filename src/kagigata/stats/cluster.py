@@ -79,12 +79,42 @@ class ClusterResult:
         return len(self.subsites)
 
 
+#: 直径の計算を分割する塊の大きさ（点の数）。
+#:
+#: **総当たりの一時配列を作らないため。** 以前は `points[:, None, :] -
+#: points[None, :, :]` を一度に作っていて、「点は数百個」という前提だった。
+#: 既定が 100 ns（10 ps 保存で 10,000 フレーム）になると、1 点/フレームの
+#: 持続接触だけで `(10000, 10000, 3)` の float64 が **2.4 GB**、二乗の一時配列で
+#: さらに同じだけ要る（レビュー指摘 [P1]）。PPI で 10 原子対/フレームあれば
+#: 差分だけで 240 GB になる。
+#:
+#: 512 なら 1 塊あたり 512 × 10000 × 3 × 8 B ≈ 123 MB で収まる。
+DIAMETER_CHUNK = 512
+
+#: 全点 × 全点の距離行列を作ってよい点数の上限。
+#:
+#: これを超えたら**代表点でクラスタリングして全点は最近傍で割り当てる**。
+#: 2,000 点なら `(2000, 2000)` の float64 で 32 MB。既定 100 ns の 10,000 点を
+#: そのまま作ると 800 MB になる。
+MAX_POINTS_FOR_FULL_MATRIX = 2000
+
+
 def _pairwise_max_distance(points: np.ndarray) -> float:
-    if len(points) < 2:
+    """点群の直径。**分割して計算する**（総当たりの一時配列を作らない）。
+
+    最大値は塊ごとの最大値の最大なので、分割しても厳密に同じ値が出る
+    （平均や分散と違って、分割で近似にならない）。
+    """
+    n = len(points)
+    if n < 2:
         return 0.0
-    # 点は数百個なので総当たりで足りる。
-    diffs = points[:, None, :] - points[None, :, :]
-    return float(np.sqrt((diffs**2).sum(axis=-1)).max())
+    largest = 0.0
+    for start in range(0, n, DIAMETER_CHUNK):
+        block = points[start : start + DIAMETER_CHUNK]
+        # (塊, 全点) の距離だけを作る。全点 × 全点は作らない。
+        distances = np.sqrt(((block[:, None, :] - points[None, :, :]) ** 2).sum(axis=-1))
+        largest = max(largest, float(distances.max()))
+    return largest
 
 
 def _spread(points: np.ndarray) -> float:
@@ -119,6 +149,27 @@ def _kmedoids(points: np.ndarray, k: int, seed: int = 0) -> np.ndarray:
     """
     n = len(points)
     rng = np.random.default_rng(seed)
+
+    # **点が多いときは代表点でクラスタリングし、全点は最近傍で割り当てる。**
+    #
+    # 全点 × 全点の距離行列は `(n, n)` の float64 で、既定 100 ns（10,000
+    # フレーム）だと 800 MB になる（レビュー指摘 [P1]）。代表点を等間隔に
+    # 取れば形は保たれる — サブサイトの判定に要るのは**塊の位置と大きさ**で、
+    # 1 点ごとの所属は最近傍で復元できる。
+    if n > MAX_POINTS_FOR_FULL_MATRIX:
+        step = int(np.ceil(n / MAX_POINTS_FOR_FULL_MATRIX))
+        sample_indices = np.arange(0, n, step)
+        sample = points[sample_indices]
+        sample_labels = _kmedoids(sample, k, seed=seed)
+        centres = np.stack([sample[sample_labels == index].mean(axis=0) for index in range(k)])
+        # 全点を最近傍の中心へ。**分割して計算する**（ここでも一時配列を作らない）。
+        labels = np.empty(n, dtype=int)
+        for start in range(0, n, DIAMETER_CHUNK):
+            block = points[start : start + DIAMETER_CHUNK]
+            to_centres = np.sqrt(((block[:, None, :] - centres[None, :, :]) ** 2).sum(axis=-1))
+            labels[start : start + DIAMETER_CHUNK] = np.argmin(to_centres, axis=1)
+        return labels
+
     distances = np.sqrt(((points[:, None, :] - points[None, :, :]) ** 2).sum(axis=-1))
 
     # 初期の medoid は最も離れた点から順に取る（k-means++ の発想）。
