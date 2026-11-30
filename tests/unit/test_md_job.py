@@ -692,42 +692,98 @@ def test_the_md_result_alone_is_not_completion_evidence(tmp_path: Path) -> None:
 
     軌道を捨てたあと（`gc --level results`）に完了へ戻すには、記録自身が
     目標到達を言っていることと、**確定した解析記録が覆っていること**の両方。
+
+    **申告だけでは足りない。** レビュー指摘 [P1]（8 巡目）: `coverage` が
+    500 フレームと言っていれば、**実際の `frames.parquet` が無い場合も
+    1 フレームだけの場合も**完了になった。coverage は解析が自分で書いた申告で
+    あって成果物ではない。だから「欠損・部分記録・別試行・完全記録」の 4 対で
+    検査する。
     """
     import json
 
-    from kagigata.io.frames import COVERAGE_NAME
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_frames
     from kagigata.runner.md_job import _completion_evidence
 
     target_ns, save_ps, planned = 5.0, 10.0, 500
+    run_id = "r1/pose_0/rep_0"
 
-    def job_with_result(name: str, record: dict[str, object], covered: int | None) -> Path:
+    def job_with_result(
+        name: str,
+        record: dict[str, object],
+        covered: int | None,
+        *,
+        parquet_frames: int | None = None,
+        parquet_run: str = run_id,
+    ) -> Path:
         root = tmp_path / name
         job_dir = root / "rows" / "r1" / "md" / "pose_0" / "rep_0"
         job_dir.mkdir(parents=True)
         (job_dir / "md_result.json").write_text(json.dumps(record), encoding="utf-8")
+        exports = root / "rows" / "r1" / "exports"
         if covered is not None:
-            exports = root / "rows" / "r1" / "exports"
-            exports.mkdir(parents=True)
+            exports.mkdir(parents=True, exist_ok=True)
             (exports / COVERAGE_NAME).write_text(
-                json.dumps({"runs": {"r1/pose_0/rep_0": covered}, "segments": {}}),
+                json.dumps({"runs": {run_id: covered}, "segments": {}}),
                 encoding="utf-8",
+            )
+        if parquet_frames is not None:
+            exports.mkdir(parents=True, exist_ok=True)
+            write_frames(
+                exports / FRAMES_NAME,
+                [
+                    {
+                        "run_id": parquet_run,
+                        "frame": frame,
+                        "binding_mode_id": "pose_0",
+                        "protein_chain": "A",
+                        "protein_resseq": 189,
+                        "protein_resname": "ASP",
+                        "interaction_type": "HBDonor",
+                        "ligand_feature_id": "c0",
+                        "present": True,
+                        "strict": False,
+                        "distance_a": 2.9,
+                        "angle_deg": 160.0,
+                        "protein_atoms": "OD1",
+                        "ligand_atoms": "N1",
+                        "x": 1.0,
+                        "y": 2.0,
+                        "z": 3.0,
+                    }
+                    for frame in range(parquet_frames)
+                ],
             )
         return job_dir
 
+    done = {"interrupted": False, "n_frames": planned, "completed_ns": target_ns}
+
     # 記録が自分と矛盾している（n_frames は予定ぶん、completed_ns は 0.4 ns）。
     inconsistent = job_with_result(
-        "bad", {"interrupted": False, "n_frames": planned, "completed_ns": 0.4}, planned
+        "bad",
+        {"interrupted": False, "n_frames": planned, "completed_ns": 0.4},
+        planned,
+        parquet_frames=planned,
     )
     assert not _completion_evidence(inconsistent, target_ns, save_ps)
 
     # 整合しているが解析記録が無い。
-    lonely = job_with_result(
-        "lonely", {"interrupted": False, "n_frames": planned, "completed_ns": target_ns}, None
-    )
+    lonely = job_with_result("lonely", done, None)
     assert not _completion_evidence(lonely, target_ns, save_ps)
 
-    # 整合していて解析記録も覆う（軌道を捨てたあとの正当な復元）。
-    restored = job_with_result(
-        "good", {"interrupted": False, "n_frames": planned, "completed_ns": target_ns}, planned
+    # **申告はあるが成果物が無い / 足りない / 別の試行のもの。**
+    missing = job_with_result("missing", done, planned)
+    assert not _completion_evidence(missing, target_ns, save_ps), (
+        "coverage の申告だけで完了にしている"
     )
+    partial = job_with_result("partial", done, planned, parquet_frames=1)
+    assert not _completion_evidence(partial, target_ns, save_ps), (
+        "1 フレームの記録で 500 フレームを完了にしている"
+    )
+    other_run = job_with_result(
+        "other", done, planned, parquet_frames=planned, parquet_run="r1/pose_0/rep_1"
+    )
+    assert not _completion_evidence(other_run, target_ns, save_ps), "別の試行の記録で完了にしている"
+
+    # 整合していて解析記録も実在する（軌道を捨てたあとの正当な復元）。
+    restored = job_with_result("good", done, planned, parquet_frames=planned)
     assert _completion_evidence(restored, target_ns, save_ps)

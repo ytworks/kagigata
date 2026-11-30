@@ -202,13 +202,25 @@ def _trajectory_time_span(job_dir: Path, save_interval_ps: float) -> tuple[float
 
 
 def _analysis_covers(job_dir: Path, planned: int) -> bool:
-    """**確定した解析記録**がこの run の予定フレーム数を覆っているか。
+    """**現存する解析記録**がこの run の予定フレーム数を覆っているか。
 
     軌道を捨てたあと（`gc --level results`）に完了へ戻す唯一の根拠。
     `md_result.json` は**解析の前に**書かれるので、単独では解析完了を
     裏づけない（レビュー指摘）。
+
+    **申告だけでは足りない。** レビュー指摘 [P1]: `frames_coverage.json` が
+    500 フレームと言っていれば、**実際の `frames.parquet` が無い場合も
+    1 フレームだけの場合も** `done / 5.0 ns` を返していた。coverage は解析が
+    自分で書いた申告であって、成果物そのものではない。
+
+    だから 3 つを揃って要求する:
+
+    1. coverage が**この run**を予定ぶん覆っていると申告している
+    2. `frames.parquet` が**実在して読める**
+    3. その中に**この run ID のフレームが予定ぶん**あり、フレーム番号が
+       0〜予定-1 の範囲を覆っている（別試行の記録や部分記録を弾く）
     """
-    from ..io.frames import COVERAGE_NAME
+    from ..io.frames import COVERAGE_NAME, FRAMES_NAME, read_frames
 
     try:
         row_dir = job_dir.parents[2]
@@ -217,9 +229,28 @@ def _analysis_covers(job_dir: Path, planned: int) -> bool:
     except (OSError, ValueError, IndexError):
         return False
     try:
-        return int((coverage.get("runs") or {}).get(run_id) or 0) >= planned
+        declared = int((coverage.get("runs") or {}).get(run_id) or 0)
     except (TypeError, ValueError):
         return False
+    if declared < planned:
+        return False
+
+    # **成果物そのものを見る。** 読めなければ「無い」と同じに扱う。
+    try:
+        records = read_frames(row_dir / "exports" / FRAMES_NAME)
+    except (OSError, ValueError, KeyError):
+        return False
+    frames: set[int] = set()
+    for record in records:
+        if str(record.get("run_id") or "") != run_id:
+            continue
+        try:
+            frames.add(int(record.get("frame")))
+        except (TypeError, ValueError):
+            continue
+    # フレーム番号は 0 から始まる。予定ぶんの異なるフレームがあり、
+    # かつ最後のフレームまで届いていること（部分記録を弾く）。
+    return len(frames) >= planned and max(frames, default=-1) >= planned - 1
 
 
 def _completion_evidence(job_dir: Path, target_ns: float, save_interval_ps: float) -> str:
