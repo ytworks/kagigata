@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -2049,3 +2050,151 @@ def test_an_ambiguous_hydrophobic_contact_keeps_the_row_but_not_the_query_point(
         "Hydrophobe",
     )
     assert found is not None and found[1] == "LumpedHydrophobe"
+
+
+def test_the_query_has_a_map_back_to_the_contact(tmp_path: Path) -> None:
+    """検索点から**元の接触**へ戻れること（4 列の検索 CSV は変えない）。
+
+    レビュー指摘: 検索 CSV は `feature_type,X,Y,Z` の 4 列なので、それ単独では
+    元の接触を特定できない。4 列は kagiana の既存形式なので保ち、各行が
+    どの `interaction_id`・どの残基・どの構成原子に由来するかを別表に出す。
+    """
+    import csv
+
+    from kagigata.exports.kagiana_query import COLUMNS, MAP_COLUMNS, map_path_for, write_query
+
+    rows = [
+        {
+            "pharmacophore_type": "Donor",
+            "x": 1.0,
+            "y": 2.0,
+            "z": 3.0,
+            "rank": 1,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": "A189-HBDonor-c0-s0",
+            "interaction_type": "HBDonor",
+            "interaction_subtype": "",
+            "binding_mode_id": "pose_0",
+            "subsite_index": 0,
+            "protein_chain": "A",
+            "protein_resseq": 189,
+            "protein_icode": "",
+            "protein_resname": "ASP",
+            "protein_atoms": "OD1;OD2",
+            "ligand_feature_id": "c0",
+            "ligand_atom_names": "N1;N3",
+            "ligand_chain": "",
+            "ligand_resseq": "",
+            "ligand_resname": "",
+        }
+    ]
+    path, n_points = write_query(tmp_path / "kagiana_query.csv", rows, top_k=4)
+    assert n_points == 1
+    # 4 列のままであること（消費側の形式を変えない）。
+    with path.open(encoding="utf-8") as handle:
+        query = list(csv.reader(handle))
+    assert query[0] == list(COLUMNS)
+    assert query[1] == ["Donor", "1.000", "2.000", "3.000"]
+
+    # 対応表は**クエリの名前では始めない**（消費側が取り違えないため）。
+    mapping = map_path_for(path)
+    assert mapping.name == "query_map.csv"
+    with mapping.open(encoding="utf-8") as handle:
+        table = list(csv.DictReader(handle))
+    assert list(table[0]) == list(MAP_COLUMNS)
+    assert table[0]["query_row"] == "1"
+    assert table[0]["interaction_id"] == "A189-HBDonor-c0-s0"
+    assert table[0]["protein_resname"] == "ASP"
+    assert table[0]["protein_atoms"] == "OD1;OD2"
+    assert table[0]["ligand_atom_names"] == "N1;N3"
+    # 座標はクエリと一致していること（往復できる条件）。
+    assert (table[0]["x"], table[0]["y"], table[0]["z"]) == ("1.000", "2.000", "3.000")
+
+
+def test_the_cooccurrence_report_separates_rare_from_repeated(tmp_path: Path) -> None:
+    """**稀な同時出現と繰り返し出た同時出現を区別できること。**
+
+    レビュー指摘: 同時出現が 1/1,000 でも 500/1,000 でも、出力は同じ
+    「2 必須点・`cooccurrence_verified=true`」に見えていた。組み合わせの
+    run 別共起率と、支持する独立 run 数を併記する。
+    """
+    from kagigata.exports.kagiana_query import (
+        cooccurrence_from_records,
+        write_queries_per_mode,
+    )
+
+    def record(run_id: str, frame: int, feature: str, x: float) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "A",
+            "protein_resseq": 189,
+            "protein_resname": "ASP",
+            "interaction_type": "HBDonor" if feature == "c0" else "HBAcceptor",
+            "ligand_feature_id": feature,
+            "present": True,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "OD1",
+            "ligand_atoms": "N1",
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    def rows_for_two_points() -> list[dict[str, Any]]:
+        return [
+            {
+                "pharmacophore_type": kind,
+                "x": x,
+                "y": 0.0,
+                "z": 0.0,
+                "rank": rank,
+                "tier": "core",
+                "point_from_fdef": True,
+                "localized": True,
+                "frame_verdict": "GREEN",
+                "interaction_id": f"A189-{interaction}-{feature}-s0",
+                "interaction_type": interaction,
+                "protein_chain": "A",
+                "protein_resseq": 189,
+                "protein_resname": "ASP",
+                "ligand_feature_id": feature,
+            }
+            for rank, (kind, interaction, feature, x) in enumerate(
+                [("Donor", "HBDonor", "c0", 0.0), ("Acceptor", "HBAcceptor", "c1", 5.0)], start=1
+            )
+        ]
+
+    def report(together: int, total: int) -> dict[str, Any]:
+        records = [record("rep0", frame, "c0", 0.0) for frame in range(total)]
+        # 2 点目は最初の `together` フレームだけ成立する。
+        records += [record("rep0", frame, "c1", 5.0) for frame in range(together)]
+        written = write_queries_per_mode(
+            tmp_path / f"t{together}",
+            {0: rows_for_two_points()},
+            top_k=4,
+            records=records,
+        )
+        assert cooccurrence_from_records(records, "pose_0")
+        return written[0]
+
+    (tmp_path / "t1").mkdir()
+    (tmp_path / "t500").mkdir()
+    rare = report(1, 1000)
+    repeated = report(500, 1000)
+
+    # どちらも 2 必須点・確認済みになるが、**共起の度合いが出る**。
+    assert rare["n_points"] == repeated["n_points"] == 2
+    assert rare["cooccurrence_verified"] and repeated["cooccurrence_verified"]
+    assert rare["cooccurrence"]["n_frames_all_points"] == 1
+    assert repeated["cooccurrence"]["n_frames_all_points"] == 500
+    assert rare["cooccurrence"]["per_run"]["rep0"]["fraction"] < 0.01
+    assert repeated["cooccurrence"]["per_run"]["rep0"]["fraction"] == 0.5
+    # 支持する独立 run の数も出る（どちらも 1 本）。
+    assert rare["cooccurrence"]["n_runs_supporting"] == 1

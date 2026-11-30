@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from ..files import atomic_write
 from ..io.schema import PHARMACOPHORE_TYPES
@@ -119,6 +119,48 @@ def _frames_near(
         if gap <= limit:
             found.add((run_id, frame))
     return found
+
+
+def _cooccurrence_report(
+    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]],
+    chosen: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """選んだ点が**どれだけ一緒に出たか**。run 別の共起率と支持 run 数。
+
+    レビュー指摘: 同時出現が 1/1,000 でも 500/1,000 でも、出力は同じ
+    「2 必須点・`cooccurrence_verified=true`」に見えていた。**希少な配座と
+    繰り返し出た配座を区別できない**。クエリは全点一致を要求するので、
+    「選んだ点すべてが同じフレームで成立した割合」を run ごとに出す。
+    """
+    if len(chosen) < 2:
+        # 1 点のクエリに共起の概念は無い（全点一致は自明に満たされる）。
+        return {"n_points": len(chosen), "n_runs_supporting": 0, "per_run": {}}
+    frames_per_point: list[set[tuple[str, int]]] = []
+    for row in chosen:
+        entries = cooccurrence.get(_row_key(row)) or []
+        centre = (float(row["x"]), float(row["y"]), float(row["z"]))
+        frames_per_point.append(_frames_near(entries, centre, _tolerance_of(row)))
+    together = set.intersection(*frames_per_point) if frames_per_point else set()
+    runs = {run_id for run_id, _frame in set().union(*frames_per_point)} if frames_per_point else ()
+    per_run: dict[str, dict[str, Any]] = {}
+    for run_id in sorted(runs):
+        observed = {frame for name, frame in set().union(*frames_per_point) if name == run_id}
+        both = {frame for name, frame in together if name == run_id}
+        per_run[run_id] = {
+            "n_frames_any_point": len(observed),
+            "n_frames_all_points": len(both),
+            "fraction": round(len(both) / len(observed), 6) if observed else 0.0,
+        }
+    return {
+        "n_points": len(chosen),
+        # **支持する独立 run の数。** 1 本でしか一緒に出ていない組は、
+        # 繰り返し出た配座とは言えない。
+        "n_runs_supporting": sum(
+            1 for entry in per_run.values() if entry["n_frames_all_points"] > 0
+        ),
+        "n_frames_all_points": len(together),
+        "per_run": per_run,
+    }
 
 
 def _records_have_modes(records: list[dict[str, Any]]) -> bool:
@@ -265,6 +307,56 @@ def select_points(
     return chosen
 
 
+#: 検索点から**元の接触**へ戻るための対応表の列。
+#:
+#: レビュー指摘: 検索 CSV は `feature_type,X,Y,Z` の 4 列なので、それ単独では
+#: 元の接触を特定できない。4 列は kagiana の既存形式なので変えず、各行が
+#: どの `interaction_id`・どの残基・どの構成原子に由来するかを**別の表**に出す。
+#: `query_row` は検索 CSV のデータ行の番号（1 始まり）。
+MAP_COLUMNS: Final[tuple[str, ...]] = (
+    "query_row",
+    "feature_type",
+    "x",
+    "y",
+    "z",
+    "interaction_id",
+    "interaction_type",
+    "interaction_subtype",
+    "binding_mode_id",
+    "subsite_index",
+    "protein_chain",
+    "protein_resseq",
+    "protein_icode",
+    "protein_resname",
+    "protein_atoms",
+    "ligand_feature_id",
+    "ligand_atom_names",
+    "ligand_chain",
+    "ligand_resseq",
+    "ligand_resname",
+)
+
+#: 対応表の名前の先頭。**検索 CSV と同じ名前で始めない。**
+#: `kagiana_query*.csv` を拾う消費側が対応表をクエリと取り違えないため。
+MAP_PREFIX: Final[str] = "query_map"
+
+#: クエリ CSV の名前の先頭（`kagiana_query.csv` / `kagiana_query.pose_0.csv`）。
+QUERY_PREFIX: Final[str] = "kagiana_query"
+
+
+def map_path_for(query_path: str | Path) -> Path:
+    """検索 CSV に対応する対応表のパス。
+
+    `kagiana_query.pose_0.csv` → `query_map.pose_0.csv`。ポーズごとの対応が
+    名前で分かるようにしつつ、クエリの名前では始めない。
+    """
+    target = Path(query_path)
+    name = target.name
+    if name.startswith(QUERY_PREFIX):
+        return target.with_name(MAP_PREFIX + name[len(QUERY_PREFIX) :])
+    return target.with_name(f"{target.stem}_{MAP_PREFIX}.csv")
+
+
 def write_query(
     path: str | Path,
     rows: list[dict[str, Any]],
@@ -272,7 +364,11 @@ def write_query(
     cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]
     | None = None,
 ) -> tuple[Path, int]:
-    """クエリ CSV を書く。返すのは (パス, 書いた点の数)。"""
+    """クエリ CSV と**対応表**を書く。返すのは (パス, 書いた点の数)。
+
+    対応表（`<名前>_map.csv`）は検索点から元の接触へ戻るためのもの。
+    4 列の検索 CSV は kagiana の既存形式なので変えない。
+    """
     target = Path(path)
     chosen = select_points(rows, top_k, cooccurrence)
     with atomic_write(target, newline="") as handle:
@@ -287,13 +383,31 @@ def write_query(
                     f"{float(row['z']):.3f}",
                 ]
             )
+    with atomic_write(map_path_for(target), newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(MAP_COLUMNS)
+        for number, row in enumerate(chosen, start=1):
+            writer.writerow(
+                [
+                    number,
+                    row.get("pharmacophore_type", ""),
+                    f"{float(row['x']):.3f}",
+                    f"{float(row['y']):.3f}",
+                    f"{float(row['z']):.3f}",
+                    *(row.get(column, "") for column in MAP_COLUMNS[5:]),
+                ]
+            )
     return target, len(chosen)
 
 
 __all__ = [
     "COLUMNS",
     "DEFAULT_COORD_TOLERANCE_A",
+    "MAP_COLUMNS",
+    "MAP_PREFIX",
+    "QUERY_PREFIX",
     "cooccurrence_from_records",
+    "map_path_for",
     "select_points",
     "write_query",
 ]
@@ -343,12 +457,24 @@ def write_queries_per_mode(
         written.append(
             {
                 "path": str(path),
+                # **検索点から元の接触へ戻る対応表。** 4 列の検索 CSV だけでは
+                # どの残基・どの原子の接触だったかを特定できない（レビュー指摘）。
+                "map_path": str(map_path_for(path)),
                 "binding_mode_id": f"pose_{pose_index}",
                 "n_points": n_points,
                 "top_k": top_k,
                 # **共起を確かめたかを明示する。** 確かめていないクエリを
                 # 確かめたものと同じに扱えない（レビュー指摘 [P1]）。
                 "cooccurrence_verified": verified,
+                # **どれだけ共起したかも出す。** レビュー指摘: 同時出現が
+                # 1/1,000 でも 500/1,000 でも同じ「2 必須点・確認済み」に
+                # 見えていた。希少な配座と繰り返し出た配座を区別できるように、
+                # 組み合わせの run 別共起率と支持する独立 run 数を併記する。
+                "cooccurrence": _cooccurrence_report(
+                    cooccurrence, select_points(rows, top_k, cooccurrence)
+                )
+                if verified
+                else None,
             }
         )
     return written

@@ -57,7 +57,8 @@ kagigata status --output runs/tryp     # 副作用なし。進捗と ETA
 ```
 
 成果物は**行ごと**に `runs/tryp/rows/<ID>/exports/` へ出る:
-`pharmacophores.csv`（相互作用1件＝1行）、`pharmacophores.pml`、`kagiana_query.csv`。
+`pharmacophores.csv`（相互作用1件＝1行）、`pharmacophores.pml`、`kagiana_query.csv`、
+`query_map.csv`（検索点から元の接触・残基・構成原子へ戻る対応表）。
 **座標は入力 PDB の座標系**なので、`.pml` を入力 PDB に重ねれば10秒で目視確認できる。
 
 `examples/` の CSV は `MD_NS` と `REPLICAS` を上書きして短くしてある（検証を速く

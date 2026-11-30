@@ -58,7 +58,9 @@ kagigata status --output runs/tryp     # side-effect free; progress and ETA
 ```
 
 Results land **per row** in `runs/tryp/rows/<ID>/exports/`: `pharmacophores.csv` (one row per
-interaction), `pharmacophores.pml` and `kagiana_query.csv`. **Coordinates are in the input PDB's
+interaction), `pharmacophores.pml`, `kagiana_query.csv` and
+`query_map.csv` (maps each query point back to its contact, residue and atoms).
+**Coordinates are in the input PDB's
 frame**, so loading the `.pml` over the input PDB confirms them visually in ten seconds.
 
 The CSVs under `examples/` override `MD_NS` and `REPLICAS` to keep validation runs short, so
