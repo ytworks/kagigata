@@ -27,7 +27,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final, Literal
 
+from .claims import CLAIMS
+
 #: 解析の版。フレームから指標を作る過程が変わって数値が動いたら上げる。
+#:
+#: 6 — レビュー指摘の統計 3 件を直した（strict を原子対とフレーム単位に、
+#: 寿命を run 内で打ち切り、信頼区間を run 等重みに。独立標本数を物理時間で
+#: 数える）。同じ軌道から出る占有率・寿命・区間がすべて変わる。
 #:
 #: 5 — 空だった 6 列を埋めるようにし、**π スタッキングを有効にした**
 #: （F2F / E2F がカットオフ表に無く、全 run で 1 件も検出されていなかった）。
@@ -46,7 +52,7 @@ from typing import Final, Literal
 #: （`analysis/charges.py`）。核酸骨格・チオラート・リン酸エステル・スルホン酸・
 #: フェノラートに電荷が付くようになったので、**同じ軌道から出る `Anionic` /
 #: `Cationic` の件数が変わる**。実測で 1BNA の 1 本鎖が 0 → −11。
-ANALYSIS_VERSION: Final = "5"
+ANALYSIS_VERSION: Final = "6"
 
 #: 順位付けの版。スコア式・重み・ティアの境界が変わったら上げる。
 #:
@@ -568,17 +574,6 @@ def output_csv_schema() -> dict[str, object]:
 #: 出力に必ず添える但し書き。CSV のヘッダコメント、`provenance.json`、
 #: `schema output-csv` の3箇所に同じ本文が入る。
 #: 利用者は `score` を因果的に読んでしまうので、1箇所に書くだけでは足りない。
-CLAIMS: Final[str] = (
-    "このスコアが順位付けるのは、シミュレーション中でその接触がどれだけ持続的・"
-    "再現的かである。これは結合自由エネルギーへの寄与の測定ではなく、エネルギー項は"
-    "一切含まれていない（MM-GBSA はスコープ外）。埋没した荷電相互作用が占有率 60% でも、"
-    "占有率 95% の疎水接触より重要なことは普通にある。固定電荷力場は π スタッキングと"
-    "カチオン–π を系統的に過小安定化し塩橋を過大安定化するので、種をまたいだ順位付けは"
-    "支持できない（rank_within_type を見ること）。また 20 ns × 3 レプリカはループの"
-    "再配置を分解できない。複合値は利便性であり、列こそが成果物である。"
-)
-
-
 __all__ = [
     "ANALYSIS_VERSION",
     "BY_NAME",

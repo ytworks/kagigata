@@ -18,9 +18,9 @@ import numpy as np
 
 from ..config.schema import Config
 from ..io.schema import RANKING_VERSION
-from ..stats.bootstrap import occupancy_with_ci
+from ..stats.bootstrap import occupancy_with_ci_by_run
 from ..stats.cluster import ClusterResult, split_point_cloud
-from ..stats.lifetimes import lifetime_stats
+from ..stats.lifetimes import lifetimes_across_runs
 
 
 @dataclass
@@ -349,14 +349,23 @@ def rank_groups(
         # どちらを使ったかを `reproducibility_basis` に出す（`replicate_axis`）。
         repro_series, basis = replicate_axis(group, config.analysis.reproducibility_blocks)
         occupancy, joined = pooled_occupancy(group.series_by_run)
-        ci = occupancy_with_ci(
-            joined,
+        # **run を独立な単位として区間を出す。** 連結列から出すと、点推定が
+        # 区間の外に落ちる（レビュー指摘 [P1]: 1000 フレーム 90% の run と
+        # 100 フレーム 10% の run で、占有率 0.500 に対し CI [0.743, 0.902]）。
+        ci = occupancy_with_ci_by_run(
+            group.series_by_run,
+            frame_interval_ns=frame_interval_ns,
+            independent_block_ns=config.analysis.independent_block_ns,
             n_resamples=config.analysis.bootstrap_resamples,
             min_n_eff=config.analysis.min_n_eff_for_ci,
             seed=config.seed,
         )
-        lifetime = lifetime_stats(
-            joined.astype(bool),
+        # **寿命は run ごとに出してから合わせる。** 連結した列に掛けると、
+        # 独立な軌道の境界をまたいだ 1 イベントとして数える（レビュー指摘 [P1]:
+        # 20 ns 2 本で全期間 ON の接触が「イベント 1 件・寿命 40 ns」になった。
+        # 連続して観測した最長区間は 20 ns である）。
+        lifetime = lifetimes_across_runs(
+            group.series_by_run,
             frame_interval_ns=frame_interval_ns,
             flicker_frames=config.analysis.flicker_frames,
         )
@@ -381,6 +390,9 @@ def rank_groups(
             "occupancy_ci95_hi": ci["ci_hi"],
             "tau_int_ns": (ci["tau_int"] or 0.0) * frame_interval_ns,
             "n_eff": ci["n_eff"],
+            # **実 run 数と物理時間ブロック数を別に出す。** 1 本の軌道に
+            # `n_runs_qc_pass=3` と出す誤解を避ける（レビュー指摘 [P1]）。
+            "n_time_blocks": ci.get("n_time_blocks", ""),
             "n_frames_analyzed": len(joined),
             "geom_quality": geometric_quality(group, n_present),
             "mean_distance_a": float(np.mean(group.distances)) if group.distances else float("nan"),

@@ -16,6 +16,7 @@ analysis:
   bootstrap_resamples: 1000
   count_all_combinations: true
   flicker_frames: 1
+  independent_block_ns: 10.0
   min_n_eff_for_ci: 10.0
   n_jobs: null
   reproducibility_blocks: 3
@@ -155,6 +156,7 @@ seed: 0
 | `vicinity_cutoff_a` | 6.0 | ProLIF が近傍とみなす範囲 |
 | `water_bridge` | false | 既定オフ（水媒介は保存間隔と水の HMR に敏感） |
 | `bootstrap_resamples` | 1000 | **移動ブロックブートストラップ。** 素朴な i.i.d. ブートストラップは CI を約 10 倍狭くし、しかもそれが見えない |
+| `independent_block_ns` | 10.0 | **独立標本 1 個と見なす物理時間。** 自己相関が推定できない列（全フレーム成立など）で独立標本数をここから数える。**フレーム数で数えてはいけない** — 以前はそうしていたので、保存間隔を細かくするだけで信頼区間が狭くなった（実測: 全期間 ON の 10 ns 軌道を 10 ps 保存で n_eff=100、下限 0.970。物理は何も変わっていない）。既定 10 ns は側鎖の再配置がだいたい分解される長さ |
 | `min_n_eff_for_ci` | 10.0 | **`n_eff` がこれを下回ると CI を印字しない。** 偽の精度を出さない |
 | `flicker_frames` | 1 | **フリッカーフィルタ。** 硬いカットオフでの無加工のイベント計数は `n_events` を 10〜100 倍に膨らませ、測っているのはカットオフのちらつきになる |
 | `reproducibility_blocks` | 3 | **`md.replicas: 1` のときに再現性を測る時間ブロック数。** `tier_of` は `n_runs_observed >= 2` を要求するので、代用が無いと 1 レプリカでは**全ての相互作用が `marginal` になる**（ティアは主たる出力）。レプリカが 2 本以上あるときは使われない。**保証は弱い**: 非定常性は検出できるが初期条件依存性は検出できず、`sigma_between_run` を過小評価する。どちらの軸で測ったかは `reproducibility_basis` 列に出る。1 にすると代用しない |

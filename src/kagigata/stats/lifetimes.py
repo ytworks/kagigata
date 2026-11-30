@@ -164,3 +164,75 @@ def lifetime_stats(
 
 
 __all__ = ["debounce", "episodes", "kaplan_meier_mean", "lifetime_stats"]
+
+
+def lifetimes_across_runs(
+    series_by_run: dict[str, np.ndarray],
+    *,
+    frame_interval_ns: float,
+    flicker_frames: int = 1,
+) -> dict[str, float | int | bool]:
+    """**run ごとに寿命を出してから合わせる。**
+
+    連結した列に `lifetime_stats` を掛けてはいけない。独立な軌道の境界を
+    またいだ 1 イベントとして数えるので、**観測していない持続を報告する**。
+
+    実測（レビュー指摘 [P1]）: 独立な 20 ns 軌道 2 本で同じ接触を全期間 ON に
+    すると、連結列では「イベント 1 件・平均 40 ns・最大 40 ns」になった。
+    連続して観測した最長区間は 20 ns である。
+
+    合わせ方:
+
+    - `n_events` / `n_events_raw`: run をまたいだ**合計**（別の軌道の別の事象）
+    - 寿命の平均・中央値: run 内のイベント長を全部集めてから取る
+      （run ごとの平均の平均ではない。イベント数が違う run を等重みにすると、
+      1 イベントの run が 10 イベントの run と同じ重みになる）
+    - 最大寿命: run 内の最大の最大
+    - `censored_fraction`: 打ち切られたイベントの割合（run 合計で数える）
+    - `lifetime_is_lower_bound`: どれか 1 本でも打ち切られていれば真。
+      **軌道が短くて切れた寿命は下限である**ことを伝える
+    """
+    per_run = [
+        lifetime_stats(
+            np.asarray(series, dtype=bool),
+            frame_interval_ns=frame_interval_ns,
+            flicker_frames=flicker_frames,
+        )
+        for series in series_by_run.values()
+        if len(series)
+    ]
+    if not per_run:
+        return lifetime_stats(
+            np.array([], dtype=bool),
+            frame_interval_ns=frame_interval_ns,
+            flicker_frames=flicker_frames,
+        )
+
+    # **イベント長は run 内で取る。** `episodes` は連続区間を返すので、
+    # run ごとに掛ければ境界をまたがない。
+    lengths: list[float] = []
+    for series in series_by_run.values():
+        if not len(series):
+            continue
+        filtered = debounce(np.asarray(series, dtype=bool), max_gap=flicker_frames)
+        lengths.extend((stop - start) * frame_interval_ns for start, stop in episodes(filtered))
+
+    n_events = sum(int(record["n_events"]) for record in per_run)
+    censored = sum(
+        float(record["censored_fraction"]) * int(record["n_events"]) for record in per_run
+    )
+    return {
+        "n_frames": sum(int(record["n_frames"]) for record in per_run),
+        "n_events_raw": sum(int(record["n_events_raw"]) for record in per_run),
+        "n_events": n_events,
+        "mean_lifetime_ns": round(float(np.mean(lengths)), 4) if lengths else 0.0,
+        "median_lifetime_ns": round(float(np.median(lengths)), 4) if lengths else 0.0,
+        "max_lifetime_ns": round(max(lengths), 4) if lengths else 0.0,
+        "censored_fraction": round(censored / n_events, 4) if n_events else 0.0,
+        "lifetime_is_lower_bound": any(
+            bool(record["lifetime_is_lower_bound"]) for record in per_run
+        ),
+        # **run の数も出す。** 1 本の軌道から出た寿命と、複数本から出た寿命は
+        # 読み方が違う。
+        "n_runs_for_lifetime": len(per_run),
+    }

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 
@@ -68,7 +69,12 @@ def _is_constant(values: np.ndarray) -> bool:
 
 
 def _constant_series_interval(
-    values: np.ndarray, *, occupancy: float, confidence: float, min_n_eff: float
+    values: np.ndarray,
+    *,
+    occupancy: float,
+    confidence: float,
+    min_n_eff: float,
+    n_independent: float | None = None,
 ) -> dict[str, float | None]:
     """定数列の占有率と区間。**ゼロ失敗の厳密な下限を使う。**
 
@@ -76,13 +82,17 @@ def _constant_series_interval(
     `alpha ** (1 / n)` である（Clopper-Pearson の片側、いわゆる「3 の法則」の
     厳密形）。すべて不成立なら上限が `1 - alpha ** (1 / n)`。
 
-    **独立観測の数は保守的に数える。** 定数列では τ が推定できないので、
-    ブロック長を下限値 `MIN_BLOCK_LENGTH` に固定してブロック数で数える。
-    τ を使った値より小さくなる側なので、区間は広めに出る。
+    **独立観測の数は物理時間で数える**（`analysis.independent_block_ns`）。
+    定数列では τ が推定できないので、観測時間を独立ブロックの長さで割る。
+    フレーム数で数えてはいけない — 保存間隔を細かくするだけで区間が狭くなる。
 
     `tau_int` は `None` を返す（推定できないものを数字で埋めない）。
     """
-    n_blocks = max(1.0, values.size / MIN_BLOCK_LENGTH)
+    # **独立標本数は呼び出し側が物理時間から決める。** フレーム数から数えると
+    # 保存間隔を細かくするだけで下限が 1 に近づく（レビュー指摘 [P1]: 全期間 ON の
+    # 10 ns 軌道を 10 ps 保存で n_eff=100、95% 下限 0.970。物理は何も変わって
+    # いない）。渡されないときは 1 と見る（= 区間を出さない）。
+    n_blocks = max(1.0, float(n_independent if n_independent is not None else 1.0))
     alpha = 1.0 - confidence
     bound = float(alpha ** (1.0 / n_blocks))
     result: dict[str, float | None] = {
@@ -255,3 +265,116 @@ __all__ = [
     "moving_block_bootstrap",
     "occupancy_with_ci",
 ]
+
+
+def occupancy_with_ci_by_run(
+    series_by_run: dict[str, np.ndarray],
+    *,
+    frame_interval_ns: float,
+    independent_block_ns: float,
+    n_resamples: int = 1000,
+    min_n_eff: float = 10.0,
+    confidence: float = 0.95,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """**run を独立な単位として扱う占有率と区間。**
+
+    レビュー指摘 [P1]: 占有率は run 平均の平均なのに、区間は全フレームの
+    連結列から出していた。実測の反例 — 1,000 フレームで 90% の run と
+    100 フレームで 10% の run を与えると、**占有率 0.500 に対して
+    95% CI が [0.743, 0.902]** になり `core` に入った。点推定が区間の外にある。
+
+    直し方:
+
+    1. **run 内でブロックを再標本化する**（run 内の自己相関を保つ）
+    2. **各標本で run 平均を等重みに集計する**（フレーム数の多い run が
+       支配しない。占有率と同じ重み付け）
+    3. 区間はその分布のパーセンタイル
+
+    **独立標本数は物理時間で数える**（`independent_block_ns`）。フレーム数で
+    数えると保存間隔を細かくするだけで区間が狭くなる。
+
+    返り値には `n_runs`（実 run 数）と `n_time_blocks`（物理時間ブロック数）を
+    **別に**入れる。1 本の軌道に `n_runs_qc_pass=3` と出す誤解を避けるため。
+    """
+    usable = {name: np.asarray(series, dtype=float) for name, series in series_by_run.items()}
+    usable = {name: series for name, series in usable.items() if series.size}
+    if not usable:
+        return {
+            "occupancy": None,
+            "ci_lo": None,
+            "ci_hi": None,
+            "tau_int": None,
+            "n_eff": 0.0,
+            "block_length": None,
+            "n_runs": 0,
+            "n_time_blocks": 0.0,
+        }
+
+    per_run = {name: float(series.mean()) for name, series in usable.items()}
+    occupancy = float(np.mean(list(per_run.values())))
+    total_ns = sum(series.size for series in usable.values()) * frame_interval_ns
+    n_time_blocks = max(1.0, total_ns / independent_block_ns) if independent_block_ns > 0 else 1.0
+
+    # 自己相関は run ごとに推定し、**最も相関の強い run**を代表に取る（楽観側に
+    # 寄せない）。定数列しか無い場合は τ を推定できないので None。
+    taus = [
+        integrated_autocorrelation_time(series)
+        for series in usable.values()
+        if not _is_constant(series)
+    ]
+    tau = max(taus) if taus else None
+
+    if all(_is_constant(series) for series in usable.values()):
+        # 全部が定数列。**物理時間ブロックだけが独立性の根拠**になる。
+        result = _constant_series_interval(
+            np.concatenate(list(usable.values())),
+            occupancy=occupancy,
+            confidence=confidence,
+            min_n_eff=min_n_eff,
+            n_independent=n_time_blocks,
+        )
+        result["n_runs"] = len(usable)
+        result["n_time_blocks"] = round(n_time_blocks, 3)
+        return result
+
+    # **run 内の自己相関を保ったまま、run を等重みに集計する。**
+    rng = np.random.default_rng(seed)
+    lengths = {
+        name: max(
+            MIN_BLOCK_LENGTH,
+            min(round(BLOCK_LENGTH_FACTOR * (tau or 1.0)), max(1, series.size // 2)),
+        )
+        for name, series in usable.items()
+    }
+    samples = np.empty(n_resamples, dtype=float)
+    for index in range(n_resamples):
+        means = []
+        for name, series in usable.items():
+            length = min(lengths[name], series.size)
+            n_blocks = int(np.ceil(series.size / length))
+            starts = rng.integers(0, series.size - length + 1, size=n_blocks)
+            picked = np.concatenate([series[s : s + length] for s in starts])[: series.size]
+            means.append(float(picked.mean()))
+        samples[index] = float(np.mean(means))  # **run 等重み**
+
+    # 有効標本数は「独立な run 数」と「物理時間ブロック数」の小さい方に寄せる。
+    # run が 1 本しか無いなら、時間ブロックだけが根拠である。
+    n_eff = float(min(n_time_blocks, len(usable) * n_time_blocks / max(1, len(usable))))
+    result: dict[str, Any] = {
+        "occupancy": occupancy,
+        "tau_int": tau,
+        "n_eff": round(n_eff, 3),
+        "block_length": float(min(lengths.values())),
+        "ci_lo": None,
+        "ci_hi": None,
+        "n_runs": len(usable),
+        "n_time_blocks": round(n_time_blocks, 3),
+        "occupancy_per_run": {name: round(value, 4) for name, value in per_run.items()},
+    }
+    if n_eff < min_n_eff:
+        return result
+    tail = (1.0 - confidence) / 2.0 * 100.0
+    result["ci_lo"] = float(np.percentile(samples, tail))
+    result["ci_hi"] = float(np.percentile(samples, 100.0 - tail))
+    return result

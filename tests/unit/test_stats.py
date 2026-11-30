@@ -80,64 +80,87 @@ def test_stronger_correlation_means_fewer_effective_samples() -> None:
     assert strong < weak
 
 
-def test_a_fully_persistent_contact_is_not_demoted_below_a_nearly_full_one() -> None:
-    """**退行テスト。100% 成立が 99.83% より下に落ちていた。**
+def test_a_constant_series_needs_physical_time_not_save_frequency() -> None:
+    """**退行テスト。保存頻度を細かくするだけで信頼区間が狭くなっていた。**
 
-    以前は定数列を「相関の概念が無いので区間も意味を持たない」として
-    τ = n（= n_eff 1）にしていた。方針（偽の精度を出さない）とは整合して
-    いたが、帰結が倒錯していた。実測:
+    レビュー指摘 [P1]: 全期間 ON の 10 ns 軌道を 10 ps 間隔で保存すると
+    `n_eff=100`、95% 下限 0.970 が出た。**物理時間を固定して保存間隔を
+    短くするだけで下限がさらに 1 に近づく。** 定数列から相関時間は推定できず、
+    10 フレームの独立性を裏づける観測は無い。
 
-        全フレーム成立（occ=1.0）     n_eff=1.0  tau=600 → CI 無し → core に入れない
-        599/600 成立（occ=0.998）    n_eff=600  tau=1   → CI 出る   → core
-
-    `core` は「頼れる相互作用」を指す主たる出力なので、**最強の証拠が
-    core に入れない**のはどの CI 哲学を採っても擁護できない。自己相関が
-    推定できないのは退化のためで、証拠が足りないからではない。
-
-    代わりにゼロ失敗の厳密な下限（Clopper-Pearson の片側）を使う。
+    独立標本数は**物理時間**で数える（`analysis.independent_block_ns`）。
+    同じ 10 ns を 10 ps 保存と 1 ps 保存で与えて、区間が変わらないことを見る。
     """
-    full = occupancy_with_ci(np.ones(600), min_n_eff=10.0, seed=1)
-    nearly = occupancy_with_ci(np.concatenate([np.ones(599), np.zeros(1)]), min_n_eff=10.0, seed=1)
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
 
-    assert full["occupancy"] == pytest.approx(1.0)
-    assert full["ci_lo"] is not None, "100% 成立に区間が出ない（core に入れない）"
-    assert nearly["ci_lo"] is not None
-    # どちらも core の閾値（0.5）を超えること。これが直したかった点。
-    assert float(full["ci_lo"]) > 0.5
-    assert float(nearly["ci_lo"]) > 0.5
-    # **τ は推定できないので None。** 数字で埋めると n_eff に化けて core を塞ぐ。
-    assert full["tau_int"] is None
+    coarse = occupancy_with_ci_by_run(
+        {"r0": np.ones(1000)},  # 10 ns を 10 ps 保存
+        frame_interval_ns=0.01,
+        independent_block_ns=1.0,
+        min_n_eff=5.0,
+        seed=1,
+    )
+    fine = occupancy_with_ci_by_run(
+        {"r0": np.ones(10000)},  # 同じ 10 ns を 1 ps 保存
+        frame_interval_ns=0.001,
+        independent_block_ns=1.0,
+        min_n_eff=5.0,
+        seed=1,
+    )
+    assert coarse["n_time_blocks"] == pytest.approx(fine["n_time_blocks"]), (
+        "保存間隔で独立標本数が変わっている"
+    )
+    assert float(coarse["ci_lo"]) == pytest.approx(float(fine["ci_lo"])), (
+        f"保存間隔で下限が変わっている: {coarse['ci_lo']} 対 {fine['ci_lo']}"
+    )
 
 
-def test_a_short_constant_series_still_gets_no_interval() -> None:
-    """**短い定数列には区間を出さない。** 既存の方針はそこでは変えていない。
+def test_a_single_short_trajectory_gets_no_interval() -> None:
+    """**物理時間が足りない定数列には区間を出さない。**
 
-    独立観測の数をブロック数で保守的に数えるので、フレームが少なければ
-    `min_n_eff` を下回って区間が出ない。「3 フレーム連続で成立したから
-    信頼できる」と言わせないため。
+    「3 フレーム連続で成立したから信頼できる」と言わせないため。
     """
-    result = occupancy_with_ci(np.ones(20), min_n_eff=10.0)
-    assert result["occupancy"] == pytest.approx(1.0)
-    assert result["ci_lo"] is None, f"20 フレームの定数列に区間が出た: {result}"
-    assert result["n_eff"] == pytest.approx(2.0)
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
+
+    result = occupancy_with_ci_by_run(
+        {"r0": np.ones(100)},  # 1 ns しかない
+        frame_interval_ns=0.01,
+        independent_block_ns=10.0,
+        min_n_eff=10.0,
+    )
+    assert result["ci_lo"] is None, f"1 ns の定数列に区間が出た: {result}"
 
 
-def test_the_zero_failure_bound_tightens_with_more_frames() -> None:
-    """ゼロ失敗の下限は、フレームが増えるほど厳しく（1 に近く）なること。
+def test_the_run_count_and_block_count_are_reported_separately() -> None:
+    """**1 本の軌道に「3 run」と出してはいけない**（レビュー指摘 [P1]）。
 
-    `alpha ** (1/n)` なので単調。標本数が区間に反映されているという確認。
+    時間ブロックは独立性の根拠として使うが、実 run 数とは別の列に出す。
     """
-    short = occupancy_with_ci(np.ones(200), min_n_eff=10.0)
-    long = occupancy_with_ci(np.ones(2000), min_n_eff=10.0)
-    assert float(short["ci_lo"]) < float(long["ci_lo"]) < 1.0
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
+
+    result = occupancy_with_ci_by_run(
+        {"r0": np.ones(10000)},
+        frame_interval_ns=0.01,
+        independent_block_ns=10.0,
+        min_n_eff=5.0,
+    )
+    assert result["n_runs"] == 1, "run は 1 本である"
+    assert float(result["n_time_blocks"]) == pytest.approx(10.0), "100 ns / 10 ns = 10 ブロック"
 
 
 def test_an_always_absent_contact_gets_an_upper_bound() -> None:
     """全フレーム不成立なら、下限 0 と**上限**が出ること（対称に扱う）。"""
-    result = occupancy_with_ci(np.zeros(600), min_n_eff=10.0)
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
+
+    result = occupancy_with_ci_by_run(
+        {"r0": np.zeros(10000)},
+        frame_interval_ns=0.01,
+        independent_block_ns=10.0,
+        min_n_eff=5.0,
+    )
     assert result["occupancy"] == pytest.approx(0.0)
     assert result["ci_lo"] == pytest.approx(0.0)
-    assert 0.0 < float(result["ci_hi"]) < 0.1, result["ci_hi"]
+    assert 0.0 < float(result["ci_hi"]) < 0.5, result["ci_hi"]
 
 
 def test_short_series_does_not_crash() -> None:
@@ -535,3 +558,49 @@ def test_splitting_is_reproducible() -> None:
         sorted(site.centre[0] for site in first.subsites),
         sorted(site.centre[0] for site in second.subsites),
     )
+
+
+def test_lifetimes_do_not_cross_run_boundaries() -> None:
+    """**退行テスト。独立な軌道の境界をまたいだ寿命を報告していた。**
+
+    レビュー指摘 [P1]: 独立な 20 ns 軌道 2 本で同じ接触を全期間 ON にすると、
+    連結列に `lifetime_stats` を掛けて「イベント 1 件・平均・最大 40 ns」を
+    返していた。**連続して観測した最長区間は 20 ns である。**
+    観測していない持続を報告していたことになる。
+
+    run ごとにイベントを取ってから合わせる。
+    """
+    from kagigata.stats.lifetimes import lifetime_stats, lifetimes_across_runs
+
+    first = np.ones(2000, dtype=bool)
+    second = np.ones(2000, dtype=bool)
+
+    # 連結（間違った方法）がどう出るかも固定しておく。直し方を戻せないように。
+    joined = lifetime_stats(
+        np.concatenate([first, second]), frame_interval_ns=0.01, flicker_frames=1
+    )
+    assert joined["n_events"] == 1, "前提が崩れている（連結すると 1 イベント）"
+    assert float(joined["max_lifetime_ns"]) == pytest.approx(40.0, abs=0.05)
+
+    result = lifetimes_across_runs(
+        {"r0": first, "r1": second}, frame_interval_ns=0.01, flicker_frames=1
+    )
+    assert result["n_events"] == 2, "run をまたいで 1 イベントに数えている"
+    assert float(result["max_lifetime_ns"]) == pytest.approx(20.0, abs=0.05), (
+        f"観測していない持続を報告している: {result['max_lifetime_ns']} ns"
+    )
+    assert result["n_runs_for_lifetime"] == 2
+
+
+def test_lifetimes_are_marked_as_a_lower_bound_when_censored() -> None:
+    """**軌道が短くて切れた寿命は下限である。** どれか 1 本でも打ち切られていれば真。"""
+    from kagigata.stats.lifetimes import lifetimes_across_runs
+
+    # 片方は全期間 ON（= 両端で打ち切り）、もう片方は途中で切れる。
+    result = lifetimes_across_runs(
+        {"r0": np.ones(100, dtype=bool), "r1": np.r_[np.ones(50), np.zeros(50)].astype(bool)},
+        frame_interval_ns=0.01,
+        flicker_frames=1,
+    )
+    assert result["lifetime_is_lower_bound"] is True
+    assert 0.0 < float(result["censored_fraction"]) <= 1.0
