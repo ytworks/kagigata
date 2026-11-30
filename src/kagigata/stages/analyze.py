@@ -480,6 +480,14 @@ def analyze(
             # 落ちないよう or で束ねる。
             existing.geometry_family = existing.geometry_family or group.geometry_family
             existing.point_from_fdef = existing.point_from_fdef or group.point_from_fdef
+            # **未帰属の印は論理和で束ねる。** レビュー指摘 [P1]: 束ねて
+            # いなかったので、同じ 2 本のレプリカでも**処理順を逆にすると
+            # 必須点の化学型が変わった**（新形式を先にすると `R106–LEU506` の
+            # Donor が検索に入り、旧形式を先にすると同じ行に
+            # `identity_unresolved` が付いて Donor が外れ、別の Hydrophobe が
+            # 入った。20 フレームのデータは同一）。どちらの順でも「1 本でも
+            # 未帰属の観測があれば未帰属」に倒す。
+            existing.identity_unresolved = existing.identity_unresolved or group.identity_unresolved
 
     # **観測されなかった run を 0 で埋める。** これをしないと、
     # `series_by_run` に「見えた run だけ」が入り:

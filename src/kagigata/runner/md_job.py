@@ -333,7 +333,12 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
     seed = int(state.get("seed") or 0)
     resume_from_ns = float(state.get("completed_ns") or 0.0)
 
-    if resume_from_ns >= target_ns:
+    # **丸め誤差で照合に入らないようにする。** レビュー指摘 [P2]: 0.04 ps 間隔で
+    # 2+3 フレームを完走したジョブは `completed_ns=0.00019999999999999998`、
+    # 目標 `0.0002` になる。素の `>=` ではこの分岐に入らないので、確定した
+    # 解析記録があっても**全長をもう一度計算した**。保存間隔の半分を許容幅に
+    # 取る（1 フレーム欠けた記録は `_completion_evidence` が引き続き拒否する）。
+    if resume_from_ns + config.md.save_interval_ps / 2000.0 >= target_ns:
         # **「目標に達した」は裏づけが要る。**
         #
         # レビュー指摘 [P1]: `completed_ns` と `target_ns` がともに 5 ns で

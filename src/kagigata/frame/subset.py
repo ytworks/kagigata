@@ -26,7 +26,13 @@ from typing import Any
 import numpy as np
 
 from .. import jsonio
-from .pbc import box_matrix, fix_frame, minimum_image_distances, molecule_indices
+from .pbc import (
+    bond_graph,
+    box_matrix,
+    fix_frame,
+    minimum_image_distances,
+    molecule_indices,
+)
 
 #: 軌道に保存しない残基（水とイオン）。
 NON_SOLUTE_RESIDUES = frozenset({"HOH", "WAT", "TIP3", "NA", "CL", "K"})
@@ -192,6 +198,9 @@ class _PbcCorrectedXTCReporter:
             dtype=int,
         )
         self._molecules = molecule_indices(topology)
+        # **結合グラフも持つ。** 連結を原子の並び順でやると、PDB の行を
+        # 入れ替えただけで共有結合が箱をまたいだまま書き出される。
+        self._adjacency = bond_graph(topology)
         self._writer = mdtraj.formats.XTCTrajectoryFile(path, "w")
         self._closed = False
 
@@ -211,7 +220,9 @@ class _PbcCorrectedXTCReporter:
             state.getPositions(asNumpy=True).value_in_unit(unit.nanometer), dtype=float
         )
         box = box_matrix(state.getPeriodicBoxVectors())
-        fixed = fix_frame(positions, box, self._molecules, self._ligand, self._receptor)
+        fixed = fix_frame(
+            positions, box, self._molecules, self._ligand, self._receptor, self._adjacency
+        )
         if len(self._outside) and len(self._ligand):
             # nm → Å で比べる（座標は nm）。**最小像距離**で測る。
             #

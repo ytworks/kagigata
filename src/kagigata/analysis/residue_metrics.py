@@ -95,22 +95,27 @@ def _sidechain_rmsf(
     if not restored:
         return {}
     frames = np.stack([restored[key] for key in sorted(restored)])
-    out: dict[str, float] = {}
-    for residue in universe.residues:
-        indices = [
-            int(atom.index)
-            for atom in residue.atoms
-            if str(atom.name).strip().upper() not in BACKBONE_ATOM_NAMES
-            and not str(atom.name).strip().upper().startswith("H")
-            and _element_of(atom) != "H"
-        ]
-        if not indices:
+    # **原子を入力 PDB の残基 ID で振り分ける。** `universe.residues` で先に
+    # 束ねてはいけない。レビュー指摘 [P1]: 部分集合 PDB は挿入コードを落とすので、
+    # **同名・同番号の隣接残基（CYS106 と CYS106A）が 1 残基に統合**される。
+    # 実測 — CYS106 の側鎖だけを交互に 2 Å 動かすと、通常番号では CYS106 が
+    # 1.0032 Å・CYS107 が 0.0049 Å。CYS107 を 106A に付け替えるだけで
+    # **CYS106 が 0.5040 Å（2 残基の平均）、CYS106A は空欄**になった。
+    # 先頭原子の ID を出力に付けても、平均してしまった値は分離できない。
+    by_residue: dict[str, list[int]] = {}
+    for atom in universe.atoms:
+        name = str(atom.name).strip().upper()
+        if name in BACKBONE_ATOM_NAMES or name.startswith("H") or _element_of(atom) == "H":
             continue
+        by_residue.setdefault(identity_key_of(atom, identity_of), []).append(int(atom.index))
+
+    out: dict[str, float] = {}
+    for key, indices in by_residue.items():
         positions = frames[:, indices, :]
         mean = positions.mean(axis=0)
         # 各原子の時間平均からのずれを二乗平均し、残基内の原子で平均する。
         per_atom = np.sqrt(np.mean(np.sum((positions - mean) ** 2, axis=2), axis=0))
-        out[identity_key_of(residue.atoms[0], identity_of)] = round(float(per_atom.mean()), 4)
+        out[key] = round(float(per_atom.mean()), 4)
     return out
 
 
@@ -166,41 +171,51 @@ def _residue_shape(
     except Exception:
         complex_sasa = alone_sasa = None
 
-    alone_residues = (
-        {
-            (
-                str(getattr(residue.chain, "chain_id", "") or "").upper(),
-                int(residue.resSeq),
-            ): index
-            for index, residue in enumerate(alone.topology.residues)
+    # **単離鎖との対応は「残基の並び」で取る。** レビュー指摘 [P1]: 鎖と整数
+    # 番号で引いていたので、挿入残基で分母が上書きされた。実測 — L:LEU506 の隣の
+    # CYS507 を 506A にするだけで `ligand_res_rel_burial` が 0.7979 → 0.8744、
+    # LEU 自身を -1 に採番すると空欄になった（ラベルだけの変更なので期待値は
+    # どちらも 0.7979）。`atom_slice` は並びを保つので、**複合体側でリガンド鎖に
+    # 属する残基の出現順**が単離鎖の残基の順番にそのまま対応する。
+    alone_residues: dict[int, int] = {}
+    if alone_sasa is not None:
+        ligand_order = [
+            index
+            for index, residue in enumerate(topology.residues)
+            if str(getattr(residue.chain, "chain_id", "") or "").upper() in ligand_chains
+        ]
+        alone_residues = {
+            complex_index: alone_index
+            for alone_index, complex_index in enumerate(ligand_order)
+            if alone_index < len(alone_sasa)
         }
-        if alone_sasa is not None
-        else {}
-    )
 
     for index, residue in enumerate(topology.residues):
         chain = str(getattr(residue.chain, "chain_id", "") or "").upper()
         if chain not in ligand_chains:
             continue
-        first = next(iter(residue.atoms), None)
+        # **鍵は入力 PDB の鎖・符号付き番号・挿入コードから作る。**
+        # 部分集合側の番号を使うと、負番号が 9999 になった PDB の番号が出る。
+        resseq = int(residue.resSeq)
         icode = ""
-        if identity_of is not None and first is not None:
-            found = identity_of.get(int(first.index))
+        if identity_of:
+            found = next(
+                (
+                    identity_of[int(atom.index)]
+                    for atom in residue.atoms
+                    if int(atom.index) in identity_of
+                ),
+                None,
+            )
             if found is not None:
-                chain, _resseq, icode, _resname, _name = (
-                    found[0],
-                    found[1],
-                    found[2],
-                    found[3],
-                    found[4],
-                )
-        key = residue_key(chain, int(residue.resSeq), icode)
+                chain, resseq, icode = found[0], found[1], found[2]
+        key = residue_key(chain, resseq, icode)
         record: dict[str, Any] = {}
         if codes is not None and index < codes.shape[1]:
             column = [str(value) for value in codes[:, index] if str(value) != "NA"]
             if column:
                 record["secondary_structure"] = max(set(column), key=column.count)
-        reference = alone_residues.get((chain, int(residue.resSeq)))
+        reference = alone_residues.get(index)
         if complex_sasa is not None and reference is not None and alone_sasa[reference] > 0:
             buried = 1.0 - float(complex_sasa[index]) / float(alone_sasa[reference])
             record["rel_burial"] = round(max(0.0, min(1.0, buried)), 4)

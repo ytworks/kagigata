@@ -233,9 +233,21 @@ def run_fingerprint(
                     ligand_icode=ligand_icode if ligand_is_protein else "",
                     # **帰属できなかった接触は印を付ける。** 記録は残すが、
                     # 入力 PDB 由来の必須点からは外す（`exports/kagiana_query.py`）。
+                    #
+                    # **入力 PDB の残基を要求するのは受容体側だけ。** レビュー指摘
+                    # [P1]: 低分子モードでは配位子は SMILES / SDF から作るので
+                    # 入力 PDB に原子が無い。両側を要求していたので、**通常の
+                    # 低分子入力で検索点が 2 点から 0 点になった**（CSV と PyMOL
+                    # には出ていて `point_from_fdef=true`、環中心の誤差 0.00058 Å
+                    # なのに、2 行とも `identity_unresolved` が付いた）。
+                    # 配位子側を要求するのは PPI（配位子も入力 PDB の鎖）のとき。
                     identity_unresolved=not (
                         identity_resolved(identity_of, protein_atoms)
-                        and identity_resolved(identity_of, ligand_atoms)
+                        and (
+                            identity_resolved(identity_of, ligand_atoms)
+                            if ligand_is_protein
+                            else True
+                        )
                     ),
                     protein_atoms=protein_atoms,
                     ligand_atoms=ligand_atoms,

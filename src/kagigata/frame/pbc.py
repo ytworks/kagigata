@@ -59,24 +59,74 @@ def molecule_indices(topology: Any) -> list[np.ndarray]:
     return [np.array(members, dtype=int) for members in groups.values()]
 
 
-def make_whole(positions: np.ndarray, box: np.ndarray, molecules: list[np.ndarray]) -> np.ndarray:
+def bond_graph(topology: Any) -> dict[int, list[int]]:
+    """原子番号 → 共有結合でつながった原子番号の一覧。
+
+    `make_whole` が**結合に沿って**展開するために要る。原子の並び順ではなく
+    結合を辿るので、PDB の原子行を入れ替えても結果が変わらない。
+    """
+    adjacency: dict[int, list[int]] = {}
+    for first, second in topology.bonds():
+        adjacency.setdefault(first.index, []).append(second.index)
+        adjacency.setdefault(second.index, []).append(first.index)
+    return adjacency
+
+
+def make_whole(
+    positions: np.ndarray,
+    box: np.ndarray,
+    molecules: list[np.ndarray],
+    adjacency: dict[int, list[int]] | None = None,
+) -> np.ndarray:
     """各分子を、箱をまたがないように置き直す。
 
-    分子の最初の原子を基準に、残りをそこに最も近いイメージへ移す。直鎖状に長い
-    分子（脂質など）では基準からの距離が半箱を超え得るので、**累積的に**基準を
-    更新しながら進む。
+    **結合に沿って展開する。** `adjacency`（`bond_graph`）を渡すと、各原子を
+    **結合した隣の原子**の近いイメージへ移す（幅優先）。
+
+    レビュー指摘 [P1]: 以前は原子の並び順に「直前の原子」を基準にしていた。
+    インスリン 4INS の A/B 鎖で原子行の並びだけを変えると、結合していない
+    原子（25.79 Å 離れている）を基準に展開してしまい、**A7–B7 の S–S が
+    1.966 Å から 46.588 Å** になった（鎖間 4.5 Å 以内の重原子対が 254 組から
+    0 組）。こちらの実測でも 2.001 → 47.477 Å を再現した。座標は構造のように
+    見えるので、出力を見ても気付けない。
+
+    `adjacency` を渡さないときは並び順に展開する（結合情報を持たない合成
+    フィクスチャ用）。**本番の経路は必ず渡すこと** — 渡さない経路は原子の
+    並びに依存する。
     """
     fixed = np.array(positions, dtype=float, copy=True)
     inverse = np.linalg.inv(box)
     for members in molecules:
         if len(members) < 2:
             continue
-        anchor = fixed[members[0]].copy()
-        for index in members[1:]:
-            shift = np.round((fixed[index] - anchor) @ inverse)
-            fixed[index] -= shift @ box
-            # 基準を更新する。長い分子で基準から離れすぎないようにする。
-            anchor = fixed[index]
+        if adjacency is None:
+            anchor = fixed[members[0]].copy()
+            for index in members[1:]:
+                shift = np.round((fixed[index] - anchor) @ inverse)
+                fixed[index] -= shift @ box
+                # 基準を更新する。長い分子で基準から離れすぎないようにする。
+                anchor = fixed[index]
+            continue
+        # **結合を辿って展開する。** 起点は成分の最小番号（決定的）。
+        inside = {int(index) for index in members}
+        start = min(inside)
+        seen = {start}
+        queue = [start]
+        while queue:
+            current = queue.pop()
+            for neighbour in adjacency.get(current, ()):  # 結合した原子だけ
+                if neighbour in seen or neighbour not in inside:
+                    continue
+                shift = np.round((fixed[neighbour] - fixed[current]) @ inverse)
+                if np.any(shift != 0):
+                    fixed[neighbour] -= shift @ box
+                seen.add(neighbour)
+                queue.append(neighbour)
+        # 結合が無くて辿れなかった原子（孤立した原子）は起点に寄せる。
+        for index in sorted(inside - seen):
+            shift = np.round((fixed[index] - fixed[start]) @ inverse)
+            if np.any(shift != 0):
+                fixed[index] -= shift @ box
     return fixed
 
 
@@ -171,6 +221,7 @@ def fix_frame(
     molecules: list[np.ndarray],
     ligand_indices: np.ndarray,
     receptor_indices: np.ndarray,
+    adjacency: dict[int, list[int]] | None = None,
 ) -> np.ndarray:
     """1 フレームの後始末。分子を連結し、**全成分を接触の近い順に**置き直す。
 
@@ -188,7 +239,8 @@ def fix_frame(
     順に確定していくことになり、受容体・リガンドの役割を入れ替えても、
     保存範囲を変えても同じ配置になる。
     """
-    whole = make_whole(positions, box, molecules)
+    # **連結は結合に沿って行う**（原子の並び順に依存させない。`make_whole`）。
+    whole = make_whole(positions, box, molecules, adjacency)
     if len(ligand_indices) == 0 or len(receptor_indices) == 0:
         return whole
 
@@ -284,6 +336,7 @@ def box_matrix(vectors: Any) -> np.ndarray:
 
 
 __all__ = [
+    "bond_graph",
     "box_matrix",
     "fix_frame",
     "image_components_near",

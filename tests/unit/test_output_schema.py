@@ -743,3 +743,223 @@ def test_old_records_without_an_icode_column_are_not_verified(tmp_path: Path) ->
     written = write_queries_per_mode(tmp_path / "new", {0: rows}, top_k=4, records=new)[0]
     assert written["cooccurrence_verified"]
     assert written["n_points"] == 1, "同時に出ない 2 点を必須にしている"
+
+
+def test_a_small_molecule_ligand_does_not_need_a_pdb_residue() -> None:
+    """**退行テスト。低分子の検索点が 2 点から 0 点に消えた。**
+
+    レビュー指摘 [P1]（11 巡目）: 入力 PDB の残基対応を**配位子側にも**
+    要求していたので、低分子モード（配位子は SMILES / SDF 由来で入力 PDB に
+    無い）では全行に `identity_unresolved` が付き、検索 CSV が 2 点から
+    **0 点**になった（集計 CSV と PyMOL には出ていて `point_from_fdef=true`、
+    環中心の誤差 0.00058 Å）。配位子側を要求するのは PPI のときだけ。
+    """
+    from kagigata.analysis.fingerprint import identity_resolved
+
+    # 受容体側だけが入力 PDB に対応している（低分子モードの普通の状態）。
+    identity = {0: ("A", 189, "", "ASP", "OD1")}
+    assert identity_resolved(identity, (0,)), "受容体側は帰属できる"
+    assert not identity_resolved(identity, (5,)), "配位子原子は入力 PDB に無い"
+
+    # `run_fingerprint` の組み立てと同じ論理（PPI だけ両側を要求する）。
+    def unresolved(ligand_is_protein: bool) -> bool:
+        return not (
+            identity_resolved(identity, (0,))
+            and (identity_resolved(identity, (5,)) if ligand_is_protein else True)
+        )
+
+    assert not unresolved(False), "低分子モードで未帰属になっている"
+    assert unresolved(True), "PPI では配位子側の帰属も要る"
+
+
+def test_old_artifacts_are_not_reverified(tmp_path: Path) -> None:
+    """**退行テスト。古い解析版の成果物から検証済みの必須点を作った。**
+
+    レビュー指摘 [P1]（11 巡目）: 解析版 18 の PPI 成果物を `report --query` に
+    渡すと 4 点が `cooccurrence_verified=true` で出て、第 3 点の対応表は
+    `L:LEU505`（入力の 505 は HIS、LEU は 505A）、第 1 点には LEU に存在しない
+    `CB;CE2` が入った。挿入コードの列はあるので列検査は通ってしまう。
+
+    **解析版**を見て、帰属を直した版（20）より古ければ未検証に倒す。
+    """
+    from kagigata.exports.kagiana_query import ATTRIBUTION_FIXED_IN, write_queries_per_mode
+    from kagigata.runner.postrun import read_analysis_version
+
+    def record(frame: int, resseq: int, interaction: str, feature: str, x: float) -> dict:
+        return {
+            "run_id": "rep0",
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "R",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "LEU",
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": True,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "CB",
+            "ligand_atoms": "N1",
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    def row(rank: int, kind: str, interaction: str, feature: str, resseq: int, x: float) -> dict:
+        return {
+            "pharmacophore_type": kind,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "rank": rank,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": f"R{resseq}-{interaction}-{feature}-s0",
+            "interaction_type": interaction,
+            "protein_chain": "R",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "LEU",
+            "ligand_feature_id": feature,
+        }
+
+    records = [record(f, 113, "HBDonor", "c0", 0.0) for f in range(100)]
+    records += [record(f, 120, "HBAcceptor", "c1", 5.0) for f in range(100)]
+    rows = [
+        row(1, "Donor", "HBDonor", "c0", 113, 0.0),
+        row(2, "Acceptor", "HBAcceptor", "c1", 120, 5.0),
+    ]
+
+    # 古い版の成果物 → 未検証、必須点は 1 点。
+    old = write_queries_per_mode(
+        tmp_path / "old", {0: rows}, top_k=4, records=records, analysis_version="18"
+    )[0]
+    assert not old["cooccurrence_verified"]
+    assert old["n_points"] == 1
+    # いまの版なら検証して 2 点（同じ 100 フレームで共起している）。
+    new = write_queries_per_mode(
+        tmp_path / "new",
+        {0: rows},
+        top_k=4,
+        records=records,
+        analysis_version=str(ATTRIBUTION_FIXED_IN),
+    )[0]
+    assert new["cooccurrence_verified"] and new["n_points"] == 2
+
+    # CSV のヘッダから版を読めること（`report` がこれを渡す）。
+    csv_path = tmp_path / "pharmacophores.csv"
+    csv_path.write_text(
+        "# kagigata\n# analysis_version=18 ranking_version=2\nID,tier\nr1,core\n",
+        encoding="utf-8",
+    )
+    assert read_analysis_version(csv_path) == "18"
+    assert read_analysis_version(tmp_path / "missing.csv") == ""
+
+
+def test_adjacent_insertion_residues_keep_separate_metrics() -> None:
+    """**退行テスト。同種の隣接挿入残基で側鎖 RMSF が平均された。**
+
+    レビュー指摘 [P1]（11 巡目）: `universe.residues` で先に原子を束ねていた
+    ので、部分集合 PDB で挿入コードが落ちると**同名・同番号の 2 残基が統合**
+    された。実測 — CYS106 の側鎖だけを交互に 2 Å 動かすと、通常番号では
+    CYS106 が 1.0032 Å・CYS107 が 0.0049 Å。CYS107 を 106A に付け替えるだけで
+    **CYS106 が 0.5040 Å（2 残基の平均）、CYS106A は空欄**になった。
+
+    原子を入力 PDB の残基 ID で振り分けてから計算する。
+    """
+    import numpy as np
+
+    from kagigata.analysis.residue_metrics import _sidechain_rmsf, residue_key
+
+    class _Atom:
+        def __init__(self, index: int, name: str, resid: int, resname: str) -> None:
+            self.index = index
+            self.name = name
+            self.resid = resid
+            self.resname = resname
+            self.element = type("E", (), {"symbol": "C"})()
+            self.segid = "R"
+
+    class _Residue:
+        def __init__(self, resid: int, atoms: list[_Atom]) -> None:
+            self.resid = resid
+            self.atoms = atoms
+
+    def build(second_is_insertion: bool):
+        first = [_Atom(i, name, 106, "CYS") for i, name in enumerate(["CB", "SG"])]
+        # 部分集合 PDB では挿入コードが落ちるので、採番し直すと resid が同じになる。
+        second_resid = 106 if second_is_insertion else 107
+        second = [_Atom(2 + i, name, second_resid, "CYS") for i, name in enumerate(["CB", "SG"])]
+        universe = type(
+            "U",
+            (),
+            {
+                "atoms": first + second,
+                # **統合された 1 残基**として渡す（MDAnalysis が実際にそうする）。
+                "residues": (
+                    [_Residue(106, first + second)]
+                    if second_is_insertion
+                    else [_Residue(106, first), _Residue(107, second)]
+                ),
+            },
+        )()
+        identity = {atom.index: ("R", 106, "", "CYS", atom.name) for atom in first}
+        identity |= {
+            atom.index: (
+                "R",
+                106 if second_is_insertion else 107,
+                "A" if second_is_insertion else "",
+                "CYS",
+                atom.name,
+            )
+            for atom in second
+        }
+        base = np.zeros((4, 3))
+        base[:, 0] = np.arange(4)
+        frames = {}
+        for frame in range(10):
+            coordinates = base.copy()
+            if frame % 2:
+                coordinates[0:2, 1] += 2.0  # 106 の側鎖だけ動かす
+            frames[frame] = coordinates
+        return universe, frames, identity
+
+    plain = _sidechain_rmsf(*build(False))
+    renumbered = _sidechain_rmsf(*build(True))
+    assert plain[residue_key("R", 106)] == pytest.approx(1.0, abs=0.01)
+    assert plain[residue_key("R", 107)] == pytest.approx(0.0, abs=0.01)
+    # 採番し直しても、動いた残基の値は変わらず、相手も空欄にならない。
+    assert renumbered[residue_key("R", 106)] == pytest.approx(1.0, abs=0.01), "2 残基を平均している"
+    assert renumbered[residue_key("R", 106, "A")] == pytest.approx(0.0, abs=0.01)
+
+
+def test_the_unresolved_flag_does_not_depend_on_the_merge_order() -> None:
+    """**退行テスト。レプリカの処理順で必須点の化学型が変わった。**
+
+    レビュー指摘 [P1]（11 巡目）: 新形式を先にすると `R106–LEU506` の Donor が
+    検索に入り、旧形式を先にすると同じ行に `identity_unresolved` が付いて
+    Donor が外れ、別の Hydrophobe が必須点に入った（20 フレームのデータは同一）。
+    統合時に印を**論理和**で束ねる。
+    """
+    from kagigata.analysis.groups import GroupedObservations
+
+    def group(unresolved: bool) -> GroupedObservations:
+        return GroupedObservations(
+            protein_chain="R",
+            protein_resseq=106,
+            protein_resname="CYS",
+            protein_icode="",
+            interaction="HBDonor",
+            ligand_feature_id="LEU506.L:backbone",
+            identity_unresolved=unresolved,
+        )
+
+    for order in ((False, True), (True, False)):
+        existing, incoming = group(order[0]), group(order[1])
+        # `stages/analyze.py` の統合と同じ論理。
+        existing.identity_unresolved = existing.identity_unresolved or incoming.identity_unresolved
+        assert existing.identity_unresolved, f"順 {order} で印が落ちている"

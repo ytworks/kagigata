@@ -19,6 +19,8 @@ ProLIF は箱を知らないので、相互作用を 1 つも見つけなかっ�
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -281,3 +283,75 @@ def test_the_minimum_image_distance_ignores_which_image_an_atom_sits_in() -> Non
     for axis in range(3):
         moved = partner + box[axis]
         assert minimum_image_distances(moved, ligand, box)[0] == pytest.approx(0.3)
+
+
+def test_unwrapping_follows_bonds_not_atom_order() -> None:
+    """**退行テスト。原子行の順で共有結合が箱をまたいだまま出力された。**
+
+    レビュー指摘 [P1]（11 巡目）: `make_whole` は原子の並び順に「直前の原子」を
+    基準にしていたので、結合していない原子（25.79 Å 離れている）を基準に
+    展開した。同梱のインスリン 4INS の A/B 鎖で原子行の並びだけを変えると、
+    A7–B7 の S–S が **1.966 → 46.588 Å**、鎖間 4.5 Å 以内の重原子対が
+    254 組から 0 組になった（こちらの実測では 2.001 → 47.477 Å）。
+
+    結合グラフを渡して幅優先で展開すれば、並びに依らない。
+    """
+    from openmm import app, unit
+
+    from kagigata.frame.pbc import bond_graph, make_whole, molecule_indices
+
+    edge = 4.7675  # nm（レビューと同じ 47.675 Å の箱）
+    box = np.diag([edge, edge, edge])
+    data = Path(__file__).resolve().parents[1] / "data" / "complex_touching.pdb"
+    pdb = app.PDBFile(str(data))
+    modeller = app.Modeller(pdb.topology, pdb.positions)
+    modeller.addHydrogens(app.ForceField("amber14-all.xml", "amber14/tip3p.xml"))
+    topology = modeller.topology
+    positions = np.array(modeller.positions.value_in_unit(unit.nanometer))
+    # 箱の境界をまたぐように置き、OpenMM と同じく畳む。
+    positions = positions - positions.mean(axis=0)
+    wrapped = positions - np.floor(positions @ np.linalg.inv(box)) @ box
+
+    sulfurs = [
+        (atom.residue.chain.id, int(atom.residue.id), int(atom.index))
+        for atom in topology.atoms()
+        if atom.name == "SG"
+    ]
+    heavy = {
+        chain: [
+            int(atom.index)
+            for atom in topology.atoms()
+            if atom.residue.chain.id == chain and atom.element.symbol != "H"
+        ]
+        for chain in ("A", "B")
+    }
+
+    def measure(whole: np.ndarray) -> tuple[list[float], int]:
+        gaps = sorted(
+            float(np.linalg.norm(whole[left] - whole[right])) * 10.0
+            for index, (chain_l, _resl, left) in enumerate(sulfurs)
+            for chain_r, _resr, right in sulfurs[index + 1 :]
+            if chain_l != chain_r
+        )
+        distances = (
+            np.linalg.norm(whole[heavy["A"]][:, None, :] - whole[heavy["B"]][None, :, :], axis=-1)
+            * 10.0
+        )
+        return [round(gap, 3) for gap in gaps[:2]], int(np.count_nonzero(distances <= 4.5))
+
+    adjacency = bond_graph(topology)
+    components = molecule_indices(topology)
+    expected = measure(make_whole(wrapped, box, components, adjacency))
+    # 入力の S–S は 1.97 / 2.00 Å（4INS の鎖間ジスルフィド 2 本）。
+    assert expected[0] == pytest.approx([1.966, 2.001], abs=0.01)
+    assert expected[1] > 200, "この検査の前提（鎖間が接触している）が崩れている"
+
+    generator = np.random.default_rng(0)
+    for seed in range(5):
+        shuffled = []
+        for members in components:
+            members = members.copy()
+            generator.shuffle(members)
+            shuffled.append(members)
+        got = measure(make_whole(wrapped, box, shuffled, adjacency))
+        assert got == expected, f"原子順 {seed} で結合長か接触が変わる: {got}"

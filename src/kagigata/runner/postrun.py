@@ -104,6 +104,30 @@ def read_rows(csv_path: str | Path) -> list[dict[str, Any]]:
     return list(csv.DictReader(lines))
 
 
+def read_analysis_version(csv_path: str | Path) -> str:
+    """出力 CSV が**どの解析版で作られたか**（ヘッダコメントから）。無ければ空。
+
+    レビュー指摘 [P1]: 過去版の成果物を `report --query` に渡すと、その版の
+    誤った帰属のまま「検証済みの必須点」を再出力した。実測 — 解析版 18 の
+    PPI 成果物から 4 点が `cooccurrence_verified=true` で出て、第 3 点の対応表は
+    `L:LEU505`（入力の 505 は HIS、LEU は 505A）、第 1 点には LEU に存在しない
+    `CB;CE2` が入った。版を見て、帰属を直した版より古ければ未検証に倒す。
+    """
+    path = Path(csv_path)
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.startswith("#"):
+                    break
+                for field in line.lstrip("#").split():
+                    name, _, value = field.partition("=")
+                    if name == "analysis_version" and value:
+                        return value
+    except OSError:
+        return ""
+    return ""
+
+
 def _number(row: dict[str, Any], key: str) -> float | None:
     """列を数値にする。空欄は `None`（**0 にしてはいけない**）。
 
@@ -288,6 +312,9 @@ def report(
                 _rows_by_mode(rows),
                 top_k=top_k,
                 records=_frame_records_of(row_output.exports_dir),
+                # **成果物の解析版を渡す。** 帰属を直した版より古い成果物から
+                # 「検証済みの必須点」を作ってはいけない（レビュー指摘 [P1]）。
+                analysis_version=read_analysis_version(row_output.csv_path),
             )
             entry["query"] = {
                 "path": written_queries[0]["path"] if written_queries else "",

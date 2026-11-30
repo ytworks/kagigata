@@ -1096,3 +1096,70 @@ def test_resuming_an_old_trajectory_checks_the_selection(tmp_path: Path) -> None
     )
     # PDB が無い（何も裏づけられない）なら False に倒す。
     assert not _subset_matches_topology(job / "missing.pdb", topology, narrow)
+
+
+def test_rounding_does_not_force_a_full_recompute(tmp_path: Path) -> None:
+    """**退行テスト。浮動小数の丸めで完了照合に入らず全長を再計算した。**
+
+    レビュー指摘 [P2]（11 巡目）: 0.04 ps 間隔の 5 フレームを 2+3 に分けて
+    完走したジョブは `completed_ns=0.00019999999999999998`、目標 `0.0002` に
+    なる。素の `>=` ではこの分岐に入らないので、確定した解析記録があっても
+    **全長をもう一度計算した**。保存間隔の半分を許容幅に取る。
+
+    1 フレーム欠けた記録は引き続き拒否されること（許容幅で緩めない）も見る。
+    """
+    import json
+
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.runner.md_job import _completion_evidence
+
+    save_ps, planned = 0.04, 5
+    target_ns = planned * save_ps / 1000.0
+    # 2+3 に分けて完走したときの累計（丸め誤差が入る）。
+    completed_ns = 2 * save_ps / 1000.0 + 3 * save_ps / 1000.0
+    assert completed_ns < target_ns, "この検査の前提（丸めで下回る）が崩れている"
+    run_id = "r1/pose_0/rep_0"
+
+    def build(name: str, analysed: list[int]) -> Path:
+        root = tmp_path / name
+        job_dir = root / "rows" / "r1" / "md" / "pose_0" / "rep_0"
+        job_dir.mkdir(parents=True)
+        (job_dir / "md_result.json").write_text(
+            json.dumps({"interrupted": False, "n_frames": 3, "completed_ns": completed_ns}),
+            encoding="utf-8",
+        )
+        exports = root / "rows" / "r1" / "exports"
+        exports.mkdir(parents=True)
+        write_coverage(exports / COVERAGE_NAME, {run_id: planned}, {run_id: []})
+        write_frames(
+            exports / FRAMES_NAME,
+            [
+                {
+                    "run_id": run_id,
+                    "frame": frame,
+                    "binding_mode_id": "pose_0",
+                    "protein_chain": "A",
+                    "protein_resseq": 189,
+                    "protein_icode": "",
+                    "protein_resname": "ASP",
+                    "interaction_type": "HBDonor",
+                    "ligand_feature_id": "c0",
+                    "present": True,
+                    "strict": False,
+                    "distance_a": 2.9,
+                    "angle_deg": 160.0,
+                    "protein_atoms": "OD1",
+                    "ligand_atoms": "N1",
+                    "x": 1.0,
+                    "y": 2.0,
+                    "z": 3.0,
+                }
+                for frame in analysed
+            ],
+        )
+        return job_dir
+
+    # 丸めで下回っていても、記録が 0〜4 を覆っていれば完了。
+    assert _completion_evidence(build("ok", list(range(planned))), target_ns, save_ps)
+    # 1 フレーム欠けていれば拒否（許容幅で緩めない）。
+    assert not _completion_evidence(build("gap", [0, 1, 2, 3]), target_ns, save_ps)

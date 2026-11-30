@@ -25,7 +25,7 @@ from ..frame.rigidcore import RigidCore
 from ..pharm.mapping import DirectionKind, mapping_for
 from ..pharm.points import mean_direction
 from .rank import GroupedObservations
-from .residue_metrics import BACKBONE_ATOM_NAMES, identity_key_of, residue_key
+from .residue_metrics import BACKBONE_ATOM_NAMES, residue_key
 
 
 def summarise_directions(group: GroupedObservations, kind: DirectionKind) -> dict[str, Any]:
@@ -248,24 +248,49 @@ def _residue_context(
     except Exception:  # pragma: no cover
         return set(), set()
 
-    # 鎖ごとに (残基番号, 鍵) を集める。端は番号で決め、出すのは鍵。
-    by_chain: dict[str, dict[int, str]] = {}
+    # **残基単位で決める。** レビュー指摘 [P2]: 原子ごとに整数番号の辞書を
+    # 上書きしていたので、
+    #
+    # - 重原子のみの入力 PDB に水素を補った系では、**補完水素に原子対応が
+    #   無い**ため TYR113A の水素が空の挿入コードの `113` に帰属し、同じ
+    #   LEU113–PHE501 接触の `ambiguous_protonation_nearby` が false → true に
+    #   なった、
+    # - N 末端 PHE501 の次の残基を 501A にすると、PHE501 の `terminal_residue`
+    #   が true → false になった（整数番号の辞書が上書きされた）。
+    #
+    # だから (a) 残基の帰属は**その残基の中で対応が確定した重原子**から決め、
+    # (b) 滴定性は残基単位で記録し、(c) 末端は入力側の残基の並び（鎖ごとに
+    # 符号付き番号と挿入コードで並べる）で決める。
+    residues_by_chain: dict[str, dict[str, tuple[int, str, str]]] = {}
     titratable: set[str] = set()
-    for atom in universe.atoms:
-        chain = chain_of(atom)
-        key = identity_key_of(atom, identity_of)
-        by_chain.setdefault(chain, {})[int(atom.resid)] = key
-        if str(atom.resname).strip().upper() in TITRATABLE_RESNAMES:
+    for residue in getattr(universe, "residues", ()) or ():
+        key = _residue_key_in_residue(next(iter(residue.atoms)), identity_of, chain_of)
+        chain = chain_of(residue.atoms[0])
+        resseq, icode = int(getattr(residue, "resid", 0)), ""
+        if identity_of:
+            found = next(
+                (
+                    identity_of[int(atom.index)]
+                    for atom in residue.atoms
+                    if int(atom.index) in identity_of
+                ),
+                None,
+            )
+            if found is not None:
+                chain, resseq, icode = found[0], found[1], found[2]
+        residues_by_chain.setdefault(chain, {})[key] = (resseq, icode, key)
+        if str(residue.atoms[0].resname).strip().upper() in TITRATABLE_RESNAMES:
             titratable.add(key)
 
     terminals: set[str] = set()
-    for residues in by_chain.values():
+    for residues in residues_by_chain.values():
         if not residues:
             continue
         # **部分集合のトポロジなので「端」は切り出しの端でもある。** それも
         # 末端として扱う（どちらも相互作用が不安定になる理由になる）。
-        terminals.add(residues[min(residues)])
-        terminals.add(residues[max(residues)])
+        ordered = sorted(residues.values(), key=lambda item: (item[0], item[1]))
+        terminals.add(ordered[0][2])
+        terminals.add(ordered[-1][2])
     return terminals, titratable
 
 
