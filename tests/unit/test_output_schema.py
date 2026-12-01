@@ -1095,7 +1095,7 @@ def test_the_terminal_flag_comes_from_the_input_chain_order(tmp_path: Path) -> N
     """
     import numpy as np
 
-    from kagigata.analysis.annotate import _input_chain_terminals
+    from kagigata.analysis.residue_context import input_chain_terminals
     from kagigata.analysis.residue_metrics import residue_key
     from kagigata.frame.inputframe import InputFrame
 
@@ -1125,11 +1125,11 @@ def test_the_terminal_flag_comes_from_the_input_chain_order(tmp_path: Path) -> N
             )
 
     # 鎖の並びは 501, 502, ..., 506。末端は 501 と 506。
-    plain = _input_chain_terminals(_Run(write([(number, " ") for number in range(501, 507)])))
+    plain = input_chain_terminals(_Run(write([(number, " ") for number in range(501, 507)])))
     assert plain == {residue_key("L", 501), residue_key("L", 506)}
 
     # **内部の残基を -1 に再採番しても、鎖端は変わらない。**
-    renumbered = _input_chain_terminals(
+    renumbered = input_chain_terminals(
         _Run(write([(501, " "), (502, " "), (503, " "), (504, " "), (505, " "), (-1, " ")]))
     )
     assert residue_key("L", 501) in renumbered, "N 末端が移っている"
@@ -1147,7 +1147,7 @@ def test_the_rebuilt_flag_does_not_depend_on_the_replica_order() -> None:
     """
     import numpy as np
 
-    from kagigata.analysis.annotate import _runs_with_trusted_map
+    from kagigata.analysis.residue_context import runs_with_trusted_map
     from kagigata.frame.inputframe import InputFrame
 
     def run(name: str, note: str, ambiguous: int) -> Any:
@@ -1165,10 +1165,10 @@ def test_the_rebuilt_flag_does_not_depend_on_the_replica_order() -> None:
     legacy = run("old", "記録が無いので鍵で引き直した（…2 原子は対応させていない）", 2)
 
     # どちらの順でも、裏づけのある run が選ばれる。
-    assert _runs_with_trusted_map([trusted, legacy]) == [trusted]
-    assert _runs_with_trusted_map([legacy, trusted]) == [trusted]
+    assert runs_with_trusted_map([trusted, legacy]) == [trusted]
+    assert runs_with_trusted_map([legacy, trusted]) == [trusted]
     # 裏づけのある run が無ければ空（印を付けない）。
-    assert _runs_with_trusted_map([legacy]) == []
+    assert runs_with_trusted_map([legacy]) == []
 
 
 def test_both_sides_of_a_query_point_are_checked_against_the_input(tmp_path: Path) -> None:
@@ -1233,7 +1233,7 @@ def test_the_polymer_terminus_ignores_crystal_water(tmp_path: Path) -> None:
     """
     import numpy as np
 
-    from kagigata.analysis.annotate import _input_chain_terminals
+    from kagigata.analysis.residue_context import input_chain_terminals
     from kagigata.analysis.residue_metrics import residue_key
     from kagigata.frame.inputframe import InputFrame
 
@@ -1267,8 +1267,8 @@ def test_the_polymer_terminus_ignores_crystal_water(tmp_path: Path) -> None:
         return type("R", (), {"input_frame": frame})()
 
     expected = {residue_key("R", 119), residue_key("R", 121)}
-    assert _input_chain_terminals(run_for(plain)) == expected
-    assert _input_chain_terminals(run_for(watered)) == expected, (
+    assert input_chain_terminals(run_for(plain)) == expected
+    assert input_chain_terminals(run_for(watered)) == expected, (
         "結晶水がポリマーの C 末端を上書きしている"
     )
 
@@ -1567,7 +1567,8 @@ def test_the_rebuilt_flag_survives_a_v1_record_read_first(tmp_path: Path) -> Non
 
     import numpy as np
 
-    from kagigata.analysis.annotate import _rebuilt_residues, _runs_with_trusted_map
+    from kagigata.analysis.annotate import _rebuilt_residues
+    from kagigata.analysis.residue_context import runs_with_trusted_map
     from kagigata.analysis.residue_metrics import residue_key
     from kagigata.frame.inputframe import InputFrame
     from kagigata.frame.subset import SUBSET_ATOMS_JSON
@@ -1633,7 +1634,7 @@ def test_the_rebuilt_flag_survives_a_v1_record_read_first(tmp_path: Path) -> Non
     def rebuilt_for(order: list[Any]) -> set[str]:
         """`annotate` が行う束ね方（採用した run の論理和）。"""
         found: set[str] = set()
-        for run in _runs_with_trusted_map(order):
+        for run in runs_with_trusted_map(order):
             found |= _rebuilt_residues(
                 run,
                 chain_of=lambda atom: "R",
@@ -1646,8 +1647,8 @@ def test_the_rebuilt_flag_survives_a_v1_record_read_first(tmp_path: Path) -> Non
         assert found == {residue_key("R", 106, "A")}, f"{label}: {sorted(found)}"
     # **裏づけのある run はどれも捨てない**（捨てると、その run だけが保存して
     # いる残基の補完が消える。16 巡目の指摘）。
-    assert [run.run_id for run in _runs_with_trusted_map([v1, v2])] == ["v1", "v2"]
-    assert [run.run_id for run in _runs_with_trusted_map([v2, v1])] == ["v2", "v1"]
+    assert [run.run_id for run in runs_with_trusted_map([v1, v2])] == ["v1", "v2"]
+    assert [run.run_id for run in runs_with_trusted_map([v2, v1])] == ["v2", "v1"]
     # v1 は 106 / 106A を区別できないので、単独では何も確定しない。
     assert rebuilt_for([v1]) == set()
 
@@ -1675,7 +1676,8 @@ def test_a_replica_that_saved_the_residue_still_proves_the_rebuilt_atom(tmp_path
 
     import numpy as np
 
-    from kagigata.analysis.annotate import _rebuilt_residues, _runs_with_trusted_map
+    from kagigata.analysis.annotate import _rebuilt_residues
+    from kagigata.analysis.residue_context import runs_with_trusted_map
     from kagigata.analysis.residue_metrics import residue_key
     from kagigata.frame.inputframe import InputFrame
     from kagigata.frame.subset import SUBSET_ATOMS_JSON
@@ -1753,7 +1755,7 @@ def test_a_replica_that_saved_the_residue_still_proves_the_rebuilt_atom(tmp_path
     def rebuilt_for(order: list[Any]) -> set[str]:
         """`annotate` が行う束ね方（採用した run の論理和）。"""
         found: set[str] = set()
-        for run in _runs_with_trusted_map(order):
+        for run in runs_with_trusted_map(order):
             found |= _rebuilt_residues(
                 run,
                 chain_of=lambda atom: str(getattr(atom, "chainID", "") or "R"),
