@@ -76,6 +76,9 @@ class Criterion:
     #: いたので、**Lys8 NZ → Leu54 O でも一致した**。界面には同じ相手に
     #: 供与する残基が複数あるので、片側では特定できない。
     counterpart_resseq: int | None = None
+    #: 相手側の残基番号の**いずれか**。`counterpart_resseq` と排他。
+    #: 「保存された相手（受容体によって番号が違う）のどちらか」のような期待に使う。
+    counterpart_resseqs: tuple[int, ...] = ()
     counterpart_resname: str | None = None
     #: `interaction_type` のいずれか。空なら種を問わない。
     interactions: tuple[str, ...] = ()
@@ -85,6 +88,10 @@ class Criterion:
     def __post_init__(self) -> None:
         if self.resseq is not None and self.resseqs:
             raise ValueError(f"{self.label}: resseq と resseqs は同時に指定できない")
+        if self.counterpart_resseq is not None and self.counterpart_resseqs:
+            raise ValueError(
+                f"{self.label}: counterpart_resseq と counterpart_resseqs は同時に指定できない"
+            )
         # **条件が空の基準を作らせない。** これが今回の退行そのもので、
         # 「Asp35 または Asp39 との接触」というラベルの基準が残基を 1 つも
         # 検査しておらず、**SER7/ASN8 の HBDonor 1 件で通っていた**
@@ -99,6 +106,7 @@ class Criterion:
                 self.counterpart_atoms,
                 self.counterpart_atoms_any,
                 self.counterpart_resseq is not None,
+                self.counterpart_resseqs,
                 self.counterpart_resname,
             )
         ):
@@ -167,6 +175,10 @@ class Criterion:
         if self.counterpart_resseq is not None and str(row.get(f"{other}_resseq", "")) != str(
             self.counterpart_resseq
         ):
+            return False
+        if self.counterpart_resseqs and str(row.get(f"{other}_resseq", "")) not in {
+            str(value) for value in self.counterpart_resseqs
+        }:
             return False
         if (
             self.counterpart_resname is not None
@@ -458,6 +470,153 @@ EXPECTATIONS: dict[str, Expectation] = {
         ),
         frame_verdicts=("GREEN", "AMBER"),
         notes=("剛直な界面なので frame_verdict の閾値の判断材料になる",),
+    ),
+    # ------------------------------------------------------------------
+    # 2026-12-01 に足した 3 系。**期待値は入力の結晶構造から導いた**（文献の
+    # ホットスポットではない）。MD を流す前に界面の重原子接触（< 4.0 Å）と
+    # 極性対（< 3.5 Å）を数えて上位を固定してある（導出は
+    # `docs/validation.md`）。結果を見てから動かさないために先に書く。
+    # ------------------------------------------------------------------
+    "7jqd": Expectation(
+        run_name="7jqd",
+        description="PAC1R ECD - ペプチド拮抗薬 Peptide-43。結晶の界面接触を回復するか",
+        must=(
+            Criterion(
+                # 結晶で最も埋没しているリガンド残基（接触原子対 23）。
+                # **両側を名指しする** — Asp24 の側鎖カルボキシラートと
+                # Arg8 のグアニジニウムの対で、主鎖接触では当たりにしない。
+                label="Peptide-43 Arg8 - PAC1R Asp24 の側鎖イオン性接触",
+                side="ligand",
+                resseq=8,
+                resname="ARG",
+                counterpart_resseq=24,
+                counterpart_resname="ASP",
+                counterpart_atoms_any=("OD1", "OD2"),
+            ),
+            Criterion(
+                # 2 番目に埋没（22）。Phe110 / Tyr109 の芳香箱に入る。
+                label="Peptide-43 Phe7 の疎水・芳香（Phe110 / Tyr109 の箱）",
+                side="ligand",
+                resseq=7,
+                resname="PHE",
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe", "Aromatic"),
+            ),
+        ),
+        watch=(
+            Criterion(
+                label="Peptide-43 Asp12 - PAC1R Ser23 OG の H 結合",
+                side="ligand",
+                resseq=12,
+                resname="ASP",
+                counterpart_resseq=23,
+                counterpart_resname="SER",
+            ),
+            Criterion(
+                label="Peptide-43 Trp35 - PAC1R Phe110 の芳香接触（結晶の接触数 1 位）",
+                side="ligand",
+                resseq=35,
+                resname="TRP",
+                counterpart_resseq=110,
+                counterpart_resname="PHE",
+            ),
+        ),
+        frame_verdicts=("GREEN", "AMBER"),
+        notes=(
+            "鎖 A の A43-A52 は未観測。**その領域の接触は「無い」ではなく「測れない」**",
+            "C 末端アミドキャップ（B39 NH2）は鎖 A から 9.83 Å で接触を作らない",
+        ),
+    ),
+    "glp1r_tirzepatide": Expectation(
+        run_name="glp1r_tirzepatide",
+        description="GLP-1R - チルゼパチド（膜系）。結晶の界面接触を回復するか",
+        must=(
+            Criterion(
+                # 結晶で最も埋没（29）。Arg190（R2.60b）と Tyr148 / Tyr152 の
+                # 極性ネットワークに入る。**両側を名指しする。**
+                label="チルゼパチド Glu3 - GLP-1R Arg190 の側鎖イオン性接触",
+                side="ligand",
+                resseq=3,
+                resname="GLU",
+                atoms_any=("OE1", "OE2"),
+                counterpart_resseq=190,
+                counterpart_resname="ARG",
+            ),
+        ),
+        watch=(
+            Criterion(
+                label="チルゼパチド Glu3 - GLP-1R Tyr148 OH の H 結合",
+                side="ligand",
+                resseq=3,
+                resname="GLU",
+                counterpart_resseq=148,
+                counterpart_resname="TYR",
+            ),
+            Criterion(
+                label="チルゼパチド Trp25 - GLP-1R His212（結晶の接触数 1 位、16 対）",
+                side="ligand",
+                resseq=25,
+                resname="TRP",
+                counterpart_resseq=212,
+                counterpart_resname="HIS",
+            ),
+            Criterion(
+                label="チルゼパチド Gln19 の極性接触（ECD 側の Val30 / Thr35）",
+                side="ligand",
+                resseq=19,
+                resname="GLN",
+                counterpart_resseqs=(30, 35),
+            ),
+        ),
+        frame_verdicts=("GREEN", "AMBER"),
+        notes=(
+            "**Aib2 / Aib13 は Ala に置換されている**（ff14SB に AIB のテンプレートが"
+            "無い）。その 2 箇所の疎水フィーチャは実物と違い得る",
+            "脂肪酸リンカーはこの構造にモデルされていない",
+            "R128/R136 の切断端はペプチドから 6.9 Å。中性キャップが付くので "
+            "`chain_break_terminus` の印が付く行は人工物を含む",
+            "G タンパク質と Nb35 を外してあるので、活性状態の受容体が単独で走る",
+        ),
+    ),
+    "gipr_tirzepatide": Expectation(
+        run_name="gipr_tirzepatide",
+        description="GIPR - チルゼパチド（膜系）。GLP-1R 系と同じペプチドの対照",
+        must=(
+            Criterion(
+                # GLP-1R の Arg190 / Tyr148 に対応するのが GIPR の
+                # Arg183 / Tyr145。**同じペプチドの同じ残基が両受容体で
+                # 保存された相手を掴む**という対照になる。
+                label="チルゼパチド Glu3 - GIPR Tyr145 OH / Arg183 の極性接触",
+                side="ligand",
+                resseq=3,
+                resname="GLU",
+                atoms_any=("OE1", "OE2"),
+                counterpart_resseqs=(145, 183),
+            ),
+        ),
+        watch=(
+            Criterion(
+                label="チルゼパチド Gln19 の極性接触（結晶で最も埋没、22 対）",
+                side="ligand",
+                resseq=19,
+                resname="GLN",
+            ),
+            Criterion(
+                label="チルゼパチド Phe6 - GIPR Tyr141 の芳香接触",
+                side="ligand",
+                resseq=6,
+                resname="PHE",
+                counterpart_resseq=141,
+                counterpart_resname="TYR",
+            ),
+        ),
+        frame_verdicts=("GREEN", "AMBER"),
+        notes=(
+            "Aib2 / Aib13 は Ala に置換されている",
+            "無関係の低分子 41Y は力場にテンプレートが無いので落ちている"
+            "（ペプチドから 9.6 Å なので界面には効かない）",
+            "**GLP-1R 系と共通する接触が受容体選択性の議論に使える** — "
+            "片方だけに出る接触が選択性の候補",
+        ),
     ),
 }
 

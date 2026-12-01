@@ -372,9 +372,22 @@ def analyse_and_export(
     )
     query_path = queries[0]["path"] if queries else ""
     n_points = sum(int(entry["n_points"]) for entry in queries)
+    # **調製で構造に手を入れたことを provenance に出す。** 記録は系と一緒に
+    # （`system/system.json`）残っているが、利用者が読むのは行の
+    # `exports/provenance.json` である。鎖の切断・置換した非標準残基・落とした
+    # 残基・残した/置いたキャップ・ジスルフィドは、**出力をどこまで信じて
+    # よいか**を決める情報なので、成果物の側に出す。
+    preparation = {
+        f"pose_{pose.pose_index}": dict(
+            read_json(pose.system_dir / "system.json").get("prep") or {}
+        )
+        for pose in poses
+        if (pose.system_dir / "system.json").exists()
+    }
     provenance = build_provenance(
         config,
         mode=row.mode,
+        preparation=preparation,
         inputs={"pdb": reference_pdb, "row_id": row.row_id},
         versions=analysis_versions,
         seeds={job.run_id: int(job_seed) for job, job_seed in _seeds_of(row, poses, config)},
