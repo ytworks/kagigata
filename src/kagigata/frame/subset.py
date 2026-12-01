@@ -38,15 +38,22 @@ from .pbc import (
 NON_SOLUTE_RESIDUES = frozenset({"HOH", "WAT", "TIP3", "NA", "CL", "K"})
 
 
-def excluded_from_trajectory(residue_name: str) -> bool:
-    """軌道に出さない残基か。**水・イオン・脂質。**
+def excluded_from_trajectory(residue_name: str, *, keep_lipids: bool = False) -> bool:
+    """軌道に出さない残基か。**水・イオン、そして既定では脂質。**
 
-    脂質を外すのは、膜が解析の対象ではないため（`exclude_lipid_interactions`
-    が既定で出力からも除いている）。膜系では脂質が原子数の大半を占めるので、
-    保存すると軌道が何倍にもなる。
+    脂質を外すのは、既定では膜が解析の対象ではないため
+    （`membrane.exclude_lipid_interactions` が既定 true で出力からも除く）。
+    膜系では脂質が原子数の大半を占めるので、保存すると軌道が何倍にもなる。
+
+    **`keep_lipids=True` のときは脂質も出す。** レビュー指摘:
+    `exclude_lipid_interactions=false` は設定の説明でも「脂質接触を出力する」
+    指定なのに、軌道に脂質が無いので**その設定が働けなかった**。
+    保存する／しないの判断は、解析が脂質を見るかどうかに従う。
     """
     name = residue_name.strip().upper()
-    return name in NON_SOLUTE_RESIDUES or name in LIPID_RESNAMES
+    if name in NON_SOLUTE_RESIDUES:
+        return True
+    return name in LIPID_RESNAMES and not keep_lipids
 
 
 def solute_indices(topology: Any) -> np.ndarray:
@@ -61,8 +68,13 @@ def solute_indices(topology: Any) -> np.ndarray:
     return np_.array(sorted(set(keep)), dtype=int)
 
 
-def subset_selection(topology: Any, ligand_indices: np.ndarray) -> np.ndarray:
+def subset_selection(
+    topology: Any, ligand_indices: np.ndarray, *, keep_lipids: bool = False
+) -> np.ndarray:
     """軌道に残す原子。**タンパク質とリガンドは全部、水と脂質は出さない。**
+
+    `keep_lipids=True`（`membrane.exclude_lipid_interactions=false`）なら
+    **脂質も残す** — 解析が脂質接触を出す設定なので、座標が無ければ出せない。
 
     **距離で切らない。** 以前はリガンドから `keep_cutoff_a` 以内の残基だけを
     残していたが、保存範囲は**調製時の距離**で一度決まるので、あとからポケットに
@@ -71,8 +83,9 @@ def subset_selection(topology: Any, ligand_indices: np.ndarray) -> np.ndarray:
     した。出力から「接触なし」と「相手を保存しなかった」を区別できない。
 
     溶質の全部ではなく**タンパク質とリガンド**にするのは、膜系では脂質が原子数の
-    大半を占め、しかも解析の対象ではないため（`exclude_lipid_interactions` が
-    既定で出力からも除いている）。水も同じ理由で出さない。
+    大半を占め、しかも**既定では**解析の対象ではないため
+    （`exclude_lipid_interactions` が既定で出力からも除いている）。
+    水は常に出さない（解析の対象にならない）。
 
     残基は**全体**を残す。半端な残基だと ProLIF が結合次数を取れない。
     """
@@ -80,7 +93,7 @@ def subset_selection(topology: Any, ligand_indices: np.ndarray) -> np.ndarray:
 
     keep: list[int] = []
     for residue in topology.residues():
-        if excluded_from_trajectory(residue.name):
+        if excluded_from_trajectory(residue.name, keep_lipids=keep_lipids):
             continue
         keep.extend(atom.index for atom in residue.atoms())
     # リガンドは残基名に関わらず必ず入れる（低分子の `LIG`、金属など）。

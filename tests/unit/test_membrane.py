@@ -286,3 +286,74 @@ def test_membrane_with_stock_openmm_is_allowed() -> None:
 def test_cupotential_without_a_membrane_is_still_the_default() -> None:
     """膜を使わないなら既定は cuPotential のまま（約 2.4 倍速い）。"""
     assert Config().md.backend == "cupotential"
+
+
+# --------------------------------------------------------------------------
+# 6. 脂質接触を出す設定が実際に働くこと
+# --------------------------------------------------------------------------
+def test_lipids_are_saved_when_the_setting_asks_for_lipid_contacts() -> None:
+    """**`exclude_lipid_interactions=false` が働くこと。**
+
+    この設定は「脂質接触を出力する」指定である（`config/blocks.py` の説明）。
+    だが軌道に脂質の座標が無ければ出せない。レビュー指摘 — 保存する原子の選択が
+    設定を見ずに脂質を必ず除いていたので、**この設定を立てても POP の座標が
+    保存されず、指定が働けなかった**。
+
+    既定（true）では引き続き脂質を出さない（膜系では脂質が原子数の大半で、
+    実測で**タンパク質の 9.6〜11.0 倍**ある）。
+    """
+    from kagigata.frame.subset import excluded_from_trajectory
+
+    # 既定: 脂質は出さない。水とイオンはどちらでも出さない。
+    assert excluded_from_trajectory("POP") is True
+    assert excluded_from_trajectory("HOH") is True
+
+    # 脂質接触を出す設定: 脂質は出す。水とイオンは変わらない。
+    assert excluded_from_trajectory("POP", keep_lipids=True) is False
+    assert excluded_from_trajectory("POPC", keep_lipids=True) is False
+    assert excluded_from_trajectory("HOH", keep_lipids=True) is True, "水は常に出さない"
+
+
+def test_the_subset_keeps_lipid_atoms_only_when_asked() -> None:
+    """選択そのものが設定に従うこと（残基ではなく原子番号で確かめる）。"""
+    import numpy as np
+    from openmm import app
+
+    from kagigata.frame.subset import subset_selection
+
+    topology = app.Topology()
+    chain = topology.addChain("A")
+    protein = topology.addResidue("ALA", chain)
+    topology.addAtom("CA", app.element.carbon, protein)
+    lipid = topology.addResidue("POP", chain)
+    topology.addAtom("C1", app.element.carbon, lipid)
+    water = topology.addResidue("HOH", chain)
+    topology.addAtom("O", app.element.oxygen, water)
+
+    default = subset_selection(topology, np.array([], dtype=int))
+    assert list(default) == [0], "既定で脂質か水が入っている"
+
+    with_lipids = subset_selection(topology, np.array([], dtype=int), keep_lipids=True)
+    assert list(with_lipids) == [0, 1], "脂質接触を出す設定で脂質が入っていない"
+
+
+def test_the_disk_estimate_accounts_for_saved_lipids() -> None:
+    """**脂質を保存するなら見積りもそれを含めること。**
+
+    見積りは入力 PDB の重原子から出すが、**入力には膜が無い**（調製で作る）。
+    脂質を保存する設定で見積りを据え置くと、ディスクを使い切る側にずれる
+    （計画が最悪の失敗モードに挙げているもの）。倍率は実測:
+    グリコフォリン A 10.95、GLP-1R 9.57、GIPR 9.71 → 余裕側に 12.0。
+    """
+    from kagigata.runner.plan import LIPID_ATOM_MULTIPLIER, subset_atoms_for
+
+    assert LIPID_ATOM_MULTIPLIER >= 10.95, "実測より小さい倍率はディスクを使い切る側"
+
+    class Row:
+        row_id = "r"
+        pdb_path = DATA / "membrane_dimer.pdb"
+
+    rows = [Row()]
+    plain = subset_atoms_for(rows)["r"]
+    with_lipids = subset_atoms_for(rows, keep_lipids=True)["r"]
+    assert with_lipids > plain * 9, f"脂質の分が見積りに乗っていない: {plain} -> {with_lipids}"

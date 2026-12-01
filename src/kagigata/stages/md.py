@@ -198,7 +198,15 @@ def run_md(
 
     # **軌道に残す原子を先に決める。** 再開の判断より前に決めるのは、
     # 既存のセグメントが**同じ選択**で書かれているかを照合するため。
-    subset = subset_selection(built.topology, ligand_indices)
+    #
+    # **脂質接触を出す設定なら脂質も保存する。** レビュー指摘:
+    # `membrane.exclude_lipid_interactions=false` は「脂質接触を出力する」
+    # 指定なのに、軌道に脂質が無いので**その設定が働けなかった**。
+    subset = subset_selection(
+        built.topology,
+        ligand_indices,
+        keep_lipids=not config.membrane.exclude_lipid_interactions,
+    )
 
     # **選択が変わったら続けない。** レビュー指摘 [P1]: 同じ出力先で
     # 別の原子集合に切り替えて再計算すると、XTC と対応表は
