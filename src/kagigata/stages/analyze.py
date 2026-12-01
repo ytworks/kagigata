@@ -169,6 +169,40 @@ def build_rigid_core(
     )
 
 
+def _partner_chains(templates: Any, inputs: TrajectoryInput, config: Config) -> tuple[str, ...]:
+    """相互作用の相手側に使う鎖。**脂質を出す設定なら脂質の鎖も入れる。**
+
+    レビュー指摘 E: 受容体の鎖は `prepare_protein` のトポロジから決めるが、
+    膜は `build_system` が**そのあとで**足す。だから脂質の鎖は
+    `protein_chains` に入りようがなく、`exclude_lipid_interactions=false` に
+    しても**相手側に一度も入っていなかった** — 軌道には残しているのに、
+    POP の行が 1 つも出ない。設定の説明は「脂質接触を出力する」と書いている。
+
+    水とイオンは軌道に残していないので、ここに出てこない
+    （`frame/subset.py` が常に外す）。
+    """
+    chains = tuple(inputs.protein_chains)
+    if config.membrane.exclude_lipid_interactions:
+        return chains
+    known = set(chains) | set(inputs.ligand_chains)
+    extra = tuple(chain for chain in templates.lipid_chains() if chain not in known)
+    if not extra:
+        return chains
+    from .. import jsonio
+
+    jsonio.progress(
+        "lipid_chains_included",
+        run=inputs.run_id,
+        chains=list(extra),
+        note=(
+            "脂質の鎖を相互作用の相手側に入れた"
+            "（membrane.exclude_lipid_interactions=false）。"
+            "膜は受容体の鎖を決めたあとに組むので、明示的に足さないと相手にならない"
+        ),
+    )
+    return chains + extra
+
+
 def _with_known_chemistry(template: Any, sdf: Path) -> Any:
     """配位子テンプレートの分子を、SDF の**既知の化学**に差し替える。
 
@@ -254,7 +288,8 @@ def analyze_trajectory(
 
     templates = load_templates(inputs.topology)
     ligand_template = templates.group(inputs.ligand_chains)
-    protein_template = templates.group(inputs.protein_chains)
+    partner_chains = _partner_chains(templates, inputs, config)
+    protein_template = templates.group(partner_chains)
     if inputs.ligand_sdf is not None:
         ligand_template = _with_known_chemistry(ligand_template, inputs.ligand_sdf)
 
@@ -331,6 +366,9 @@ def analyze_trajectory(
     )
 
     diagnostics = summarise(fits, config.frame.verdict_green_a, config.frame.verdict_amber_a)
+    # **相手側に使った鎖を記録する。** 脂質接触を出す設定では脂質の鎖が増える
+    # ので、成果物を見ただけで「脂質が相手だったか」が分かるようにする。
+    diagnostics["partner_chains"] = list(partner_chains)
     # **電荷の割り当てを記録に残す。** これが無いと「塩橋が出ない」と
     # 「塩橋が検出できない」を区別できない（`analysis/charges.py` に実測の経緯）。
     # 結合次数が知覚されなかった残基はここに名前で出る。

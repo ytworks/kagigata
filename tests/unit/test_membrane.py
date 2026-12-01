@@ -357,3 +357,60 @@ def test_the_disk_estimate_accounts_for_saved_lipids() -> None:
     plain = subset_atoms_for(rows)["r"]
     with_lipids = subset_atoms_for(rows, keep_lipids=True)["r"]
     assert with_lipids > plain * 9, f"脂質の分が見積りに乗っていない: {plain} -> {with_lipids}"
+
+
+def test_the_lipid_chain_becomes_an_interaction_partner_when_asked(tmp_path: Path) -> None:
+    """**退行テスト。脂質を保存しても、相手側に一度も入っていなかった。**
+
+    レビュー指摘 E。受容体の鎖は `prepare_protein` のトポロジから決めるが、
+    膜は `build_system` が**そのあとで**足す。だから脂質の鎖は
+    `protein_chains` に入りようがなく、`exclude_lipid_interactions=false` に
+    しても ProLIF の相手側に一度も入らなかった — 軌道には脂質の座標を残して
+    いるのに、**POP の行が 1 つも出ない**。設定の説明は「脂質接触を出力する」
+    と書いている。
+
+    軌道のトポロジには脂質が残っているので、そこから鎖を見つけて足す。
+    """
+    from kagigata.analysis.molecules import load_templates
+    from kagigata.stages.analyze import TrajectoryInput, _partner_chains
+
+    # 受容体 A、リガンド B、脂質 L の 3 鎖。
+    lines = [
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C",
+        "ATOM      2  CB  ALA A   1       1.530   0.000   0.000  1.00  0.00           C",
+        "TER       3      ALA A   1",
+        "ATOM      4  CA  GLY B   1       0.000   5.000   0.000  1.00  0.00           C",
+        "TER       5      GLY B   1",
+        "ATOM      6  C1  POP L   1       0.000   0.000   8.000  1.00  0.00           C",
+        "ATOM      7  C2  POP L   1       1.530   0.000   8.000  1.00  0.00           C",
+        "TER       8      POP L   1",
+        "END",
+    ]
+    topology = tmp_path / "subset.pdb"
+    topology.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    templates = load_templates(topology)
+    assert templates.lipid_chains() == ("L",), templates.resnames_by_chain
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology=str(topology),
+        trajectory="x.xtc",
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=True,
+    )
+
+    # 既定（脂質接触を出さない）: 相手は受容体の鎖だけ。
+    default = Config()
+    assert default.membrane.exclude_lipid_interactions is True
+    assert _partner_chains(templates, inputs, default) == ("A",)
+
+    # 脂質接触を出す設定: 脂質の鎖も相手になる。
+    asked = Config.model_validate(
+        {"membrane": {"enabled": True, "exclude_lipid_interactions": False}}
+    )
+    chains = _partner_chains(templates, inputs, asked)
+    assert chains == ("A", "L"), chains
+    # リガンドの鎖は相手に入らない（自分自身との接触を数えてはいけない）。
+    assert "B" not in chains

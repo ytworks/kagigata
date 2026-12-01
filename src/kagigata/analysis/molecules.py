@@ -76,6 +76,27 @@ class TopologyTemplates:
     note: str = ""
     #: 鎖ごとに付けた形式電荷の集計。provenance に入れる。
     charges: dict[str, dict[str, int]] = field(default_factory=dict)
+    #: 鎖ごとの残基名（重複を除いた集合）。**脂質の鎖を見つけるのに要る。**
+    resnames_by_chain: dict[str, frozenset[str]] = field(default_factory=dict)
+
+    def lipid_chains(self) -> tuple[str, ...]:
+        """脂質残基を含む鎖。
+
+        **膜を組んだあとの鎖は、調製時の鎖の一覧に入っていない。** 受容体の鎖は
+        `prepare_protein` のトポロジから決めるが、膜は `build_system` が**その
+        あとで**足す。だから脂質は相互作用の相手側に一度も入っていなかった
+        （`membrane.exclude_lipid_interactions=false` にしても POP の行が出ない。
+        レビュー指摘 E）。軌道には残っているので、ここで見つけられる。
+        """
+        from ..prep.membrane import is_lipid
+
+        return tuple(
+            sorted(
+                chain
+                for chain, resnames in self.resnames_by_chain.items()
+                if any(is_lipid(name) for name in resnames)
+            )
+        )
 
     def group(self, chains: tuple[str, ...]) -> ChainTemplate:
         """複数の鎖をまとめて 1 つのテンプレートにする（PPI のリガンド側など）。"""
@@ -138,10 +159,13 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
         )
 
     by_chain_atoms: dict[str, list[int]] = {}
+    resnames: dict[str, set[str]] = {}
     for atom in whole.GetAtoms():
         info = atom.GetPDBResidueInfo()
         chain = (info.GetChainId() if info else "") or "A"
         by_chain_atoms.setdefault(chain, []).append(atom.GetIdx())
+        if info is not None:
+            resnames.setdefault(chain, set()).add(str(info.GetResidueName()).strip().upper())
 
     templates: dict[str, ChainTemplate] = {}
     charges: dict[str, dict[str, int]] = {}
@@ -168,6 +192,7 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
             "イオン化する側鎖には明示的な水素の数から形式電荷を付けた"
         ),
         charges=charges,
+        resnames_by_chain={chain: frozenset(found) for chain, found in sorted(resnames.items())},
     )
 
 
