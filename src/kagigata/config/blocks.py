@@ -159,6 +159,30 @@ class Prep(_Block):
     ligand_forcefield: Literal["openff", "gaff2"] = Field(
         default="openff", description="配位子の力場。失敗時は gaff2 にフォールバックする"
     )
+    chain_break_a: float = Field(
+        default=2.0,
+        gt=0,
+        description=(
+            "連続残基の C(i)–N(i+1) 距離がこれを超えたら鎖の切断とみなす（Å）。"
+            "**番号の飛びでは判定しない。** 実在のペプチド結合は 1.33 Å、"
+            "実測した未観測領域の切断は 9.6–14.6 Å で、4 構造で誤検出 0。"
+            "検出した切断は鎖を分けて終端処理する。**この検査が無いと、力場が"
+            "11.66 Å のペプチド結合を張ったまま `createSystem` が成功し、"
+            "最小化で両断片が 1.34 Å まで引き寄せられる**（7JQD で実測）"
+        ),
+    )
+    cap_breaks_within_a: float = Field(
+        default=10.0,
+        ge=0,
+        description=(
+            "切断端がリガンド・結合部位からこの距離（Å）以内なら、中性キャップ"
+            "（ACE / NME）を置く。超えていれば荷電末端（OXT / NH3+）にする。"
+            "既定 10 Å の根拠は ProLIF の最長カットオフが約 6 Å で、"
+            "100 ns の側鎖・ループの動きに余裕を見ること。**荷電末端を結合"
+            "ポケットの隣に置くと偽の Anionic / Cationic が出る**（実測で GPCR の"
+            "切断端はペプチドから 4–7 Å に来る）。0 にすると常に荷電末端"
+        ),
+    )
 
 
 class Membrane(_Block):

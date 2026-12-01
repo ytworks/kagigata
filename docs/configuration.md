@@ -71,6 +71,8 @@ output:
   keep: analysis
   pymol_script: true
 prep:
+  cap_breaks_within_a: 10.0
+  chain_break_a: 2.0
   keep_waters: false
   ligand_forcefield: openff
   ph: 7.4
@@ -150,6 +152,16 @@ seed: 0
 膜系（35,208 原子、POPC 108 残基）の平衡化の最初の段で
 `CUDA_ERROR_LAUNCH_FAILED (719)` を出して落ちた。同じ系が stock OpenMM では完走する。
 設定の検証が拒否する。
+
+### `prep` — 受容体・配位子の準備
+
+| 項目 | 既定 | 根拠 |
+|---|---|---|
+| `ph` | 7.4 | PDBFixer のプロトン化 pH。**これは結果ではなく仮定である。** His の誤りやリガンドのタウトマーの誤りは Donor と Acceptor を反転させ、他のあらゆる誤差源を支配する。採用した値と滴定可能な結合サイト残基は provenance と出力列に出る |
+| `keep_waters` | false | 結晶水を保持するか。軌道のディスクが約 10 倍になる |
+| `ligand_forcefield` | openff | 配位子の力場。失敗時は gaff2 に落ちる。PPI では使わない |
+| `chain_break_a` | 2.0 | 連続残基の C(i)–N(i+1) 距離がこれを超えたら**鎖の切断**とみなし、鎖を分けて終端処理する。**この検査が無いと黙って間違う**: OpenMM の `createStandardBonds` は同じ鎖の連続残基を距離を見ずに繋ぐので、未観測のループを跨いでペプチド結合が張られる（7JQD の A42–A53 で **11.66 Å**、初期 PE 2.58e+05 kJ/mol）。それでも `createSystem` は成功し、最小化で両断片が **1.34 Å** まで引き寄せられる — 折りたたみを縫い合わせた受容体で MD が走り、エラーは一度も出ない。既定 2.0 Å の根拠は、実在のペプチド結合が 1.33 Å、実測した切断が 9.6–14.6 Å で、4 構造（7JQD・7RGP・7RBT・7FIM）で誤検出 0 だったこと。**番号の飛びでは判定しない** — 7RBT の「411→501」は切断ではなくリガンドの残基番号で、番号で判定すると誤検出する |
+| `cap_breaks_within_a` | 10.0 | 切断端がリガンド・結合部位からこの距離以内なら**中性キャップ**（ACE / NME）を置き、超えていれば荷電末端（OXT / NH3+）にする。**荷電末端を結合ポケットの隣に置くと偽の `Anionic` / `Cationic` が出る**ので距離で分ける（実測で GPCR の切断端はペプチドから 4–7 Å、7JQD では 18–20 Å）。既定 10 Å の根拠は、ProLIF の最長カットオフが約 6 Å で、100 ns の側鎖・ループの動きに余裕を見ること。0 にすると常に荷電末端。**キャップの原子は入力 PDB に無い**ので参照座標には使えず、置いた場所は provenance の `prep.conditioning.caps_added` に出る。既存原子と 1.5 Å 以内で重なるときはキャップを置かず荷電末端に落ちる（`cap_fallback_clash`） |
 
 ### `analysis` — 相互作用の検出
 

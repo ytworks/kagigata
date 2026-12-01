@@ -136,7 +136,15 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
         )
         return _pose_for(row, ligand_chains, receptor_chains, system_dir, frame, meta)
 
-    topology, positions, prep_info = prepare_protein(row.pdb_path, config)
+    # **リガンドの鎖を部位の基準として渡す。** 切断端をリガンドの隣で荷電末端に
+    # すると偽の Anionic / Cationic が出る（実測で GPCR の切断端はペプチドから
+    # 4–7 Å）。近い切断だけ中性キャップにする判定に使う（`prep/conditioning.py`）。
+    topology, positions, prep_info = prepare_protein(
+        row.pdb_path,
+        config,
+        site_chains=row.ligand_chains,
+        cofactor_resnames=row.cofactor_resnames,
+    )
     ligand_chains, receptor_chains = resolve_chains(topology, row)
 
     # **原子対応は溶媒化の前に取る。** 溶媒化すると水が加わって原子番号が伸びるが、
