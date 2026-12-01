@@ -647,8 +647,12 @@ def test_a_conect_declared_bond_survives_conditioning(tmp_path: Path) -> None:
     from kagigata.prep.conditioning import condition_pdb
 
     cys = {
-        "N": (0.0, 0.0, 0.0), "CA": (1.45, 0.0, 0.0), "C": (2.0, 1.4, 0.0),
-        "O": (1.3, 2.4, 0.0), "CB": (2.1, -1.2, 0.0), "SG": (3.9, -1.2, 0.0),
+        "N": (0.0, 0.0, 0.0),
+        "CA": (1.45, 0.0, 0.0),
+        "C": (2.0, 1.4, 0.0),
+        "O": (1.3, 2.4, 0.0),
+        "CB": (2.1, -1.2, 0.0),
+        "SG": (3.9, -1.2, 0.0),
     }
     lines: list[str] = []
     serial = 0
