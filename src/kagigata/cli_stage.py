@@ -42,8 +42,24 @@ def stage_group() -> None:
 @click.option(
     "--config", "config_path", default=None, help="設定 YAML。省くと run の解決済み設定。"
 )
+@click.option(
+    "--backend",
+    "backend",
+    type=click.Choice(["cupotential", "openmm"]),
+    default=None,
+    help=(
+        "バックエンドを上書きする。**親がプラグインの落ちたジョブを "
+        "stock でやり直すときだけ渡す。** 省くと設定の値。"
+    ),
+)
 @click.pass_context
-def stage_md_run(ctx: click.Context, output_dir: str, job_id: str, config_path: str | None) -> None:
+def stage_md_run(
+    ctx: click.Context,
+    output_dir: str,
+    job_id: str,
+    config_path: str | None,
+    backend: str | None,
+) -> None:
     """MD の 1 ジョブ（1 ポーズ × 1 レプリカ）を走らせる。
 
     `job.json` の `completed_ns` から再開する。SIGTERM を受けるとチェックポイントを
@@ -59,7 +75,10 @@ def stage_md_run(ctx: click.Context, output_dir: str, job_id: str, config_path: 
     # 既定は run ディレクトリの解決済み設定。ジョブごとに設定が変わらないことが
     # 再現性の前提なので、`--config` は明示的に上書きしたいときだけ使う。
     resolved = config_path or (str(run_dir.config_path) if run_dir.config_path.exists() else None)
-    config = load_config(resolved, {})
+    # **バックエンドの上書きは設定の層で渡す。** こうしておけば、やり直した
+    # ジョブの `resolved_config` と記録が実際に走った構成と一致する。
+    overrides = {"md": {"backend": backend}} if backend else {}
+    config = load_config(resolved, overrides)
     try:
         payload = run_md_job(output_dir, job_id, config)
     except JobInterrupted as interrupted:

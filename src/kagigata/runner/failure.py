@@ -42,6 +42,19 @@ CUDA_FAILURE_SIGNATURES = (
 )
 
 
+def log_has_cuda_failure(path: Any, limit: int = 20000) -> bool:
+    """ジョブのログの末尾に CUDA の失敗の署名があるか。
+
+    **スーパーバイザがバックエンドを切り替える判断に使う。** 分類と同じ署名を
+    引くので、「落ち方の判定」が 1 か所で済む。
+    """
+    try:
+        text = Path(str(path)).read_text(encoding="utf-8", errors="replace")[-limit:]
+    except OSError:
+        return False
+    return any(signature in text for signature in CUDA_FAILURE_SIGNATURES)
+
+
 def _no_inputs_error(row: Row, md_summary: dict[str, Any]) -> PipelineError:
     """解析できる軌道が無いときのエラー。**理由で分類する。**
 

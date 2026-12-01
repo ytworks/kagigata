@@ -180,6 +180,28 @@ EXAMPLES: dict[str, SmallMoleculeExample | PpiExample] = {
         ),
         expected="Bak Leu78 / Ile81 / Ile85 の疎水サブサイト。Asp83-Arg139 の塩橋",
     ),
+    "7jqd": PpiExample(
+        name="7jqd",
+        pdb_id="7JQD",
+        ligand_chains=("B",),
+        receptor_chains=("A",),
+        # **キャップを残す。** 落とすと C 末端が COO- になり、ペプチドの
+        # 電荷が 1 変わって力場テンプレートにも当たらない。
+        keep_hetatms=("NH2",),
+        note=(
+            "PAC1R 細胞外ドメイン（鎖 A）- ペプチド拮抗薬 Peptide-43（鎖 B、"
+            "38 残基、C 末端アミド）。X 線 2.70 Å。**鎖 A は A43-A52 が未観測**で、"
+            "A42.C-A53.N が 11.66 Å 離れている（調製が鎖を分ける。切断端は"
+            "ペプチドから 18-20 Å なので荷電末端になる）。ジスルフィドは 5 本"
+            "（A34-A63 / A54-A97 / A77-A113 / B1-B5 / B14-B27）。"
+            "MD_NS と REPLICAS を空にしてあるのは、既定（100 ns x 1）で流し、"
+            "試走では --ns で上書きできるようにするため"
+        ),
+        expected=(
+            "ペプチドの N 末端側ループ（Cys1-Cys5）と ECD 溝の接触が core。"
+            "未観測の A43-A52 の領域は「接触が無い」ではなく「測れない」"
+        ),
+    ),
     "glp1r_tirzepatide": PpiExample(
         name="glp1r_tirzepatide",
         pdb_id="7RGP",

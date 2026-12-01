@@ -388,20 +388,41 @@ capping group?` で、PPI 経路ではこれが `code="unexpected"` になって
 入力 PDB に無いので検索クエリの点にはならず、その残基の行には
 `chain_break_terminus` の印が付く。
 
-### 期待値は **MD の前に** 構造から固定した
+### 検証計画: 系ごとの期待値と、その出所
 
-文献のホットスポットではなく、**入力の構造の界面接触**から導いた
-（`scripts/compare_validation.py`）。重原子対 < 4.0 Å を数え、極性対 < 3.5 Å を
-両側の原子名つきで取り、上位を基準にした。結果を見てから基準が動くのを防ぐため。
+**期待値は MD の前に、入力の構造から導いて固定した。** 文献のホットスポットでは
+ない。導出は `scripts/interface_contacts.py` にあり、誰でも同じ数字を出せる:
 
-| 系 | リガンド側で最も埋没（接触原子対） | 固定した必須条件 |
-|---|---|---|
-| 7RGP | **Glu3 (29)** / Trp25 (17) / Gln19 (14) | Glu3 – Arg190 側鎖 |
-| 7RBT | **Gln19 (22)** / Phe6 (15) / Glu3 (15) | Glu3 – Tyr145 OH / Arg183 |
+    python scripts/interface_contacts.py examples/7jqd/complex.pdb A B
+    python scripts/interface_contacts.py examples/glp1r_tirzepatide/complex.pdb R P
+    python scripts/interface_contacts.py examples/gipr_tirzepatide/complex.pdb R P
+
+出すのは (1) 残基対ごとの重原子接触の数（< 4.0 Å）、(2) リガンド側残基の埋没度
+（接触原子対の数）、(3) 極性対（N/O–N/O が < 3.5 Å）を**両側の原子名つき**で。
+判定の規則は「**リガンド側で最も埋没した上位 2 残基を必須**にし、両側を名指しする」
+（片側だけの基準は別の残基でも当たる。barnase で Trp23 の条件が Lys8 で通った
+実例がある）。基準は `scripts/compare_validation.py` にコードとして入っている。
+
+**系ごとに条件の数も中身も違う。** 界面の作りが違うので同じ形にはならない。
+違いが見えるように全部並べる:
+
+| 系 | リガンド側の埋没度（上位） | 必須 | 注目 |
+|---|---|---|---|
+| 7JQD（PAC1R ECD） | Arg8 **23** / Phe7 **22** / Asp12 18 / Trp35 17 | ① Arg8 – Asp24 の側鎖カルボキシラート（OD1 または OD2）② Phe7 の疎水・芳香 | Asp12 – Ser23 OG の H 結合 / Trp35 – Phe110（残基対の接触数 1 位、14） |
+| 7RGP（GLP-1R） | Glu3 **29** / Trp25 **17** / Gln19 14 / Tyr1 10 | ① Glu3 側鎖（OE1/OE2）– Arg190 ② Trp25 – His212 の疎水・芳香（残基対の接触数 1 位、16） | Glu3 – Tyr148 OH / Gln19 – Val30・Thr35 |
+| 7RBT（GIPR） | Gln19 **22** / Phe6 15 / Glu3 15 / Tyr1 14 | ① Glu3 側鎖 – Tyr145 OH または Arg183 ② Gln19 側鎖（OE1/NE2）– Gln30・Thr31・Ala32 | Phe6 – Tyr141 の芳香接触 |
+
+どの系も `frame_verdict` が GREEN か AMBER であることを条件に入れている
+（RED だと検索クエリの点が全部落ちるので、座標の品質が条件になる）。
 
 **同じペプチドが両受容体で保存された相手を掴む。** GLP-1R の Arg190 / Tyr148 に
 対応するのが GIPR の Arg183 / Tyr145 で、どちらもチルゼパチドの Glu3 を受ける。
-片方だけに出る接触が受容体選択性の候補になる。
+だから GIPR 側の必須①は「Tyr145 OH または Arg183」と**どちらかで足りる**形に
+してある（番号が受容体で違うため）。片方だけに出る接触が受容体選択性の候補になる。
+
+**この基準で測れないこと。** これは「観測済みの界面を MD と解析が保つか」の検査で
+あって、新しい接触を当てる検査ではない。未観測の領域（下記）の接触は、そもそも
+基準に入れられない。
 
 ### 残る限界（この 2 系について）
 

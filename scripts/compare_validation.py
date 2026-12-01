@@ -472,11 +472,60 @@ EXPECTATIONS: dict[str, Expectation] = {
         notes=("剛直な界面なので frame_verdict の閾値の判断材料になる",),
     ),
     # ------------------------------------------------------------------
-    # 2026-12-01 に足した 2 系。**期待値は入力の構造から導いた**（文献の
+    # 2026-12-01 に足した 3 系。**期待値は入力の構造から導いた**（文献の
     # ホットスポットではない）。MD を流す前に界面の重原子接触（< 4.0 Å）と
     # 極性対（< 3.5 Å）を数えて上位を固定してある（導出は
     # `docs/validation.md`）。結果を見てから動かさないために先に書く。
     # ------------------------------------------------------------------
+    "7jqd": Expectation(
+        run_name="7jqd",
+        description="PAC1R ECD - ペプチド拮抗薬 Peptide-43。結晶の界面接触を回復するか",
+        must=(
+            Criterion(
+                # 結晶で最も埋没しているリガンド残基（接触原子対 23）。
+                # **両側を名指しする** — Asp24 の側鎖カルボキシラートと
+                # Arg8 のグアニジニウムの対で、主鎖接触では当たりにしない。
+                label="Peptide-43 Arg8 - PAC1R Asp24 の側鎖イオン性接触",
+                side="ligand",
+                resseq=8,
+                resname="ARG",
+                counterpart_resseq=24,
+                counterpart_resname="ASP",
+                counterpart_atoms_any=("OD1", "OD2"),
+            ),
+            Criterion(
+                # 2 番目に埋没（22）。Phe110 / Tyr109 の芳香箱に入る。
+                label="Peptide-43 Phe7 の疎水・芳香（Phe110 / Tyr109 の箱）",
+                side="ligand",
+                resseq=7,
+                resname="PHE",
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe", "Aromatic"),
+            ),
+        ),
+        watch=(
+            Criterion(
+                label="Peptide-43 Asp12 - PAC1R Ser23 OG の H 結合",
+                side="ligand",
+                resseq=12,
+                resname="ASP",
+                counterpart_resseq=23,
+                counterpart_resname="SER",
+            ),
+            Criterion(
+                label="Peptide-43 Trp35 - PAC1R Phe110 の芳香接触（結晶の接触数 1 位）",
+                side="ligand",
+                resseq=35,
+                resname="TRP",
+                counterpart_resseq=110,
+                counterpart_resname="PHE",
+            ),
+        ),
+        frame_verdicts=("GREEN", "AMBER"),
+        notes=(
+            "鎖 A の A43-A52 は未観測。**その領域の接触は「無い」ではなく「測れない」**",
+            "C 末端アミドキャップ（B39 NH2）は鎖 A から 9.83 Å で接触を作らない",
+        ),
+    ),
     "glp1r_tirzepatide": Expectation(
         run_name="glp1r_tirzepatide",
         description="GLP-1R - チルゼパチド（膜系）。結晶の界面接触を回復するか",
@@ -491,6 +540,18 @@ EXPECTATIONS: dict[str, Expectation] = {
                 atoms_any=("OE1", "OE2"),
                 counterpart_resseq=190,
                 counterpart_resname="ARG",
+            ),
+            Criterion(
+                # 2 番目に埋没（接触原子対 17）。His212 との対は結晶の接触数 1 位
+                # （16 対）。**両側を名指しする** — 疎水・芳香の接触であって、
+                # 主鎖の水素結合で当たりにしない。
+                label="チルゼパチド Trp25 - GLP-1R His212 の疎水・芳香",
+                side="ligand",
+                resseq=25,
+                resname="TRP",
+                counterpart_resseq=212,
+                counterpart_resname="HIS",
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe", "Aromatic"),
             ),
         ),
         watch=(
@@ -543,14 +604,19 @@ EXPECTATIONS: dict[str, Expectation] = {
                 atoms_any=("OE1", "OE2"),
                 counterpart_resseqs=(145, 183),
             ),
-        ),
-        watch=(
             Criterion(
-                label="チルゼパチド Gln19 の極性接触（結晶で最も埋没、22 対）",
+                # **結晶で最も埋没したリガンド残基**（接触原子対 22）。側鎖アミドが
+                # ECD 側の主鎖（Gln30 / Thr31 / Ala32）と極性接触を作る。
+                # 7JQD と同じ規則（上位 2 残基を必須）に揃えてある。
+                label="チルゼパチド Gln19 の側鎖極性接触（ECD 側、最も埋没）",
                 side="ligand",
                 resseq=19,
                 resname="GLN",
+                atoms_any=("OE1", "NE2"),
+                counterpart_resseqs=(30, 31, 32),
             ),
+        ),
+        watch=(
             Criterion(
                 label="チルゼパチド Phe6 - GIPR Tyr141 の芳香接触",
                 side="ligand",

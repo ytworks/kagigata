@@ -36,6 +36,7 @@ from ..config.schema import Config
 from ..errors import ErrorCode, ResourceRefused
 from ..files import free_disk_gb
 from ..gpu import PooledGpu, check_pool_is_free, mps_daemon_reachable
+from .failure import log_has_cuda_failure
 from .jobs import (  # 従来どおりここから import できるよう再公開する
     HEARTBEAT_STALE_SECONDS,
     JobState,
@@ -91,6 +92,8 @@ class Supervisor:
         self._cancel_path = run_dir / CANCEL_NAME
         #: 一度やり直したジョブ。**同じジョブは 1 回しかやり直さない**。
         self._retried: set[str] = set()
+        #: プラグインが落ちたので stock でやり直すジョブ。
+        self._fallback_to_stock: set[str] = set()
         #: ジョブが落ちた GPU の UUID。やり直しを同じ GPU に投げ返さないため。
         self._avoid_gpus: set[str] = set()
 
@@ -173,6 +176,21 @@ class Supervisor:
                         done.append(entry.job.job_id)
                     elif outcome == JobState.INTERRUPTED:
                         interrupted.append(entry.job.job_id)
+                    elif self._should_fall_back_to_stock(entry):
+                        # **プラグインが落ちたなら stock でやり直す。**
+                        self._fallback_to_stock.add(entry.job.job_id)
+                        jsonio.progress(
+                            "md_backend_fallback",
+                            job=entry.job.job_id,
+                            returncode=code,
+                            note=(
+                                "cuPotential のカーネルが落ちたので stock OpenMM で"
+                                "やり直す。**これは科学的な結論ではない**（同じ系が"
+                                "stock では完走する）。使ったバックエンドは"
+                                "`md_result.json` の backend に記録される"
+                            ),
+                        )
+                        queue.insert(0, entry.job)
                     elif self._should_retry_elsewhere(entry, running):
                         # **別の GPU で 1 回やり直す**（計画 §8.2）。
                         self._retried.add(entry.job.job_id)
@@ -267,6 +285,8 @@ class Supervisor:
             "--job-id",
             job.job_id,
         ]
+        if job.job_id in self._fallback_to_stock:
+            command += ["--backend", "openmm"]
         log = job.log_path.open("ab")
         log.write(
             f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} "
@@ -293,6 +313,30 @@ class Supervisor:
             "md_start", job=job.job_id, gpu=slot.gpu.uuid, pid=process.pid, ns=job.target_ns
         )
         return Running(job=job, slot=slot, process=process, log=log)
+
+    def _should_fall_back_to_stock(self, entry: Running) -> bool:
+        """プラグインのカーネルが落ちたジョブを **stock OpenMM で 1 回やり直す**か。
+
+        **プラグインは直列化できないので、落ち方がプロセスの異常終了になる。**
+        実測で踏んだ症状: 222,039 原子の膜系で
+        `CudaNonbondedKernels.cu: unspecified launch failure` のあと
+        `terminate called after throwing ... CUDA_ERROR_LAUNCH_FAILED (719)` で
+        プロセスが abort した。C++ のデストラクタから投げるので、子プロセスの
+        Python では捕まえられない。したがって**親が落ち方を見てやり直す**しかない。
+
+        同じ系が stock では完走する（35,208 原子の膜系はプラグインでも完走するので、
+        「膜だから駄目」ではない）。**どこで駄目になるかを事前に当てる安価な検査は
+        無い**ので（別 GPU でのやり直しと同じ事情）、落ちてから切り替える。
+
+        1 回だけ。設定が既に stock ならやり直さない。
+        """
+        if self._stopping:
+            return False
+        if entry.job.job_id in self._fallback_to_stock:
+            return False
+        if self.config.md.backend != "cupotential":
+            return False
+        return log_has_cuda_failure(entry.job.log_path)
 
     def _should_retry_elsewhere(self, entry: Running, running: list[Running]) -> bool:
         """失敗したジョブを**別の GPU で 1 回だけ**やり直すか。
