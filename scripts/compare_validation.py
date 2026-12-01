@@ -810,18 +810,26 @@ def main() -> int:
     failures: list[str] = []
     missing: list[str] = []
     for run_dir in run_dirs:
-        name = resolve_name(run_dir.name)
-        expectation = EXPECTATIONS.get(name)
-        print(f"\n===== {name}: {expectation.description if expectation else '期待値が未登録'}")
-        if expectation is None:
-            print("  期待値が登録されていない（scripts/compare_validation.py に足すこと）")
-            continue
         csvs = find_csvs(run_dir)
         if not csvs:
+            name = resolve_name(run_dir.name)
             missing.append(name)
-            print("  出力がまだ無い")
+            print(f"\n===== {name}: 出力がまだ無い")
             continue
         for row_id, csv_path in csvs:
+            # **期待値は行の ID で引く。** run ディレクトリの名前は手で付けるので
+            # 当てにならない（`runs/glp1r-v4` は `glp1r_tirzepatide` に当たらず
+            # 「期待値が未登録」になった）。1 つの run に複数行あるときは行ごとに
+            # 違う期待値が要るので、ディレクトリ名は後ろの手段にする。
+            name = resolve_name(row_id)
+            expectation = EXPECTATIONS.get(name)
+            if expectation is None:
+                name = resolve_name(run_dir.name)
+                expectation = EXPECTATIONS.get(name)
+            print(f"\n===== {name}: {expectation.description if expectation else '期待値が未登録'}")
+            if expectation is None:
+                print("  期待値が登録されていない（scripts/compare_validation.py に足すこと）")
+                continue
             rows = read_rows(csv_path)
             ok, lines = check(expectation, rows)
             print(f"  [{row_id}] {csv_path}")
