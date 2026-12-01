@@ -179,9 +179,11 @@ class _PbcCorrectedXTCReporter:
         #: **ここに入らない分子は触らない。** 書き出さないので座標は使われない。
         needed = {int(index) for index in self._subset} | {int(index) for index in self._ligand}
         # 受容体 = 部分集合のうちリガンドでないもの。重心の基準にする。
+        # **集合は内包の外で作る。** 中に書くと要素ごとに作り直す（実測 0.06 秒 →
+        # 0.0008 秒。1 回なので害は小さいが、意図した書き方ではない）。
+        ligand_set = {int(index) for index in self._ligand}
         self._receptor = np.array(
-            [index for index in self._subset if index not in set(self._ligand.tolist())],
-            dtype=int,
+            [index for index in self._subset if int(index) not in ligand_set], dtype=int
         )
         # **書き出す分子だけを連結し直す。** 全分子を毎フレーム辿ると、膜系では
         # 水数万分子・脂質数百分子の幅優先探索が積分より高くつく（実測で本番の
