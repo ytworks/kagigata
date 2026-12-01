@@ -43,6 +43,18 @@ class SmallMoleculePrepError(KagigataError):
     """低分子の頭部で止まった。"""
 
 
+def _site_points(row: SmallMoleculeRow) -> tuple[tuple[float, float, float], ...]:
+    """鎖の切断端を中性キャップにするかの判定に使う部位の基準。
+
+    低分子では配位子が入力 PDB に無いので、ドッキングボックスの中心を使う。
+
+    **`prepare_protein` を呼ぶ入口が 2 つある**（`prepare_poses` と
+    `build_pose_system`）。片方だけに渡すとトポロジが黙って違うものになるので、
+    基準は 1 か所で決めて両方から引く。
+    """
+    return (row.box.center,)
+
+
 def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) -> list[PoseSpec]:
     """1 行から `PoseSpec` を `top_n` 個まで作る。
 
@@ -59,7 +71,12 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
     pose_root = Path(pose_root)
     seed = seed_for(config.seed, row.row_id, 0, 0, stage="dock")
 
-    topology, positions, prep_info = prepare_protein(row.pdb_path, config)
+    topology, positions, prep_info = prepare_protein(
+        row.pdb_path,
+        config,
+        site_points=_site_points(row),
+        cofactor_resnames=row.cofactor_resnames,
+    )
     receptor_pdbqt, receptor_info = prepare_receptor_pdbqt(topology, positions, config)
 
     # 受容体の PDBQT はファイルで渡す（Vina の `set_receptor` がパスを取る）。
@@ -132,7 +149,12 @@ def _build_pose(
     anchor = pose_coordinates(pose.pose.pdbqt)
     # **鎖は調製後の構造から決める。** 再開の経路でも同じ答えが要るので、
     # 系を読み直すより軽い `prepare_protein` のトポロジで決める。
-    receptor_topology, receptor_positions, prep_again = prepare_protein(row.pdb_path, config)
+    receptor_topology, receptor_positions, prep_again = prepare_protein(
+        row.pdb_path,
+        config,
+        site_points=_site_points(row),
+        cofactor_resnames=row.cofactor_resnames,
+    )
     receptor_chains = _receptor_chains(row, receptor_topology)
 
     if (system_dir / META_JSON).exists() and (system_dir / FRAME_JSON).exists():

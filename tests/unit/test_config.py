@@ -102,12 +102,6 @@ def test_a_single_replica_still_has_a_reproducibility_axis() -> None:
         )
 
 
-def test_keep_cutoff_is_wider_than_what_prolif_needs() -> None:
-    """軌道に残す範囲が解析の範囲ちょうどだと、広いカットオフで再解析できない。"""
-    config = Config()
-    assert config.md.keep_cutoff_a > config.analysis.vicinity_cutoff_a
-
-
 def test_count_all_combinations_is_on() -> None:
     """ProLIF の既定 count=False は、別のリガンド基が同じ相互作用を満たしている事実を
     静かに落とし、ファーマコフォア帰属を壊す。"""

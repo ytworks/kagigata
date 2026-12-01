@@ -392,6 +392,41 @@ def test_chains_that_do_not_touch_are_refused(tmp_path: Path) -> None:
     assert str(MIN_INTERFACE_CONTACTS) in issue.message
 
 
+def test_a_chain_break_is_reported_before_the_md(tmp_path: Path) -> None:
+    """**100 ns の MD の後に「鎖が切れていた」と気付かせない。**
+
+    調製は切断を扱える（鎖を分けて終端処理する）ので警告に留める。ただし
+    「未観測の領域の接触は測れない」ことは結果の読み方を変えるので、入口で言う。
+    """
+    lines = [
+        line
+        for line in TOUCHING.read_text(encoding="utf-8").splitlines(keepends=True)
+        if line.startswith(("ATOM  ", "HETATM"))
+        and not (line[21] == "B" and int(line[22:26]) in {10, 11, 12, 13})
+    ]
+    gapped = tmp_path / "gapped.pdb"
+    gapped.write_text("".join(lines) + "END\n", encoding="utf-8")
+
+    report = validate_file(write_csv(tmp_path / "in.csv", [ppi_row(PDB=str(gapped))]), "ppi")
+    assert report.ok, "切断は拒否ではなく警告"
+    issue = next(i for i in report.warnings if "切れている" in i.message)
+    assert "B:SER9" in issue.message and "B:ALA14" in issue.message
+    assert "キャップ" in issue.message or "荷電末端" in issue.message
+
+    strict = validate_file(
+        write_csv(tmp_path / "in2.csv", [ppi_row(PDB=str(gapped))]), "ppi", strict=True
+    )
+    assert not strict.ok
+
+
+def test_residues_that_will_be_dropped_are_reported(tmp_path: Path) -> None:
+    """落とす残基を入口で名指しする。`COFACTOR` に書けば残ることも言う。"""
+    report = validate_file(
+        write_csv(tmp_path / "in.csv", [ppi_row(PDB=str(WITH_METAL), LIGAND_CHAINS="A")]), "ppi"
+    )
+    assert any("ZN" in i.message and "落とす" in i.message for i in report.warnings)
+
+
 def test_same_chain_on_both_sides_is_refused(tmp_path: Path) -> None:
     report = validate_file(
         write_csv(tmp_path / "in.csv", [ppi_row(LIGAND_CHAINS="A,B", RECEPTOR_CHAINS="B")]),

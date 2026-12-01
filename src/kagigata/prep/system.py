@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,23 +43,152 @@ class BuiltSystem:
     provenance: dict[str, Any] = field(default_factory=dict)
 
 
-def prepare_protein(pdb_path: str | Path, config: Config) -> tuple[Any, Any, dict[str, Any]]:
+def _survey_unobserved_residues(pdb_path: str | Path) -> list[dict[str, Any]]:
+    """入力が「宣言しているが観測されていない」と言う残基。
+
+    **整形前の入力に対して数える。** 整形後のテキストでは鎖を切断で分けている
+    ので、同じ鎖 ID の断片が 2 本以上になり、PDBFixer の SEQRES 突き合わせが
+    先頭の断片だけを見て**観測済みの残基まで「未観測」に数える**（実測: 30 残基の
+    鎖を 9+17 に分けると、残り 21 残基が欠損として出た）。
+
+    読めなければ空で返す。これは記録であって、調製の成否ではない。
+    """
+    from pdbfixer import PDBFixer
+
+    try:
+        survey = PDBFixer(filename=str(pdb_path))
+        survey.findMissingResidues()
+    except Exception:
+        return []
+    return _describe_missing_residues(survey)
+
+
+def _describe_missing_residues(fixer: Any) -> list[dict[str, Any]]:
+    """`findMissingResidues` が見つけた未観測の残基を読める形にする。
+
+    **建てないが、見つけたことは記録する。** 入力に SEQRES が無ければ空になる
+    （PDBFixer は配列の宣言と観測を比べるため）。
+    """
+    chains = list(fixer.topology.chains())
+    records: list[dict[str, Any]] = []
+    for (chain_index, residue_index), names in sorted(fixer.missingResidues.items()):
+        chain = chains[chain_index]
+        residues = list(chain.residues())
+        if residue_index > 0 and residue_index <= len(residues):
+            previous = residues[residue_index - 1]
+            after = f"{chain.id}:{previous.name}{previous.id}"
+        else:
+            after = f"{chain.id}: 鎖の先頭"
+        records.append(
+            {
+                "chain": chain.id,
+                "after": after,
+                "n_residues": len(names),
+                "residues": list(names),
+            }
+        )
+    return records
+
+
+def _disulfide_labels(topology: Any) -> list[str]:
+    """張られたジスルフィドの一覧。
+
+    **「S-S が無い」と「S-S を確かめていない」を区別できるようにする。**
+    OpenMM は SG–SG 距離から自動で張るので、ここは結果の記録である。
+    """
+    labels: list[str] = []
+    for first, second in topology.bonds():
+        if first.name == "SG" and second.name == "SG":
+            pair = (
+                f"{first.residue.chain.id}:{first.residue.name}{first.residue.id}",
+                f"{second.residue.chain.id}:{second.residue.name}{second.residue.id}",
+            )
+            labels.append(" - ".join(sorted(pair)))
+    return sorted(labels)
+
+
+def _solvate_or_name_the_failure(call: Any, *args: Any, **kwargs: Any) -> Any:
+    """力場が絡む呼び出しを `SYSTEM_BUILD_FAILED` に包む。
+
+    **包まないと「どの残基が当たらなかったか」が利用者に届かない。** OpenMM の
+    素の `ValueError` は `runner/pipeline.py` の `except Exception` に落ち、
+    `code="unexpected"` ＋「`--debug` を付けて再実行して報告すること」になる。
+    当たらなかった残基名は例外の本文にしか無いので、それを運ぶ。
+
+    `addSolvent` / `addMembrane` も包むのは、中和イオンの数を決めるために
+    **溶質のテンプレートを引く**ので、`createSystem` より先にここで落ちるため。
+    """
+    try:
+        return call(*args, **kwargs)
+    except Exception as error:
+        raise SystemBuildError(
+            ErrorCode.SYSTEM_BUILD_FAILED,
+            f"力場を割り当てられない: {type(error).__name__}: {error}",
+            "当たらなかった残基を入力から除くか、COFACTOR 列で明示すること。"
+            "キャップ残基（ACE / NME / NH2）と鎖の切断の扱いは "
+            "provenance の prep.conditioning に出る",
+        ) from error
+
+
+def prepare_protein(
+    pdb_path: str | Path,
+    config: Config,
+    *,
+    site_chains: Sequence[str] = (),
+    site_points: Sequence[Sequence[float]] = (),
+    cofactor_resnames: Sequence[str] = (),
+) -> tuple[Any, Any, dict[str, Any]]:
     """PDBFixer で水素を付け、欠けた原子を補う。
 
     **pH は仮定である。** 値と、滴定可能な結合サイト残基を記録する。
+
+    **入力は `prep/conditioning.py` で整えてから渡す。** 鎖の切断を分割し、
+    キャップ残基を残し、力場に無い残基を落とす。整形しないと (a) 未観測の
+    欠損に 11.66 Å のペプチド結合が張られたまま無言で通り、(b) C 末端アミドが
+    消えて力場テンプレートに当たらない（どちらも実測。あちらの docstring に経緯）。
+
+    **未観測の残基は建てない**（オーナー判断 2026-12-01）。`findMissingResidues`
+    の結果は provenance に記録してから捨てる。座標を発明するより、測れていない
+    ことを言う。
+
+    `site_chains` / `site_points` は切断端を中性キャップにするかの判定に使う
+    基準で、**同じ入力に対してはどの入口からでも同じものを渡すこと**。
     """
-    from openmm import app
+    import io
+
     from pdbfixer import PDBFixer
 
-    fixer = PDBFixer(filename=str(pdb_path))
-    fixer.findMissingResidues()
-    fixer.findNonstandardResidues()
-    fixer.replaceNonstandardResidues()
-    fixer.findMissingAtoms()
-    fixer.addMissingAtoms()
-    fixer.addMissingHydrogens(config.prep.ph)
-    if not config.prep.keep_waters:
-        fixer.removeHeterogens(keepWater=False)
+    from .conditioning import condition_pdb
+
+    conditioned = condition_pdb(
+        pdb_path,
+        config,
+        site_chains=site_chains,
+        site_points=site_points,
+        cofactor_resnames=cofactor_resnames,
+    )
+    not_built = _survey_unobserved_residues(pdb_path)
+    try:
+        fixer = PDBFixer(pdbfile=io.StringIO(conditioned.text))
+        fixer.findMissingResidues()
+        fixer.missingResidues = {}
+        fixer.findNonstandardResidues()
+        replaced = sorted(
+            f"{residue.chain.id}:{residue.name}{residue.id} -> {new_name}"
+            for residue, new_name in fixer.nonstandardResidues
+        )
+        fixer.replaceNonstandardResidues()
+        fixer.findMissingAtoms()
+        fixer.addMissingAtoms()
+        fixer.addMissingHydrogens(config.prep.ph)
+    except Exception as error:
+        raise SystemBuildError(
+            ErrorCode.SYSTEM_BUILD_FAILED,
+            f"{Path(pdb_path).name} を調製できない: {type(error).__name__}: {error}",
+            "入力 PDB の残基が力場で扱えるか確かめること（非標準残基・補因子・"
+            "金属は COFACTOR 列で明示しない限り落とす）。鎖の切断とキャップの"
+            "扱いは provenance の prep.conditioning に出る",
+        ) from error
 
     titratable = sorted(
         {
@@ -72,12 +202,15 @@ def prepare_protein(pdb_path: str | Path, config: Config) -> tuple[Any, Any, dic
         "keep_waters": config.prep.keep_waters,
         "n_titratable_residues": len(titratable),
         "titratable_residues": titratable[:50],
+        "conditioning": conditioned.as_record(),
+        "residues_not_built": not_built,
+        "nonstandard_replaced": replaced,
+        "disulfides": _disulfide_labels(fixer.topology),
         "note": (
             "プロトン化は結果ではなく仮定。His の誤りやタウトマーの誤りは "
             "Donor と Acceptor を反転させ、他のあらゆる誤差源を支配する"
         ),
     }
-    _ = app  # import の意図を明示（PDBFixer の topology は app の型）
     return fixer.topology, fixer.positions, provenance
 
 
@@ -141,7 +274,8 @@ def build_system(
 
     if config.membrane.enabled:
         # **膜は箱を直方体にする。** 立方体のパディングは使えない。
-        modeller.addMembrane(
+        _solvate_or_name_the_failure(
+            modeller.addMembrane,
             forcefield,
             lipidType=config.membrane.lipid,
             minimumPadding=config.membrane.padding_nm * unit.nanometer,
@@ -162,7 +296,8 @@ def build_system(
             ),
         }
     else:
-        modeller.addSolvent(
+        _solvate_or_name_the_failure(
+            modeller.addSolvent,
             forcefield,
             padding=config.md.padding_a / 10.0 * unit.nanometer,
             ionicStrength=config.md.salt_molar * unit.molar,
@@ -174,7 +309,8 @@ def build_system(
             "salt_molar": config.md.salt_molar,
         }
 
-    system = forcefield.createSystem(
+    system = _solvate_or_name_the_failure(
+        forcefield.createSystem,
         modeller.topology,
         nonbondedMethod=app.PME,
         nonbondedCutoff=1.0 * unit.nanometer,

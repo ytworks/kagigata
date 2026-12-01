@@ -501,7 +501,18 @@ def analyze(
     )
     # **run の一覧も渡す。** 補完の判定に「対応表に裏づけられた run」を
     # 選ぶため（先頭レプリカの形式で結果が変わってはいけない）。
-    annotate(ranked, shared_core, diagnostics, runs[0], _chain_of, _element_of, runs)
+    # **切断の閾値を渡す。** 人工末端の印を調製と同じ基準で付けるため
+    # （既定値で代用すると、閾値を変えた run で印と実際の分割が食い違う）。
+    annotate(
+        ranked,
+        shared_core,
+        diagnostics,
+        runs[0],
+        _chain_of,
+        _element_of,
+        runs,
+        chain_break_a=config.prep.chain_break_a,
+    )
     return AnalyzeResult(
         ranked=ranked,
         frame_diagnostics=diagnostics,

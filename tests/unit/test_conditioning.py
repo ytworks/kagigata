@@ -1,0 +1,453 @@
+"""入力 PDB の整形（`prep/conditioning.py`）。
+
+守っているのは**実測した 2 つの「黙って間違う」経路**である。
+
+1. 未観測の欠損に力場がペプチド結合を捏造する。OpenMM の
+   `createStandardBonds` は同じ鎖の連続残基を距離を見ずに繋ぐ。下のフィクスチャ
+   （4INS 鎖 B から残基 10–13 を落としたもの）で、6.22 Å 離れた C–N に結合が
+   張られ、最小化で **1.34 Å** まで引き寄せられる（切断を検出すれば 2.88 Å で
+   開いたまま）。`createSystem` は成功し、**エラーは一度も出ない。**
+2. C 末端アミドキャップが `removeHeterogens` で消え、消えた残基に OXT が
+   付かないので力場テンプレートに当たらない。
+
+フィクスチャは実在の構造（4INS 鎖 A+B）から残基を**削って**作る。合成した
+主鎖は幾何が嘘になるので、キャップの位置を検査できない。
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from kagigata.config.schema import Config
+from kagigata.prep import conditioning
+from kagigata.prep.conditioning import (
+    condition_pdb,
+    dihedral,
+    find_chain_breaks,
+    keepable_residue_names,
+    parse_residues,
+    place_atom,
+)
+
+DATA = Path(__file__).parent.parent / "data"
+COMPLEX = DATA / "complex_touching.pdb"
+WITH_METAL = DATA / "with_metal.pdb"
+
+#: 部位の基準として「絶対に遠い」点。切断を荷電末端の経路に送る。
+FAR_AWAY = ((1000.0, 1000.0, 1000.0),)
+
+
+def coordinate_lines(path: Path) -> list[str]:
+    return [
+        line
+        for line in path.read_text(encoding="utf-8").splitlines(keepends=True)
+        if line.startswith(("ATOM  ", "HETATM"))
+    ]
+
+
+def write_pdb(path: Path, lines: list[str]) -> Path:
+    path.write_text("".join(lines) + "END\n", encoding="utf-8")
+    return path
+
+
+def without_residues(lines: list[str], chain: str, seqs: set[int]) -> list[str]:
+    """`chain` の残基番号 `seqs` を落とす（= 未観測の領域を作る）。"""
+    return [line for line in lines if not (line[21] == chain and int(line[22:26]) in seqs)]
+
+
+def gapped(
+    tmp_path: Path, chain: str = "B", seqs: frozenset[int] = frozenset({10, 11, 12, 13})
+) -> Path:
+    """鎖の内部に未観測の領域がある PDB。"""
+    return write_pdb(
+        tmp_path / "gapped.pdb", without_residues(coordinate_lines(COMPLEX), chain, set(seqs))
+    )
+
+
+def residue_atoms(path: Path, chain: str, seq: int) -> dict[str, np.ndarray]:
+    residues, _ = parse_residues(path.read_text(encoding="utf-8").splitlines(keepends=True))
+    for residue in residues:
+        if residue.chain == chain and residue.seq == seq:
+            return residue.atoms
+    raise AssertionError(f"{chain}{seq} が無い")
+
+
+def test_the_geometry_helper_reproduces_a_real_peptide_nitrogen() -> None:
+    """`place_atom` が実在の次残基の N を再現する。
+
+    **キャップの位置はここでしか検査できない。** 力場のテンプレート照合は
+    結合シグネチャで通るので、座標が数 Å ずれていても `createSystem` は成功する。
+    実際、法線の向きを間違えた最初の実装は**全てのキャップを 2.45 Å ずらした
+    まま `createSystem` を通した**。
+
+    上限 0.35 Å の根拠: 内部座標を実測値で与えた往復は誤差 0.0000 Å で、
+    残るずれは理想値（1.329 Å / 116.2°）と実在の構造の差。4INS 鎖 A の全ての
+    連続残基で最大 0.250 Å。最小化で緩む大きさであり、2 Å 台の誤りとは桁が違う。
+    """
+    residues, _ = parse_residues(COMPLEX.read_text(encoding="utf-8").splitlines(keepends=True))
+    chain_a = [item for item in residues if item.chain == "A"]
+    worst = 0.0
+    for left, right in itertools.pairwise(chain_a):
+        if not {"N", "CA", "C", "O"} <= set(left.atoms) or "N" not in right.atoms:
+            continue
+        placed = place_atom(
+            left.atoms["N"],
+            left.atoms["CA"],
+            left.atoms["C"],
+            conditioning.NME_N_BOND,
+            conditioning.NME_N_ANGLE,
+            dihedral(left.atoms["N"], left.atoms["CA"], left.atoms["C"], left.atoms["O"]) + 180.0,
+        )
+        worst = max(worst, float(np.linalg.norm(placed - right.atoms["N"])))
+    assert worst < 0.35, f"再現した N が実測から {worst:.3f} Å ずれている"
+
+
+def test_a_numbering_jump_that_is_really_bonded_is_not_a_break(tmp_path: Path) -> None:
+    """番号が飛んでいても結合しているなら切断ではない。
+
+    7RBT の「411→501」は切断ではなくリガンドの残基番号だった。番号で判定すると
+    誤検出する。
+    """
+    lines = []
+    for line in coordinate_lines(COMPLEX):
+        if line[21] == "B" and int(line[22:26]) >= 14:
+            lines.append(f"{line[:22]}{int(line[22:26]) + 50:4d}{line[26:]}")
+        else:
+            lines.append(line)
+    path = write_pdb(tmp_path / "renumbered.pdb", lines)
+    residues, _ = parse_residues(path.read_text(encoding="utf-8").splitlines(keepends=True))
+    assert find_chain_breaks(residues, Config().prep.chain_break_a) == []
+
+
+def test_a_real_gap_is_detected_by_distance(tmp_path: Path) -> None:
+    """座標が離れていれば切断として検出する。"""
+    path = gapped(tmp_path)
+    residues, _ = parse_residues(path.read_text(encoding="utf-8").splitlines(keepends=True))
+    found = find_chain_breaks(residues, Config().prep.chain_break_a)
+    assert len(found) == 1
+    left, right, distance = found[0]
+    assert (residues[left].seq, residues[right].seq) == (9, 14)
+    assert distance > 2.0
+
+
+def test_a_far_break_becomes_charged_termini(tmp_path: Path) -> None:
+    result = condition_pdb(gapped(tmp_path), Config(), site_points=FAR_AWAY)
+    assert [item.treatment for item in result.breaks] == ["charged_termini"]
+    assert result.breaks[0].reason == "break_far_from_site"
+    assert result.caps_added == ()
+
+
+def test_a_break_near_the_site_gets_neutral_caps(tmp_path: Path) -> None:
+    """リガンドの隣の切断は中性キャップにする。
+
+    荷電末端（OXT / NH3+）を結合ポケットの隣に置くと偽の `Anionic` /
+    `Cationic` が出る。実測で GPCR の切断端はペプチドから 4–7 Å に来る。
+    """
+    path = gapped(tmp_path)
+    near = residue_atoms(path, "B", 9)["C"]
+    result = condition_pdb(path, Config(), site_points=(tuple(near),))
+    assert [item.treatment for item in result.breaks] == ["neutral_caps"]
+    assert len(result.caps_added) == 2
+    assert {label.split(":")[1][:3] for label in result.caps_added} == {"NME", "ACE"}
+    # キャップの番号は入力に実在する番号と衝突してはいけない。
+    used = {item.seq for item in parse_residues(path.read_text().splitlines(keepends=True))[0]}
+    assert all(int(label.split(":")[1][3:]) not in used for label in result.caps_added)
+
+
+def test_caps_fall_back_to_charged_termini_when_they_would_clash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """置けば重なるなら置かない。**推測して黙って原子を重ねない。**"""
+    path = gapped(tmp_path)
+    near = residue_atoms(path, "B", 9)["C"]
+    monkeypatch.setattr(conditioning, "CAP_CLASH_A", 99.0)
+    result = condition_pdb(path, Config(), site_points=(tuple(near),))
+    assert [item.treatment for item in result.breaks] == ["charged_termini"]
+    assert result.breaks[0].reason == "cap_fallback_clash"
+    assert result.breaks[0].cap_clearance_a is not None
+
+
+def test_the_site_reference_is_required_for_capping(tmp_path: Path) -> None:
+    """部位の基準が無ければキャップしない。**黙って既定の側に倒さない。**"""
+    result = condition_pdb(gapped(tmp_path), Config())
+    assert result.breaks[0].reason == "site_reference_absent"
+    assert result.breaks[0].site_distance_a is None
+
+
+def test_metals_are_dropped_but_recorded(tmp_path: Path) -> None:
+    """力場に無い残基は落とす。**落としたことを記録する。**"""
+    result = condition_pdb(WITH_METAL, Config())
+    assert result.removed == {"ZN": 1}
+
+
+def test_a_declared_cofactor_is_kept(tmp_path: Path) -> None:
+    """`COFACTOR` 列は救済策として実装されている（以前はヒントだけだった）。"""
+    result = condition_pdb(WITH_METAL, Config(), cofactor_resnames=("ZN",))
+    assert result.removed == {}
+    assert "ZN" in keepable_residue_names(keep_waters=False, cofactor_resnames=("ZN",))
+    assert "ZN" not in keepable_residue_names(keep_waters=False)
+
+
+def test_the_split_keeps_the_chain_id(tmp_path: Path) -> None:
+    """分割しても鎖 ID を変えない。
+
+    **鍵を変えてはいけない。** 残基の同定は `(鎖, 番号, 挿入コード)` で行うので、
+    分割で鎖 ID を振り直すと入力 PDB との対応が全部ずれる。
+    """
+    result = condition_pdb(gapped(tmp_path), Config(), site_points=FAR_AWAY)
+    chains = {line[21] for line in result.text.splitlines() if line.startswith("ATOM  ")}
+    assert chains == {"A", "B"}
+    assert result.text.count("TER") == 1
+
+
+def test_the_conditioned_text_renumbers_serials_from_one(tmp_path: Path) -> None:
+    """通し番号は振り直す（番号を参照するレコードは落としてある）。"""
+    result = condition_pdb(gapped(tmp_path), Config(), site_points=FAR_AWAY)
+    serials = [
+        int(line[6:11])
+        for line in result.text.splitlines()
+        if line.startswith(("ATOM  ", "HETATM"))
+    ]
+    assert serials == list(range(1, len(serials) + 1))
+    assert "CONECT" not in result.text
+
+
+def test_serial_numbers_never_overflow_their_column() -> None:
+    """通し番号は 5 桁を超えない。
+
+    **6 桁になると以降の列が全部ずれ、座標が別の桁から読まれる。** 10 万原子を
+    超える入力は実在する（膜系の溶媒化後は 20 万原子）。
+    """
+    from kagigata.prep.conditioning import _serial_field
+
+    assert _serial_field(1) == "    1"
+    assert _serial_field(99999) == "99999"
+    assert len(_serial_field(100000)) == 5
+    assert len(_serial_field(250001)) == 5
+
+
+def test_the_record_says_what_was_done(tmp_path: Path) -> None:
+    record = condition_pdb(gapped(tmp_path), Config(), site_points=FAR_AWAY).as_record()
+    assert record["n_chain_breaks"] == 1
+    assert record["chain_breaks"][0]["treatment"] == "charged_termini"
+    assert math.isfinite(record["chain_breaks"][0]["distance_a"])
+    assert "removed_residues" in record
+
+
+# --- ここから下は PDBFixer と力場を通す（調製の結果そのものを検査する） ---
+
+
+def bonded(topology: object, left: object, right: object) -> bool:
+    return any(
+        {first.index, second.index} == {left.index, right.index}
+        for first, second in topology.bonds()  # type: ignore[attr-defined]
+    )
+
+
+def atom_of(topology: object, chain: str, seq: str, name: str) -> object:
+    for residue in topology.residues():  # type: ignore[attr-defined]
+        if residue.chain.id == chain and residue.id == seq:
+            for atom in residue.atoms():
+                if atom.name == name:
+                    return atom
+    raise AssertionError(f"{chain}{seq}.{name} が無い")
+
+
+def test_a_gap_is_not_bridged_by_a_fabricated_bond(tmp_path: Path) -> None:
+    """未観測の欠損を跨ぐペプチド結合を作らない。
+
+    **これが本件の中核。** このフィクスチャでは 6.22 Å の C–N に結合が張られ、
+    `createSystem` は成功し、最小化で 1.34 Å まで縮む（折りたたみが縫い合わされる）。
+    エラーは一度も出ないので、検査はここでしかできない。
+    """
+    from kagigata.prep.system import prepare_protein
+
+    topology, positions, info = prepare_protein(gapped(tmp_path), Config())
+    left = atom_of(topology, "B", "9", "C")
+    right = atom_of(topology, "B", "14", "N")
+    assert not bonded(topology, left, right)
+
+    coords = np.asarray([[v.x * 10, v.y * 10, v.z * 10] for v in positions])
+    for first, second in topology.bonds():
+        if {first.name, second.name} == {"C", "N"} and first.residue.index != second.residue.index:
+            distance = float(np.linalg.norm(coords[first.index] - coords[second.index]))
+            assert distance < 2.0, (
+                f"{first.residue.id}-{second.residue.id} に {distance:.2f} Å の結合"
+            )
+    assert info["conditioning"]["n_chain_breaks"] == 1
+
+
+def test_a_c_terminal_amide_cap_survives_and_the_force_field_accepts_it(tmp_path: Path) -> None:
+    """C 末端アミドキャップを消さない。
+
+    消すと（削除が末端処理の後なので）OXT も付かず、
+    `No template found for residue (GLY) ... capping group?` になる。
+    """
+    from openmm import app
+
+    from kagigata.prep.system import prepare_protein
+
+    # **OXT を外してからキャップを付ける。** フィクスチャの C 末端には OXT が
+    # 入っていて、キャップと両方あると「外部結合が 1 本多い」で力場に当たらない
+    # （実在のキャップ付き PDB に OXT は入らない）。
+    lines = [
+        line
+        for line in coordinate_lines(COMPLEX)
+        if not (line[21] == "B" and int(line[22:26]) == 30 and line[12:16].strip() == "OXT")
+    ]
+    last = residue_atoms(COMPLEX, "B", 30)
+    amide = place_atom(
+        last["N"],
+        last["CA"],
+        last["C"],
+        conditioning.NME_N_BOND,
+        conditioning.NME_N_ANGLE,
+        dihedral(last["N"], last["CA"], last["C"], last["O"]) + 180.0,
+    )
+    lines.append(
+        f"HETATM 9999  N   NH2 B  31    "
+        f"{amide[0]:8.3f}{amide[1]:8.3f}{amide[2]:8.3f}  1.00  0.00           N\n"
+    )
+    path = write_pdb(tmp_path / "capped.pdb", lines)
+
+    topology, _positions, info = prepare_protein(path, Config())
+    caps = [residue for residue in topology.residues() if residue.name in {"NH2", "NHE"}]
+    assert len(caps) == 1, "キャップが消えている"
+    assert {atom.name for atom in caps[0].atoms()} >= {"N"}
+    assert info["conditioning"]["caps_kept"] == ["B:NH231"]
+    app.ForceField("amber14-all.xml", "amber14/tip3p.xml").createSystem(
+        topology, nonbondedMethod=app.NoCutoff
+    )
+
+
+def test_unobserved_residues_are_recorded_but_not_built(tmp_path: Path) -> None:
+    """SEQRES があっても未観測の残基は建てない。**記録はする。**
+
+    建てるのは座標の発明である（オーナー判断 2026-12-01）。以前は入力に
+    SEQRES があると黙って建っていた（実在の構造で 20 残基建った例がある）。
+    """
+    from kagigata.prep.system import prepare_protein
+
+    residues, _ = parse_residues(COMPLEX.read_text(encoding="utf-8").splitlines(keepends=True))
+    seqres: list[str] = []
+    # **両方の鎖に SEQRES を書く。** 片方だけだと PDBFixer が先頭の鎖に
+    # 突き合わせて、観測されている残基まで「未観測」に数える。
+    for chain in ("A", "B"):
+        names = [item.name for item in residues if item.chain == chain]
+        for index in range(0, len(names), 13):
+            block = " ".join(f"{name:>3s}" for name in names[index : index + 13])
+            seqres.append(f"SEQRES {index // 13 + 1:3d} {chain} {len(names):4d}  {block}\n")
+    path = write_pdb(
+        tmp_path / "with_seqres.pdb",
+        [*seqres, *without_residues(coordinate_lines(COMPLEX), "B", {10, 11, 12, 13})],
+    )
+
+    topology, _positions, info = prepare_protein(path, Config())
+    assert info["residues_not_built"], "未観測の残基が記録されていない"
+    assert sum(item["n_residues"] for item in info["residues_not_built"]) == 4
+    present = {
+        (residue.chain.id, residue.id) for residue in topology.residues() if residue.chain.id == "B"
+    }
+    assert not {("B", str(seq)) for seq in (10, 11, 12, 13)} & present, "建ててしまっている"
+
+
+def test_a_residue_the_force_field_cannot_place_is_named(tmp_path: Path) -> None:
+    """力場に当たらない残基は `SYSTEM_BUILD_FAILED` で名指しする。
+
+    包まないと `code="unexpected"` ＋「`--debug` で再実行して報告」になる
+    （PPI 経路だけがそうなっていた）。`COFACTOR` で残した残基はここに到達する。
+
+    **`ZN` では試せない。** amber14 にはイオンのテンプレートがあるので通る
+    （実測）。力場が本当に知らない残基を置く。
+    """
+    from kagigata.engines.backend import get_backend
+    from kagigata.errors import ErrorCode, KagigataError
+    from kagigata.prep.system import build_system, prepare_protein
+
+    stranger = [
+        "HETATM 9001  C1  XYZ A 901      10.000  10.000  10.000  1.00  0.00           C\n",
+        "HETATM 9002  C2  XYZ A 901      11.500  10.000  10.000  1.00  0.00           C\n",
+    ]
+    path = write_pdb(tmp_path / "stranger.pdb", [*coordinate_lines(COMPLEX), *stranger])
+
+    dropped = condition_pdb(path, Config())
+    assert dropped.removed == {"XYZ": 1}, "宣言しない限り落とす"
+
+    topology, positions, _info = prepare_protein(path, Config(), cofactor_resnames=("XYZ",))
+    assert any(residue.name == "XYZ" for residue in topology.residues())
+    with pytest.raises(KagigataError) as caught:
+        build_system(topology, positions, Config(), get_backend("openmm"))
+    assert caught.value.code == ErrorCode.SYSTEM_BUILD_FAILED
+    assert "XYZ" in caught.value.message or "template" in caught.value.message.lower()
+
+
+def test_replacements_and_disulfides_are_recorded(tmp_path: Path) -> None:
+    """置換した非標準残基と張れたジスルフィドを記録する。
+
+    置換は今まで記録が無かった（チルゼパチドの `AIB→ALA` が黙って起きていた）。
+    ジスルフィドは「無い」と「確かめていない」を区別するために出す。
+
+    フィクスチャは **`AIB`**（α-アミノイソ酪酸）にする。チルゼパチドの 2 番と
+    13 番がこれで、pdbfixer の置換表が `ALA` に倒す実物の経路である。
+    """
+    from kagigata.prep.system import prepare_protein
+
+    lines = [
+        f"{line[:17]}AIB{line[20:]}" if line[21] == "B" and int(line[22:26]) == 30 else line
+        for line in coordinate_lines(COMPLEX)
+    ]
+    path = write_pdb(tmp_path / "with_aib.pdb", lines)
+    _topology, _positions, info = prepare_protein(path, Config())
+    assert info["nonstandard_replaced"] == ["B:AIB30 -> ALA"]
+    # 4INS はインスリンなので鎖内・鎖間のジスルフィドを持つ。
+    assert len(info["disulfides"]) >= 2
+
+
+def test_break_termini_are_marked_for_the_output(tmp_path: Path) -> None:
+    """切断で生まれた末端に印を付ける。
+
+    `input_chain_terminals` は入力の鎖の先頭と末尾しか見ないので、切断端が
+    漏れていた。調製はそこで鎖を分けるので、実際には荷電末端かキャップが付く。
+    **閾値を渡さなければ印を付けない**（既定値で代用すると、閾値を変えた run で
+    印と実際の分割が食い違う）。
+    """
+    from types import SimpleNamespace
+
+    from kagigata.analysis.residue_context import chain_break_termini
+
+    run = SimpleNamespace(input_frame=SimpleNamespace(input_pdb=str(gapped(tmp_path))))
+    assert chain_break_termini(run, None) == set()
+    found = chain_break_termini(run, Config().prep.chain_break_a)
+    assert found == {"B:9", "B:14"}, found
+
+
+def test_every_entry_point_passes_the_site_reference() -> None:
+    """`prepare_protein` を呼ぶ全ての入口が部位の基準を渡す。
+
+    **「入口が 2 つあるのに片方だけ」が PROGRESS.md で毎巡出てくる形**なので
+    機械で見る。低分子は `prepare_poses` と `build_pose_system` の 2 か所から
+    呼ぶので、片方だけだとトポロジが黙って違うものになる。
+    """
+    import ast
+
+    package = Path(__file__).parent.parent.parent / "src" / "kagigata" / "stages"
+    expected = {"prep_ppi.py": "site_chains", "prep_smallmol.py": "site_points"}
+    for name, keyword in expected.items():
+        tree = ast.parse((package / name).read_text(encoding="utf-8"))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "prepare_protein"
+        ]
+        assert calls, f"{name} に prepare_protein の呼び出しが無い"
+        for call in calls:
+            assert keyword in {item.arg for item in call.keywords}, (
+                f"{name} の prepare_protein 呼び出しに {keyword} が無い"
+            )

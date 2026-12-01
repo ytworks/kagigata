@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 
 from ..errors import ErrorCode, KagigataError
+from ..inputs.structure import AMINO_ACID_NAMES
 
 #: 疎水性残基。膜の中に入るべきもの。
 HYDROPHOBIC = frozenset({"PHE", "GLY", "ILE", "LEU", "MET", "VAL", "TRP", "TYR", "ALA", "CYS"})
@@ -66,8 +67,10 @@ CANONICAL = {
     "LYN": "LYS",
 }
 
-#: アミノ酸として扱う残基名。
-AMINO_ACIDS = frozenset(MAX_SASA) | frozenset(CANONICAL)
+#: アミノ酸として扱う残基名。**定義は 1 か所**（`inputs/structure.py`）に置く —
+#: 入力検証も「この残基は力場まで届くか」を同じ集合で判定する。
+#: 内容は従来の `frozenset(MAX_SASA) | frozenset(CANONICAL)` と同じ。
+AMINO_ACIDS = AMINO_ACID_NAMES
 
 #: 「溶媒に露出している」と見なす相対 SASA。埋没した残基は見ない
 #: （タンパク質の内部はどこでも疎水的なので、入れると判定が鈍る）。
