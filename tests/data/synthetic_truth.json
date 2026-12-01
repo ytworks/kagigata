@@ -1,0 +1,42 @@
+{
+  "complex": {
+    "close_frames": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "expected_occupancy": 0.5,
+    "ligand_selection": "chainID B",
+    "n_atoms": 782,
+    "n_close_frames": 20,
+    "n_frames": 40,
+    "note": "鎖 B を前半だけ受容体の近くに置いた。接触する相互作用の占有率は 0.5 になるはずで、区間は 1 つ（前半の連続）。剛体運動も重ねてあるので、重ね合わせが効いていなければ占有率も座標も壊れる",
+    "protein_selection": "chainID A"
+  },
+  "generated_by": "tests/data/make_trajectory.py",
+  "rigid": {
+    "drift_per_frame_a": 0.35,
+    "final_shift_norm_a": 17.534,
+    "n_atoms": 642,
+    "n_frames": 40,
+    "note": "各フレームは参照構造に既知の剛体変換をかけただけ。内部構造は不変なので、重ね合わせが正しければ復元した座標は参照構造と一致する",
+    "rotation_per_frame_deg": 1.5
+  }
+}

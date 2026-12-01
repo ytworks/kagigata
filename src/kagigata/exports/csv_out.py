@@ -1,0 +1,186 @@
+"""出力 CSV を書く。列の定義は `io/schema.py` が唯一の持ち主。
+
+**但し書きをヘッダコメントに入れる。** 利用者は `score` を因果的に読むので、
+README に書くだけでは足りない。CSV を直接開いた人にも届くようにする。
+"""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ..analysis.rank import RankedInteraction
+from ..files import atomic_write
+from ..io.schema import (
+    ANALYSIS_VERSION,
+    CLAIMS,
+    COLUMN_NAMES,
+    COORD_FRAME,
+    RANKING_VERSION,
+)
+from ..pharm.mapping import mapping_for
+
+
+def rows_for(
+    ranked: list[RankedInteraction],
+    *,
+    source_mode: str,
+    reference_pdb: str,
+    n_poses: int,
+    n_replicas: int,
+    row_id: str,
+) -> list[dict[str, Any]]:
+    """`RankedInteraction` を CSV の行にする。サブサイトごとに 1 行。"""
+    rows: list[dict[str, Any]] = []
+    for item in ranked:
+        mapping = mapping_for(item.group.interaction)
+        subsites = item.cluster.subsites or []
+        for index, subsite in enumerate(subsites or [None]):  # type: ignore[list-item]
+            row: dict[str, Any] = dict.fromkeys(COLUMN_NAMES, "")
+            row.update(
+                {
+                    "ID": row_id,
+                    "tier": item.tier,
+                    "rank": item.rank,
+                    "rank_within_type": item.rank_within_type,
+                    "rank_occupancy_only": item.rank_occupancy_only,
+                    "score": item.score,
+                    "score_profile": item.metrics.get("score_profile", "default"),
+                    "interaction_id": _interaction_id(item, index),
+                    "protein_chain": item.group.protein_chain,
+                    "protein_resseq": item.group.protein_resseq,
+                    # **挿入コードを出す。** 列はあったが埋めていなかったので、
+                    # `113` と `113A` を見分けられなかった（レビュー指摘 [P1]）。
+                    "protein_icode": item.group.protein_icode,
+                    "protein_resname": item.group.protein_resname,
+                    "interaction_type": item.group.interaction,
+                    "interaction_subtype": mapping.subtype,
+                    "interaction_direction": mapping.role,
+                    # **点を計算した族を出す。** 対応表の族と違うことがある（疎水の
+                    # `LumpedHydrophobe`）。座標と族名が食い違うと、kagiana が
+                    # 候補分子から拾うフィーチャが別物になり、距離の条件が
+                    # 成立しない。
+                    # **サブサイトごとに判定する。** 束に 1 つのフラグを持たせると、
+                    # 一致しなかった観測から作られたサブサイトにも複写される
+                    # （レビュー指摘 [P1]: 酢酸イオンで真の Acceptor から
+                    # 2.31 Å 離れた点が検索に採用された）。
+                    "point_from_fdef": _subsite_from_fdef(item, subsite),
+                    "pharmacophore_type": (
+                        item.group.geometry_family or mapping.pharmacophore_type
+                    ),
+                    "ligand_feature_id": item.group.ligand_feature_id,
+                    "coord_frame": COORD_FRAME,
+                    "dir_kind": str(mapping.direction),
+                    "n_subsites": len(subsites),
+                    "subsite_index": index,
+                    "localized": item.cluster.localized,
+                    "source_mode": source_mode,
+                    "reference_pdb": reference_pdb,
+                    "n_poses": n_poses,
+                    "n_replicas": n_replicas,
+                    "notes": mapping.note,
+                }
+            )
+            if subsite is not None:
+                row.update(
+                    {
+                        "x": round(float(subsite.centre[0]), 4),
+                        "y": round(float(subsite.centre[1]), 4),
+                        "z": round(float(subsite.centre[2]), 4),
+                        "r68": subsite.r68_a,
+                        "r90": subsite.r90_a,
+                        "rmsf": subsite.spread_a,
+                        "subsite_occupancy": round(subsite.fraction, 4),
+                    }
+                )
+            _apply_metrics(row, item.metrics)
+            _apply_extra(row, item.group.extra)
+            rows.append(row)
+    return rows
+
+
+def _subsite_from_fdef(item: RankedInteraction, subsite: Any) -> bool:
+    """そのサブサイトの点が **fdef 由来か**。
+
+    `subsite.members` はこの塊に属する点の添字なので、束が点ごとに持つ
+    フラグを引ける。**全ての点が fdef 由来のときだけ真**にする — 一部でも
+    一致しない観測が混ざっていれば、中心は fdef の位置とずれる。
+
+    サブサイトが無い（点が 1 つの塊）ときは束のフラグに落ちる。
+    """
+    flags = getattr(item.group, "point_fdef_flags", None)
+    if not flags:
+        return bool(getattr(item.group, "point_from_fdef", False))
+    members = getattr(subsite, "members", None)
+    if members is None:
+        return all(flags)
+    chosen = [flags[int(index)] for index in members if 0 <= int(index) < len(flags)]
+    return bool(chosen) and all(chosen)
+
+
+def _interaction_id(item: RankedInteraction, subsite: int) -> str:
+    """再順位付けしても安定する識別子。"""
+    group = item.group
+    return (
+        f"{group.protein_chain}{group.protein_resseq}{group.protein_icode}"
+        f"-{group.interaction}-{group.ligand_feature_id}-s{subsite}"
+    )
+
+
+#: 指標の名前 → 出力列の名前。名前が違うものだけを書く。
+_METRIC_COLUMNS = {
+    "mean_distance_a": "mean_distance_a",
+    "sd_distance_a": "sd_distance_a",
+    "mean_angle_deg": "mean_angle_deg",
+    "sd_angle_deg": "sd_angle_deg",
+}
+
+
+def _apply_metrics(row: dict[str, Any], metrics: dict[str, Any]) -> None:
+    for name, value in metrics.items():
+        column = _METRIC_COLUMNS.get(name, name)
+        if column not in row:
+            continue
+        if value is None:
+            row[column] = ""
+        elif isinstance(value, float) and np.isnan(value):
+            # NaN は「測っていない」の意味。空欄にする（NaN を書くと
+            # 消費側が数値として読んで壊れる）。
+            row[column] = ""
+        elif isinstance(value, float):
+            row[column] = round(value, 6)
+        else:
+            row[column] = value
+
+
+def _apply_extra(row: dict[str, Any], extra: dict[str, Any]) -> None:
+    for name, value in extra.items():
+        if name in row:
+            row[name] = value
+
+
+def write_csv(path: str | Path, rows: list[dict[str, Any]]) -> Path:
+    """CSV を書く。先頭に但し書きのコメントを入れる。"""
+    target = Path(path)
+    with atomic_write(target, newline="") as handle:
+        handle.write("# kagigata pharmacophores.csv\n")
+        handle.write(f"# analysis_version={ANALYSIS_VERSION} ranking_version={RANKING_VERSION}\n")
+        handle.write(f"# coord_frame={COORD_FRAME}\n")
+        for line in _wrap(CLAIMS, 92):
+            handle.write(f"# {line}\n")
+        writer = csv.DictWriter(handle, fieldnames=list(COLUMN_NAMES), extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    return target
+
+
+def _wrap(text: str, width: int) -> list[str]:
+    """日本語の本文を幅で折る。単語境界が無いので文字数で切る。"""
+    return [text[index : index + width] for index in range(0, len(text), width)] or [""]
+
+
+__all__ = ["rows_for", "write_csv"]

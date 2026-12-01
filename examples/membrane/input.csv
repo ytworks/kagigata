@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS,MD_NS,REPLICAS,NOTES
+gpa1,tests/data/membrane_dimer.pdb,B,A,0.05,2,グリコフォリン A の膜貫通二量体（1AFO model 1）。膜経路の機構確認

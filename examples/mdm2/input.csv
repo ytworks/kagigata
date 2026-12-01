@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS,MD_NS,REPLICAS,NOTES
+mdm2,examples/mdm2/complex.pdb,B,A,2.0,3,MDM2（鎖 A）- p53 ペプチド（鎖 B）。期待: Phe19/Trp23/Leu26 が MDM2 の溝に入る疎水・芳香サブサイトと、Trp23 NH から Leu54 主鎖カルボニルへの Donor（計画 §14）

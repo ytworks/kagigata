@@ -1,0 +1,2291 @@
+"""リガンド側ファーマコフォアの同定と幾何。
+
+守るのは3つ。
+
+1. **対応表の規約。** 取り違えると出力の化学的な意味が反転する。
+2. **対称等価原子の畳み込み。** 畳まないと1つのファーマコフォアが占有率半分の
+   2 行に割れ、どちらも報告ティアを下回って消える。
+3. **方向の平均。** 芳香環の法線は単純なベクトル平均をすると打ち消し合う。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from kagigata.io.schema import INTERACTION_TYPES, PHARMACOPHORE_TYPES
+from kagigata.pharm.mapping import (
+    EXCLUDED,
+    MAPPINGS,
+    DirectionKind,
+    PointRule,
+    mapping_for,
+    residue_group,
+)
+from kagigata.pharm.points import (
+    mean_direction,
+    orient_towards,
+    point_from_atoms,
+    position_statistics,
+    ring_normal,
+)
+
+Chem = pytest.importorskip("rdkit.Chem", reason="科学スタックのある環境でのみ回す")
+
+
+def mol(smiles: str):
+    return Chem.AddHs(Chem.MolFromSmiles(smiles))
+
+
+def atoms_of(molecule, element: str) -> list[int]:
+    return [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == element]
+
+
+# --------------------------------------------------------------------------
+# 対応表
+# --------------------------------------------------------------------------
+def test_donor_and_acceptor_are_from_the_ligands_point_of_view() -> None:
+    """**実測で確認した規約**（test_prolif_conventions.py）。
+
+    取り違えると `Donor` と書くべきところに `Acceptor` が出る。
+    """
+    assert mapping_for("HBDonor").pharmacophore_type == "Donor"
+    assert mapping_for("HBAcceptor").pharmacophore_type == "Acceptor"
+    assert mapping_for("HBDonor").role == "ligand_donates"
+
+
+def test_donor_point_is_the_heavy_atom() -> None:
+    """`HBDonor` は (重原子, 水素) の2原子を返すので、重心を取ると水素側へずれる。"""
+    assert mapping_for("HBDonor").point_rule is PointRule.HEAVY_ATOM
+
+
+def test_aromatic_point_is_the_ring_centroid() -> None:
+    for name in ("PiStacking", "FaceToFace", "EdgeToFace", "PiCation"):
+        assert mapping_for(name).point_rule is PointRule.RING_CENTROID
+        assert mapping_for(name).pharmacophore_type == "Aromatic"
+
+
+def test_charged_groups_use_the_group_centroid() -> None:
+    """**片方の酸素を使ってはいけない。** どちらが返るかはフレームごとに変わる。"""
+    for name in ("Cationic", "Anionic", "CationPi"):
+        assert mapping_for(name).point_rule is PointRule.GROUP_CENTROID
+
+
+def test_hydrophobic_uses_the_whole_feature() -> None:
+    """接触した1原子だけだと、同じ基の別の原子が接触したフレームで点が飛ぶ。"""
+    assert mapping_for("Hydrophobic").point_rule is PointRule.FEATURE_CENTROID
+
+
+def test_ring_directions_are_axial() -> None:
+    """環の法線は符号に意味が無い軸。平均の取り方が違う。"""
+    for name in ("PiStacking", "FaceToFace", "EdgeToFace", "PiCation"):
+        assert mapping_for(name).direction is DirectionKind.AXIAL
+
+
+def test_hbond_directions_are_polar() -> None:
+    assert mapping_for("HBDonor").direction is DirectionKind.POLAR
+    assert mapping_for("HBAcceptor").direction is DirectionKind.POLAR
+
+
+def test_every_mapped_type_is_an_rdkit_feature_family() -> None:
+    """**kagiana が読める語彙であること。** 独自の名前を混ぜると渡らなくなる。"""
+    for mapping in MAPPINGS:
+        assert mapping.pharmacophore_type in PHARMACOPHORE_TYPES, mapping.interaction
+
+
+def test_every_mapping_appears_in_the_output_vocabulary() -> None:
+    """出力スキーマと対応表がずれていないこと。"""
+    mapped = {mapping.interaction for mapping in MAPPINGS}
+    assert mapped == set(INTERACTION_TYPES), (
+        f"対応表と出力スキーマがずれている: 表のみ {mapped - set(INTERACTION_TYPES)}, "
+        f"スキーマのみ {set(INTERACTION_TYPES) - mapped}"
+    )
+
+
+def test_excluded_interactions_are_refused_with_a_reason() -> None:
+    """黙って落とすのではなく理由を持つ。"""
+    assert "VdWContact" in EXCLUDED
+    with pytest.raises(KeyError, match="採用していない"):
+        mapping_for("VdWContact")
+
+
+def test_an_unknown_interaction_says_what_to_do() -> None:
+    """ProLIF が新しい相互作用を追加したときに、黙って落とさない。"""
+    with pytest.raises(KeyError, match="MAPPINGS に足す"):
+        mapping_for("SomeNewInteraction")
+
+
+def test_stacking_subtypes_are_kept_apart() -> None:
+    """FaceToFace と EdgeToFace は環の置き方が違うので潰さない。"""
+    assert mapping_for("FaceToFace").subtype == "FaceToFace"
+    assert mapping_for("EdgeToFace").subtype == "EdgeToFace"
+
+
+def test_residue_groups_cover_the_standard_amino_acids() -> None:
+    """PPI でどの残基を模倣すべきかが分かるようにする。"""
+    for resname, (group, family) in (
+        ("ARG", ("guanidinium", "PosIonizable")),
+        ("ASP", ("carboxylate", "NegIonizable")),
+        ("TRP", ("indole", "Aromatic")),
+        ("LEU", ("isobutyl", "Hydrophobe")),
+    ):
+        assert residue_group(resname) == (group, family)
+
+
+def test_unknown_residue_does_not_guess() -> None:
+    """非標準残基に種を推測で付けると、出力の意味が静かに狂う。"""
+    group, family = residue_group("XYZ")
+    assert group == ""
+    assert family == "Hydrophobe"
+
+
+# --------------------------------------------------------------------------
+# **対称等価原子の畳み込み** — 畳まないと行が割れて消える
+# --------------------------------------------------------------------------
+def test_carboxylate_oxygens_fold() -> None:
+    """**看板の例。** グラフ対称だけでは畳めない（`=O` と `[O-]` は非等価）。
+
+    畳まないと、フレームごとにどちらが H 結合に参加したかで別フィーチャになり、
+    1 つのファーマコフォアが占有率半分の 2 行に割れる。
+    """
+    from kagigata.pharm.symmetry import fold, key_for
+
+    molecule = mol("CC(=O)[O-]")
+    oxygens = atoms_of(molecule, "O")
+    assert len(oxygens) == 2
+    assert key_for(molecule, [oxygens[0]]) == key_for(molecule, [oxygens[1]])
+    assert set(fold(molecule, [oxygens[0]])) == set(oxygens)
+
+
+def test_graph_symmetry_alone_would_not_fold_the_carboxylate() -> None:
+    """**なぜ共鳴の表が要るのかの裏取り。**
+
+    RDKit の canonical rank は 2 つの酸素に違う順位を付ける。これだけに頼ると
+    畳めない（実際に最初の実装がそうなっていた）。
+    """
+    molecule = mol("CC(=O)[O-]")
+    oxygens = atoms_of(molecule, "O")
+    ranks = list(Chem.CanonicalRankAtoms(molecule, breakTies=False))
+    assert ranks[oxygens[0]] != ranks[oxygens[1]], (
+        "グラフ対称で畳めてしまうなら、共鳴の表は不要になる"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "smiles", "element", "expected_atoms"),
+    [
+        ("ニトロ", "c1ccccc1[N+](=O)[O-]", "O", 2),
+        ("スルホナート", "CS(=O)(=O)[O-]", "O", 3),
+        ("グアニジニウム", "CCCNC(=[NH2+])N", "N", 3),
+        ("リン酸", "COP(=O)([O-])[O-]", "O", 3),
+    ],
+)
+def test_resonance_groups_fold(name: str, smiles: str, element: str, expected_atoms: int) -> None:
+    from kagigata.pharm.symmetry import equivalence_classes
+
+    molecule = mol(smiles)
+    indices = atoms_of(molecule, element)
+    classes = equivalence_classes(molecule)
+    groups: dict[int, list[int]] = {}
+    for index in indices:
+        groups.setdefault(classes[index], []).append(index)
+    largest = max(len(members) for members in groups.values())
+    assert largest >= expected_atoms, f"{name}: {expected_atoms} 原子が畳まれていない"
+
+
+def test_phenyl_ring_folds_equivalent_positions() -> None:
+    """グラフ対称の側。ortho 同士・meta 同士は畳まれ、位置の違いは保たれる。"""
+    from kagigata.pharm.symmetry import equivalence_classes
+
+    molecule = mol("Cc1ccccc1")
+    carbons = atoms_of(molecule, "C")
+    classes = equivalence_classes(molecule)
+    distinct = {classes[index] for index in carbons}
+    # メチル・ipso・ortho・meta・para の 5 種
+    assert len(distinct) == 5
+
+
+def test_methyl_hydrogens_fold() -> None:
+    from kagigata.pharm.symmetry import equivalence_classes
+
+    molecule = mol("CC")
+    hydrogens = atoms_of(molecule, "H")
+    classes = equivalence_classes(molecule)
+    assert len({classes[index] for index in hydrogens}) == 1
+
+
+def test_different_features_keep_different_keys() -> None:
+    """**畳みすぎてもいけない。** 別の基が同じキーになると、別物が平均される。"""
+    from kagigata.pharm.symmetry import key_for
+
+    molecule = mol("OCCN")
+    oxygen = atoms_of(molecule, "O")[0]
+    nitrogen = atoms_of(molecule, "N")[0]
+    assert key_for(molecule, [oxygen]) != key_for(molecule, [nitrogen])
+
+
+def test_keys_are_stable_across_calls() -> None:
+    from kagigata.pharm.symmetry import key_for
+
+    molecule = mol("CC(=O)[O-]")
+    oxygen = atoms_of(molecule, "O")[0]
+    assert key_for(molecule, [oxygen]) == key_for(molecule, [oxygen])
+
+
+def test_bad_smarts_in_the_table_is_caught() -> None:
+    """表の綴り間違いを黙って通さない。"""
+    from kagigata.pharm import symmetry
+
+    original = symmetry.RESONANCE_GROUPS
+    symmetry.RESONANCE_GROUPS = (("this is not smarts((", (0, 1)),)  # type: ignore[assignment]
+    try:
+        with pytest.raises(ValueError, match="SMARTS"):
+            symmetry.equivalence_classes(mol("CC"))
+    finally:
+        symmetry.RESONANCE_GROUPS = original  # type: ignore[assignment]
+
+
+# --------------------------------------------------------------------------
+# 点の取り方
+# --------------------------------------------------------------------------
+def test_heavy_atom_rule_ignores_the_hydrogen() -> None:
+    """**重心を取ると水素側へ 0.5 Å ずれる。** 実測で確認した差。"""
+    positions = np.array([[0.0, 0, 0], [1.0, 0, 0]])  # N, H
+    point = point_from_atoms(positions, [0, 1], PointRule.HEAVY_ATOM, is_hydrogen=[False, True])
+    assert np.allclose(point, [0, 0, 0])
+    assert not np.allclose(point, positions.mean(axis=0))
+
+
+def test_heavy_atom_rule_needs_the_flags() -> None:
+    with pytest.raises(ValueError, match="is_hydrogen"):
+        point_from_atoms(np.zeros((2, 3)), [0, 1], PointRule.HEAVY_ATOM)
+
+
+def test_hydrogen_only_interaction_is_refused() -> None:
+    """水素だけの相互作用はあり得ない。黙って水素の位置を返さない。"""
+    with pytest.raises(ValueError, match="重原子が1つも無い"):
+        point_from_atoms(np.zeros((2, 3)), [0, 1], PointRule.HEAVY_ATOM, is_hydrogen=[True, True])
+
+
+def test_group_centroid_averages_the_atoms() -> None:
+    positions = np.array([[0.0, 0, 0], [2.0, 0, 0]])
+    point = point_from_atoms(positions, [0, 1], PointRule.GROUP_CENTROID)
+    assert np.allclose(point, [1.0, 0, 0])
+
+
+def test_feature_centroid_uses_the_whole_feature() -> None:
+    """接触したのは1原子でも、点は基全体の重心にする。"""
+    positions = np.array([[0.0, 0, 0], [2.0, 0, 0], [4.0, 0, 0]])
+    point = point_from_atoms(positions, [0], PointRule.FEATURE_CENTROID, feature_indices=[0, 1, 2])
+    assert np.allclose(point, [2.0, 0, 0])
+
+
+def test_no_atoms_is_refused() -> None:
+    with pytest.raises(ValueError, match="原子が1つも"):
+        point_from_atoms(np.zeros((2, 3)), [], PointRule.GROUP_CENTROID)
+
+
+# --------------------------------------------------------------------------
+# 環の法線と方向の平均
+# --------------------------------------------------------------------------
+def test_ring_normal_of_a_planar_ring() -> None:
+    """xy 平面の環なら法線は z 軸。"""
+    angles = np.linspace(0, 2 * np.pi, 6, endpoint=False)
+    ring = np.stack([np.cos(angles), np.sin(angles), np.zeros(6)], axis=1)
+    normal = ring_normal(ring, range(6))
+    assert abs(abs(float(normal[2])) - 1.0) < 1e-9
+
+
+def test_ring_normal_needs_three_points() -> None:
+    with pytest.raises(ValueError, match="3 点以上"):
+        ring_normal(np.zeros((2, 3)), [0, 1])
+
+
+def test_axial_mean_survives_flipping() -> None:
+    """**これが軸と極の違い。** 単純なベクトル平均は裏返る環で打ち消し合う。"""
+    vectors = np.array([[0.0, 0, 1.0]] * 10 + [[0.0, 0, -1.0]] * 10)
+
+    axis, cone = mean_direction(vectors, DirectionKind.AXIAL)
+    assert axis is not None
+    assert abs(abs(float(axis[2])) - 1.0) < 1e-9, "軸が出ていない"
+    assert cone == pytest.approx(0.0, abs=1e-6), "全部同じ軸なのでばらつきは 0"
+
+    # 極として扱うと打ち消し合って方向を主張できない
+    polar, _ = mean_direction(vectors, DirectionKind.POLAR)
+    assert polar is None
+
+
+def test_polar_mean_averages_directions() -> None:
+    vectors = np.array([[1.0, 0, 0], [1.0, 0, 0], [0.0, 1.0, 0]])
+    axis, cone = mean_direction(vectors, DirectionKind.POLAR)
+    assert axis is not None
+    assert float(axis[0]) > float(axis[1]) > 0.0
+    assert cone is not None and cone > 0.0
+
+
+def test_direction_none_returns_nothing() -> None:
+    vectors = np.array([[1.0, 0, 0]])
+    assert mean_direction(vectors, DirectionKind.NONE) == (None, None)
+
+
+def test_scattered_axes_report_a_wide_cone() -> None:
+    """ばらついた軸は「向きが決まらない」と伝わること。"""
+    rng = np.random.default_rng(0)
+    vectors = rng.normal(size=(200, 3))
+    _axis, cone = mean_direction(vectors, DirectionKind.AXIAL)
+    assert cone is not None and cone > 30.0
+
+
+def test_orient_towards_flips_the_axis() -> None:
+    """符号を相手の方向に揃える。揃えないと ± が混ざって平均が壊れる。"""
+    origin = np.array([0.0, 0, 0])
+    target = np.array([0.0, 0, 5.0])
+    assert np.allclose(orient_towards(np.array([0.0, 0, 1.0]), target, origin), [0, 0, 1])
+    assert np.allclose(orient_towards(np.array([0.0, 0, -1.0]), target, origin), [0, 0, 1])
+
+
+# --------------------------------------------------------------------------
+# 位置の統計
+# --------------------------------------------------------------------------
+def test_position_statistics_of_a_tight_cloud() -> None:
+    rng = np.random.default_rng(1)
+    points = rng.normal(scale=0.2, size=(500, 3))
+    stats = position_statistics(points)
+    assert abs(stats["x"]) < 0.1
+    assert stats["rmsf"] == pytest.approx(0.2 * np.sqrt(3), rel=0.2)
+    assert stats["r68"] <= stats["r90"]
+
+
+def test_anisotropy_detects_an_elongated_cloud() -> None:
+    """H 結合の点群は結合の向きに伸びる。等方を仮定した半径だけでは形が伝わらない。"""
+    rng = np.random.default_rng(2)
+    isotropic = position_statistics(rng.normal(scale=0.3, size=(500, 3)))
+    elongated = position_statistics(rng.normal(scale=[2.0, 0.1, 0.1], size=(500, 3)))
+    assert elongated["anisotropy"] > isotropic["anisotropy"]
+
+
+def test_position_statistics_refuses_a_bad_shape() -> None:
+    with pytest.raises(ValueError, match=r"\(n, 3\)"):
+        position_statistics(np.zeros((5, 2)))
+
+
+# --------------------------------------------------------------------------
+# 解析経路が畳み込みを実際に使っているか
+# --------------------------------------------------------------------------
+def test_the_analysis_path_folds_equivalent_atoms_into_one_feature() -> None:
+    """**退行テスト。`stages/analyze.py` が畳み込みを使っていなかった。**
+
+    レビュー指摘 [P1]: `_feature_id` は原子番号をそのまま並べていた。そのため
+    **等価な水素が入れ替わるだけで別フィーチャになる**。アミジンの 2 つの NH2 が
+    交互にドナーになると、占有率 1.0 の 1 行ではなく**占有率 0.5 の 2 行**になり、
+    core ティアの下限 0.5 に届かずにどちらも消える。
+
+    畳み込み自体（`pharm/symmetry.py`）は前から動いていた。壊れていたのは
+    **解析がそれを呼んでいなかった**こと。だから検査するのは解析側の入口。
+    """
+    from dataclasses import dataclass
+
+    import numpy as np
+    from rdkit import Chem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _feature_id, _symmetry_classes_by_atom
+    from kagigata.stages.analyze import TrajectoryInput
+
+    # ベンザミジン。2 つの NH2 は共鳴等価で、どちらがドナーになるかはフレームで変わる。
+    molecule = Chem.AddHs(Chem.MolFromSmiles("NC(=[NH2+])c1ccccc1"))
+
+    @dataclass
+    class _Template:
+        molecule: object
+        parent_indices: np.ndarray
+
+    # 部分集合トポロジでは番号がずれている（タンパク質が先に来る）ので、
+    # ずらした番号で渡して写像も検査する。
+    offset = 500
+    template = _Template(
+        molecule=molecule,
+        parent_indices=np.arange(molecule.GetNumAtoms()) + offset,
+    )
+    classes = _symmetry_classes_by_atom(template)
+    assert classes, "等価クラスの写像が作れていない"
+
+    nitrogens = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "N"]
+    assert len(nitrogens) == 2, "アミジンの窒素が 2 つ見えていない"
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology=Path("x.pdb"),
+        trajectory=Path("x.xtc"),
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=False,
+    )
+
+    def feature_for(nitrogen: int) -> str:
+        observation = Observation(
+            frame=0,
+            interaction="HBDonor",
+            protein_chain="A",
+            protein_resseq=189,
+            protein_resname="ASP",
+            ligand_atoms=(nitrogen + offset,),
+            protein_atoms=(1,),
+        )
+        return _feature_id(observation, inputs, classes)
+
+    left, right = feature_for(nitrogens[0]), feature_for(nitrogens[1])
+    assert left == right, (
+        f"等価な窒素が別フィーチャになっている（{left} と {right}）。"
+        "占有率が半分ずつの 2 行に割れ、どちらも core に届かない"
+    )
+    assert left.startswith("c"), "畳めたのに原子番号のキーに落ちている"
+
+    # 芳香環の炭素は窒素とは別フィーチャであること（畳みすぎていない）。
+    carbon = next(
+        atom.GetIdx()
+        for atom in molecule.GetAtoms()
+        if atom.GetSymbol() == "C" and atom.GetIsAromatic()
+    )
+    assert feature_for(carbon) != left, "窒素と芳香炭素が同じフィーチャになっている"
+
+
+def test_the_feature_id_falls_back_visibly_when_it_cannot_fold() -> None:
+    """**畳めないことを黙らない。** 接頭辞で区別が付くこと。
+
+    `c` は対称を畳んだキー、`a` は原子番号そのまま。混ざると「畳めている」と
+    「畳めていない」が出力から区別できなくなる。
+    """
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _feature_id
+    from kagigata.stages.analyze import TrajectoryInput
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology=Path("x.pdb"),
+        trajectory=Path("x.xtc"),
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=False,
+    )
+    observation = Observation(
+        frame=0,
+        interaction="HBDonor",
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        ligand_atoms=(7,),
+        protein_atoms=(1,),
+    )
+    assert _feature_id(observation, inputs, {}).startswith("a")
+    # 写像に無い原子が混ざっているときも落ちる（半分だけ畳むと嘘になる）。
+    assert _feature_id(observation, inputs, {9: 0}).startswith("a")
+
+
+def test_the_hydrophobic_point_is_the_whole_feature_not_the_contacting_atom() -> None:
+    """**退行テスト。`FEATURE_CENTROID` が何もしていなかった。**
+
+    レビュー指摘 [P1]: 規則は「その原子が属する RDKit フィーチャ全体の重心」と
+    定義されているのに、渡していたのは **ProLIF が報告した接触原子そのまま**
+    だった。つまり参加原子の重心（= `GROUP_CENTROID`）と同じで、規則が
+    無効だった。
+
+    害は**点が環の縁を回ること**。フェニル環の疎水接触では、フレームごとに
+    近づいた炭素が違う。環全体の重心なら動かないが、接触原子の重心は
+    半径ぶん動く。`r68` が広がり、出てくるのは「環がどこかにある」という
+    弱い制約になる。
+
+    ベンゼンを平面に置いて、別の炭素が接触した 2 フレームで**同じ点**が
+    出ることを見る。
+    """
+    from dataclasses import dataclass
+
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _fdef_features_by_atom, _point_for
+    from kagigata.pharm.mapping import PointRule
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1"))
+    AllChem.EmbedMolecule(molecule, randomSeed=0xF00D)
+    coordinates = molecule.GetConformer().GetPositions()
+
+    @dataclass
+    class _Template:
+        molecule: object
+        parent_indices: np.ndarray
+
+    template = _Template(molecule=molecule, parent_indices=np.arange(molecule.GetNumAtoms()))
+    features = _fdef_features_by_atom(template)
+    assert features, "fdef のフィーチャが引けていない"
+
+    carbons = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "C"]
+    is_hydrogen = np.array([atom.GetSymbol() == "H" for atom in molecule.GetAtoms()])
+
+    def point(contacting: int) -> np.ndarray:
+        observation = Observation(
+            frame=0,
+            interaction="Hydrophobic",
+            protein_chain="A",
+            protein_resseq=220,
+            protein_resname="CYS",
+            ligand_atoms=(contacting,),
+            protein_atoms=(0,),
+        )
+        result = _point_for(
+            PointRule.FEATURE_CENTROID,
+            coordinates,
+            observation,
+            is_hydrogen,
+            features,
+            "Hydrophobe",
+        )
+        assert result is not None
+        # 環の疎水は `LumpedHydrophobe` で計算される（点が飛ばないため）。
+        assert result[1] == "LumpedHydrophobe", result[1]
+        return result[0]
+
+    # 環の反対側の炭素が接触した 2 フレーム。環全体の重心なら同じ点になる。
+    near, far = point(carbons[0]), point(carbons[3])
+    assert np.allclose(near, far, atol=1e-6), (
+        f"接触した原子で点が動いている（{near} と {far}）。"
+        "フレームごとに環の縁を回るので r68 が広がる"
+    )
+
+    # **広げないとどうなるか**を同時に固定する（この差が退行の中身）。
+    without_pair = _point_for(
+        PointRule.FEATURE_CENTROID,
+        coordinates,
+        Observation(
+            frame=0,
+            interaction="Hydrophobic",
+            protein_chain="A",
+            protein_resseq=220,
+            protein_resname="CYS",
+            ligand_atoms=(carbons[0],),
+            protein_atoms=(0,),
+        ),
+        is_hydrogen,
+        None,
+        "Hydrophobe",
+    )
+    assert without_pair is not None
+    without = without_pair[0]
+    assert not np.allclose(without, near, atol=1e-6), (
+        "フィーチャに広げても結果が変わらない。この検査が何も守っていない"
+    )
+
+
+def test_the_feature_centroid_does_not_cross_families() -> None:
+    """**族の合わないフィーチャに広げない。**
+
+    芳香環の炭素は `Aromatic` と `Hydrophobe` の両方に属する。族を見ずに
+    広げると、疎水の点が別の族のフィーチャの重心になり**意味が変わる**。
+    ここでは存在しない族を要求して、広がらないことを見る。
+    """
+    from dataclasses import dataclass
+
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _fdef_features_by_atom, _point_for
+    from kagigata.pharm.mapping import PointRule
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1"))
+    AllChem.EmbedMolecule(molecule, randomSeed=0xF00D)
+    coordinates = molecule.GetConformer().GetPositions()
+
+    @dataclass
+    class _Template:
+        molecule: object
+        parent_indices: np.ndarray
+
+    template = _Template(molecule=molecule, parent_indices=np.arange(molecule.GetNumAtoms()))
+    features = _fdef_features_by_atom(template)
+    is_hydrogen = np.array([atom.GetSymbol() == "H" for atom in molecule.GetAtoms()])
+    carbon = next(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "C")
+    observation = Observation(
+        frame=0,
+        interaction="Hydrophobic",
+        protein_chain="A",
+        protein_resseq=220,
+        protein_resname="CYS",
+        ligand_atoms=(carbon,),
+        protein_atoms=(0,),
+    )
+    # ベンゼンに `ZnBinder` のフィーチャは無いので、広がらずに接触原子のまま。
+    unchanged_pair = _point_for(
+        PointRule.FEATURE_CENTROID, coordinates, observation, is_hydrogen, features, "ZnBinder"
+    )
+    assert unchanged_pair is not None
+    unchanged, used_family = unchanged_pair
+    assert used_family == "", "合わない族のフィーチャを使っている"
+    assert np.allclose(unchanged, coordinates[carbon], atol=1e-6), (
+        "族が合わないフィーチャに広げている"
+    )
+
+
+def test_the_point_matches_what_the_fdef_defines_weights_included() -> None:
+    """**kagiana と同じ座標を出すこと。** レビュー指摘 [P1] の検算。
+
+    kagiana（鍵穴）は同じ fdef からファーマコフォア点を置く。族名が合っていても
+    **座標が違えば全点一致のクエリは当たらない** — 出力が設計制約として使えない。
+
+    fdef のフィーチャは原子ごとに**重み**を持ち、RDKit の `GetPos()` は
+    重み付き重心を返す。素の重心で代用できるかを実測で確かめた結果、
+    **酢酸イオンの `ZnBinder5` は 0.70 Å ずれる**（4 原子のうち酸素 2 つだけに
+    重み 0.5）。だから重みを使う。
+
+    ここでは RDKit 自身の `GetPos()` を真値として突き合わせる。
+    """
+    import os
+    from dataclasses import dataclass
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _fdef_features_by_atom, _fdef_point
+
+    @dataclass
+    class _Template:
+        molecule: object
+        parent_indices: np.ndarray
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+
+    checked = 0
+    for smiles, family in (
+        ("CC(=O)[O-]", "ZnBinder"),  # 重みが一様でない唯一の実例
+        ("CC(=O)[O-]", "NegIonizable"),
+        ("NC(=[NH2+])c1ccccc1", "PosIonizable"),
+        # `Hydrophobe` は意図して `LumpedHydrophobe` に寄せるので、ここでは
+        # その族名で突き合わせる（寄せ先の座標が fdef と一致すること）。
+        ("c1ccccc1", "LumpedHydrophobe"),
+    ):
+        molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        assert AllChem.EmbedMolecule(molecule, randomSeed=7) == 0
+        coordinates = molecule.GetConformer().GetPositions()
+        features = _fdef_features_by_atom(
+            _Template(molecule=molecule, parent_indices=np.arange(molecule.GetNumAtoms()))
+        )
+
+        # 真値は RDKit の `GetPos()`。同族が複数あるときは原子数の多い方
+        # （`_fdef_point` の選び方と同じ）。
+        candidates = [f for f in factory.GetFeaturesForMol(molecule) if f.GetFamily() == family]
+        if not candidates:
+            continue
+        truth_feature = max(candidates, key=lambda f: len(f.GetAtomIds()))
+        truth = np.array(list(truth_feature.GetPos()))
+        member = int(truth_feature.GetAtomIds()[0])
+
+        observation = Observation(
+            frame=0,
+            interaction="Cationic",
+            protein_chain="A",
+            protein_resseq=1,
+            protein_resname="ASP",
+            ligand_atoms=(member,),
+            protein_atoms=(0,),
+        )
+        found = _fdef_point(coordinates, observation, features, family)
+        assert found is not None, f"{smiles} の {family} で点が出ない"
+        ours, used_family = found
+        assert used_family == family, f"{family} を頼んだのに {used_family} を使っている"
+        assert np.allclose(ours, truth, atol=1e-6), (
+            f"{smiles} の {family}: fdef の点と {float(np.linalg.norm(ours - truth)):.3f} Å ずれた"
+        )
+        checked += 1
+    assert checked >= 3, f"検算できた族が {checked} 件しかない"
+
+
+def test_the_weighted_point_differs_from_the_plain_centroid() -> None:
+    """**重みを無視できないことを固定する。**
+
+    差がゼロなら上のテストは「素の重心でも通る」ことしか示していない。
+    実測した 0.70 Å の差をここで固定し、**重みを落とす退行**を捕まえる。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.pharm.features import fdef_feature_weights
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CC(=O)[O-]"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=7) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+    features = fdef_feature_weights(molecule)
+    found = next(
+        by_family["ZnBinder"] for by_family in features.values() if "ZnBinder" in by_family
+    )
+    # 候補は原子数の多い順に全部来る（原子順への依存を断つため）。
+    atoms, weights = found[0]
+
+    weighted = np.asarray(weights) @ coordinates[list(atoms)]
+    plain = coordinates[list(atoms)].mean(axis=0)
+    gap = float(np.linalg.norm(weighted - plain))
+    assert gap > 0.5, f"重みの効果が {gap:.3f} Å しかない（実測は 0.70 Å）"
+    # 重みは正規化されていること（和が 1）。
+    assert abs(sum(weights) - 1.0) < 1e-9
+
+
+def test_a_residues_backbone_and_side_chain_are_different_ppi_features() -> None:
+    """**退行テスト。PPI で同じ残基の主鎖と側鎖が 1 つのフィーチャになっていた。**
+
+    レビュー指摘 [P1] `analysis/grouping.py:216`: PPI の識別子は残基名・番号・
+    鎖だけだったので、**同じ Lys の主鎖 N と側鎖 NZ が同じ相手に供与すると
+    単一のフィーチャ**になった。設計上はまったく別の指示である（主鎖の
+    水素結合は側鎖の改変では消せない）。しかも 2 つを平均すると、**どちらの
+    原子でもない点**が出る — Lys の主鎖 N と NZ は 5 Å 以上離れている。
+    """
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _feature_id, _residue_group_suffix
+    from kagigata.stages.analyze import TrajectoryInput
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology=Path("x.pdb"),
+        trajectory=Path("x.xtc"),
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=True,
+    )
+
+    names = {10: "N", 11: "CA", 17: "NZ"}
+
+    def names_of(indices: object) -> list[str]:
+        return [names[int(i)] for i in indices]  # type: ignore[union-attr]
+
+    def feature(atom: int) -> str:
+        observation = Observation(
+            frame=0,
+            interaction="HBDonor",
+            protein_chain="A",
+            protein_resseq=54,
+            protein_resname="LEU",
+            ligand_atoms=(atom,),
+            protein_atoms=(1,),
+            ligand_chain="B",
+            ligand_resseq=8,
+            ligand_resname="LYS",
+        )
+        suffix = _residue_group_suffix(observation, names_of, None, "Donor")
+        return _feature_id(observation, inputs, None, suffix)
+
+    backbone, side_chain = feature(10), feature(17)
+    assert backbone != side_chain, (
+        f"Lys8 の主鎖と側鎖が同じフィーチャ（{backbone}）。平均するとどちらの原子でもない点が出る"
+    )
+    assert backbone.endswith(":backbone"), backbone
+    assert side_chain.endswith(":NZ"), side_chain
+    # 残基の同定は残っていること（どの残基を模倣すべきかが分かる、という価値）。
+    assert backbone.startswith("LYS8.B") and side_chain.startswith("LYS8.B")
+
+
+def test_symmetric_side_chain_atoms_stay_one_ppi_feature() -> None:
+    """**畳みすぎないこと。** Asp の OD1/OD2 は 1 つの官能基である。
+
+    官能基の切り方を fdef のフィーチャに合わせてあるので、対称等価な原子は
+    フィーチャが覆って自動的に畳まれる。原子名を素に並べると
+    `OD1` と `OD2` の 2 行に割れ、占有率が半分ずつになる（低分子側で直した
+    のと同じ退行を PPI 側で作ることになる）。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import (
+        _fdef_features_by_atom,
+        _residue_group_suffix,
+        _symmetry_classes_by_atom,
+    )
+
+    # 酢酸イオンをアスパラギン酸側鎖の代わりに使う（カルボキシラートの化学は同じ）。
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CC(=O)[O-]"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=7) == 0
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+
+    oxygens = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "O"]
+    assert len(oxygens) == 2
+    names = {oxygens[0]: "OD1", oxygens[1]: "OD2", 0: "CB", 1: "CG"}
+
+    def names_of(indices: object) -> list[str]:
+        return [names.get(int(i), "") for i in indices]  # type: ignore[union-attr]
+
+    # 残基内の対称畳み込み（`_group_observations` が渡すのと同じ役割）。
+    # ここでは分子全体が 1 残基なので、クラスが同じ原子をすべて集める。
+    classes = _symmetry_classes_by_atom(template)
+    assert classes, "対称クラスが作れていない"
+
+    def equivalent_in_residue(indices: object) -> list[int]:
+        wanted = [int(i) for i in indices]  # type: ignore[union-attr]
+        numbers = {classes[i] for i in wanted if i in classes}
+        return sorted({i for i, n in classes.items() if n in numbers} | set(wanted))
+
+    def suffix(atom: int) -> str:
+        observation = Observation(
+            frame=0,
+            interaction="HBAcceptor",
+            protein_chain="A",
+            protein_resseq=27,
+            protein_resname="LYS",
+            ligand_atoms=(atom,),
+            protein_atoms=(1,),
+            ligand_chain="B",
+            ligand_resseq=39,
+            ligand_resname="ASP",
+        )
+        return _residue_group_suffix(
+            observation, names_of, features, "Acceptor", equivalent_in_residue
+        )
+
+    first, second = suffix(oxygens[0]), suffix(oxygens[1])
+    assert first == second, (
+        f"カルボキシラートの 2 つの酸素が別フィーチャ（{first} と {second}）。"
+        "占有率が半分ずつの 2 行に割れる"
+    )
+
+
+def test_a_family_the_fdef_does_not_define_gets_no_query_point() -> None:
+    """**退行テスト。fdef に無い族の点を必須条件として出していた。**
+
+    レビュー指摘 [P1] `analysis/grouping.py:365`: fdef のフィーチャが引けない
+    ときは接触原子の重心に落ちるが、`pharmacophore_type` は対応表の族名の
+    まま出ていた。実測 — **フェノキシドには `BaseFeatures.fdef` の
+    `NegIonizable` が 0 件**（あるのは `Aromatic` / `Hydrophobe` /
+    `LumpedHydrophobe` だけ）。kagiana は同じ fdef で候補分子のフィーチャを
+    探すので、**その族が無い化学には原理的に当たらない点**になる。
+
+    接触そのものは実在するので CSV の行は残す。**検索用の点から外す**のが
+    正しい切り分け（レビューの完了条件もそう書いてある）。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _fdef_features_by_atom, _point_for
+    from kagigata.exports.kagiana_query import select_points
+    from kagigata.pharm.mapping import PointRule
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("[O-]c1ccccc1"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=3) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+
+    # 前提: フェノキシドに NegIonizable が無いこと。
+    assert not any("NegIonizable" in by_family for by_family in features.values()), (
+        "フェノキシドに NegIonizable がある（この退行テストの前提が崩れている）"
+    )
+
+    oxygen = next(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "O")
+    observation = Observation(
+        frame=0,
+        interaction="Anionic",
+        protein_chain="A",
+        protein_resseq=27,
+        protein_resname="LYS",
+        ligand_atoms=(oxygen,),
+        protein_atoms=(0,),
+    )
+    is_hydrogen = np.array([atom.GetSymbol() == "H" for atom in molecule.GetAtoms()])
+
+    found = _point_for(
+        PointRule.GROUP_CENTROID,
+        coordinates,
+        observation,
+        is_hydrogen,
+        features,
+        "NegIonizable",
+    )
+    assert found is not None, "接触の点そのものは出ること（行は残す）"
+    _point, used_family = found
+    assert used_family == "", (
+        f"fdef に無い族を使ったと報告している（{used_family}）。検索用の点から外す根拠が立たない"
+    )
+
+    # クエリの選択は `point_from_fdef` で外す。
+    rows = [
+        {
+            "rank": 1,
+            "pharmacophore_type": "NegIonizable",
+            "point_from_fdef": False,
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": 27,
+            "ligand_feature_id": "a1",
+        },
+        {
+            "rank": 2,
+            "pharmacophore_type": "Aromatic",
+            "point_from_fdef": True,
+            "x": 1.0,
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": 56,
+            "ligand_feature_id": "c2",
+        },
+    ]
+    chosen = select_points(rows, top_k=4)
+    assert [row["pharmacophore_type"] for row in chosen] == ["Aromatic"], (
+        "fdef に無い族の点がクエリに入っている（どの分子も満たせない必須条件）"
+    )
+
+
+def test_the_query_reads_point_from_fdef_as_a_string_too() -> None:
+    """`report --query` は CSV から読み直すので bool が文字列になる。
+
+    文字列を落とすと、**再出力したクエリだけ点が消える**（`run` の経路とは
+    違う結果になる）。kagiana_query の `_rank_of` で同じ形の退行を踏んだので、
+    こちらも固定する。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(value: object) -> dict[str, object]:
+        return {
+            "rank": "1",
+            "pharmacophore_type": "Donor",
+            "point_from_fdef": value,
+            "x": "1.0",
+            "y": "0.0",
+            "z": "0.0",
+            "protein_resseq": "189",
+            "ligand_feature_id": "c0",
+        }
+
+    assert len(select_points([row("True")], top_k=4)) == 1
+    assert len(select_points([row("true")], top_k=4)) == 1
+    assert len(select_points([row(True)], top_k=4)) == 1
+    assert len(select_points([row("False")], top_k=4)) == 0
+    assert len(select_points([row("")], top_k=4)) == 0
+
+
+def test_the_query_does_not_ask_one_group_to_sit_in_two_places() -> None:
+    """**同一モード内でも点は共起しなければならない。**
+
+    レビュー指摘（指摘 1 の残り）: kagiana は**全点一致**を要求するので、
+    同じリガンドフィーチャの点を 2 つ出すと「1 つの基を 2 箇所に置け」という
+    条件になり、**どの分子も満たせない**。以前は (残基, フィーチャ) の組で
+    見ていたので、同じフィーチャが別の残基と組んだ 2 点が両方入れた —
+    時間的に交互に起きている接触でも、クエリでは同時に要求される。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(rank: int, resseq: int, feature: str) -> dict[str, object]:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor",
+            "point_from_fdef": True,
+            "x": float(rank),
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": resseq,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+
+    # 同じフィーチャ c0 が、別の残基（189 と 220）と組んでいる 2 点。
+    chosen = select_points([row(1, 189, "c0"), row(2, 220, "c0"), row(3, 57, "c1")], top_k=4)
+    features = [item["ligand_feature_id"] for item in chosen]
+    assert features == ["c0", "c1"], f"同じ基を 2 箇所に置く条件が出ている: {features}"
+
+
+def test_the_query_leaves_out_points_whose_coordinates_are_not_trusted() -> None:
+    """**信用しない座標を必須条件にしない。**
+
+    `frame_verdict=RED` は参照座標系への重ね合わせが 2 Å 以上ずれている判定で、
+    そのとき座標は信用しないと決めてある（`docs/protocol.md`）。
+    `localized=False` は雲が単一点として報告できない（多峰）という意味。
+    どちらも 1 点では表せない。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(rank: int, feature: str, **extra: object) -> dict[str, object]:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor",
+            "point_from_fdef": True,
+            "x": float(rank),
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": 100 + rank,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+            **extra,
+        }
+
+    rows = [
+        row(1, "c0", frame_verdict="RED"),
+        row(2, "c1", localized=False),
+        row(3, "c2"),
+    ]
+    chosen = select_points(rows, top_k=4)
+    assert [item["ligand_feature_id"] for item in chosen] == ["c2"], (
+        "信用しない座標や単一点にできない点がクエリに入っている"
+    )
+
+
+def test_an_empty_feature_id_does_not_collapse_every_point() -> None:
+    """**フィーチャ ID が空でも点を捨てすぎない。**
+
+    空を「全部同じ基」と見なすと、出せる点を黙って捨てることになる。
+    断定できないので (残基, フィーチャ) の組で見る従来の判定に落ちる。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(rank: int, resseq: int) -> dict[str, object]:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor",
+            "point_from_fdef": True,
+            "x": float(rank),
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": resseq,
+            "ligand_feature_id": "",
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+
+    chosen = select_points([row(1, 189), row(2, 220)], top_k=4)
+    assert len(chosen) == 2, "空のフィーチャ ID で点を 1 つに潰している"
+
+
+@pytest.mark.parametrize(
+    ("smiles", "interaction", "family", "rule_name", "present"),
+    [
+        # 中性メチルアミン: ProLIF は HBAcceptor に一致させるが、fdef に
+        # Acceptor は **0 件**（あるのは Donor と PosIonizable）。
+        ("CN", "HBAcceptor", "Acceptor", "HEAVY_ATOM", False),
+        # 同じ分子でも Donor は fdef にある。
+        ("CN", "HBDonor", "Donor", "HEAVY_ATOM", True),
+        # エタノールの O は Acceptor も Donor も持つ。
+        ("CCO", "HBAcceptor", "Acceptor", "HEAVY_ATOM", True),
+    ],
+)
+def test_the_query_point_requires_the_family_to_exist_in_the_fdef(
+    smiles: str, interaction: str, family: str, rule_name: str, present: bool
+) -> None:
+    """**退行テスト。族が fdef に無いのに検索用の点として出していた。**
+
+    レビュー指摘 [P1] `analysis/grouping.py:530`: `HEAVY_ATOM` の経路は
+    「座標の取り方が fdef と一致する」ことを根拠に族名を無条件に返していた。
+    **座標の一致と、その族が存在するかは別の問いである。**
+
+    実測 — 中性メチルアミン `CN` の N は ProLIF の `HBAcceptor` パターンに
+    一致するが、RDKit の fdef には同じ原子に `Acceptor` が 0 件。kagiana は
+    同じ fdef で候補分子を探すので、**その族が無い化学には原理的に当たらない
+    点**を必須条件にしていた。
+
+    接触は実在するので CSV の行は残す。外すのは検索用の点だけ。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.analysis.grouping import _fdef_features_by_atom, _point_for
+    from kagigata.pharm.mapping import PointRule
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=2) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+
+    heavy = next(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() in ("N", "O"))
+    observation = Observation(
+        frame=0,
+        interaction=interaction,
+        protein_chain="A",
+        protein_resseq=1,
+        protein_resname="SER",
+        ligand_atoms=(heavy,),
+        protein_atoms=(0,),
+    )
+    is_hydrogen = np.array([atom.GetSymbol() == "H" for atom in molecule.GetAtoms()])
+    found = _point_for(
+        getattr(PointRule, rule_name), coordinates, observation, is_hydrogen, features, family
+    )
+    assert found is not None, "接触の点そのものは出ること（行は残す）"
+    _point, used_family = found
+    if present:
+        assert used_family == family, (
+            f"{smiles} の {family} は fdef にあるのに検索から外れている（{used_family!r}）"
+        )
+    else:
+        assert used_family == "", f"{smiles} に {family} は無いのに検索用の点として出している"
+
+
+def test_the_original_ligand_satisfies_its_own_query_families() -> None:
+    """**自己照合。** 出した族が、元のリガンド配座で実際に見つかること。
+
+    レビュー指摘 [P1] の完了条件（「元リガンドでの自己照合を回帰試験に
+    できます」）。kagiana は候補分子から同じ族のフィーチャを探すので、
+    **元のリガンド自身が満たせない族を出していたら、どの分子も満たせない**。
+    """
+    import os
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.grouping import _fdef_features_by_atom
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+
+    for smiles in ("NC(=[NH2+])c1ccccc1", "CC(=O)[O-]", "CN", "[O-]c1ccccc1", "CCO"):
+        molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        assert AllChem.EmbedMolecule(molecule, randomSeed=4) == 0
+
+        class _Template:
+            molecule = None
+            parent_indices = None
+
+        template = _Template()
+        template.molecule = molecule
+        template.parent_indices = np.arange(molecule.GetNumAtoms())
+        found = _fdef_features_by_atom(template)
+
+        # こちらが引ける族は、RDKit 自身が返す族の部分集合であること。
+        ours = {family for by_family in found.values() for family in by_family}
+        theirs = {str(feature.GetFamily()) for feature in factory.GetFeaturesForMol(molecule)}
+        assert ours <= theirs, f"{smiles}: fdef に無い族を引いている（{sorted(ours - theirs)}）"
+
+
+def test_points_that_never_co_occur_do_not_share_a_query() -> None:
+    """**退行テスト。共起 0 回の点が同じ必須クエリに入っていた。**
+
+    レビュー指摘 [P1] `exports/kagiana_query.py:114`: 同じポーズの 100 フレームで
+    Donor が前半 50、Acceptor が後半 50 にしか存在しない（**共起 0 回**）場合でも、
+    両方が同じ必須クエリに出ていた。
+
+    **kagiana は全点一致を要求する**ので、一度も同時に起きなかった点の組は
+    どの分子も満たせない条件になる。排他的な状態は落とすだけで、行は CSV に
+    残る（実在する観測である。どちらを狙うかは利用者の仮説）。
+    """
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+
+    def record(interaction: str, feature: str, frames: range) -> list[dict[str, object]]:
+        # **座標とモードを入れる**（本番の記録と同じ形。共起は座標で見る）。
+        return [
+            {
+                "run_id": "rep0",
+                "frame": frame,
+                "binding_mode_id": "pose_0",
+                "protein_resseq": 189 if interaction == "HBDonor" else 220,
+                "interaction_type": interaction,
+                "ligand_feature_id": feature,
+                "present": True,
+                "x": 1.0 if interaction == "HBDonor" else 2.0,
+                "y": 0.0,
+                "z": 0.0,
+            }
+            for frame in frames
+        ]
+
+    records = record("HBDonor", "c0", range(50)) + record("HBAcceptor", "c1", range(50, 100))
+    cooccurrence = cooccurrence_from_records(records)
+
+    def row(rank: int, interaction: str, feature: str, resseq: int) -> dict[str, object]:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor" if interaction == "HBDonor" else "Acceptor",
+            "point_from_fdef": True,
+            "x": 1.0 if interaction == "HBDonor" else 2.0,
+            "y": 0.0,
+            "z": 0.0,
+            "r68": 0.5,
+            "protein_resseq": resseq,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+
+    rows = [row(1, "HBDonor", "c0", 189), row(2, "HBAcceptor", "c1", 220)]
+
+    # 共起を見ないと両方入る（これが通っていた）。
+    assert len(select_points(rows, top_k=4)) == 2
+
+    # 共起を見れば 1 点だけ。
+    chosen = select_points(rows, top_k=4, cooccurrence=cooccurrence)
+    assert len(chosen) == 1, (
+        f"共起 0 回の点が同じクエリに入っている（{[c['ligand_feature_id'] for c in chosen]}）"
+    )
+    assert chosen[0]["ligand_feature_id"] == "c0", "順位の高い方を残すこと"
+
+
+def test_points_that_do_co_occur_are_kept_together() -> None:
+    """**共起していれば両方出す**（絞りすぎない）。
+
+    共起の判定は「排他的な組を落とす」ためのもので、同時に起きている点を
+    落としてはいけない（クエリが 1 点に縮むと選択性が無くなる）。
+    """
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+
+    records = [
+        {
+            "run_id": "rep0",
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_resseq": resseq,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+        for frame in range(100)
+        for resseq, interaction, feature, x in (
+            (189, "HBDonor", "c0", 1.0),
+            (220, "HBAcceptor", "c1", 2.0),
+        )
+    ]
+    cooccurrence = cooccurrence_from_records(records)
+
+    rows = [
+        {
+            "rank": rank,
+            "pharmacophore_type": family,
+            "point_from_fdef": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "r68": 0.5,
+            "protein_resseq": resseq,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+        for rank, (resseq, interaction, feature, family, x) in enumerate(
+            (
+                (189, "HBDonor", "c0", "Donor", 1.0),
+                (220, "HBAcceptor", "c1", "Acceptor", 2.0),
+            ),
+            start=1,
+        )
+    ]
+    chosen = select_points(rows, top_k=4, cooccurrence=cooccurrence)
+    assert len(chosen) == 2, "同時に起きている点を落としている"
+
+
+def test_a_point_absent_from_the_records_is_not_queried() -> None:
+    """記録に無い点は**共起を確かめられない**ので出さない。
+
+    確かめられないものを必須条件にするのは、確かめずに出すのと同じ。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    rows = [
+        {
+            "rank": 1,
+            "pharmacophore_type": "Donor",
+            "point_from_fdef": True,
+            "x": 1.0,
+            "y": 0.0,
+            "z": 0.0,
+            "protein_resseq": 189,
+            "interaction_type": "HBDonor",
+            "ligand_feature_id": "c0",
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+    ]
+    assert select_points(rows, top_k=4, cooccurrence={}) == []
+    # 共起の表を渡さなければ従来どおり（記録を書く前の run）。
+    assert len(select_points(rows, top_k=4)) == 1
+
+
+def test_a_subsite_without_fdef_backing_is_not_queried() -> None:
+    """**退行テスト。束のフラグが一致しないサブサイトに複写されていた。**
+
+    レビュー指摘 [P1] `analysis/fdef_points.py:197`: `point_from_fdef` を束に
+    1 つだけ持っていたので、**1 つの観測が fdef に一致すれば、一致しなかった
+    観測から作られたサブサイトまで `true`** になった。
+
+    実測 — 酢酸イオンの 2 つの酸素は両方 ProLIF の `HBAcceptor` に一致するが、
+    RDKit の fdef で `Acceptor` を持つ酸素は **1 つだけ**。交互に接触させると、
+    もう一方のサブサイトの中心は真の Acceptor から **2.31 Å** 離れていた。
+    それでも検索に採用されていた。
+    """
+    import numpy as np
+
+    from kagigata.analysis.rank import GroupedObservations, rank_groups
+    from kagigata.config import Config
+    from kagigata.exports import rows_for
+    from kagigata.exports.kagiana_query import select_points
+
+    group = GroupedObservations("A", 83, "ARG", "HBAcceptor", "c0")
+    group.series_by_run = {"r0": np.ones(100, dtype=bool)}
+    for frame in range(100):
+        backed = frame % 2 == 0
+        point = np.array([0.0 if backed else 2.31, 0.0, 0.0])
+        group.points.append(point)
+        group.point_fdef_flags.append(backed)
+        group.points_by_run.setdefault("r0", []).append(point)
+        group.frames_by_run.setdefault("r0", []).append(frame)
+    # 束のフラグは「どれかが一致した」で真になる（これが複写されていた）。
+    group.point_from_fdef = True
+
+    ranked = rank_groups([group], Config(), frame_interval_ns=0.01, md_ns_per_run=1.0)[0]
+    rows = rows_for(
+        [ranked], source_mode="ppi", reference_pdb="x.pdb", n_poses=1, n_replicas=1, row_id="P1"
+    )
+    assert len(rows) == 2, f"2 つのサブサイトに分かれていない（{len(rows)} 行）"
+    by_x = {row["x"]: row["point_from_fdef"] for row in rows}
+    assert by_x[0.0] is True, "fdef 由来のサブサイトが外れている"
+    assert by_x[2.31] is False, (
+        "fdef に一致しないサブサイトに点が立っている（真の Acceptor から 2.31 Å）"
+    )
+    # 占有率は全観測から出ること（接触は実在する）。
+    assert float(rows[0]["occupancy"]) == pytest.approx(1.0)
+    # クエリには fdef 由来の点だけが入る。
+    assert [row["x"] for row in select_points(rows, top_k=4)] == [0.0]
+
+
+def test_the_query_point_comes_from_the_matched_fdef_feature() -> None:
+    """**退行テスト。ProLIF が返す隣接原子を平均して点がずれていた。**
+
+    レビュー指摘 [P1]: `HEAVY_ATOM` は参加重原子の重心を取るが、ProLIF は
+    角度の計測用に**隣接原子も返す**。実測 — アセトンの `XBAcceptor` では
+    (O, 隣接 C) が返るので、重心が真の Acceptor から **0.61 Å** ずれた。
+
+    fdef が一致するなら、その**構成原子と重み**から点を出す。
+    """
+    import os
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.fdef_points import _fdef_features_by_atom, _point_for
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.pharm.mapping import PointRule
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CC(C)=O"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=3) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+
+    oxygen = next(a.GetIdx() for a in molecule.GetAtoms() if a.GetSymbol() == "O")
+    carbon = next(n.GetIdx() for n in molecule.GetAtomWithIdx(oxygen).GetNeighbors())
+    # ProLIF は角度計測用に (O, 隣接 C) を返す。
+    observation = Observation(
+        frame=0,
+        interaction="XBAcceptor",
+        protein_chain="A",
+        protein_resseq=1,
+        protein_resname="SER",
+        ligand_atoms=(oxygen, carbon),
+        protein_atoms=(0,),
+    )
+    is_hydrogen = np.array([a.GetSymbol() == "H" for a in molecule.GetAtoms()])
+    found = _point_for(
+        PointRule.HEAVY_ATOM, coordinates, observation, is_hydrogen, features, "Acceptor"
+    )
+    assert found is not None
+    point, family = found
+    assert family == "Acceptor"
+
+    truth = np.array(
+        list(
+            next(
+                f for f in factory.GetFeaturesForMol(molecule) if f.GetFamily() == "Acceptor"
+            ).GetPos()
+        )
+    )
+    gap = float(np.linalg.norm(np.asarray(point) - truth))
+    assert gap < 1e-6, f"RDKit の Acceptor 位置から {gap:.2f} Å ずれている"
+
+
+def test_cooccurrence_is_judged_at_the_point_coordinate() -> None:
+    """**退行テスト。別サブサイトのフレームを混ぜて共起と誤認していた。**
+
+    レビュー指摘 [P1] `exports/kagiana_query.py:224`: 照合の鍵が
+    (残基, 相互作用種, フィーチャ) だけだったので、**同じフィーチャの 2 つの
+    サブサイトが同じフレーム集合を共有**していた。
+
+    実測の反例 — Donor が前半 60 フレームは x=0、後半 40 は x=6、Acceptor が
+    前半だけ x=12 のとき、**同時に存在しない x=6 と x=12 が選ばれた**
+    （鍵の上では Donor は 0〜99 フレームに「ある」ので、Acceptor の 0〜59 と
+    重なってしまう）。
+
+    出力座標の許容幅の中で成立したフレームだけを数えれば、x=6 と x=12 は
+    一度も共起しない。
+    """
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+
+    def records(resseq: int, interaction: str, feature: str, frames: range, x: float) -> list:
+        return [
+            {
+                "run_id": "r",
+                "frame": frame,
+                "binding_mode_id": "pose_0",
+                "protein_resseq": resseq,
+                "interaction_type": interaction,
+                "ligand_feature_id": feature,
+                "present": True,
+                "x": x,
+                "y": 0.0,
+                "z": 0.0,
+            }
+            for frame in frames
+        ]
+
+    all_records = (
+        records(189, "HBDonor", "c0", range(60), 0.0)
+        + records(189, "HBDonor", "c0", range(60, 100), 6.0)
+        + records(220, "HBAcceptor", "c1", range(60), 12.0)
+    )
+    cooccurrence = cooccurrence_from_records(all_records, "pose_0")
+
+    def row(rank: int, resseq: int, interaction: str, feature: str, x: float) -> dict:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor" if interaction == "HBDonor" else "Acceptor",
+            "point_from_fdef": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "r68": 0.5,
+            "protein_resseq": resseq,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+
+    # 後半の Donor（x=6）と前半だけの Acceptor（x=12）。
+    chosen = select_points(
+        [row(1, 189, "HBDonor", "c0", 6.0), row(2, 220, "HBAcceptor", "c1", 12.0)],
+        top_k=4,
+        cooccurrence=cooccurrence,
+    )
+    assert [item["x"] for item in chosen] == [6.0], (
+        f"同時に存在しない座標の組を選んでいる（{[item['x'] for item in chosen]}）"
+    )
+
+    # 前半の Donor（x=0）なら Acceptor（x=12）と共起する。
+    both = select_points(
+        [row(1, 189, "HBDonor", "c0", 0.0), row(2, 220, "HBAcceptor", "c1", 12.0)],
+        top_k=4,
+        cooccurrence=cooccurrence,
+    )
+    assert [item["x"] for item in both] == [0.0, 12.0], "共起している組を落としている"
+
+
+def test_cooccurrence_does_not_leak_across_poses() -> None:
+    """**退行テスト。ポーズ間で照合表が流用されていた。**
+
+    レビュー指摘 [P1]: `pose_0` で共起 0 回の 2 点は 1 点に絞られたが、
+    **同じフィーチャの 2 点が共起する `pose_1` を加えると `pose_0` にも
+    2 点が出た**。記録に `binding_mode_id` を持たせ、ポーズごとに表を作る。
+    """
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+
+    def records(mode: str, interaction: str, feature: str, frames: range, x: float) -> list:
+        return [
+            {
+                "run_id": "r",
+                "frame": frame,
+                "binding_mode_id": mode,
+                "protein_resseq": 189 if interaction == "HBDonor" else 220,
+                "interaction_type": interaction,
+                "ligand_feature_id": feature,
+                "present": True,
+                "x": x,
+                "y": 0.0,
+                "z": 0.0,
+            }
+            for frame in frames
+        ]
+
+    # pose_0: 排他的（前半と後半）。pose_1: 共起する。
+    everything = (
+        records("pose_0", "HBDonor", "c0", range(50), 0.0)
+        + records("pose_0", "HBAcceptor", "c1", range(50, 100), 3.0)
+        + records("pose_1", "HBDonor", "c0", range(100), 0.0)
+        + records("pose_1", "HBAcceptor", "c1", range(100), 3.0)
+    )
+
+    def row(rank: int, resseq: int, interaction: str, feature: str, x: float) -> dict:
+        return {
+            "rank": rank,
+            "pharmacophore_type": "Donor" if interaction == "HBDonor" else "Acceptor",
+            "point_from_fdef": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "r68": 0.5,
+            "protein_resseq": resseq,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "frame_verdict": "GREEN",
+            "localized": True,
+        }
+
+    rows = [row(1, 189, "HBDonor", "c0", 0.0), row(2, 220, "HBAcceptor", "c1", 3.0)]
+
+    # pose_0 の表では 1 点（排他的）。
+    assert len(select_points(rows, 4, cooccurrence_from_records(everything, "pose_0"))) == 1, (
+        "pose_1 の共起が pose_0 に流用されている"
+    )
+    # pose_1 の表では 2 点（共起する）。
+    assert len(select_points(rows, 4, cooccurrence_from_records(everything, "pose_1"))) == 2
+
+
+def test_the_ring_point_does_not_depend_on_the_sdf_atom_order() -> None:
+    """**退行テスト。原子記載順しだいで隣の環の中心が出ていた。**
+
+    レビュー指摘 [P1]: トリフェニレンの同一配座で SDF の原子記載順だけを
+    変えると、中央 6 員環への `FaceToFace` 接触で**隣接環の中心が出力され、
+    観測した環の中心から 2.410 Å ずれた**。
+
+    原因は `pharm/features.py` が `(原子, 族)` ごとに 1 候補へ絞っていたこと。
+    トリフェニレンの芳香環は 4 つとも 6 原子なので「広い方を採る」が効かず、
+    **原子順で先に当たった環が枠を取る**。中央環の全原子が外周環に取られると
+    中央環が地図から消え、集合が部分一致する隣接環が選ばれる。
+
+    直し方は 2 つで対になっている: 候補を全部持ち、**完全一致するものだけ**
+    から座標を出す。だから原子順を変えても同じ中心が出る。
+    """
+    import os
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.fdef_points import _fdef_features_by_atom, _point_for
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.pharm.mapping import PointRule
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    base = Chem.AddHs(Chem.MolFromSmiles("c1ccc2c(c1)c1ccccc1c1ccccc21"))
+    assert AllChem.EmbedMolecule(base, randomSeed=11) == 0
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    # 原子順だけが違う同じ配座を並べる。**順 1 が修正前の反例**（2.410 Å）。
+    for seed in range(8):
+        order = list(range(base.GetNumAtoms()))
+        np.random.default_rng(seed).shuffle(order)
+        molecule = Chem.RenumberAtoms(base, order)
+        coordinates = molecule.GetConformer().GetPositions()
+
+        aromatic = [f for f in factory.GetFeaturesForMol(molecule) if f.GetFamily() == "Aromatic"]
+        assert len(aromatic) == 4
+        # 中央環 = 他の環と共有する原子が最も多いもの。
+        rings = [set(f.GetAtomIds()) for f in aromatic]
+        central = max(
+            aromatic,
+            key=lambda f: sum(
+                len(set(f.GetAtomIds()) & ring) for ring in rings if ring != set(f.GetAtomIds())
+            ),
+        )
+
+        template = _Template()
+        template.molecule = molecule
+        template.parent_indices = np.arange(molecule.GetNumAtoms())
+        features = _fdef_features_by_atom(template)
+
+        # ProLIF は積み重なった環の全原子を返す。
+        observation = Observation(
+            frame=0,
+            interaction="FaceToFace",
+            protein_chain="A",
+            protein_resseq=56,
+            protein_resname="PHE",
+            ligand_atoms=tuple(int(index) for index in central.GetAtomIds()),
+            protein_atoms=(0,),
+        )
+        is_hydrogen = np.array([a.GetSymbol() == "H" for a in molecule.GetAtoms()])
+        found = _point_for(
+            PointRule.RING_CENTROID, coordinates, observation, is_hydrogen, features, "Aromatic"
+        )
+        assert found is not None
+        point, family = found
+        assert family == "Aromatic"
+        gap = float(np.linalg.norm(np.asarray(point) - np.array(list(central.GetPos()))))
+        assert gap < 1e-6, f"原子順 {seed}: 観測した環の中心から {gap:.3f} Å ずれている"
+
+
+def test_a_ring_contact_without_an_exact_fdef_match_leaves_the_query() -> None:
+    """完全一致が無いときは**点を出さない**（接触記録は残る）。
+
+    近さで選ぶと、集合がずれた環でも最良なら通ってしまう。それが上の
+    2.410 Å の反例だったので、一致しないものは族名を返さず、
+    `point_from_fdef=False` として検索用の必須点から外す。
+    """
+    import os
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.fdef_points import _fdef_features_by_atom, _fdef_point, _point_for
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.pharm.mapping import PointRule
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccc2c(c1)c1ccccc1c1ccccc21"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=11) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+
+    rings = [
+        set(f.GetAtomIds())
+        for f in factory.GetFeaturesForMol(molecule)
+        if f.GetFamily() == "Aromatic"
+    ]
+    # 縮環系の全原子 — どの fdef フィーチャとも一致しない集合。
+    fused = tuple(sorted(set().union(*rings)))
+    observation = Observation(
+        frame=0,
+        interaction="FaceToFace",
+        protein_chain="A",
+        protein_resseq=56,
+        protein_resname="PHE",
+        ligand_atoms=fused,
+        protein_atoms=(0,),
+    )
+    assert _fdef_point(coordinates, observation, features, "Aromatic", True) is None
+
+    is_hydrogen = np.array([a.GetSymbol() == "H" for a in molecule.GetAtoms()])
+    found = _point_for(
+        PointRule.RING_CENTROID, coordinates, observation, is_hydrogen, features, "Aromatic"
+    )
+    assert found is not None, "接触は実在するので行は残る"
+    # 族名が空 = fdef 由来ではない = クエリの必須点に入らない。
+    assert found[1] == ""
+
+
+def test_a_ppi_ring_is_identified_by_the_ring_the_coordinate_came_from() -> None:
+    """**退行テスト。PPI で Trp の 2 つの環に同じ特徴 ID が付いていた。**
+
+    レビュー指摘 [P1]: 座標は観測した環と完全一致するフィーチャから出すように
+    したのに、PPI の識別子（残基のどの官能基か）は別に**原子数の最も多い
+    フィーチャ**を採っていた。Trp は 5 員環と 6 員環が別の fdef フィーチャ
+    なので、5 員環への接触にも 6 員環の原子名が付き、2 つが 1 つの特徴に
+    なった。実測した害は 2 つ:
+
+    1. 別々の Phe に同時接触すると、CSV の中心は正しい 2 点なのに
+       `report --query` は**1 点しか出さない**（同じ特徴から 2 点は出さない）。
+    2. 同じ Phe に交互接触すると 1 群に潰れ、**占有率が各 0.5 ではなく
+       両方 1.0** になった。点も 2 つの環中心の中点、つまり**どちらの環にも
+       無い位置**に出た（実測 1.062 Å）。
+
+    識別と座標を同じ選択（`_chosen_feature`）から出す。検査は CSV・フレーム
+    記録・クエリまで通して行う（識別と座標を一緒に検証できる）。
+    """
+    import os
+
+    import numpy as np
+    from rdkit import Chem, RDConfig
+    from rdkit.Chem import AllChem, ChemicalFeatures
+
+    from kagigata.analysis.fingerprint import FingerprintResult, Observation
+    from kagigata.analysis.grouping import _group_observations
+    from kagigata.analysis.rank import rank_groups
+    from kagigata.config import Config
+    from kagigata.exports.csv_out import rows_for
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+    from kagigata.io.frames import frame_rows
+    from kagigata.stages.analyze import TrajectoryInput
+
+    n_frames = 100
+    molecule = Chem.AddHs(Chem.MolFromSmiles("Cc1c[nH]c2ccccc12"))  # 3-メチルインドール
+    assert AllChem.EmbedMolecule(molecule, randomSeed=5) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    rings = [
+        tuple(int(index) for index in feature.GetAtomIds())
+        for feature in factory.GetFeaturesForMol(molecule)
+        if feature.GetFamily() == "Aromatic"
+    ]
+    five = next(ring for ring in rings if len(ring) == 5)
+    six = next(ring for ring in rings if len(ring) == 6)
+    centres = {ring: np.asarray(coordinates[list(ring)]).mean(axis=0) for ring in (five, six)}
+    assert float(np.linalg.norm(centres[five] - centres[six])) > 2.0, (
+        "2 つの環の中心が近すぎて、取り違えを検出できない"
+    )
+
+    class _Atom:
+        def __init__(self, index: int, symbol: str) -> None:
+            self.name = f"X{index}"
+            self.element = type("E", (), {"symbol": symbol})()
+            self.segid = "B"
+            self.resid = 23
+
+    universe = type(
+        "U",
+        (),
+        {"atoms": [_Atom(i, a.GetSymbol()) for i, a in enumerate(molecule.GetAtoms())]},
+    )()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology="x.pdb",
+        trajectory="x.xtc",
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=True,
+    )
+
+    def observe(frame: int, ring: tuple[int, ...], resseq: int) -> Observation:
+        return Observation(
+            frame=frame,
+            interaction="FaceToFace",
+            protein_chain="A",
+            protein_resseq=resseq,
+            protein_resname="PHE",
+            ligand_atoms=ring,
+            protein_atoms=(0,),
+            ligand_chain="B",
+            ligand_resseq=23,
+            ligand_resname="TRP",
+        )
+
+    def tail(observations: list[Observation]) -> tuple[list[dict], int, list[dict]]:
+        groups = _group_observations(
+            FingerprintResult(observations=observations, n_frames=n_frames),
+            dict.fromkeys(range(n_frames), coordinates),
+            universe,
+            inputs,
+            Config(),
+            coordinates,
+            template,
+        )
+        ranked = rank_groups(
+            groups, Config(), frame_interval_ns=0.01, md_ns_per_run=1.0, frame_verdict="GREEN"
+        )
+        rows = rows_for(
+            ranked,
+            source_mode="ppi",
+            reference_pdb="ref.pdb",
+            n_poses=1,
+            n_replicas=1,
+            row_id="P1",
+        )
+        records = frame_rows([item.group for item in ranked], "pose_0")
+        points = select_points(rows, 4, cooccurrence_from_records(records, "pose_0"))
+        return rows, len(records), points
+
+    def centre_of(row: dict) -> np.ndarray:
+        return np.array([float(row["x"]), float(row["y"]), float(row["z"])])
+
+    def expected_id(ring: tuple[int, ...]) -> str:
+        """その環の原子名から作られるはずの特徴 ID。"""
+        return "TRP23.B:" + "+".join(sorted(f"X{index}" for index in ring))
+
+    # --- 別々の Phe に同時接触 → 2 つの特徴、2 点 -------------------------
+    rows, n_records, points = tail(
+        [observe(f, five, 19) for f in range(n_frames)]
+        + [observe(f, six, 54) for f in range(n_frames)]
+    )
+    # **識別子はその環の原子から作られていること**（取り違えると名前で分かる）。
+    assert {row["ligand_feature_id"] for row in rows} == {expected_id(five), expected_id(six)}
+    assert n_records == 2 * n_frames
+    assert len(points) == 2, "同時接触しているのにクエリが 1 点しか出ない"
+    # それぞれの点が、観測した環の中心そのものであること。
+    # CSV は座標を小数 3 桁に丸めるので、許容は 1e-3 Å（取り違えは 2 Å 以上
+    # ずれるので、これで十分に区別が付く）。
+    by_id = {expected_id(ring): ring for ring in (five, six)}
+    for row in rows:
+        ring = by_id[str(row["ligand_feature_id"])]
+        gap = float(np.linalg.norm(centre_of(row) - centres[ring]))
+        assert gap < 1e-3, f"観測した環の中心から {gap:.3f} Å ずれている"
+
+    # --- 同じ Phe に交互接触 → 占有率は各 0.5 ----------------------------
+    rows, _, points = tail(
+        [observe(f, five, 19) for f in range(50)]
+        + [observe(f, six, 19) for f in range(50, n_frames)]
+    )
+    assert sorted(round(float(row["occupancy"]), 3) for row in rows) == [0.5, 0.5], (
+        "交互に接触しているのに両方 100% になっている"
+    )
+    # **クエリは 1 点が正しい。** 2 つの環は同じフレームで接触しないので、
+    # 全点一致を要求する kagiana のクエリに両方を入れたら誰も満たせない。
+    assert len(points) == 1
+
+
+def test_the_fdef_point_never_depends_on_the_atom_order() -> None:
+    """**退行テスト。候補が同数で並ぶと、原子記載順で点が決まっていた。**
+
+    環の取り違えを「完全一致」で直したあとも、**疎水の経路に同じ漏れが
+    残っていた**。16 分子の全接触部位を 12 通りの原子順で測ると 72 部位で点が
+    動き、最悪はデカリン・ナフタレンの環融合炭素で **2.4 Å**。融合炭素は
+    `LumpedHydrophobe` の 6 員環 2 つに等しく属し、どちらも原子数 6 なので
+    「最大」が決まらず、先に当たった環の中心が出ていた。
+
+    2 つの環はグラフ自己同型で等価なので、正規順位も「観測原子の重心に近い
+    候補」という幾何の規則も縮退する（幾何で裏返すとフレームごとに跳ぶので
+    もっと悪い）。だから**決まらないときは点を出さない**。
+
+    ここでは代表として、縮環（ナフタレン・デカリン）と単環（ベンゼン・
+    トルエン）、荷電基（酢酸イオン）を原子順 6 通りで測る。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fdef_points import _fdef_features_by_atom, _point_for
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.pharm.mapping import PointRule
+
+    cases = [
+        ("ナフタレン", "c1ccc2ccccc2c1", PointRule.FEATURE_CENTROID, "Hydrophobe"),
+        ("デカリン", "C1CCC2CCCCC2C1", PointRule.FEATURE_CENTROID, "Hydrophobe"),
+        ("ベンゼン", "c1ccccc1", PointRule.FEATURE_CENTROID, "Hydrophobe"),
+        ("トルエン", "Cc1ccccc1", PointRule.FEATURE_CENTROID, "Hydrophobe"),
+        ("酢酸イオン", "CC(=O)[O-]", PointRule.GROUP_CENTROID, "NegIonizable"),
+    ]
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    for name, smiles, rule, family in cases:
+        base = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        assert AllChem.EmbedMolecule(base, randomSeed=5) == 0
+        heavy = [atom.GetIdx() for atom in base.GetAtoms() if atom.GetSymbol() != "H"]
+
+        prepared = []
+        for seed in range(6):
+            order = list(range(base.GetNumAtoms()))
+            np.random.default_rng(seed).shuffle(order)
+            molecule = Chem.RenumberAtoms(base, order)
+            template = _Template()
+            template.molecule = molecule
+            template.parent_indices = np.arange(molecule.GetNumAtoms())
+            inverse = [0] * len(order)
+            for new, old in enumerate(order):
+                inverse[old] = new
+            prepared.append(
+                (
+                    molecule.GetConformer().GetPositions(),
+                    _fdef_features_by_atom(template),
+                    np.array([a.GetSymbol() == "H" for a in molecule.GetAtoms()]),
+                    inverse,
+                )
+            )
+
+        for site in heavy:
+            results = []
+            for coordinates, features, is_hydrogen, inverse in prepared:
+                observation = Observation(
+                    frame=0,
+                    interaction="Hydrophobic",
+                    protein_chain="A",
+                    protein_resseq=1,
+                    protein_resname="LEU",
+                    ligand_atoms=(inverse[site],),
+                    protein_atoms=(0,),
+                )
+                found = _point_for(rule, coordinates, observation, is_hydrogen, features, family)
+                results.append((None, "") if found is None else (np.asarray(found[0]), found[1]))
+
+            # **族名も同じでなければならない**（`point_from_fdef` が変わり、
+            # 検索用の必須点に入るかどうかが原子順で変わってしまう）。
+            assert len({label for _, label in results}) == 1, (
+                f"{name} の原子 {site}: 原子順で fdef 由来かどうかが変わる"
+            )
+            points = [point for point, _ in results if point is not None]
+            if len(points) > 1:
+                spread = max(float(np.linalg.norm(a - b)) for a in points for b in points)
+                assert spread < 1e-6, f"{name} の原子 {site}: 原子順で点が {spread:.3f} Å 動く"
+
+
+def test_an_ambiguous_hydrophobic_contact_keeps_the_row_but_not_the_query_point() -> None:
+    """融合炭素への疎水接触は**決まらない**ので、点を出さない（行は残す）。
+
+    ナフタレンの融合炭素は 6 員環 2 つに等しく属する。観測は「この炭素が
+    接触した」しか言っておらず、どちらの環がファーマコフォアかを決めていない。
+    片方を選べば、同じだけ支持される点から 2.4 Å 離れた必須条件を主張する
+    ことになる。融合でない炭素は 1 つに決まるので、従来どおり環の中心が出る。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fdef_points import _fdef_features_by_atom, _fdef_point, _point_for
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.pharm.mapping import PointRule
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccc2ccccc2c1"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=5) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Template:
+        molecule = None
+        parent_indices = None
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    features = _fdef_features_by_atom(template)
+    is_hydrogen = np.array([a.GetSymbol() == "H" for a in molecule.GetAtoms()])
+
+    def observe(atom: int) -> Observation:
+        return Observation(
+            frame=0,
+            interaction="Hydrophobic",
+            protein_chain="A",
+            protein_resseq=1,
+            protein_resname="LEU",
+            ligand_atoms=(atom,),
+            protein_atoms=(0,),
+        )
+
+    # 融合炭素 = `LumpedHydrophobe` の候補が 2 つある原子。
+    fused = [
+        index
+        for index, by_family in features.items()
+        if len((by_family or {}).get("LumpedHydrophobe", ())) > 1
+    ]
+    assert len(fused) == 2, "ナフタレンの融合炭素は 2 つ"
+
+    for atom in fused:
+        assert _fdef_point(coordinates, observe(atom), features, "Hydrophobe") is None
+        found = _point_for(
+            PointRule.FEATURE_CENTROID,
+            coordinates,
+            observe(atom),
+            is_hydrogen,
+            features,
+            "Hydrophobe",
+        )
+        assert found is not None, "接触は実在するので行は残る"
+        assert found[1] == "", "fdef 由来でない点を検索クエリに入れてしまう"
+
+    # 融合でない炭素は 1 つに決まる（偽の取りこぼしをしない）。
+    plain = next(
+        index
+        for index, by_family in features.items()
+        if len((by_family or {}).get("LumpedHydrophobe", ())) == 1
+    )
+    found = _point_for(
+        PointRule.FEATURE_CENTROID,
+        coordinates,
+        observe(plain),
+        is_hydrogen,
+        features,
+        "Hydrophobe",
+    )
+    assert found is not None and found[1] == "LumpedHydrophobe"
+
+
+def test_the_query_has_a_map_back_to_the_contact(tmp_path: Path) -> None:
+    """検索点から**元の接触**へ戻れること（4 列の検索 CSV は変えない）。
+
+    レビュー指摘: 検索 CSV は `feature_type,X,Y,Z` の 4 列なので、それ単独では
+    元の接触を特定できない。4 列は kagiana の既存形式なので保ち、各行が
+    どの `interaction_id`・どの残基・どの構成原子に由来するかを別表に出す。
+    """
+    import csv
+
+    from kagigata.exports.kagiana_query import COLUMNS, MAP_COLUMNS, map_path_for, write_query
+
+    rows = [
+        {
+            "pharmacophore_type": "Donor",
+            "x": 1.0,
+            "y": 2.0,
+            "z": 3.0,
+            "rank": 1,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": "A189-HBDonor-c0-s0",
+            "interaction_type": "HBDonor",
+            "interaction_subtype": "",
+            "binding_mode_id": "pose_0",
+            "subsite_index": 0,
+            "protein_chain": "A",
+            "protein_resseq": 189,
+            "protein_icode": "",
+            "protein_resname": "ASP",
+            "protein_atoms": "OD1;OD2",
+            "ligand_feature_id": "c0",
+            "ligand_atom_names": "N1;N3",
+            "ligand_chain": "",
+            "ligand_resseq": "",
+            "ligand_resname": "",
+        }
+    ]
+    path, n_points = write_query(tmp_path / "kagiana_query.csv", rows, top_k=4)
+    assert n_points == 1
+    # 4 列のままであること（消費側の形式を変えない）。
+    with path.open(encoding="utf-8") as handle:
+        query = list(csv.reader(handle))
+    assert query[0] == list(COLUMNS)
+    assert query[1] == ["Donor", "1.000", "2.000", "3.000"]
+
+    # 対応表は**クエリの名前では始めない**（消費側が取り違えないため）。
+    mapping = map_path_for(path)
+    assert mapping.name == "query_map.csv"
+    with mapping.open(encoding="utf-8") as handle:
+        table = list(csv.DictReader(handle))
+    assert list(table[0]) == list(MAP_COLUMNS)
+    assert table[0]["query_row"] == "1"
+    assert table[0]["interaction_id"] == "A189-HBDonor-c0-s0"
+    assert table[0]["protein_resname"] == "ASP"
+    assert table[0]["protein_atoms"] == "OD1;OD2"
+    assert table[0]["ligand_atom_names"] == "N1;N3"
+    # 座標はクエリと一致していること（往復できる条件）。
+    assert (table[0]["x"], table[0]["y"], table[0]["z"]) == ("1.000", "2.000", "3.000")
+
+
+def test_the_cooccurrence_report_separates_rare_from_repeated(tmp_path: Path) -> None:
+    """**稀な同時出現と繰り返し出た同時出現を区別できること。**
+
+    レビュー指摘: 同時出現が 1/1,000 でも 500/1,000 でも、出力は同じ
+    「2 必須点・`cooccurrence_verified=true`」に見えていた。組み合わせの
+    run 別共起率と、支持する独立 run 数を併記する。
+    """
+    from kagigata.exports.kagiana_query import (
+        cooccurrence_from_records,
+        write_queries_per_mode,
+    )
+
+    def record(run_id: str, frame: int, feature: str, x: float) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "A",
+            "protein_resseq": 189,
+            # 記録の形式 7 以降は挿入コード列を持つ（無い旧形式は未検証扱い）。
+            "protein_icode": "",
+            "protein_resname": "ASP",
+            "interaction_type": "HBDonor" if feature == "c0" else "HBAcceptor",
+            "ligand_feature_id": feature,
+            "present": True,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "OD1",
+            "ligand_atoms": "N1",
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    def rows_for_two_points() -> list[dict[str, Any]]:
+        return [
+            {
+                "pharmacophore_type": kind,
+                "x": x,
+                "y": 0.0,
+                "z": 0.0,
+                "rank": rank,
+                "tier": "core",
+                "point_from_fdef": True,
+                "localized": True,
+                "frame_verdict": "GREEN",
+                "interaction_id": f"A189-{interaction}-{feature}-s0",
+                "interaction_type": interaction,
+                "protein_chain": "A",
+                "protein_resseq": 189,
+                "protein_resname": "ASP",
+                "ligand_feature_id": feature,
+            }
+            for rank, (kind, interaction, feature, x) in enumerate(
+                [("Donor", "HBDonor", "c0", 0.0), ("Acceptor", "HBAcceptor", "c1", 5.0)], start=1
+            )
+        ]
+
+    def report(together: int, total: int) -> dict[str, Any]:
+        records = [record("rep0", frame, "c0", 0.0) for frame in range(total)]
+        # 2 点目は最初の `together` フレームだけ成立する。
+        records += [record("rep0", frame, "c1", 5.0) for frame in range(together)]
+        written = write_queries_per_mode(
+            tmp_path / f"t{together}",
+            {0: rows_for_two_points()},
+            top_k=4,
+            records=records,
+        )
+        assert cooccurrence_from_records(records, "pose_0")
+        return written[0]
+
+    (tmp_path / "t1").mkdir()
+    (tmp_path / "t500").mkdir()
+    rare = report(1, 1000)
+    repeated = report(500, 1000)
+
+    # どちらも 2 必須点・確認済みになるが、**共起の度合いが出る**。
+    assert rare["n_points"] == repeated["n_points"] == 2
+    assert rare["cooccurrence_verified"] and repeated["cooccurrence_verified"]
+    assert rare["cooccurrence"]["n_frames_all_points"] == 1
+    assert repeated["cooccurrence"]["n_frames_all_points"] == 500
+    # 分母は**全解析フレーム**（1,000）。条件付きの割合とは別に出す
+    # （`test_the_cooccurrence_fractions_have_the_right_denominators`）。
+    assert rare["cooccurrence"]["per_run"]["rep0"]["fraction_of_analysed"] < 0.01
+    assert repeated["cooccurrence"]["per_run"]["rep0"]["fraction_of_analysed"] == 0.5
+    # 支持する独立 run の数も出る（どちらも 1 本）。
+    assert rare["cooccurrence"]["n_runs_supporting"] == 1
+
+
+def test_the_cooccurrence_fractions_have_the_right_denominators(tmp_path: Path) -> None:
+    """**共起率の分母を分ける。条件付きと全解析フレームに対する割合。**
+
+    レビュー指摘（9 巡目）: `fraction` の分母が「少なくとも 1 点が出た
+    フレーム」だったので、**両点が同じ 500 フレームにだけ出る例が 1.0** に
+    なり、どちらも出なかった解析済み run は**表示から抜けた**。条件付きの
+    割合と「軌道全体でその配座が出た割合」は別の量である。
+
+    対照での期待値は 500/1,000 と 0/1,000。
+    """
+    from kagigata.exports.kagiana_query import write_queries_per_mode
+
+    n_frames = 1000
+
+    def record(
+        run_id: str, frame: int, feature: str, interaction: str, x: float, present: bool
+    ) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "A",
+            "protein_resseq": 189,
+            "protein_icode": "",
+            "protein_resname": "ASP",
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": present,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "OD1",
+            "ligand_atoms": "N1",
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    def row(rank: int, kind: str, interaction: str, feature: str, x: float) -> dict[str, Any]:
+        return {
+            "pharmacophore_type": kind,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "rank": rank,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": f"A189-{interaction}-{feature}-s0",
+            "interaction_type": interaction,
+            "protein_chain": "A",
+            "protein_resseq": 189,
+            "protein_icode": "",
+            "protein_resname": "ASP",
+            "protein_atoms": "OD1",
+            "ligand_feature_id": feature,
+            "ligand_atom_names": "N1",
+        }
+
+    # rep0 は両点が同じ 500 フレームだけ成立。rep1 は 1,000 フレーム解析したが
+    # 両点とも一度も成立しない（**表示から抜けてはいけない**）。
+    records: list[dict[str, Any]] = []
+    for frame in range(n_frames):
+        both = frame < 500
+        records.append(record("rep0", frame, "c0", "HBDonor", 0.0, both))
+        records.append(record("rep0", frame, "c1", "HBAcceptor", 5.0, both))
+        records.append(record("rep1", frame, "c0", "HBDonor", 0.0, False))
+        records.append(record("rep1", frame, "c1", "HBAcceptor", 5.0, False))
+
+    rows = [row(1, "Donor", "HBDonor", "c0", 0.0), row(2, "Acceptor", "HBAcceptor", "c1", 5.0)]
+    written = write_queries_per_mode(tmp_path, {0: rows}, top_k=4, records=records)[0]
+    report = written["cooccurrence"]
+    assert report["n_frames_all_points"] == 500
+    first = report["per_run"]["rep0"]
+    assert first["n_frames_analysed"] == n_frames
+    assert first["fraction_of_analysed"] == pytest.approx(0.5), (
+        "全体に対する割合が 1.0 になっている"
+    )
+    assert first["fraction_of_frames_with_any_point"] == pytest.approx(1.0)
+    # 両点とも出なかった run も出ること。
+    second = report["per_run"]["rep1"]
+    assert second["n_frames_analysed"] == n_frames
+    assert second["n_frames_all_points"] == 0
+    assert second["fraction_of_analysed"] == 0.0

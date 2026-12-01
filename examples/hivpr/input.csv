@@ -1,0 +1,2 @@
+ID,PDB,SMILES,X,Y,Z,DX,DY,DZ,NOTES
+hivpr,examples/hivpr/receptor.pdb,CC(C)CN(C[C@@H](O)[C@H](Cc1ccccc1)NC(=O)O[C@H]1CO[C@H]2OCC[C@H]21)S(=O)(=O)c1ccc(N)cc1,16.47,22.73,17.58,27.5,27.3,24.0,HIV-1 プロテアーゼ二量体（2IEN）+ ダルナビル。計画 §14。ダルナビルは塩基性基を持たないので中性（アニリンの NH2 はスルホンアミドで活性化され pKa が低い）。**触媒 Asp25/Asp25' は片方がプロトン化しているのが通説だが、PDBFixer は pH 7.4 で両方を脱プロトン化する**。プロトン化は仮定であって結果ではないので、ambiguous_protonation_nearby に出ることを確かめる系でもある

@@ -1,0 +1,2 @@
+ID,PDB,SMILES,X,Y,Z,DX,DY,DZ,NOTES
+cdk2,examples/cdk2/receptor.pdb,C[NH2+][C@@H]1C[C@H]2O[C@@](C)([C@@H]1OC)n1c3ccccc3c3c4c(c5c6ccccc6n2c5c31)C(=O)NC4,0.52,27.06,8.97,24.8,25.5,22.9,CDK2（1AQ1）+ スタウロスポリン。ATP 競合阻害剤の陽性対照（計画 §14）。SMILES は理想 SDF から導出し、糖環の第二級アミンを pH 7.4 の protonated 形にしてある（pKa 約 7.3-8.5）

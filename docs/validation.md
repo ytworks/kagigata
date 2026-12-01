@@ -1,0 +1,446 @@
+# 検証
+
+実際に流して確かめたこと。**数字は全て実測で、推定値は「推定」と書く。**
+
+機械で回る検証は `tests/` にある。ここに書くのは**実 GPU・実構造で流した結果**で、
+再現するコマンドを各節に付けた。
+
+## 陽性対照 1: トリプシン + ベンザミジン（S1 の塩橋）
+
+計画 §14 の「最初の受け入れ系」。**S1 ポケットの底の Asp189 とベンザミジンの
+アミジニウムの塩橋**が出るかを見る。
+
+```bash
+scripts/in_docker.sh --gpus 6,7 kagigata --format json \
+  run --mode small-molecule --input examples/trypsin/input.csv \
+  --output runs/trypsin --gpu-ids 0,1
+```
+
+入力は 3PTB（ウシ β-トリプシン）の鎖 A、ボックスは結晶リガンド BEN の重心に
+20 Å、SMILES は **pH 7.4 のプロトン化形** `NC(=[NH2+])c1ccccc1`、2 ns × 3 レプリカ。
+
+### 結果（回収した）
+
+| | |
+|---|---|
+| ドッキング | 14 ポーズ、最良 −6.07 kcal/mol。2.0 Å RMSD クラスタで 5 個を選択（束の大きさ [2,2,1,2,1] — **実際に重複を畳んだ**） |
+| 出力 | 109 行、core 14 / supporting 17 / marginal 78、結合モード 4 |
+| **塩橋** | **`Cationic` / `PosIonizable` が ASP189 に出た。** pose_3 で **core ティア**（占有率 0.997、CI 下限 0.992、r68 0.60 Å） |
+| S1 の他の残基 | Gly219（0.97）、Ser190（0.87）、Cys220（0.90）、Gln192（0.83）がいずれも core。**すべて S1 ポケットの構成残基** |
+
+直接の検出も確かめた（1 フレーム）: `Cationic` が ASP189 と **2.76 / 3.10 / 2.89 Å** で
+3 件。教科書的な塩橋の距離である。
+
+### この系が見つけた 3 つのバグ
+
+**検証の価値はここにある。** 合成フィクスチャでは出ず、実構造で初めて出た。
+
+1. **低分子の化学が解析で失われていた。** 解析は軌道のトポロジ（PDB）から RDKit に
+   分子を作らせるが、`LIG` は残基テンプレートに無いので距離だけの単結合で組まれる。
+   実測でベンザミジン（`NC(=[NH2+])c1ccccc1`）が **`NC(N)C1CCCCC1`** になった —
+   **電荷も芳香性も二重結合も失われる**。その状態では `Cationic` / `Anionic` /
+   `CationPi` / `PiStacking` と、対応する `PosIonizable` / `NegIonizable` /
+   `Aromatic` が原理的に検出されない。系の組み立て時に SDF で化学を残し、解析が
+   それを使うようにした（出力 60 → 149 行）。
+
+2. **タンパク質側のカルボキシラートも中性だった。** PDB は形式電荷を持たないので、
+   RDKit が価を満たすために暗黙の水素を足す（実測で `ASP189 OD2` に暗黙 H 1）。
+   pH 7.4 でカルボキシラートであるべき側鎖が中性のカルボン酸になり、**塩橋が
+   成立しない**。明示的な水素の数から形式電荷を付けるようにした
+   （`analysis/charges.py`）。これで `Cationic` が出た。
+
+3. **プロトン化は仮定である、を身をもって確かめた。** 最初に中性の SMILES
+   （`NC(=N)c1ccccc1`）で流したら、Asp189 は `HBDonor` としてしか出なかった。
+   **プロダクトは電荷を勝手に作らなかった** — 設計どおり（`docs/protocol.md`:
+   「プロトン化状態は与えられた SMILES が決める」）。入力が間違っていたのであって
+   コードは正しかった。この挙動は `ambiguous_protonation_nearby` 列の存在理由その
+   ものである。
+
+### 正直に書いておくこと
+
+占有率 1.000 の行が `core` ではなく `supporting` に留まっている。`core` は
+`occupancy_ci95_lo >= 0.5` を要求し、`n_eff < 10` では CI を出さないためである。
+**完璧に成立していても有効サンプルが足りなければ格上げしない**、という設計が
+効いている（偽の精度を出さない）。2 ns × 3 レプリカはそういう長さである。
+
+## 陽性対照 2: グリコフォリン A の膜貫通二量体（膜経路）
+
+```bash
+scripts/in_docker.sh --gpus 6,7 kagigata --format json \
+  run --mode ppi --input examples/membrane/input.csv \
+  --config examples/membrane/config.yaml --output runs/membrane --gpu-ids 0,1
+```
+
+1AFO（NMR、model 1）の鎖 A/B、`membrane.enabled: true`、POPC。35,208 原子。
+
+| | |
+|---|---|
+| 配向 | 2 手法（transfer energy / hydrophobic slab）が一致。厚み 2.4 nm |
+| 配向の検算 | **膜の中の残基は 84% が疎水性、膜の外は 40%** — 膜貫通ヘリックスとして正しい |
+| 膜 | POPC 108 残基、`spans_membrane: True`（疎水コアの上下に 1.28 / 2.17 nm 出ている） |
+| 結果 | 順位 6 件、core 2。**1 位 ILE76.A ↔ ILE76.B、2 位 ILE76.A ↔ LEU75.B、5 位 ILE91.A ↔ ILE91.B** |
+
+**ILE76 / LEU75 / ILE91 はグリコフォリン A の二量体界面として知られる疎水面**で、
+上位がそこに来ている。全て `Hydrophobic` なのも、疎水的なヘリックス間界面として正しい。
+
+### この系が見つけたバグ
+
+**PBC 修正が未実装だった**（計画 §2 の項目 1）。OpenMM は分子ごとに箱へ畳むので、
+共有結合で繋がっていない 2 本の鎖は別の周期イメージに置かれる。実測:
+
+    トポロジ（第 1 フレーム）  A-B 最接近 2.18 Å、4.5 Å 以内に 993 ペア
+    軌道のフレーム             A-B 最接近 61.05 Å、4.5 Å 以内に 0 ペア
+
+ProLIF は箱を知らないので、**界面のある系が「相互作用 0」と報告された**。
+書き出し時に分子を連結し、リガンドを受容体の隣のイメージへ移すようにした
+（`frame/pbc.py`）。効果: A-B 最接近 61.05 → **2.01 Å**、順位 0 → 6 件。
+
+**インスリンで露見しなかった理由も分かった。** あちらは A 鎖と B 鎖がジスルフィドで
+繋がった 1 分子なので、畳まれるときも一緒に動いた。「たまたま通っていた」のであって
+正しかったわけではない。直したらインスリンも改善した（CSV 30 → 33 行、
+core 2 → 6、入力 PDB からの最大距離 4.87 → 2.97 Å）。
+
+## 陽性対照 3: barnase–barstar（frame 層の対照）
+
+```bash
+scripts/in_docker.sh --gpus 6,7 kagigata --format json \
+  run --mode ppi --input examples/barnase/input.csv \
+  --output runs/barnase --gpu-ids 0,1
+```
+
+1BRS の鎖 A（barnase）と D（barstar）。界面 328 重原子ペア、最接近 2.50 Å。
+**剛直で非常に強い複合体**（Kd ~10⁻¹⁴ M）なので、計画 §14 はこれを frame 層の
+陽性対照に指定している。2 ns × 3 レプリカ。
+
+### 界面は完全に正しい
+
+core ティア 8 件が、**barnase–barstar の既知のホットスポットそのもの**:
+
+    rank  type          barnase      barstar      occupancy  CI 下限
+       1  Hydrophobic   TYR103.A  ↔  ASP39.D        1.00     0.995
+       2  Hydrophobic   PHE56.A   ↔  ASP35.D        0.98     0.972
+       3  HBAcceptor    LYS27.A   ↔  ASP39.D        0.99     0.978
+       5  Hydrophobic   ARG59.A   ↔  LEU34.D        1.00     0.995
+       6  HBAcceptor    ARG59.A   ↔  ASP35.D        0.99     0.982
+       7  HBAcceptor    ARG83.A   ↔  GLY43.D        0.98     0.968
+
+Lys27 / Arg59 / Arg83 / Tyr103（barnase）対 Asp35 / Asp39（barstar）は、この系の
+ホットスポットとして教科書に載っているものである。`Anionic` と `PiCation` も
+検出された（形式電荷を付けるようにした効果）。
+
+### `frame_verdict` は GREEN ではなく AMBER だった — その読み方
+
+run ごとの fit RMSD:
+
+    rep_0  平均 1.0361 Å  最大 1.325 Å  → AMBER
+    rep_1  平均 0.9743 Å  最大 1.2026 Å → GREEN
+    rep_2  平均 0.6197 Å  最大 0.8378 Å → GREEN
+
+**2 本が GREEN、1 本が 1.036 Å で閾値（1.0 Å）をわずかに超えた。** 出力の
+`frame_verdict` は最悪の run を採るので AMBER になる。
+
+計画は「ここが GREEN で出なければ frame 機構が壊れている」と書いていた。
+**その基準を文字どおり適用すると「壊れている」になるが、独立な証拠は機構が
+働いていることを示す**:
+
+| 確かめたこと | 結果 |
+|---|---|
+| 出力点が入力 PDB の構造上にあるか | 中央 **1.19 Å** / 最大 4.00 Å（壊れていれば数十 Å ずれる） |
+| core の点が界面にあるか | **8/8 が鎖 A・鎖 D の両方から 5 Å 以内** |
+| 位置のばらつき | r68 中央 **0.53 Å**、`sigma_within_run` 0.44 Å、`sigma_between_run` **0.22 Å** |
+| 検出された残基 | 既知のホットスポット（上記） |
+
+したがって **AMBER の原因は復元の失敗ではなく、300 K での主鎖の熱運動**である。
+剛直な界面でも主鎖の揺らぎは 0.5〜1.0 Å RMSD 程度あり、計画が先に決めた
+1.0 Å という境界はそこに重なっている。
+
+**閾値は変えない。** 1 系の測定で境界を動かすのは根拠が弱い。変えるとしたら、
+剛直な複合体を複数（Bcl-xL–Bak、HIV-1 プロテアーゼの二量体など）測って、
+「剛直な界面の fit RMSD の分布」を得てからにする。いまできるのは、
+**run ごとの判定が `provenance.json` の `frame_diagnostics` に入っていて、
+「2/3 が GREEN」が読める**ことを確かめておくことである（確かめた）。
+
+## 陽性対照 4: MDM2–p53（**設計判断の根拠**）
+
+```bash
+scripts/in_docker.sh --gpus 6,7 kagigata --format json \
+  run --mode ppi --input examples/mdm2/input.csv \
+  --output runs/mdm2 --gpu-ids 0,1
+```
+
+1YCR の鎖 A（MDM2）と B（p53 の転写活性化ペプチド、残基 17–29）。界面 253 ペア。
+2 ns × 3 レプリカ。
+
+計画 §14 が**期待される正解を名指ししている**唯一の系である:
+「Phe19・Trp23・Leu26 が MDM2 の溝に入る `Hydrophobe`／`Aromatic` サブサイトと、
+Trp23 NH → Leu54 主鎖カルボニルの `Donor`」。
+
+### 結果（2/3 のサブサイトと、名指しされた H 結合を回収した）
+
+| 期待 | 結果 |
+|---|---|
+| Phe19 の疎水サブサイト | **rank 2、core、占有率 0.99**（core 5 行） |
+| Trp23 の疎水サブサイト | **rank 1、core、占有率 0.99**（core 2 行） |
+| **Trp23 → Leu54 主鎖の `Donor`** | **rank 3、core、`HBDonor`/`Donor`、占有率 0.97** |
+| Leu26 の疎水サブサイト | **rank 13、marginal、占有率 0.19**（3/3 run で見えているが弱い） |
+
+core 10 件の内訳:
+
+    1 Hydrophobic  LEU57.A ↔ TRP23.B   0.99      6 Hydrophobic LYS51.A ↔ GLU28.B  0.88
+    2 Hydrophobic  ILE61.A ↔ PHE19.B   0.99      7 HBAcceptor  TYR100.A ↔ ASN29.B 0.70
+    3 HBDonor      LEU54.A ↔ TRP23.B   0.97      8 HBAcceptor  THR26.A ↔ ASN29.B  0.80
+    4 Hydrophobic  TYR67.A ↔ PHE19.B   0.99      9 HBDonor     GLN72.A ↔ PHE19.B  0.67
+    5 Hydrophobic  MET62.A ↔ PHE19.B   0.96     10 Hydrophobic GLN72.A ↔ PHE19.B  0.66
+
+Leu57 / Ile61 / Tyr67 / Met62 は MDM2 の疎水溝を作る残基で、Leu54 は名指しされた
+H 結合の相手である。**Leu26 は外した** — 0.19 は弱く、`marginal` に留まる。
+3 本すべてで見えてはいるので検出の失敗ではなく、2 ns では持続性が足りていない。
+3 つのサブサイトのうち MDM2 で最も浅いのが Leu26 のものだが、**それは説明であって
+言い訳にはしない。回収できていない。**
+
+### 「相互作用種の事前重みを既定で入れない」の根拠が実測で得られた
+
+計画 §4.3 は、cuFEP の `INTERACTION_WEIGHTS` を流用すると「MDM2–p53 の正解を
+自分で埋めてしまう」と書いていた。**それを数字で確かめた。**
+
+cuFEP の表（`src/cufep/alchemy/interaction_anchors.py`）はこうなっている:
+
+    Anionic 0.9, Cationic 0.9, CationPi 0.7, PiCation 0.7,
+    HBDonor 0.6, HBAcceptor 0.6, XBDonor 0.4, XBAcceptor 0.4,
+    EdgeToFace 0.1, FaceToFace 0.1
+    （**`Hydrophobic` の項目が無い** = 重み 0）
+
+一方この系の core 10 件のうち **6 件が `Hydrophobic`** で、**rank 1（Trp23）と
+rank 2（Phe19）がどちらもそれ**である。つまりあの表を流用すると、
+
+- 正解の疎水サブサイトが**重み 0 で消える**
+- 代わりに H 結合（0.6）が上位に来る
+
+計画の懸念は推測ではなく、この系で現実に起きることだった。既定を全種 1.0 に
+している判断はこれで裏づけられた。
+
+## 陰性対照: 結晶パッキング風の接触
+
+```bash
+scripts/in_docker.sh --gpus 6,7 kagigata --format json \
+  run --mode ppi --input examples/negative/input.csv \
+  --output runs/negative --gpu-ids 0,1
+```
+
+クランビン（1CRN）の 2 コピーを、界面が小さくなるように触れさせたもの
+（重原子ペア 10 件、最接近 3.06 Å）。**実在の二量体ではない**ので、持続的・
+再現的な相互作用が出てはいけない。`complex_apart.pdb`（40 Å 離した）では
+「接触 0 件」が自明すぎるので、**触れているが生物学的でない**接触を作った。
+
+### 結果（合格）
+
+**core ティア 0 件。** 11 行すべて `marginal`。
+
+    rank tier       残基         occ    ci_lo  repro  obs/qc    σ間
+       1 marginal   THR39.A    0.163     0.01  0.667    2/3   0.5549
+       2 marginal   THR39.A    0.090  0.01329  0.333    1/3   0.7928
+       3 marginal   CYS40.A    0.080      0.0  0.333    1/3     -
+
+占有率が低く（最大 0.163）、再現性も低い（0.667 以下）。**低い占有率で弾かれて
+いる**のが要点で、ティアの規則（`occupancy_ci95_lo >= 0.5` かつ
+`n_runs_observed >= 2`）の両方に届いていない。
+
+### この系が見つけたバグ（run 等重みが成り立っていなかった）
+
+最初に流したときは **1 位が占有率 0.870・再現性 1.0** と報告された。3 レプリカの
+うち **1 本でしか見えていない**のに「完全に再現」である。原因は、束が
+**観測があった run にだけ**項目を持つこと: 母数が「見えた run の数」になり、
+
+- `occupancy` が見えた run の中だけの平均になる（**過大評価**）
+- `reproducibility` が 1/1 = 1.0 になる
+- `n_runs_analysed` が 1 と報告される（実際は 3 本解析している）
+- `sigma_between_run` が空になる（run 間のばらつきが測れない）
+
+`reproducibility` は `S_rep`（重み 0.25）に入るので、**1 本だけのまぐれが
+スコアで満点をもらっていた**。観測されなかった run を「全フレーム不成立」で
+埋めるようにした。
+
+効果（同じ系、同じ軌道）:
+
+| | 修正前 | 修正後 |
+|---|---|---|
+| 陰性対照の 1 位の占有率 | 0.870 | **0.163** |
+| 同じ行の再現性 | 1.0 | **0.667** |
+| 同じ行の `n_runs_analysed` | 1 | **3** |
+| トリプシンの ASP189 `Cationic`（pose_3） | — | **占有率 0.998、CI 下限 0.995、3/3 run、core** |
+
+**陽性対照は修正後も保った**（3 本すべてで見えているので母数を正しても落ちない）。
+つまりこの修正で初めて、陽性と陰性が占有率で分かれるようになった。
+
+## 座標系の往復（本プロダクトの中核）
+
+`tests/unit/test_input_frame.py` が実際の調製経路（PDBFixer → 溶媒化）を通して
+検査する。**入力 PDB → 復元 → 0.1 Å 以内で一致**。
+
+実測で**計画の前提を 1 つ訂正した**: 「`addSolvent` が溶質を箱中心へ移すので
+数十 Å ずれる」は、`padding=` を使うこの経路では起きない（変位 0.0000 Å）。
+生きている危険は**原子番号のずれ**で、PDBFixer が水素を重原子の間に挿入するため
+（327 → 642 原子）、番号で対応させると**平均 13.5 Å / 最大 29.0 Å** ずれる。
+対応は `(鎖, 残基番号, 挿入コード, 原子名)` の鍵で取る。
+
+出力座標が実際に入力 PDB の座標系にあることは、実データでも確かめた:
+
+| 系 | 出力点から入力 PDB の最近接原子まで |
+|---|---|
+| インスリン（PPI） | 中央 1.02 Å / 最大 2.97 Å |
+| トリプシン（低分子） | 中央 0.9 Å 程度 |
+
+## kagiana との連携（出力が実際に消費できること）
+
+`kagigata` が出す `kagiana_query.csv` を、対になるツール
+[kagiana](https://github.com/ytworks/kagiana)（鍵穴）にそのまま食わせた。
+
+```bash
+# kagigata の出力をそのまま渡す
+cp runs/trypsin/rows/tryp1/exports/kagiana_query.csv data/pharmacophore.csv
+
+docker run --rm -v "$PWD:/work" kagiana:gpu validate \
+  --library /work/data/library.csv --fdef /work/data/features.fdef \
+  --pharmacophore /work/data/pharmacophore.csv --json
+# → "every feature type is defined"
+
+docker run --rm -v "$PWD:/work" kagiana:gpu pharm3d \
+  --library /work/data/library.csv --pharmacophore /work/data/pharmacophore.csv \
+  --fdef /work/data/features.fdef --out /work/results/pharm3d.csv
+# → pharm3d: 10 molecules, 1 passed, 0 timed out, 1 unparsable in 1.4s
+```
+
+渡したクエリ（トリプシンの run の上位 4 点）:
+
+```csv
+feature_type,X,Y,Z
+Donor,-2.897,14.523,14.141
+Hydrophobe,-2.426,16.023,16.360
+Donor,-3.308,18.279,16.150
+Donor,-2.106,12.554,15.087
+```
+
+結果: 10 分子のうち **1 分子が全 4 点を満たした**（LIB-010 カテコールアミン、
+50 ポーズ）。特徴を持たない分子は `no_feature`、壊れた SMILES は `parse_error` と
+個別に報告された。**形式は合っており、変換も手直しも要らない。**
+
+ライブラリは kagiana のテスト用 10 分子なのでヒットに生物学的な意味は無い。
+ここで確かめたのは**形式の相互運用**である。
+
+### fdef の語彙について注意がある
+
+`feature_type` は**利用者が渡す fdef が定義する family 名**でなければならない
+（kagiana は綴り違いを「ヒット 0 件」ではなく入力エラーにする）。実測:
+
+- kagigata が出すのは RDKit の `BaseFeatures.fdef` の family 名
+  （`Donor` / `Acceptor` / `Aromatic` / `Hydrophobe` / `LumpedHydrophobe` /
+  `PosIonizable` / `NegIonizable` / `ZnBinder`）
+- **疎水接触は `LumpedHydrophobe` で出す。** fdef は `Hydrophobe` を原子 1 個、
+  環や脂肪鎖の全体を `LumpedHydrophobe` として定義している。点を基全体の
+  重心にするには後者が要り、**kagiana は同じ族名のフィーチャを候補分子に
+  探して点の距離で照合する**ので、座標と族名は揃っていなければならない
+  （`Hydrophobe` と書いて環重心の座標を出すと、あちらが拾うのは原子 1 個に
+  なり、距離の条件が最大 1.4 Å ずれる）
+- 上の確認では **RDKit の `BaseFeatures.fdef` をそのまま渡した**ので通った
+- kagiana のテスト用 fdef（`tests/data/test.fdef`）は `Hydrophobe` を定義して
+  いないので、そちらを渡すと `Hydrophobe` の点が入力エラーになる
+
+つまり**両ツールが同じ fdef を使うことが前提**である。kagigata 側で語彙を
+RDKit の既定に合わせているのはそのためで、`output.kagiana_top_k` が既定 4 なのは
+kagiana が**全点一致**を要求するためである（点を増やすとヒットが出なくなる）。
+
+## スループット（実測）
+
+2 GPU、約 12,000 原子（インスリン溶媒化）、cuPotential:
+
+| 条件 | 壁時計（3 回） | 本番 ns/day |
+|---|---|---|
+| `jobs_per_gpu=1` | 133.3 / 141.4 / 139.0 s | 2592 / 2444 / 2486 |
+| `jobs_per_gpu=2`（時分割） | 138.1 / 143.9 s | 2502 / 2401（**0.67 倍**） |
+| `jobs_per_gpu=2`（**MPS**） | 67.8 / 49.5 / 68.7 s | 5100 / 6986 / 5031（**2.05 倍**） |
+
+**単発の測定は信用できない。** 同じ条件の基準値が別のセッションで 93 秒と 141 秒に
+なった（GPU は専有でも CPU は他テナントと共有なので、起動と平衡化が負荷を拾う）。
+各条件を複数回測ること。
+
+**時分割は遅いだけでなく壊れた。** cuPotential が 4 ジョブ同時に
+`CUDA_ERROR_LAUNCH_FAILED (719)` で落ち、ドライバが **Xid 43** を記録した
+（ECC は 0 なのでハードは健全）。そのため「`mps=true` なのにデーモンに届かない」は
+スーパーバイザが拒否する。
+
+バックエンドのエネルギー一致: 同一の系で cuPotential −90,465.2 /
+stock −90,456.5 kJ/mol、**相対差 9.6×10⁻⁵**。
+
+**cuPotential は膜系で使えない。** 35,208 原子の膜系の平衡化の最初の段で
+`CUDA_ERROR_LAUNCH_FAILED` を出して落ちた（プラグイン自身が「カーネルが死んだ」と
+報告する）。同じ系が stock OpenMM では完走する。設定の検証が組み合わせを拒否する。
+
+## まだやっていない検証
+
+正直に並べる。
+
+| 系 | 計画の節 | 状態 |
+|---|---|---|
+| Bcl-xL–Bak BH3 | §14 | **入力を用意済み**（`examples/bclxl`）。投入待ち |
+| CDK2 + スタウロスポリン | §14 | **入力を用意済み**（`examples/cdk2`）。投入待ち |
+| HIV-1 プロテアーゼ + ダルナビル | §14 | **入力を用意済み**（`examples/hivpr`）。投入待ち |
+| 陰性対照（デコイリガンド: ベンズアミド） | §14 | **入力を用意済み**（`examples/decoy`）。投入待ち |
+| kagiana `pharm3d` で `kagiana_query.csv` が実際に読めること | §17 の 11 | **実施済み**（`validate` と `pharm3d` を通った） |
+| 本番条件での通し | — | **走行中**（下記） |
+
+### チェックポイント再開（2026-11-30、**予定外の中断で実地検証**）
+
+計画がリスク #5 に挙げた項目 —「`completed_ns` からの継続は再スタートより脆く、
+切り詰められた軌道・古いチェックポイント・セグメント数の不一致が**静かに誤った
+軌道**を作る」。合成テストでは各書き込み点での中断を検査しているが、
+**実 MD の最中に落ちたときに本当に続きから走るか**は確かめていなかった。
+
+本番条件の通し直しの最中に、こちらがドライバを誤って止めた。結果:
+
+    中断の瞬間   pose_0 done 100.0 ns   pose_1 done 100.0 ns
+                 pose_2 interrupted 59.6 ns   pose_3 interrupted 57.1 ns
+
+    同じコマンドで再開
+                 pose_0 done 100.0 ns  attempts=1   ← **再実行されない**
+                 pose_1 done 100.0 ns  attempts=1
+                 pose_2 running 59.6 ns から  attempts=2
+                 pose_3 running 57.1 ns から  attempts=2
+
+    セグメント   traj.000.xtc（中断前）＋ traj.001.xtc（再開後）
+                 → **追記していない**。切り詰められた XTC への追記は脆いので、
+                   番号付きセグメントにするという判断（計画 §7）が効いている
+
+**何も失われず、完了した分は再実行されなかった。** 中断の作法（投入を止め、
+各ジョブが最終状態を書き、`interrupted` と `completed_ns` を残す）が、
+合成テストではなく実 MD で働いたことを確認した。
+
+### 本番条件での通し直し（2026-11-30、走行中）
+
+**既存の結果はすべて 2 ns × 3 レプリカで、既定が変わった後の条件では
+誰も見ていない。** そこで既存 4 系（トリプシン・MDM2–p53・barnase–barstar・
+結晶パッキング陰性対照）を新しい既定で通し直している:
+
+    上位 4 ポーズ × 各 1 レプリカ × 100 ns
+    入力は examples/*/input.csv から MD_NS / REPLICAS 列を落としたもの（validation100/）
+
+**突き合わせるときに注意すること。** 比較は同じ指標の比較にならない:
+
+- `reproducibility` の意味が変わった。1 レプリカなので**時間ブロック**で代用し、
+  出力の `reproducibility_basis` が `time_blocks` になる。旧結果（3 レプリカ）は
+  `runs`。独立レプリカ間の一致と、1 本の軌道の非定常性は別の量である
+- `sigma_between_run` は**空になる**（1 レプリカでは位置の不確かさが推定できない）
+- `ANALYSIS_VERSION` 1 → 2（形式電荷を化学ベースにしたので、同じ軌道から出る
+  `Anionic` / `Cationic` の件数が変わる）
+- `RANKING_VERSION` 1 → 2（`reproducibility` の入力の意味が変わった）
+
+したがって「core の件数が増えた／減った」をそのまま比べてはいけない。
+見るべきは**既知の正解が core に入っているか**である（Asp189 の塩橋、
+Phe19/Trp23、barnase–barstar のホットスポット、陰性対照で core が出ないこと）。
+
+**まだ弱いところ。**
+
+- **`frame_verdict` の閾値が実測で境界に重なっている**（barnase–barstar の節）。
+  剛直な複合体を複数測るまでは動かさない。投入待ちの Bcl-xL–Bak と
+  HIV-1 プロテアーゼ二量体がその材料になる。
+- 本番条件での結果はまだ出ていない。出るまで、上の表の数値は
+  **2 ns × 3 レプリカのもの**として読むこと。

@@ -1,0 +1,268 @@
+"""入力 PDB の中身を見る道具。
+
+入力検証が「書いてある通りの構造が本当にあるか」を確かめるために使う。
+ここで落とせる誤りは、ドッキングや MD を走らせてから気付くと数時間を無駄にする:
+
+- ボックスが溶媒の中に浮いている（タンパク質原子を1個も含まない）。典型的な誤りで、
+  ドッキングを1回まるごと走らせてから気付くことになる。
+- PPI で指定した2つの鎖が実際には接触していない。MD を流し終えてから
+  「相互作用ゼロ」として現れる。
+- 鎖の名前が PDB に無い。
+
+読み取りは gemmi。PDB と mmCIF の両方を読めて速く、既に依存に入っている
+（Meeko 0.8.0 が宣言せずに import するので明示的に入れてある）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Final
+
+import numpy as np
+
+#: 金属とみなす元素。ポケット内にあると通常の非結合パラメータでは扱えず、
+#: 金属が流れ出して目的の相互作用の幾何が壊れるので、検証で警告する。
+METAL_ELEMENTS: Final[frozenset[str]] = frozenset(
+    {
+        "ZN",
+        "MG",
+        "CA",
+        "MN",
+        "FE",
+        "CU",
+        "NI",
+        "CO",
+        "CD",
+        "HG",
+        "K",
+        "NA",
+        "MO",
+        "W",
+        "V",
+        "CR",
+        "PT",
+        "PD",
+        "AU",
+        "AG",
+    }
+)
+
+#: 滴定可能で、プロトン化状態が Donor / Acceptor を反転させ得る残基。
+TITRATABLE_RESIDUES: Final[frozenset[str]] = frozenset({"HIS", "ASP", "GLU", "CYS", "LYS", "TYR"})
+
+#: 水とみなす残基名。
+WATER_RESIDUES: Final[frozenset[str]] = frozenset({"HOH", "WAT", "DOD", "TIP3"})
+
+
+@dataclass(frozen=True)
+class ChainInfo:
+    """1本の鎖の概要。"""
+
+    name: str
+    n_residues: int
+    n_atoms: int
+    is_polymer: bool
+    resname_sample: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class StructureInfo:
+    """入力 PDB の概要。重い座標は `coordinates` に分けて持つ。"""
+
+    path: Path
+    chains: tuple[ChainInfo, ...]
+    #: 鎖名 → その鎖の重原子座標 (n, 3)。水と水素は含まない。
+    coordinates: dict[str, np.ndarray]
+    #: 見つかった金属の (残基名, 鎖名)。
+    metals: tuple[tuple[str, str], ...]
+    #: 見つかった非水のヘテロ残基名。補因子や結晶リガンドの候補。
+    hetero_resnames: tuple[str, ...]
+
+    @property
+    def chain_names(self) -> tuple[str, ...]:
+        return tuple(chain.name for chain in self.chains)
+
+    @property
+    def polymer_chain_names(self) -> tuple[str, ...]:
+        return tuple(chain.name for chain in self.chains if chain.is_polymer)
+
+    def heavy_atoms(self, chains: tuple[str, ...] | None = None) -> np.ndarray:
+        """指定した鎖（省略時は全部）の重原子座標をまとめて返す。"""
+        names = self.chain_names if chains is None else chains
+        arrays = [self.coordinates[name] for name in names if name in self.coordinates]
+        if not arrays:
+            return np.empty((0, 3))
+        return np.concatenate(arrays, axis=0)
+
+
+class StructureReadError(Exception):
+    """PDB を読めなかった。検証が構造化エラーに変換する。"""
+
+
+def read_structure(path: str | Path) -> StructureInfo:
+    """PDB / mmCIF を読んで概要を返す。
+
+    同じファイルを複数行が参照することは普通にあるので（同一受容体に複数の SMILES）、
+    結果をキャッシュする。
+    """
+    return _read_cached(str(Path(path).resolve()))
+
+
+@lru_cache(maxsize=32)
+def _read_cached(resolved: str) -> StructureInfo:
+    try:
+        import gemmi
+    except ImportError as error:  # pragma: no cover - 環境の問題
+        raise StructureReadError(f"gemmi を import できない: {error}") from error
+
+    path = Path(resolved)
+    try:
+        structure = gemmi.read_structure(resolved)
+    except Exception as error:
+        raise StructureReadError(f"{type(error).__name__}: {error}") from error
+
+    if len(structure) == 0:
+        raise StructureReadError("モデルが1つも入っていない")
+
+    model = structure[0]
+    chains: list[ChainInfo] = []
+    coordinates: dict[str, list[list[float]]] = {}
+    metals: list[tuple[str, str]] = []
+    hetero: set[str] = set()
+
+    for chain in model:
+        points: list[list[float]] = []
+        resnames: list[str] = []
+        n_atoms = 0
+        n_polymer_residues = 0
+        for residue in chain:
+            resname = residue.name.strip().upper()
+            resnames.append(resname)
+            if resname in WATER_RESIDUES:
+                continue
+            info = gemmi.find_tabulated_residue(residue.name)
+            if info is not None and info.is_amino_acid():
+                n_polymer_residues += 1
+            elif resname not in WATER_RESIDUES:
+                hetero.add(resname)
+            for atom in residue:
+                element = atom.element.name.strip().upper()
+                if element == "H":
+                    continue
+                n_atoms += 1
+                points.append([atom.pos.x, atom.pos.y, atom.pos.z])
+                if element in METAL_ELEMENTS and (info is None or not info.is_amino_acid()):
+                    metals.append((resname, chain.name))
+
+        coordinates[chain.name] = points  # type: ignore[assignment]
+        chains.append(
+            ChainInfo(
+                name=chain.name,
+                n_residues=len(chain),
+                n_atoms=n_atoms,
+                is_polymer=n_polymer_residues >= 2,
+                resname_sample=tuple(resnames[:5]),
+            )
+        )
+
+    return StructureInfo(
+        path=path,
+        chains=tuple(chains),
+        coordinates={
+            name: (np.array(points, dtype=float) if points else np.empty((0, 3)))
+            for name, points in coordinates.items()
+        },
+        metals=tuple(dict.fromkeys(metals)),
+        hetero_resnames=tuple(sorted(hetero)),
+    )
+
+
+def count_atoms_in_box(
+    info: StructureInfo,
+    center: tuple[float, float, float],
+    size: tuple[float, float, float],
+    chains: tuple[str, ...] | None = None,
+) -> int:
+    """ボックスの中にあるタンパク質重原子の数。
+
+    0 なら、そのボックスは溶媒の中に浮いている。ドッキングを走らせる前に落とす。
+    """
+    points = info.heavy_atoms(chains)
+    if points.size == 0:
+        return 0
+    half = np.array(size, dtype=float) / 2.0
+    delta = np.abs(points - np.array(center, dtype=float))
+    return int(np.count_nonzero(np.all(delta <= half, axis=1)))
+
+
+def count_interface_contacts(
+    info: StructureInfo,
+    left: tuple[str, ...],
+    right: tuple[str, ...],
+    cutoff_a: float = 5.0,
+) -> int:
+    """2つの鎖集合のあいだの重原子接触の数。
+
+    0 に近いなら、その2つは界面を作っていない。MD を流し終えてから
+    「相互作用ゼロ」として気付くより、ここで落とす。
+    """
+    a = info.heavy_atoms(left)
+    b = info.heavy_atoms(right)
+    if a.size == 0 or b.size == 0:
+        return 0
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:  # pragma: no cover - 環境の問題
+        # scipy が無ければ素朴に数える。入力検証なので速度より通ることを優先。
+        distances = np.linalg.norm(a[:, None, :] - b[None, :, :], axis=-1)
+        return int(np.count_nonzero(distances <= cutoff_a))
+
+    neighbours = cKDTree(a).query_ball_tree(cKDTree(b), r=cutoff_a)
+    return int(sum(len(hits) for hits in neighbours))
+
+
+def titratable_near(
+    info: StructureInfo,
+    center: tuple[float, float, float],
+    radius_a: float = 8.0,
+) -> tuple[str, ...]:
+    """指定点の近くにある滴定可能な残基。
+
+    プロトン化状態は結果ではなく仮定であり、他のあらゆる誤差源を支配する。
+    ここで拾ったものを出力列でフラグする。
+    """
+    found: set[str] = set()
+    try:
+        import gemmi
+    except ImportError:  # pragma: no cover
+        return ()
+    structure = gemmi.read_structure(str(info.path))
+    if len(structure) == 0:
+        return ()
+    origin = np.array(center, dtype=float)
+    for chain in structure[0]:
+        for residue in chain:
+            resname = residue.name.strip().upper()
+            if resname not in TITRATABLE_RESIDUES:
+                continue
+            for atom in residue:
+                point = np.array([atom.pos.x, atom.pos.y, atom.pos.z])
+                if float(np.linalg.norm(point - origin)) <= radius_a:
+                    found.add(f"{resname}{residue.seqid.num}.{chain.name}")
+                    break
+    return tuple(sorted(found))
+
+
+__all__ = [
+    "METAL_ELEMENTS",
+    "TITRATABLE_RESIDUES",
+    "ChainInfo",
+    "StructureInfo",
+    "StructureReadError",
+    "count_atoms_in_box",
+    "count_interface_contacts",
+    "read_structure",
+    "titratable_near",
+]

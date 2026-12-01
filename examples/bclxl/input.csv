@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS,NOTES
+bclxl,examples/bclxl/complex.pdb,B,A,Bcl-xL（鎖 A）- Bak BH3 ペプチド（鎖 B）。計画 §14。h1-h4 の疎水残基と Asp83-Arg139 の塩橋が期待値。剛直な界面なので frame_verdict の閾値の検討にも使える

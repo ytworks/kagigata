@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS,MD_NS,REPLICAS,NOTES
+bb1,examples/barnase/complex.pdb,D,A,2.0,3,barnase（鎖 A）- barstar（鎖 D）。剛直な界面なので frame_verdict が GREEN で出なければ frame 機構が壊れている（計画 §14）

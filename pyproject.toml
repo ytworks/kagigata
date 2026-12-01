@@ -1,0 +1,124 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+# ============================================================================
+# パッケージ名の定義箇所 ①/②（もう一方は src/kagigata/__init__.py の PROGRAM_NAME）
+# 改名するときはこの2箇所と、src/kagigata/ ディレクトリ名だけを変えればよい。
+# ankyra の規約に合わせている。
+# ============================================================================
+[project]
+name = "kagigata"
+version = "0.1.0"
+description = "MD から重要なファーマコフォアとその三次元座標を抽出するワークフロー"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+classifiers = [
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: POSIX :: Linux",
+]
+
+# 重い科学スタック（openmm, prolif, MDAnalysis, rdkit, vina, meeko, pdbfixer,
+# openff-*, mdtraj）は conda-forge からのみ入る。docker/environment.yml が正。
+# ここには「conda 環境に --no-deps で入れたあと pip が解決できるもの」だけを書く。
+# cuFEP と同じ方針で、これにより CI の `pip install --no-deps -e .` が成立する。
+dependencies = [
+  "numpy>=1.26",
+  "pandas>=2.0",
+  "pyyaml>=6.0",
+  "pydantic>=2.9",
+  "click>=8.1",
+  # doctor の GPU 検査に使う。GPU が無い環境でも import は通る。
+  # nvidia-smi の出力を解析するより堅い（UUID と空き VRAM を直接取れる）。
+  "nvidia-ml-py>=12.535",
+]
+
+[project.scripts]
+kagigata = "kagigata.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.8",
+  "mypy>=1.13",
+  "pandas-stubs>=2.0",
+  "types-PyYAML>=6.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kagigata"]
+
+# ----------------------------------------------------------------------------
+[tool.pytest.ini_options]
+# 既定の選択は tests/unit だけ。CPU のみで、MD を一切走らせない。
+# これが CI の `unit` ジョブが回すもの。
+testpaths = ["tests/unit"]
+markers = [
+  "gpu: GPU を1枚使うテスト（CI では回さない）",
+  "multigpu: GPU を2枚以上使うテスト（CI では回さない）",
+  "physical: 長時間の物理検証（CI では回さない）",
+]
+addopts = "-ra --strict-markers"
+
+# ----------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+  "E", "W",    # pycodestyle
+  "F",         # pyflakes
+  "I",         # isort
+  "B",         # flake8-bugbear
+  "UP",        # pyupgrade
+  "SIM",       # flake8-simplify
+  "RUF",       # ruff 固有
+  "T20",       # flake8-print: print と pprint を禁止する
+]
+ignore = [
+  "E501",      # 行長は formatter に任せる
+  # RUF001-003 は ASCII に似た Unicode 文字を疑うルール。本プロジェクトは文書と
+  # メッセージを日本語で書くため全角の括弧や句読点が大量に引っかかる。意図したもの。
+  "RUF001",
+  "RUF002",
+  "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# stdout への書き込みはこのモジュールだけが行う。唯一の print 許可箇所。
+# この例外が1箇所に閉じていることが、標準出力の純度を守る仕組みそのもの。
+"src/kagigata/jsonio.py" = ["T20"]
+# テストは print してよい（pytest が捕まえる）。
+"tests/*" = ["T20"]
+# 補助スクリプトは CLI ではない。人とビルドログに向けて書くので print してよい。
+# 標準出力の純度を守るのは `src/kagigata/` の規律であって、これらには関係しない。
+"scripts/*" = ["T20"]
+"docker/*" = ["T20"]
+# 調査用スクリプト。成果物ではなく、人が読む出力を標準エラー出力に書く。
+"spikes/*" = ["T20"]
+
+# ----------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.12"
+files = ["src/kagigata", "tests"]
+strict = true
+warn_unreachable = true
+
+# 型情報を出していない科学計算ライブラリ
+[[tool.mypy.overrides]]
+module = [
+  "rdkit.*",
+  "openmm.*",
+  "prolif.*",
+  "MDAnalysis.*",
+  "mdtraj.*",
+  "pdbfixer.*",
+  "meeko.*",
+  "vina.*",
+  "pynvml.*",
+  "sklearn.*",
+]
+ignore_missing_imports = true

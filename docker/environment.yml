@@ -1,0 +1,110 @@
+# kagigata の実行環境（pin）。
+#
+# cuFEP の docker/environment.yml から派生させた。あちらの組み合わせは
+# RTX PRO 6000 Blackwell（sm_120）+ driver 595.99 + CUDA 13.3 のこの箱で
+# 実際に動いているので、OpenMM と CUDA の版はそこから動かさない。
+# CUDA 13 / sm_120 上の OpenMM は本来大きな落とし穴（NVRTC が 12.8 より古い
+# ビルドは sm_120 のコードを吐けない）で、それが既に解けている組み合わせを
+# 出発点にすることが M0 の de-risk の本体。
+#
+# cuFEP から落としたもの（kagigata には要らない。約 2 GB の削減）:
+#   pymbar        … 自由エネルギー解析。本プロダクトは MM-GBSA も MBAR も使わない。
+#   cupy-core     … 独自カーネル用。
+#   cuda-cudart-dev, cuda-cccl … 上記の CuPy が NVRTC でカーネルを compile するため。
+#
+# **cuPotential（nv-openmm-plugin）はここには書けない。** conda-forge に無く、
+# NVIDIA の GitHub リリースのチャネルから入れるため、Dockerfile 側で版と SHA256 を
+# 固定して取得する（cuFEP と同じ手順）。この箱での実測で stock OpenMM の約 2.9 倍
+# （49k 原子で 3200 対 1100 ns/day、エネルギーは 0.1% 以内で一致）だったので、
+# MD の既定バックエンドにしている。プラグインが無くても stock で動く。
+#
+# cuFEP に足したもの:
+#   vina          … ドッキング。1.2.7 に py312 ビルドがあるので Python バインディングで
+#                   完結でき、バイナリを叩かない。Vina は CPU のみ。
+#   meeko, gemmi  … 受容体と配位子の PDBQT 化。Vina は PDBQT しか受け取らない。
+#                   meeko 0.8.0 は Requires-Dist を宣言しないのに gemmi を import する
+#                   （ankyra が記録した上流の不備）ので gemmi を明示的に入れる。
+#   pandas, pyarrow … frames.parquet（フレーム単位の生記録）の読み書き。
+#   scikit-learn  … サブサイトの分割（GMM / DBSCAN）とポケット状態の k-medoids。
+#   nvidia-ml-py  … doctor の GPU 検査。nvidia-smi の出力を解析するより堅く、
+#                   UUID と空き VRAM と実行中プロセスを直接取れる。
+name: kagigata
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - openmm=8.4.*
+  # **CUDA は構成要素ごとに版を分ける。** ここは二度誤診した箇所で、実測の経緯を残す。
+  #
+  # このマシンの driver 595.99.02 がサポートするのは CUDA 13.2 まで。
+  #
+  # 1 回目: cuda-version=13.4 だけ指定 → OpenMM のコンテキスト作成が
+  #   CUDA_ERROR_UNSUPPORTED_PTX_VERSION。原因を「構成要素の欠落」と誤診した。
+  # 2 回目: 13.4 を構成要素ごと揃える → 小さな系では通ったので解決と判断した。
+  #   **しかし実タンパク質系で再発した。**
+  #
+  # 3 回目に切り分けて分かったこと: **13.4 の NVRTC はこのドライバで使える PTX を
+  # そもそも吐けない。** 1 回目の診断が正しかった。小さな系が通ったのは別の理由で、
+  # **OpenMM は箱と原子数が小さいと近傍リストの kernel を作らず、NVRTC をほとんど
+  # 通らない**ためだった（実測: 64 原子・箱 4 nm は通る / 同じ 64 原子で箱を 8 nm に
+  # すると落ちる / 力も拘束も無い 12,000 原子の系でも落ちる）。
+  # つまり `doctor` の探針が小さすぎて、検査したいものを検査していなかった。
+  # 探針を実 MD と同じ規模（3,000 原子・箱 8 nm）に直し、**見逃した構成で実際に
+  # 落ちることを確認した**（`src/kagigata/_cuda_probe.py` に表を残した）。
+  #
+  # 決着した構成:
+  #   cuda-nvrtc   13.2 … **ドライバに合わせる。** OpenMM の kernel はこれで compile
+  #                        される。13.4 だと PTX が載らない。
+  #   libcufft     12.4 … cuPotential の FFT コールバックが要求する。
+  #   libnvjitlink 13.4 … 同上（12.2 / 無しだと CUFFT_NVJITLINK_FAILURE）。
+  #   cuda-cudart  13.4 … 上記に引かれて入る。問題なし。
+  #
+  # この混在で **stock OpenMM も cuPotential も実タンパク質系（11,600 原子）で
+  # 完走する**ことを実測で確認した（2026-11-29）。どちらかに揃えると片方が壊れる:
+  # 全て 13.2 にすると cuPotential が入らず、全て 13.4 にすると OpenMM が落ちる。
+  #
+  # ドライバを CUDA 13.4 対応に上げたら、nvrtc も 13.4 に揃えてよい。
+  - cuda-nvrtc>=13.2,<13.3
+  - cuda-cudart>=13.4,<13.5
+  - libnvjitlink>=13.4,<13.5
+  - libcufft>=12.4,<12.5
+  # 数値計算・入出力
+  - numpy
+  - scipy
+  - pandas
+  - pyarrow
+  - pyyaml
+  - pydantic>=2
+  - click>=8.1
+  - matplotlib-base
+  - scikit-learn
+  # 系の準備
+  - pdbfixer
+  - mdtraj
+  - rdkit
+  - openff-toolkit>=0.16
+  - openff-nagl
+  - openff-nagl-models
+  - openmmforcefields>=0.14
+  # openff-nagl の電荷付与にだけ要る。CUDA ビルドより約 3 GB 小さく、
+  # 代わりの AM1-BCC（AmberTools 経由）は遅く巨大なので、これが最良の選択。
+  - pytorch-cpu
+  # 相互作用フィンガープリント。ProLIF は MDAnalysis 経由でフレームを読む。
+  # 版は固定する: 相互作用の名前と幾何の基準が版で動き、出力の意味が変わるため。
+  - prolif=2.2.3
+  - mdanalysis=2.11.*
+  # ドッキング
+  - vina=1.2.7
+  - meeko>=0.8
+  - gemmi>=0.6
+  # GPU の検査
+  - nvidia-ml-py
+  # 開発・テスト
+  - pytest
+  - ruff
+  - pip
+  # pyproject.toml のビルドバックエンド。Dockerfile は `pip install
+  # --no-build-isolation` で入れるので、**これがロックに無いとビルドが落ちる**
+  # （pip が隔離環境を作らない代わりに、バックエンドが既に居ることを要求する）。
+  # 隔離を切るのは、ビルド中に PyPI を引かせないため（再現性はロックで担保する）。
+  - hatchling>=1.27
