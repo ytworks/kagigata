@@ -191,16 +191,10 @@ def run_md(
 
     # **軌道に残す原子を先に決める。** 再開の判断より前に決めるのは、
     # 既存のセグメントが**同じ選択**で書かれているかを照合するため。
-    subset = subset_selection(
-        built.topology,
-        ligand_indices,
-        config.md.keep_cutoff_a,
-        built.positions,
-        config.md.keep_all_solute,
-    )
+    subset = subset_selection(built.topology, ligand_indices)
 
     # **選択が変わったら続けない。** レビュー指摘 [P1]: 同じ出力先で
-    # `keep_all_solute: true` に切り替えて再計算すると、XTC と対応表は
+    # 別の原子集合に切り替えて再計算すると、XTC と対応表は
     # 642 原子・PDB は 325 原子になり、ジョブは `done` なのに解析が
     # mdtraj のトポロジ不一致で落ちた。既存のセグメントは古い選択で
     # 書かれているので、混ぜることはできない。
@@ -223,8 +217,8 @@ def run_md(
             n_atoms_after=len(subset),
             quarantined=str(quarantined) if quarantined else None,
             note=(
-                "軌道に残す原子の選択が前回と違う（`md.keep_cutoff_a` か "
-                "`md.keep_all_solute` を変えた）、または対応表が無く同じ選択で"
+                "軌道に残す原子の選択が前回と違う（この版より前に、距離で"
+                "保存範囲を切っていた頃の軌道）、または対応表が無く同じ選択で"
                 "あることを裏づけられない。既存のセグメントは古い選択で"
                 "書かれているので混ぜられない。退避して全長を計算し直す"
             ),
@@ -265,11 +259,13 @@ def run_md(
     else:
         simulation.context.setPositions(built.positions)
         simulation.minimizeEnergy(maxIterations=5000)
+        # **拘束の参照を最小化後の座標に移す。** 移さないと、最小化が解いた
+        # 重なりを拘束が引き戻して `Particle coordinate is NaN` で落ちる
+        # （`_retarget_restraint` に実測の経緯）。
+        _retarget_restraint(simulation, restraint)
         _equilibrate(simulation, built, config, seed, restraint)
 
     # 部分集合のトポロジを書く。**解析はこれを読む。**（`subset` は上で決めた）
-    # **保存しない溶質**（あとからポケットに入り得るもの）を数える対象にする。
-    outside_solute = np.setdiff1d(solute_indices(built.topology), subset, assume_unique=False)
     subset_topology = job_dir / "subset_topology.pdb"
     if not subset_topology.exists():
         _write_subset_topology(subset_topology, simulation, subset)
@@ -296,8 +292,6 @@ def run_md(
         subset=subset,
         topology=built.topology,
         ligand_indices=np.asarray(ligand_indices, dtype=int),
-        outside_solute=outside_solute,
-        near_cutoff_a=config.analysis.vicinity_cutoff_a,
     )
     simulation.reporters.append(reporter)
 
@@ -343,25 +337,12 @@ def run_md(
             "backend_reason": reason,
             "subset_atoms": len(subset),
             "steps_per_frame": steps_per_frame,
-            # **保存しなかった溶質がリガンドに近づいたか。** これが 0 でなければ、
-            # 「接触なし」は「相手を保存しなかった」かもしれない（レビュー指摘
-            # [P1]）。`md.keep_all_solute` を有効にすると 0 になる。
-            "unsaved_near_frames": int(reporter.unsaved_near_frames),
-            "unsaved_near_max_atoms": int(reporter.unsaved_near_max),
+            # **連結し直さなかった分子の数。** 書き出さない分子（水・脂質）は
+            # 触らない。全分子を毎フレーム辿ると、膜系では本番の壁時計の
+            # 4 分の 3 が書き出し側に消える（`docs/validation.md`）。
+            "untouched_molecules": int(reporter.untouched_molecules),
         },
     )
-    if reporter.unsaved_near_frames:
-        jsonio.progress(
-            "md_unsaved_near_partners",
-            frames=int(reporter.unsaved_near_frames),
-            max_atoms=int(reporter.unsaved_near_max),
-            cutoff_a=float(config.analysis.vicinity_cutoff_a),
-            note=(
-                "保存範囲の外にある溶質がリガンドの近傍に入った。"
-                "その接触は解析に出ないので、「接触なし」とは言えない。"
-                "`md.keep_all_solute: true` で全溶質を保存できる"
-            ),
-        )
 
     return MDOutput(
         job_dir=job_dir,
@@ -467,6 +448,68 @@ def _add_position_restraint(system: Any, built: Any) -> Any:
     system.addForce(force)
     _ = unit
     return force
+
+
+def _retarget_restraint(simulation: Any, restraint: Any) -> float:
+    """拘束の参照位置を**最小化後**の座標に移す。返すのは最大の移動量（Å）。
+
+    **最小化前の座標に拘束してはいけない。** 入力に重なった原子があると、
+    最小化がそれを解いた直後に拘束が元の重なりへ引き戻し、1 段目
+    （10 kcal/mol/Å²）で `Particle coordinate is NaN` になる。
+
+    実測（GLP-1R + チルゼパチド、7RGP、222,039 原子）: 2.9 Å の cryo-EM が
+    部分的にしかモデルしていない側鎖を PDBFixer が補うため、同一残基内で
+    重原子が **0.90 Å** まで重なる（単点 PE 1.05e+07 kJ/mol）。最小化は
+    これを解く（PE −3.23e+06、4 fs で 1,000 ステップ回しても落ちない）が、
+    そのとき拘束対象は**中央 1.22 Å・最大 5.23 Å** 動く。最小化前を参照に
+    すると拘束エネルギーが **3.17e+05 kJ/mol** になり、落ちる（再現した）。
+
+    拘束の役目は「溶媒と脂質が緩和する間、溶質を動かさない」ことなので、
+    参照は**これから走らせる構造**でなければならない。
+    """
+    if restraint is None:
+        return 0.0
+    from openmm import unit
+
+    state = simulation.context.getState(getPositions=True)
+    positions = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+    worst, worst_index = 0.0, -1
+    for slot in range(restraint.getNumParticles()):
+        index, reference = restraint.getParticleParameters(slot)
+        point = positions[int(index)]
+        moved = 10.0 * (
+            sum((float(point[axis]) - float(reference[axis])) ** 2 for axis in range(3)) ** 0.5
+        )
+        if moved > worst:
+            worst, worst_index = moved, int(index)
+        restraint.setParticleParameters(
+            slot, int(index), [float(point[0]), float(point[1]), float(point[2])]
+        )
+    restraint.updateParametersInContext(simulation.context)
+    # **どの残基が動いたかまで出す。** 大きさだけでは利用者が何もできない。
+    # ここに出る残基は PDBFixer が原子を補った場所であり、「入力の構造が
+    # 語っていない」場所である（出力では `rebuilt_region` が立つ）。
+    jsonio.progress(
+        "md_restraint_retargeted",
+        max_moved_a=round(worst, 3),
+        max_moved_atom=_atom_label(simulation.topology, worst_index),
+        note=(
+            "最小化で動いた分だけ拘束の参照を移した。大きいときは入力の"
+            "側鎖が補われている（2.9 Å の cryo-EM で実測 5-9 Å）"
+        ),
+    )
+    return worst
+
+
+def _atom_label(topology: Any, index: int) -> str:
+    """原子番号を `鎖:残基名番号.原子名` にする。見つからなければ空。"""
+    if index < 0:
+        return ""
+    for atom in topology.atoms():
+        if int(atom.index) == index:
+            residue = atom.residue
+            return f"{residue.chain.id}:{residue.name}{residue.id}.{atom.name}"
+    return ""
 
 
 def _set_restraint_strength(simulation: Any, restraint: Any, kcal_per_mol_a2: float) -> None:

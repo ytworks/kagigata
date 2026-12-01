@@ -242,8 +242,7 @@ def core_for_run(core: RigidCore, first_run: Any, run: Any) -> RigidCore:
         raise RigidCoreError(
             ErrorCode.REFERENCE_FRAME_UNRELIABLE,
             f"{run.run_id}: 先頭レプリカと共通の基準原子が {len(wanted)} 個しかない"
-            f"（{MIN_CORE_ATOMS} 個以上必要）。保存範囲（`md.keep_cutoff_a` / "
-            "`md.keep_all_solute`）がレプリカ間で違う",
+            f"（{MIN_CORE_ATOMS} 個以上必要）。軌道に残した原子がレプリカ間で違う",
             "レプリカの保存範囲を揃えるか、`--force-rerun md` で作り直すこと",
             locus={"run": run.run_id},
         )
