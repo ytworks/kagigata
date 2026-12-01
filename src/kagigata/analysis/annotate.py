@@ -58,6 +58,7 @@ def annotate(
     chain_of: Callable[[Any], str],
     element_of: Callable[[Any], str],
     runs: list[Any] | None = None,
+    chain_break_a: float | None = None,
 ) -> None:
     """束に依らない列を後から埋める。
 
@@ -102,6 +103,11 @@ def annotate(
     for trusted in _runs_with_trusted_map(runs if runs is not None else [first_run]):
         rebuilt |= _rebuilt_residues(trusted, chain_of, element_of, identity_of)
     terminals, titratable = _residue_context(first_run, chain_of, identity_of)
+    # **切断で生まれた末端も末端として扱う。** `_input_chain_terminals` は入力の
+    # 鎖の先頭と末尾しか見ないので、未観測の領域で切れた端が漏れる。調製は
+    # そこで鎖を分けるので、実際にはペプチド末端（荷電末端か中性キャップ）になる。
+    break_termini = _chain_break_termini(first_run, chain_break_a)
+    terminals = terminals | break_termini
 
     for item in ranked:
         mapping = mapping_for(item.group.interaction)
@@ -206,6 +212,12 @@ def annotate(
             item.metrics["pocket_state_id"] = "mixed" if max(states) > 1 else "single"
         if item.metrics["terminal_residue"]:
             flags.append("terminal_residue")
+        # **人工の末端は本物の末端と区別する。** 未観測の領域で鎖が切れていると、
+        # 調製はそこで鎖を分けて荷電末端かキャップを付ける。どちらも入力の構造が
+        # 語っていないものなので、その残基の接触を実測と同じ重みで読んではいけない
+        # （実測で GPCR の切断端はリガンドから 4–7 Å に来る）。
+        if residue in break_termini or ligand_residue in break_termini:
+            flags.append("chain_break_terminus")
         if item.metrics["ambiguous_protonation_nearby"]:
             flags.append("ambiguous_protonation")
         item.metrics["flags"] = ";".join(flags)
@@ -324,6 +336,32 @@ def _residue_context(
     # 同じフラグにすると実際の末端を誤って表示する（同指摘）。
     terminals = _input_chain_terminals(run)
     return terminals, titratable
+
+
+def _chain_break_termini(run: Any, chain_break_a: float | None) -> set[str]:
+    """未観測の領域で鎖が切れている箇所の、両側の残基の鍵。
+
+    **閾値は調製と同じものを渡す。** 既定値で代用すると、閾値を変えた run で
+    印と実際の分割が食い違う。渡されなければ何も印を付けない（嘘をつかない）。
+
+    検出は `inputs/structure.py` の実装を使う（調製・入力検証と同じ 1 つ）。
+    """
+    if chain_break_a is None:
+        return set()
+    frame = getattr(run, "input_frame", None)
+    if frame is None:
+        return set()
+    from ..inputs.structure import find_chain_breaks, read_source_residues
+
+    try:
+        residues, _n_models = read_source_residues(frame.input_pdb)
+    except (OSError, ValueError):
+        return set()
+    found: set[str] = set()
+    for left_index, right_index, _distance in find_chain_breaks(residues, chain_break_a):
+        for residue in (residues[left_index], residues[right_index]):
+            found.add(residue_key(residue.chain, residue.seq, residue.icode.strip()))
+    return found
 
 
 def _input_chain_terminals(run: Any) -> set[str]:

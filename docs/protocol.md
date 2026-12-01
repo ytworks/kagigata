@@ -98,6 +98,33 @@ amber14（ff14SB）＋ TIP3P、中和＋0.15 M NaCl、パディング 10 Å。�
 膜のときは配向（2 手法の合意）→ `addMembrane` → 膜バロスタット。詳細は
 `docs/configuration.md`。
 
+#### 入力の整形 — **座標を発明しない**
+
+PDBFixer に渡す前に入力を整える（`prep/conditioning.py`）。入力 PDB そのものは
+書き換えない（参照座標系の出所なので）。
+
+- **未観測の残基は建てない。** 入力が宣言している（SEQRES）のに観測されていない
+  残基は `provenance` に記録して、そのまま欠損として扱う。建てればループの座標を
+  発明することになる。その領域の接触は「無い」のではなく**測れない**。
+- **鎖の切断を跨ぐ結合を作らない。** OpenMM の `createStandardBonds` は同じ鎖の
+  連続残基を距離を見ずに繋ぐので、未観測のループを跨いで**ペプチド結合が捏造される**
+  （実測で 11.66 Å、初期 PE 2.58e+05 kJ/mol、最小化で 1.34 Å まで縮む）。
+  `createSystem` は成功するので、折りたたみを縫い合わせた受容体で MD が走る。
+  C(i)–N(i+1) 距離が `prep.chain_break_a` を超える箇所で鎖を分ける。
+- **切断端の処置は結合部位からの距離で決める。** `prep.cap_breaks_within_a` 以内なら
+  中性キャップ（ACE / NME）、遠ければ荷電末端。荷電末端を結合ポケットの隣に置くと
+  偽の `Anionic` / `Cationic` が出る。キャップの原子は入力 PDB に無いので、
+  検索クエリの点にはならない（`_atoms_exist_in_input`）。
+- **キャップ残基（`NH2` / `NHE` / `ACE` / `NME`）を落とさない。** 落とすと末端処理が
+  済んだ後なので OXT も付かず、力場テンプレートに当たらない。
+- 力場に渡せない残基（補因子・金属・結晶リガンド）は落とし、**何を落としたかを
+  記録する**。残したいものは入力 CSV の `COFACTOR` 列に書く。
+- 非標準残基の置換（`AIB → ALA` など、pdbfixer の 144 件の表）は**一覧を記録する**。
+  置換後の化学は元と違う（Aib は α-メチルを失う）。
+
+どれも入力検証（`kagigata validate`）が警告として先に言う。100 ns の MD が終わって
+から気付かせないため。
+
 ### 3. MD
 
 `LangevinMiddleIntegrator` 300 K / 1 ps⁻¹、4 fs（HBonds 拘束）、`MonteCarloBarostat`
@@ -249,7 +276,8 @@ tier = core       : occupancy_ci95_lo ≥ 0.5 かつ n_runs_observed ≥ 2 か�
 | `protein_in_rigid_core` | 重ね合わせの土台に入っている残基か |
 | `rebuilt_region` | 入力 PDB に無い重原子を含む残基。**PDBFixer が補った場所は入力の構造が語っていない**ので「測った」とは言えない |
 | `backbone_mediated` | 主鎖の H 結合は側鎖を変えても消えない。「この相互作用を外せるか」の答えが変わる |
-| `terminal_residue` | ペプチド末端のほつれが偽の一過性相互作用を生む |
+| `terminal_residue` | ペプチド末端のほつれが偽の一過性相互作用を生む。**鎖の切断で生まれた端も含む**（調製がそこで鎖を分けるので、実際に末端になる） |
+| `chain_break_terminus`（`flags`） | その残基が**未観測の領域で切れた端**であること。荷電末端かキャップが付いていて、どちらも入力の構造が語っていない。実測で GPCR の切断端はリガンドから 4–7 Å に来る |
 | `ambiguous_protonation_nearby` | **プロトン化は結果ではなく仮定である。** His やタウトマーの誤りは `Donor` ↔ `Acceptor` を反転させる。直せないが見えるようにする |
 | `localized` | 単一点として報告してよいか |
 | `n_eff` / `occupancy_ci95_lo` | 空なら `n_eff < 10`。偽の精度を出していない |

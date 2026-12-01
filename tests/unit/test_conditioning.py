@@ -393,6 +393,24 @@ def test_replacements_and_disulfides_are_recorded(tmp_path: Path) -> None:
     assert len(info["disulfides"]) >= 2
 
 
+def test_break_termini_are_marked_for_the_output(tmp_path: Path) -> None:
+    """切断で生まれた末端に印を付ける。
+
+    `_input_chain_terminals` は入力の鎖の先頭と末尾しか見ないので、切断端が
+    漏れていた。調製はそこで鎖を分けるので、実際には荷電末端かキャップが付く。
+    **閾値を渡さなければ印を付けない**（既定値で代用すると、閾値を変えた run で
+    印と実際の分割が食い違う）。
+    """
+    from types import SimpleNamespace
+
+    from kagigata.analysis.annotate import _chain_break_termini
+
+    run = SimpleNamespace(input_frame=SimpleNamespace(input_pdb=str(gapped(tmp_path))))
+    assert _chain_break_termini(run, None) == set()
+    found = _chain_break_termini(run, Config().prep.chain_break_a)
+    assert found == {"B:9", "B:14"}, found
+
+
 def test_every_entry_point_passes_the_site_reference() -> None:
     """`prepare_protein` を呼ぶ全ての入口が部位の基準を渡す。
 
