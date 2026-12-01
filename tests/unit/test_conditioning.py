@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from pathlib import Path
 
@@ -55,14 +56,16 @@ def write_pdb(path: Path, lines: list[str]) -> Path:
 
 def without_residues(lines: list[str], chain: str, seqs: set[int]) -> list[str]:
     """`chain` の残基番号 `seqs` を落とす（= 未観測の領域を作る）。"""
-    return [
-        line for line in lines if not (line[21] == chain and int(line[22:26]) in seqs)
-    ]
+    return [line for line in lines if not (line[21] == chain and int(line[22:26]) in seqs)]
 
 
-def gapped(tmp_path: Path, chain: str = "B", seqs: frozenset[int] = frozenset({10, 11, 12, 13})) -> Path:
+def gapped(
+    tmp_path: Path, chain: str = "B", seqs: frozenset[int] = frozenset({10, 11, 12, 13})
+) -> Path:
     """鎖の内部に未観測の領域がある PDB。"""
-    return write_pdb(tmp_path / "gapped.pdb", without_residues(coordinate_lines(COMPLEX), chain, set(seqs)))
+    return write_pdb(
+        tmp_path / "gapped.pdb", without_residues(coordinate_lines(COMPLEX), chain, set(seqs))
+    )
 
 
 def residue_atoms(path: Path, chain: str, seq: int) -> dict[str, np.ndarray]:
@@ -88,7 +91,7 @@ def test_the_geometry_helper_reproduces_a_real_peptide_nitrogen() -> None:
     residues, _ = parse_residues(COMPLEX.read_text(encoding="utf-8").splitlines(keepends=True))
     chain_a = [item for item in residues if item.chain == "A"]
     worst = 0.0
-    for left, right in zip(chain_a, chain_a[1:], strict=False):
+    for left, right in itertools.pairwise(chain_a):
         if not {"N", "CA", "C", "O"} <= set(left.atoms) or "N" not in right.atoms:
             continue
         placed = place_atom(
@@ -204,7 +207,9 @@ def test_the_conditioned_text_renumbers_serials_from_one(tmp_path: Path) -> None
     """通し番号は振り直す（番号を参照するレコードは落としてある）。"""
     result = condition_pdb(gapped(tmp_path), Config(), site_points=FAR_AWAY)
     serials = [
-        int(line[6:11]) for line in result.text.splitlines() if line.startswith(("ATOM  ", "HETATM"))
+        int(line[6:11])
+        for line in result.text.splitlines()
+        if line.startswith(("ATOM  ", "HETATM"))
     ]
     assert serials == list(range(1, len(serials) + 1))
     assert "CONECT" not in result.text
@@ -255,7 +260,9 @@ def test_a_gap_is_not_bridged_by_a_fabricated_bond(tmp_path: Path) -> None:
     for first, second in topology.bonds():
         if {first.name, second.name} == {"C", "N"} and first.residue.index != second.residue.index:
             distance = float(np.linalg.norm(coords[first.index] - coords[second.index]))
-            assert distance < 2.0, f"{first.residue.id}-{second.residue.id} に {distance:.2f} Å の結合"
+            assert distance < 2.0, (
+                f"{first.residue.id}-{second.residue.id} に {distance:.2f} Å の結合"
+            )
     assert info["conditioning"]["n_chain_breaks"] == 1
 
 
@@ -328,9 +335,7 @@ def test_unobserved_residues_are_recorded_but_not_built(tmp_path: Path) -> None:
     assert info["residues_not_built"], "未観測の残基が記録されていない"
     assert sum(item["n_residues"] for item in info["residues_not_built"]) == 4
     present = {
-        (residue.chain.id, residue.id)
-        for residue in topology.residues()
-        if residue.chain.id == "B"
+        (residue.chain.id, residue.id) for residue in topology.residues() if residue.chain.id == "B"
     }
     assert not {("B", str(seq)) for seq in (10, 11, 12, 13)} & present, "建ててしまっている"
 
