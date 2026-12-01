@@ -510,3 +510,204 @@ def test_a_pair_of_built_atoms_is_recorded_once() -> None:
     topology, positions = _three_atom_topology()
     records = _built_atom_clashes(topology, positions, [("A", "1", "CB"), ("A", "2", "O")])
     assert len(records) == 1, records
+
+
+# --------------------------------------------------------------------------
+# 入力が明示した鎖境界（`TER`）
+# --------------------------------------------------------------------------
+def _chain_with_mid_ter(path: Path) -> Path:
+    """同じ鎖 ID の途中に `TER` を置いた入力。**境界の C–N は通常の距離**。
+
+    距離判定では切断と見なされないので、`TER` だけが「別の鎖だ」と言っている。
+    """
+    coords = {
+        (1, "N"): (0.0, 0.0, 0.0),
+        (1, "CA"): (1.45, 0.0, 0.0),
+        (1, "C"): (2.0, 1.4, 0.0),
+        (1, "O"): (1.3, 2.4, 0.0),
+        (2, "N"): (3.3, 1.45, 0.0),
+        (2, "CA"): (4.0, 2.7, 0.0),
+        (2, "C"): (5.5, 2.5, 0.0),
+        (2, "O"): (6.1, 1.5, 0.0),
+        # 3.N は 2.C から 1.33 Å（ふつうのペプチド結合の距離）。
+        (3, "N"): (6.1, 3.6, 0.0),
+        (3, "CA"): (7.5, 3.8, 0.0),
+        (3, "C"): (8.0, 5.2, 0.0),
+        (3, "O"): (7.3, 6.2, 0.0),
+        (4, "N"): (9.3, 5.3, 0.0),
+        (4, "CA"): (10.0, 6.6, 0.0),
+        (4, "C"): (11.5, 6.4, 0.0),
+        (4, "O"): (12.1, 5.4, 0.0),
+    }
+    lines: list[str] = []
+    serial = 0
+    for seq in (1, 2, 3, 4):
+        for name in ("N", "CA", "C", "O"):
+            serial += 1
+            x, y, z = coords[(seq, name)]
+            lines.append(
+                f"ATOM  {serial:5d} {name:<4s} GLY A{seq:4d}    "
+                f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {name[0]:>2s}\n"
+            )
+        if seq == 2:
+            serial += 1
+            lines.append(f"TER   {serial:5d}      GLY A   2\n")
+    path.write_text("".join(lines) + "END\n")
+    return path
+
+
+def test_an_input_ter_is_carried_through_as_a_chain_boundary(tmp_path: Path) -> None:
+    """**入力の `TER` を落とさない。**
+
+    `TER` は wwPDB の仕様で「ここで鎖が終わる」の明示であり、同じ鎖 ID が
+    後に続く入力は正当（同じ ID だが別のポリマー）。**距離では分からない** —
+    境界の前後が通常のペプチド結合の距離（1.33 Å）でも別の鎖である。
+
+    レビュー指摘の退行テスト。修正前は整形が `TER` を落としていたので、
+    実測で **整形後の `TER` が 0 本・鎖が 1 本・2.C–3.N が結合**した。
+    この PR が直した欠陥 1（未観測の欠損にペプチド結合を捏造する）と同じ形。
+    """
+    import io
+
+    from pdbfixer import PDBFixer
+
+    from kagigata.prep.conditioning import condition_pdb
+
+    source = _chain_with_mid_ter(tmp_path / "mid_ter.pdb")
+    result = condition_pdb(source, Config(), site_chains=("A",))
+
+    assert sum(1 for line in result.text.splitlines() if line.startswith("TER")) == 1, (
+        "整形後に TER が残っていない（入力が明示した境界が消えた）"
+    )
+    record = result.as_record()
+    assert record["n_chain_breaks"] == 1, record
+    assert "declared_ter" in record["chain_breaks"][0]["reason"], record["chain_breaks"][0]
+
+    # **PDBFixer が境界を跨いで結合しないこと。** これが本体の検査。
+    fixer = PDBFixer(pdbfile=io.StringIO(result.text))
+    pairs = {
+        tuple(sorted((f"{a.residue.id}.{a.name}", f"{b.residue.id}.{b.name}")))
+        for a, b in fixer.topology.bonds()
+    }
+    assert ("2.C", "3.N") not in pairs, "入力が TER で分けた境界にペプチド結合が張られた"
+    assert len(list(fixer.topology.chains())) == 2, "鎖が 2 本に分かれていない"
+
+
+def test_a_ter_at_the_end_of_a_chain_is_not_reported_as_a_break(tmp_path: Path) -> None:
+    """鎖の最後の `TER` はふつうの末端。切断として記録しない。
+
+    すべての `TER` を切断にすると、ふつうの入力で偽の切断が大量に出る。
+    """
+    from kagigata.prep.conditioning import condition_pdb
+
+    # 残基 1-2 を**通常のペプチド結合の距離**に置き、最後に TER を付ける。
+    coords = {
+        (1, "N"): (0.0, 0.0, 0.0),
+        (1, "CA"): (1.45, 0.0, 0.0),
+        (1, "C"): (2.0, 1.4, 0.0),
+        (1, "O"): (1.3, 2.4, 0.0),
+        (2, "N"): (3.3, 1.45, 0.0),
+        (2, "CA"): (4.0, 2.7, 0.0),
+        (2, "C"): (5.5, 2.5, 0.0),
+        (2, "O"): (6.1, 1.5, 0.0),
+    }
+    source = tmp_path / "end_ter.pdb"
+    lines: list[str] = []
+    serial = 0
+    for seq in (1, 2):
+        for name in ("N", "CA", "C", "O"):
+            serial += 1
+            x, y, z = coords[(seq, name)]
+            lines.append(
+                f"ATOM  {serial:5d} {name:<4s} GLY A{seq:4d}    "
+                f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {name[0]:>2s}\n"
+            )
+    serial += 1
+    lines.append(f"TER   {serial:5d}      GLY A   2\n")
+    source.write_text("".join(lines) + "END\n")
+
+    record = condition_pdb(source, Config(), site_chains=("A",)).as_record()
+    assert record["n_chain_breaks"] == 0, record
+
+
+def test_a_conect_declared_bond_survives_conditioning(tmp_path: Path) -> None:
+    """**入力の `CONECT` を落とさない。**
+
+    **OpenMM は `CONECT` を読んで結合を張る。** 実測 — Cys の SG 同士を
+    7.9 Å（自動の S–S 判定は約 2.5 Å まで）に置いて `CONECT` で宣言すると、
+    素の入力では結合が立つ。整形が `CONECT` を落としていたので、
+    **両方の原子が残っているのに宣言された結合が失われていた**（レビュー指摘）。
+
+    通し番号は振り直すので、`CONECT` も新しい番号に書き直す必要がある。
+    """
+    import io
+
+    from openmm.app import PDBFile
+
+    from kagigata.prep.conditioning import condition_pdb
+
+    cys = {
+        "N": (0.0, 0.0, 0.0), "CA": (1.45, 0.0, 0.0), "C": (2.0, 1.4, 0.0),
+        "O": (1.3, 2.4, 0.0), "CB": (2.1, -1.2, 0.0), "SG": (3.9, -1.2, 0.0),
+    }
+    lines: list[str] = []
+    serial = 0
+    sg: dict[str, int] = {}
+    for chain, shift in (("A", 0.0), ("B", 7.9)):
+        for name, (x, y, z) in cys.items():
+            serial += 1
+            if name == "SG":
+                sg[chain] = serial
+            lines.append(
+                f"ATOM  {serial:5d} {name:<4s} CYS {chain}   1    "
+                f"{x + shift:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {name[0]:>2s}\n"
+            )
+        serial += 1
+        lines.append(f"TER   {serial:5d}      CYS {chain}   1\n")
+    lines.append(f"CONECT{sg['A']:5d}{sg['B']:5d}\n")
+    source = tmp_path / "conect.pdb"
+    source.write_text("".join(lines) + "END\n")
+
+    def sg_bonds(text: str) -> list[tuple[str, str]]:
+        topology = PDBFile(io.StringIO(text)).topology
+        return [
+            (f"{a.residue.chain.id}:{a.name}", f"{b.residue.chain.id}:{b.name}")
+            for a, b in topology.bonds()
+            if a.name == "SG" and b.name == "SG"
+        ]
+
+    assert sg_bonds(source.read_text()), "素の入力で CONECT が効いていない（前提が崩れた）"
+
+    conditioned = condition_pdb(source, Config(), site_chains=("B",)).text
+    assert [line for line in conditioned.splitlines() if line.startswith("CONECT")], (
+        "整形後に CONECT が残っていない"
+    )
+    assert sg_bonds(conditioned), "整形後に CONECT 由来の結合が失われた"
+
+
+def test_a_conect_to_a_dropped_atom_is_not_written(tmp_path: Path) -> None:
+    """落とした残基を指す `CONECT` は書かない（新しい番号が無い）。
+
+    結晶リガンドなど力場に渡せない残基は落とすので、そこへの結合は書けない。
+    黙って古い番号を書くと**別の原子を指す**ことになる。
+    """
+    from kagigata.prep.conditioning import condition_pdb
+
+    lines = [
+        "ATOM      1  N   GLY A   1       0.000   0.000   0.000  1.00  0.00           N\n",
+        "ATOM      2  CA  GLY A   1       1.450   0.000   0.000  1.00  0.00           C\n",
+        "ATOM      3  C   GLY A   1       2.000   1.400   0.000  1.00  0.00           C\n",
+        "ATOM      4  O   GLY A   1       1.300   2.400   0.000  1.00  0.00           O\n",
+        # 力場に渡せない結晶リガンド。落ちる。
+        "HETATM    5  C1  41Y A   2       8.000   0.000   0.000  1.00  0.00           C\n",
+        "CONECT    4    5\n",
+        "END\n",
+    ]
+    source = tmp_path / "dropped.pdb"
+    source.write_text("".join(lines))
+
+    result = condition_pdb(source, Config(), site_chains=("A",))
+    assert "41Y" in result.as_record()["removed_residues"], result.as_record()
+    assert not [line for line in result.text.splitlines() if line.startswith("CONECT")], (
+        "落とした原子を指す CONECT が書かれている"
+    )

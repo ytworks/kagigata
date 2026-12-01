@@ -31,6 +31,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -46,6 +47,7 @@ from ..inputs.structure import (
     find_chain_breaks,
     keepable_residue_names,
     parse_residues,
+    terminated_residue_indices,
 )
 
 #: 置いたキャップの重原子がこの距離（Å）以内に既存の重原子を持つなら、
@@ -334,8 +336,49 @@ def condition_pdb(
     caps_before: dict[int, dict[str, np.ndarray]] = {}
     split_after: set[int] = set()
 
-    for left_index, right_index, distance in find_chain_breaks(kept, config.prep.chain_break_a):
+    # **入力の `TER` を鎖境界として引き継ぐ。** `TER` は wwPDB の仕様で
+    # 「ここで鎖が終わる」の明示であり、**距離では分からない**（境界の前後が
+    # 通常のペプチド結合の距離に置かれていても別の鎖である）。
+    #
+    # レビュー指摘: 以前は `_COORDINATE_RECORDS` で `TER` を落とし、距離で
+    # 検出した切断点にだけ書き直していた。実測 — 鎖 A の途中に `TER` を置いた
+    # 入力（境界の C–N は 1.33 Å）で、整形後の `TER` が 0 本になり、
+    # **PDBFixer が 2.C–3.N を結合して鎖が 1 本になった**。この PR が直した
+    # 欠陥 1（未観測の欠損にペプチド結合を捏造する）と同じ形である。
+    #
+    # 添字は `residues`（落とす前）の並びなので、`kept` の並びに写し直す。
+    kept_position = {id(residue): index for index, residue in enumerate(kept)}
+    declared: list[tuple[int, int]] = []
+    for index in sorted(terminated_residue_indices(lines, residues)):
+        left_index = kept_position.get(id(residues[index]))
+        if left_index is None or left_index + 1 >= len(kept):
+            continue  # 落とした残基、または最後の残基（鎖の自然な末端）
+        if kept[left_index].chain != kept[left_index + 1].chain:
+            continue  # 鎖 ID が変わる = ふつうの末端。OpenMM が鎖を分ける
+        declared.append((left_index, left_index + 1))
+
+    found = [
+        (left, right, distance)
+        for left, right, distance in find_chain_breaks(kept, config.prep.chain_break_a)
+    ]
+    # 距離で見つけた切断と、入力が宣言した境界を合わせる（重複は距離側を採る）。
+    by_distance = {left for left, _right, _distance in found}
+    for left_index, right_index in declared:
+        if left_index in by_distance:
+            continue
+        carbon = kept[left_index].atoms.get("C")
+        nitrogen = kept[right_index].atoms.get("N")
+        distance = (
+            float(np.linalg.norm(carbon - nitrogen))
+            if carbon is not None and nitrogen is not None
+            else float("nan")
+        )
+        found.append((left_index, right_index, distance))
+    found.sort(key=lambda item: item[0])
+
+    for left_index, right_index, distance in found:
         left, right = kept[left_index], kept[right_index]
+        declared_here = left_index not in by_distance
         split_after.add(left_index)
         site_distance = _min_distance(np.concatenate([left.heavy(), right.heavy()]), site_array)
         clearance: float | None = None
@@ -355,7 +398,9 @@ def condition_pdb(
                 distance_a=distance,
                 site_distance_a=None if site_array.size == 0 else site_distance,
                 treatment=treatment,
-                reason=reason,
+                # **どちらが見つけたかを言う。** 距離で見つけた切断と、入力の
+                # `TER` が宣言した境界は別物で、後者は距離が正常でも境界である。
+                reason=f"{reason}+declared_ter" if declared_here else reason,
                 cap_clearance_a=clearance,
             )
         )
@@ -432,7 +477,12 @@ def _emit(
 ) -> tuple[str, list[str]]:
     """整形したテキストと、置いたキャップのラベル。
 
-    原子の通し番号は 1 から振り直す（番号を参照するレコードは落としてある）。
+    原子の通し番号は 1 から振り直し、**`CONECT` は新しい番号に書き直して残す**。
+
+    レビュー指摘: 以前は `CONECT` を落としていた（「番号を参照するレコードは
+    残せない」）。だが **OpenMM は `CONECT` を読んで結合を張る**（実測: SG 同士を
+    7.9 Å に置いても `CONECT` があれば結合が立つ。自動の S–S 判定は約 2.5 Å まで）。
+    落とすと、**両方の原子が残っているのに入力が宣言した結合が失われる**。
     """
     header = [
         line for line in lines if line[:6].strip() and not line.startswith(_COORDINATE_RECORDS)
@@ -459,18 +509,67 @@ def _emit(
             body.append(_format_atom(serial, name, resname, chain, seq, position, name[0]))
         added.append(f"{chain}:{resname}{seq}")
 
+    #: 入力の通し番号 → 書き出した通し番号。`CONECT` を書き直すのに使う。
+    renumbered: dict[int, int] = {}
+
     for index, residue in enumerate(kept):
         if index in caps_before:
             emit_cap("ACE", residue.chain, caps_before[index])
         for position in residue.lines:
             serial += 1
+            # 通し番号が読めない行は `CONECT` から引けない（無視する）。
+            with contextlib.suppress(ValueError):
+                renumbered[int(lines[position][6:11])] = serial
             body.append(f"{lines[position][:6]}{_serial_field(serial)}{lines[position][11:]}")
         if index in caps_after:
             emit_cap("NME", residue.chain, caps_after[index])
         if index in split_after:
             body.append("TER\n")
 
-    return "".join([*header, *body, "END\n"]), added
+    return "".join([*header, *body, *_conect_lines(lines, renumbered), "END\n"]), added
+
+
+#: `CONECT` が原子の通し番号を置く桁（1 始まりで 7-11, 12-16, 17-21, 22-26, 27-31）。
+_CONECT_FIELDS: Final[tuple[tuple[int, int], ...]] = (
+    (6, 11),
+    (11, 16),
+    (16, 21),
+    (21, 26),
+    (26, 31),
+)
+
+
+def _conect_lines(lines: Sequence[str], renumbered: dict[int, int]) -> list[str]:
+    """入力の `CONECT` を新しい通し番号で書き直す。
+
+    **残った原子の分だけ残す。** 片方が落ちた結合は書けない（番号が無い）。
+    相手が 1 つも残らなかった行は出さない。先頭モデルだけを見る
+    （`parse_residues` と同じ）。
+    """
+    out: list[str] = []
+    for line in lines:
+        if line.startswith("ENDMDL"):
+            break
+        if not line.startswith("CONECT"):
+            continue
+        mapped: list[int] = []
+        for start, stop in _CONECT_FIELDS:
+            field = line[start:stop].strip()
+            if not field:
+                continue
+            try:
+                serial = int(field)
+            except ValueError:
+                continue
+            new = renumbered.get(serial)
+            if new is not None:
+                mapped.append(new)
+        # 1 つ目は結合の起点。起点と相手が 1 つ以上残っていなければ書けない。
+        if len(mapped) < 2:
+            continue
+        fields = "".join(f"{value:5d}" for value in mapped[:5])
+        out.append(f"CONECT{fields}\n")
+    return out
 
 
 __all__ = [

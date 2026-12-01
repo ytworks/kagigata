@@ -371,6 +371,39 @@ def find_chain_breaks(
     return found
 
 
+def terminated_residue_indices(lines: Sequence[str], residues: Sequence[SourceResidue]) -> set[int]:
+    """入力の `TER` が「ここで鎖が終わる」と言っている残基の添字。
+
+    **PDB の `TER` は鎖境界の明示である**（wwPDB の仕様）。同じ鎖 ID が `TER` の
+    後にも続く入力は正当で、「同じ ID だが別のポリマー」を意味する。
+
+    **距離では分からない。** 境界の前後が通常のペプチド結合の距離（1.33 Å）に
+    置かれていても、`TER` があれば別の鎖である。実測 — 鎖 A の途中に `TER` を
+    置いた入力で、整形が `TER` を落としたために `findMissingAtoms` の前に
+    2.C–3.N が結合され、**入力が明示した境界を跨ぐペプチド結合が張られた**
+    （鎖は 1 本になった）。`find_chain_breaks` の距離判定と**併用する**。
+
+    `parse_residues` と同じく**先頭モデルだけ**を見る。
+    """
+    import bisect
+
+    ends: dict[int, int] = {}
+    for index, residue in enumerate(residues):
+        if residue.lines:
+            ends[max(residue.lines)] = index
+    ordered = sorted(ends)
+    found: set[int] = set()
+    for position, line in enumerate(lines):
+        if line.startswith("ENDMDL"):
+            break
+        if not line.startswith("TER"):
+            continue
+        spot = bisect.bisect_left(ordered, position) - 1
+        if spot >= 0:
+            found.add(ends[ordered[spot]])
+    return found
+
+
 def keepable_residue_names(
     keep_waters: bool, cofactor_resnames: Sequence[str] = ()
 ) -> frozenset[str]:
@@ -493,5 +526,6 @@ __all__ = [
     "count_atoms_in_box",
     "count_interface_contacts",
     "read_structure",
+    "terminated_residue_indices",
     "titratable_near",
 ]
