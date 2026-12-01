@@ -8,7 +8,7 @@ pydantic の検証エラーを**構造化エラーに翻訳する**のがここ�
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import yaml
 from pydantic import ValidationError
@@ -26,6 +26,66 @@ def load_config(path: str | Path | None, overrides: dict[str, Any] | None = None
     data: dict[str, Any] = {}
     if path is not None:
         data = _read_yaml(Path(path))
+    if overrides:
+        data = _merge(data, overrides)
+    try:
+        return Config(**data)
+    except ValidationError as error:
+        raise _translate(error, path) from None
+
+
+#: 廃止した設定キーと、その挙動がどうなったか。**記録された設定を読むときだけ**
+#: 読み飛ばす（下の `load_recorded_config`）。
+#:
+#: **利用者が書いた設定では引き続き拒否する。** 設定したつもりの値が効かないまま
+#: 計算が走るのを避けるため（`_translate` のヒントがその方針を書いている）。
+#: 記録された `resolved_config.yaml` は機械が書いたもので、利用者の意図ではない。
+RETIRED_KEYS: Final[dict[str, str]] = {
+    "md.keep_cutoff_a": (
+        "軌道の保存範囲を距離で切るのをやめた（タンパク質とリガンドを全部保存する）"
+    ),
+    "md.keep_all_solute": (
+        "溶質を全部保存するかの選択をやめた（タンパク質とリガンドは常に全部、"
+        "脂質は membrane.exclude_lipid_interactions に従う）"
+    ),
+}
+
+
+def load_recorded_config(path: str | Path, overrides: dict[str, Any] | None = None) -> Config:
+    """**run が記録した設定**を読む（`resolved_config.yaml`）。
+
+    廃止した設定キー（`RETIRED_KEYS`）を読み飛ばし、**読み飛ばしたことを言う**。
+
+    レビュー指摘: `analyze --reanalyze` は「解析版が変わったときに保存済み軌道へ
+    新方式を適用する」コマンドなのに、`main` の既定から出した
+    `resolved_config.yaml` を渡すだけで `md.keep_cutoff_a` と
+    `md.keep_all_solute` を未知の鍵として **exit 2** を返していた。
+    つまり**旧データに新方式を適用できなかった**。
+
+    利用者が書いた設定には使わない（`load_config` は従来どおり拒否する）。
+    """
+    data = _read_yaml(Path(path))
+    dropped: dict[str, str] = {}
+    for dotted, note in RETIRED_KEYS.items():
+        section, _, key = dotted.partition(".")
+        block = data.get(section)
+        if isinstance(block, dict) and key in block:
+            block.pop(key)
+            dropped[dotted] = note
+    if dropped:
+        from .. import jsonio
+
+        jsonio.progress(
+            "retired_config_keys_ignored",
+            path=str(path),
+            keys=sorted(dropped),
+            notes=dropped,
+            note=(
+                "この run を記録した版にあって今は無い設定キーを読み飛ばした。"
+                "旧い軌道に新しい解析を当てるために読み飛ばしている（挙動は"
+                "いまの既定に従う）"
+            ),
+        )
     if overrides:
         data = _merge(data, overrides)
     try:

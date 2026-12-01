@@ -413,7 +413,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
     無いので、推測で埋めずに名指しで落ちる（どの鎖がリガンドか、SDF がどれか、
     ドッキングのスコアが何だったかは推測では復元できない）。
     """
-    from ..config.load import load_config
+    from ..config.load import load_recorded_config
     from ..inputs import validate_file
     from .manifest import Manifest
     from .pipeline import (
@@ -434,7 +434,9 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
             "この仕組みより前に作られた run なので、`kagigata run` で作り直すこと",
         )
 
-    config = load_config(str(root / "resolved_config.yaml"), {})
+    # **記録された設定を読む。** 廃止した鍵は読み飛ばして「読み飛ばした」と言う
+    # （旧い軌道に新しい解析を当てるのがこのコマンドの役目。`load_recorded_config`）。
+    config = load_recorded_config(str(root / "resolved_config.yaml"), {})
 
     # **入力 CSV が変わっていたら再解析しない。**
     #

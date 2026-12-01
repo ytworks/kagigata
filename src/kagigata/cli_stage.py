@@ -13,7 +13,7 @@ import click
 
 from . import jsonio
 from .cli_support import settings_of
-from .config.load import load_config
+from .config.load import load_config, load_recorded_config
 from .errors import ExitCode
 from .runner import RunDir
 
@@ -78,7 +78,13 @@ def stage_md_run(
     # **バックエンドの上書きは設定の層で渡す。** こうしておけば、やり直した
     # ジョブの `resolved_config` と記録が実際に走った構成と一致する。
     overrides = {"md": {"backend": backend}} if backend else {}
-    config = load_config(resolved, overrides)
+    # run ディレクトリの記録を読むときは廃止した鍵を読み飛ばす
+    # （`--config` で明示されたものは従来どおり拒否する）。
+    config = (
+        load_recorded_config(resolved, overrides)
+        if resolved and not config_path
+        else load_config(resolved, overrides)
+    )
     try:
         payload = run_md_job(output_dir, job_id, config)
     except JobInterrupted as interrupted:
