@@ -215,6 +215,9 @@ def _group_observations(
             # 点にはしない（族が fdef に無い化学に、その族の点を出していた）。
             if geometry_family:
                 group.point_from_fdef = True
+                # **どの定義で点を置いたかを残す。** 族名だけでは座標が決まらない
+                # （`PosN` と `Guanidine` はどちらも `PosIonizable` で 1.2 Å 違う）。
+                group.point_feature_atoms.add((geometry_family, defining))
             # 幾何に使った族を束に残す（出力する族名がこれになる）。
             if geometry_family and geometry_family != mapping.pharmacophore_type:
                 group.geometry_family = geometry_family

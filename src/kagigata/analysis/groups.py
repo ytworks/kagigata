@@ -137,6 +137,14 @@ class GroupedObservations:
     #:
     #: 接触そのものは実在するので行は残す。**検索用の点から外す**のが正しい。
     point_from_fdef: bool = False
+    #: 点を決めた fdef フィーチャの **(族, 原子集合)**（番号は部分集合トポロジ）。
+    #:
+    #: **族名だけでは座標が決まらない。** グアニジニウムの `PosIonizable` には
+    #: 単原子の `PosN`（N 1 個）と `Guanidine`（基全体）があり、どちらの定義で
+    #: 点を置くかで **1.2 Å** 変わる。kagiana は同じ fdef で候補分子を探すので、
+    #: どちらで照合すべきかは消費側が知るべき情報である。
+    #: `provenance.json` の `ligand_features` に出る（出力列は変えない）。
+    point_feature_atoms: set[tuple[str, tuple[int, ...]]] = field(default_factory=set)
     #: `points` と同じ順で、**その点が fdef 由来か**。
     #:
     #: レビュー指摘 [P1]: 束に 1 つのフラグしか持っていなかったので、

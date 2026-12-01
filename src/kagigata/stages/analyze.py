@@ -21,6 +21,7 @@ import numpy as np
 
 from ..analysis.annotate import annotate, summarise_directions
 from ..analysis.charge_record import _charge_record
+from ..analysis.feature_record import ligand_feature_record as _ligand_feature_record
 from ..analysis.fingerprint import FingerprintResult, run_fingerprint
 from ..analysis.grouping import _group_observations
 from ..analysis.pose_qc import pose_qc_of
@@ -361,6 +362,12 @@ def analyze_trajectory(
     # どの原子かは `ligand_atom_names` で分かるが、**その原子が何に付いているか**
     # は設計で別の情報である（芳香環上の窒素と脂肪鎖上の窒素は置き換えが違う）。
     _annotate_feature_environment(groups, ligand_template)
+    # **部位が持つ特徴を、観測した接触と区別して記録する。**
+    # 行は「観測した接触」なので、接触として出なかった特徴の行は出ない
+    # （出したら測っていない制約を主張することになる）。しかし「その部位に
+    # 無い」と「この run で観測されなかった」は別なので、記録に残さないと
+    # 読み手に区別が付かない（`analysis/feature_record.py` に実測の経緯）。
+    diagnostics["ligand_features"] = _ligand_feature_record(groups, universe, ligand_template)
     return groups, diagnostics, fingerprint
 
 

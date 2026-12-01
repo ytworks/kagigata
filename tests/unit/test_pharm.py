@@ -2610,3 +2610,115 @@ def test_the_same_feature_in_one_frame_is_counted_once() -> None:
         template,
     )
     assert len(groups[0].records) == 50 + 50 * 6, len(groups[0].records)
+
+
+# --------------------------------------------------------------------------
+# 部位が持つ特徴を、観測した接触と区別して記録する
+# （ファーマコフォア抽出のレビュー F1・F3）
+# --------------------------------------------------------------------------
+def _feature_record_for(smiles: str, interaction: str, target: int) -> dict:
+    """1 原子の接触を 12 フレーム観測したときの部位の記録。"""
+    from kagigata.analysis.feature_record import ligand_feature_record
+    from kagigata.analysis.fingerprint import FingerprintResult, Observation
+    from kagigata.analysis.grouping import _group_observations
+    from kagigata.config import Config
+    from kagigata.stages.analyze import TrajectoryInput
+
+    harness = _single_ligand_harness(smiles)
+    _molecule, coordinates, universe, template = harness
+    n_frames = 12
+    groups = _group_observations(
+        FingerprintResult(
+            observations=[
+                Observation(
+                    frame=frame,
+                    interaction=interaction,
+                    protein_chain="A",
+                    protein_resseq=129,
+                    protein_resname="ASP",
+                    ligand_atoms=(target,),
+                    protein_atoms=(0,),
+                    ligand_chain="B",
+                    ligand_resseq=1,
+                    ligand_resname="LIG",
+                    distance=3.0,
+                    angle=165.0,
+                )
+                for frame in range(n_frames)
+            ],
+            n_frames=n_frames,
+        ),
+        dict.fromkeys(range(n_frames), coordinates),
+        universe,
+        TrajectoryInput(
+            run_id="rep0",
+            topology="x.pdb",
+            trajectory="x.xtc",
+            ligand_chains=("B",),
+            protein_chains=("A",),
+            ligand_is_protein=False,
+        ),
+        Config(),
+        coordinates,
+        template,
+    )
+    record = ligand_feature_record(groups, universe, template)
+    assert len(record["sites"]) == 1, record
+    return record["sites"][0]
+
+
+def test_a_site_records_the_features_it_has_not_only_the_ones_observed() -> None:
+    """**退行テスト。観測しなかった特徴がどこにも残らなかった。**
+
+    ファーマコフォア抽出のレビュー F1。メチルアンモニウムの N は fdef に
+    `Donor` と `PosIonizable` の両方を持つ。相手が中性のアセトアミドだと
+    観測されるのは H 結合だけなので、一覧は `Donor` 1 行になる —
+    **行はそれで正しい**（観測していない制約を主張してはいけない）。
+    しかし「その部位に陽イオンの特徴が無い」と「この run で観測されなかった」は
+    別なので、区別して記録する。
+    """
+    site = _feature_record_for("C[NH3+]", "HBDonor", 1)
+    assert site["observed_interactions"] == ["HBDonor"]
+    assert site["point_families"] == ["Donor"]
+    families = {entry["family"] for entry in site["fdef_available"]}
+    assert families == {"Donor", "PosIonizable"}, families
+    assert site["families_available_not_used_for_points"] == ["PosIonizable"]
+    # 点に使ったのは Donor のほうだけ（原子集合は同じ 1 原子なので族で見る）。
+    used = {
+        (entry["family"], entry["type"])
+        for entry in site["fdef_available"]
+        if entry["used_for_points"]
+    }
+    assert used == {("Donor", "SingleAtomDonor")}, used
+
+
+def test_a_guanidinium_records_the_single_atom_candidate_too() -> None:
+    """**退行テスト。単原子の候補が記録から消えていた。**
+
+    ファーマコフォア抽出のレビュー F3。グアニジニウムの N には単原子の
+    `PosIonizable`（`PosN`）があり、基全体の中心にも `PosIonizable`
+    （`Guanidine`）がある。点は**飛ばないほう**を使うので基中心を採る
+    （計画 §3.2。片方の N を使うとフレームごとに 2.3 Å 跳ぶ）。
+    この選択は意図したものだが、**単原子の候補が記録から消えていた**。
+    kagiana は同じ fdef で候補分子を探すので、どちらの定義で照合すべきかは
+    消費側が知るべき情報である。
+    """
+    from rdkit import Chem
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CNC(N)=[NH2+]"))
+    charged = max(
+        atom.GetIdx()
+        for atom in molecule.GetAtoms()
+        if atom.GetSymbol() == "N" and atom.GetFormalCharge() > 0
+    )
+    site = _feature_record_for("CNC(N)=[NH2+]", "Cationic", charged)
+    types = {
+        entry["type"]: (entry["n_atoms"], entry["used_for_points"])
+        for entry in site["fdef_available"]
+        if entry["family"] == "PosIonizable"
+    }
+    assert "PosN" in types, f"単原子の候補が消えている: {types}"
+    assert "Guanidine" in types, types
+    assert types["PosN"][0] == 1, types
+    assert types["PosN"][1] is False, "点は基中心から出している（計画 §3.2）"
+    assert types["Guanidine"][1] is True, types
