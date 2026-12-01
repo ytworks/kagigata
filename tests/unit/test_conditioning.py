@@ -786,3 +786,125 @@ def test_a_residue_with_no_declared_parent_is_still_dropped(tmp_path: Path) -> N
     record = condition_pdb(source, Config(), site_chains=("A",)).as_record()
     assert record["removed_residues"] == {"41Y": 1}, record
     assert record["modres_parents"] == {}, record
+
+
+def test_a_conect_whose_base_atom_is_dropped_creates_no_bond(tmp_path: Path) -> None:
+    """**致命的なバグの退行テスト。入力に無い結合を新設していた。**
+
+    レビュー指摘: 残った番号を詰めて並べていたので、`CONECT` の起点（第 1 欄）が
+    落ちると**最初の相手が起点に繰り上がった**。実測 — 落とす原子 15 が
+    SG(A)=6 と SG(B)=13 に結合した入力（`CONECT 15 6 13`）から
+    `CONECT 6 12` が出て、**20 Å 離れた SG 同士に捏造されたジスルフィド**が
+    できた。この PR が直した欠陥 1（結合の捏造）と同じ形である。
+
+    起点が残っているときだけ、各相手を個別に引き直す。
+    """
+    import io
+
+    from openmm.app import PDBFile
+
+    from kagigata.prep.conditioning import condition_pdb
+
+    cys = {
+        "N": (0.0, 0.0, 0.0),
+        "CA": (1.45, 0.0, 0.0),
+        "C": (2.0, 1.4, 0.0),
+        "O": (1.3, 2.4, 0.0),
+        "CB": (2.1, -1.2, 0.0),
+        "SG": (3.9, -1.2, 0.0),
+    }
+    lines: list[str] = []
+    serial = 0
+    sg: dict[str, int] = {}
+    # SG 同士を 20 Å 離す（距離での自動判定も効かない）。
+    for chain, shift in (("A", 0.0), ("B", 20.0)):
+        for name, (x, y, z) in cys.items():
+            serial += 1
+            if name == "SG":
+                sg[chain] = serial
+            lines.append(
+                f"ATOM  {serial:5d} {name:<4s} CYS {chain}   1    "
+                f"{x + shift:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {name[0]:>2s}\n"
+            )
+        serial += 1
+        lines.append(f"TER   {serial:5d}      CYS {chain}   1\n")
+    # 落ちる残基（力場に渡せない）。これが両方の SG に結合している。
+    serial += 1
+    dropped = serial
+    lines.append(
+        f"HETATM{serial:5d} C1   41Y A   9      10.000   0.000   0.000  1.00  0.00           C\n"
+    )
+    lines.append(f"CONECT{dropped:5d}{sg['A']:5d}{sg['B']:5d}\n")
+    lines.append(f"CONECT{sg['A']:5d}{dropped:5d}\n")
+    lines.append(f"CONECT{sg['B']:5d}{dropped:5d}\n")
+    source = tmp_path / "dropped_base.pdb"
+    source.write_text("".join(lines) + "END\n")
+
+    result = condition_pdb(source, Config(), site_chains=("B",))
+    assert "41Y" in result.as_record()["removed_residues"], result.as_record()
+    assert not [line for line in result.text.splitlines() if line.startswith("CONECT")], (
+        "落とした原子を起点にした CONECT が書かれている"
+    )
+    topology = PDBFile(io.StringIO(result.text)).topology
+    assert not [(a, b) for a, b in topology.bonds() if a.name == "SG" and b.name == "SG"], (
+        "入力に無い SG–SG 結合が新設された"
+    )
+
+
+def test_a_conect_after_endmdl_is_still_read(tmp_path: Path) -> None:
+    """**`ENDMDL` の後の `CONECT` を読む。**
+
+    wwPDB のレコード順では `CONECT` は座標セクションの**後**に来るので、
+    複数モデルの入力では `ENDMDL` の後にある。レビュー指摘 — そこで読み取りを
+    打ち切っていたので、実測で整形後の `CONECT` が 0 行になり結合が消えた。
+    """
+    import io
+
+    from openmm.app import PDBFile
+
+    from kagigata.prep.conditioning import condition_pdb
+
+    cys = {
+        "N": (0.0, 0.0, 0.0),
+        "CA": (1.45, 0.0, 0.0),
+        "C": (2.0, 1.4, 0.0),
+        "O": (1.3, 2.4, 0.0),
+        "CB": (2.1, -1.2, 0.0),
+        "SG": (3.9, -1.2, 0.0),
+    }
+    body: list[str] = []
+    serial = 0
+    sg: dict[str, int] = {}
+    for chain, shift in (("A", 0.0), ("B", 7.9)):
+        for name, (x, y, z) in cys.items():
+            serial += 1
+            if name == "SG":
+                sg[chain] = serial
+            body.append(
+                f"ATOM  {serial:5d} {name:<4s} CYS {chain}   1    "
+                f"{x + shift:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {name[0]:>2s}\n"
+            )
+        serial += 1
+        body.append(f"TER   {serial:5d}      CYS {chain}   1\n")
+
+    source = tmp_path / "models.pdb"
+    source.write_text(
+        "MODEL        1\n"
+        + "".join(body)
+        + "ENDMDL\n"
+        + "MODEL        2\n"
+        + "".join(body)
+        + "ENDMDL\n"
+        + f"CONECT{sg['A']:5d}{sg['B']:5d}\n"
+        + f"CONECT{sg['B']:5d}{sg['A']:5d}\n"
+        + "END\n"
+    )
+
+    result = condition_pdb(source, Config(), site_chains=("B",))
+    assert [line for line in result.text.splitlines() if line.startswith("CONECT")], (
+        "ENDMDL の後の CONECT を読んでいない"
+    )
+    topology = PDBFile(io.StringIO(result.text)).topology
+    assert [(a, b) for a, b in topology.bonds() if a.name == "SG" and b.name == "SG"], (
+        "複数モデルの入力で CONECT 由来の結合が失われた"
+    )

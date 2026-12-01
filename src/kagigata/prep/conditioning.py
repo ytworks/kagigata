@@ -472,32 +472,47 @@ _CONECT_FIELDS: Final[tuple[tuple[int, int], ...]] = (
 def _conect_lines(lines: Sequence[str], renumbered: dict[int, int]) -> list[str]:
     """入力の `CONECT` を新しい通し番号で書き直す。
 
-    **残った原子の分だけ残す。** 片方が落ちた結合は書けない（番号が無い）。
-    相手が 1 つも残らなかった行は出さない。先頭モデルだけを見る
-    （`parse_residues` と同じ）。
+    **起点（第 1 欄）が落ちた行は、行ごと捨てる。**
+
+    レビュー指摘の致命的なバグ: 残った番号を詰めて並べていたので、起点が
+    落ちると**最初の相手が起点に繰り上がり、入力に無い結合が新設された**。
+    実測 — 落とす原子 15 が SG(A)=6 と SG(B)=13 に結合した入力
+    （`CONECT 15 6 13`）で `CONECT 6 12` が出て、**20 Å 離れた SG 同士に
+    捏造されたジスルフィド**ができた。この PR が直した欠陥 1（結合の捏造）と
+    同じ形である。
+
+    起点が残っているときだけ、各相手を個別に引き直す（落ちた相手は書かない）。
+
+    **`ENDMDL` で打ち切らない。** wwPDB のレコード順では `CONECT` は座標
+    セクションの**後**に来るので、複数モデルの入力では `ENDMDL` の後にある
+    （レビュー指摘。実測で 0 行になっていた）。原子は先頭モデルのものを使うが、
+    `CONECT` は番号で引くのでファイル全体を見てよい。
     """
     out: list[str] = []
     for line in lines:
-        if line.startswith("ENDMDL"):
-            break
         if not line.startswith("CONECT"):
             continue
-        mapped: list[int] = []
-        for start, stop in _CONECT_FIELDS:
+        base_field = line[_CONECT_FIELDS[0][0] : _CONECT_FIELDS[0][1]].strip()
+        try:
+            base = renumbered.get(int(base_field))
+        except ValueError:
+            continue
+        if base is None:
+            continue  # 起点が落ちた。この行の結合は書けない
+        partners: list[int] = []
+        for start, stop in _CONECT_FIELDS[1:]:
             field = line[start:stop].strip()
             if not field:
                 continue
             try:
-                serial = int(field)
+                new = renumbered.get(int(field))
             except ValueError:
                 continue
-            new = renumbered.get(serial)
             if new is not None:
-                mapped.append(new)
-        # 1 つ目は結合の起点。起点と相手が 1 つ以上残っていなければ書けない。
-        if len(mapped) < 2:
-            continue
-        fields = "".join(f"{value:5d}" for value in mapped[:5])
+                partners.append(new)
+        if not partners:
+            continue  # 相手が 1 つも残っていない
+        fields = "".join(f"{value:5d}" for value in [base, *partners[:4]])
         out.append(f"CONECT{fields}\n")
     return out
 
