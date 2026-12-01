@@ -1019,13 +1019,20 @@ def test_the_query_does_not_ask_one_group_to_sit_in_two_places() -> None:
     assert features == ["c0", "c1"], f"同じ基を 2 箇所に置く条件が出ている: {features}"
 
 
-def test_the_query_leaves_out_points_whose_coordinates_are_not_trusted() -> None:
-    """**信用しない座標を必須条件にしない。**
+def test_the_query_keeps_points_that_are_merely_uncertain() -> None:
+    """**不確かさで点を落とさない**（オーナーの要求仕様 2026-12-01）。
 
-    `frame_verdict=RED` は参照座標系への重ね合わせが 2 Å 以上ずれている判定で、
-    そのとき座標は信用しないと決めてある（`docs/protocol.md`）。
-    `localized=False` は雲が単一点として報告できない（多峰）という意味。
-    どちらも 1 点では表せない。
+    以前は `frame_verdict=RED` と `localized=False` の点を外していた。どちらも
+    「測った不確かさ」であって、点を出せない理由ではない:
+
+    - `frame_verdict=RED` は入力 PDB への重ね合わせ残差が 2 Å 以上という意味で、
+      **出力座標がその分ずれる**ことを言う。実測で GIPR が境界を 0.044 Å
+      超えただけで**クエリが 0 点**になった。ずれは `local_frame_rmsd` /
+      `frame_verdict` 列と対応表で名指しする。
+    - `localized=False` は点の雲が多峰という意味。**主峰を 1 点として出す**
+      （代表点はサブサイト分割が持つ）。列はそのまま出すので読み手に伝わる。
+
+    外すのは消費側の形式が要求する条件だけ（`_unusable_reason`）。
     """
     from kagigata.exports.kagiana_query import select_points
 
@@ -1050,9 +1057,16 @@ def test_the_query_leaves_out_points_whose_coordinates_are_not_trusted() -> None
         row(3, "c2"),
     ]
     chosen = select_points(rows, top_k=4)
-    assert [item["ligand_feature_id"] for item in chosen] == ["c2"], (
-        "信用しない座標や単一点にできない点がクエリに入っている"
+    assert [item["ligand_feature_id"] for item in chosen] == ["c0", "c1", "c2"], (
+        "不確かさを理由に点が落ちている"
     )
+
+    # **形式の条件を満たさない点は引き続き外す。** fdef に族の定義が無い点は
+    # kagiana が同じ fdef で候補を探すので原理的に当たらない。
+    report: dict[str, object] = {}
+    only_bad = select_points([row(1, "c0", point_from_fdef=False)], top_k=4, report=report)
+    assert only_bad == [], "形式を満たさない点が出ている"
+    assert report["rejected"] == {"fdef にその族の定義が無い": 1}, report
 
 
 def test_an_empty_feature_id_does_not_collapse_every_point() -> None:
@@ -1311,31 +1325,42 @@ def test_points_that_do_co_occur_are_kept_together() -> None:
     assert len(chosen) == 2, "同時に起きている点を落としている"
 
 
-def test_a_point_absent_from_the_records_is_not_queried() -> None:
-    """記録に無い点は**共起を確かめられない**ので出さない。
+def test_a_point_absent_from_the_records_is_not_required_alongside_others() -> None:
+    """記録に無い点は**他の点と並べて必須にしない**（共起を確かめられないため）。
 
-    確かめられないものを必須条件にするのは、確かめずに出すのと同じ。
+    ただし**それで 0 点にはしない**（オーナーの要求仕様 2026-12-01）。
+    1 点だけなら共起の問いが立たないので、確かめられる点が 1 つも無ければ
+    最上位の 1 点を出し、緩めたことを `report` の `relaxed` に書く。
+    同じ考え方は `write_queries_per_mode` の `top_k if verified else 1` に
+    既にある。
     """
     from kagigata.exports.kagiana_query import select_points
 
-    rows = [
-        {
-            "rank": 1,
+    def row(rank: int, feature: str) -> dict[str, object]:
+        return {
+            "rank": rank,
             "pharmacophore_type": "Donor",
             "point_from_fdef": True,
-            "x": 1.0,
+            "x": float(rank),
             "y": 0.0,
             "z": 0.0,
-            "protein_resseq": 189,
+            "protein_resseq": 180 + rank,
             "interaction_type": "HBDonor",
-            "ligand_feature_id": "c0",
+            "ligand_feature_id": feature,
             "frame_verdict": "GREEN",
             "localized": True,
         }
-    ]
-    assert select_points(rows, top_k=4, cooccurrence={}) == []
+
+    rows = [row(1, "c0"), row(2, "c1")]
+    report: dict[str, object] = {}
+    chosen = select_points(rows, top_k=4, cooccurrence={}, report=report)
+    assert len(chosen) == 1, f"記録が無いのに複数の必須点を出している: {chosen}"
+    assert chosen[0]["ligand_feature_id"] == "c0", "最上位の点を出していない"
+    assert report["relaxed"], "緩めたことが記録されていない"
+    assert report["rejected"] == {"共起の記録が無い": 2}, report
+
     # 共起の表を渡さなければ従来どおり（記録を書く前の run）。
-    assert len(select_points(rows, top_k=4)) == 1
+    assert len(select_points(rows, top_k=4)) == 2
 
 
 def test_a_subsite_without_fdef_backing_is_not_queried() -> None:

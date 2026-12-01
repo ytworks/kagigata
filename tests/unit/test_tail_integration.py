@@ -110,16 +110,28 @@ def test_superposition_removed_the_rigid_motion(analysed: Any) -> None:
     assert diagnostics["mean_a"] < 0.1
 
 
-def test_no_ci_with_too_few_independent_samples(analysed: Any) -> None:
-    """**40 フレームで 1 回しか切り替わらない列に区間は出せない。**
+def test_a_row_without_an_interval_still_gets_a_tier(analysed: Any) -> None:
+    """**区間が出ない行にもティアが付く**（オーナーの要求仕様 2026-12-01）。
 
-    偽の精度を出すより出せないと言う、という判断がここで効く。結果として
-    ティアは core にならない（core は CI の下限で切るため）。
+    40 フレームで 1 回しか切り替わらない列に、相関を踏まえた区間は出せない
+    （ブートストラップ側は `min_n_eff` をそのまま残してある）。
+    以前はそういう行を `core` から外していたので、**実データで core が
+    一度も出なかった**（手元の 9 run すべてで 0 件）。
+
+    いまは「計算できた指標だけで順位をつける」ので、区間が無ければ点推定で
+    切る。どちらを使ったかは `ci_basis` 列に出る。
+    **ここで見るのは「ティアが付くこと」だけ**で、どの行が core に入るべきかは
+    短い合成フィクスチャでは問わない（それは本番の長さで判定する）。
     """
+    assert analysed.ranked, "行が生成されていない"
     for item in analysed.ranked:
-        if float(item.metrics["n_eff"]) < Config().analysis.min_n_eff_for_ci:
+        assert item.tier in ("core", "supporting", "marginal"), (
+            f"ティアが付いていない: {item.tier!r}"
+        )
+        # 相関を踏まえた区間は出ない（定数列の厳密下限は別経路で出る）。
+        correlated = float(item.metrics["n_eff"]) < Config().analysis.min_n_eff_for_ci
+        if correlated and item.metrics.get("ci_basis") != "zero_failure_exact":
             assert item.metrics["occupancy_ci95_lo"] is None
-            assert item.tier != "core", "CI が出ない行を core にしてはいけない"
 
 
 # --------------------------------------------------------------------------

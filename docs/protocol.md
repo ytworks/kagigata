@@ -4,7 +4,7 @@
 （`pharmacophores.csv` の先頭コメント、`provenance.json` の `claims`）に同じ本文が
 入っており、`src/kagigata/io/schema.py` の `CLAIMS` が唯一の出所である。
 
-- `ANALYSIS_VERSION` = 27（解析の数値が変わるときに上げる）
+- `ANALYSIS_VERSION` = 28（解析の数値が変わるときに上げる）
   - 7: **ポーズの品質管理を実際に適用した。** `qc.max_ligand_rmsd_a` /
     `qc.box_margin_a` / `qc.max_zero_contact_fraction` は設定にあるのに読む経路が
     無く、離脱した軌道も母数に入って占有率を静かに引き下げていた
@@ -24,7 +24,7 @@
   - 2: 形式電荷を**化学ベースの規則**にした。核酸骨格・チオラート・リン酸エステル・
     スルホン酸・フェノラートに電荷が付くので、同じ軌道から出る `Anionic` / `Cationic`
     の件数が変わる（実測で 1BNA の 1 本鎖が 0 → −11）
-- `RANKING_VERSION` = 2（スコア式・重み・ティア境界が変わるときに上げる）
+- `RANKING_VERSION` = 3（スコア式・重み・ティア境界が変わるときに上げる）
   - 2: `reproducibility` を測る軸が設定で変わるようになった（`md.replicas: 1` のとき
     時間ブロックで代用）。式と重みは同じだが**入力の意味が変わる**
 - `coord_frame` = `input_pdb`（リテラル。出力座標の座標系）

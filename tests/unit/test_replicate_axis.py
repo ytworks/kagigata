@@ -102,36 +102,36 @@ def test_blocks_do_not_fill_the_between_run_sigma_column() -> None:
     assert float(spread["sigma_within_run"]) > 0.0
 
 
-def test_blocks_are_what_lets_a_single_replica_reach_core() -> None:
-    """**これが代用を入れた理由そのもの。**
+def test_the_tier_does_not_depend_on_the_number_of_observed_units() -> None:
+    """**ティアは `n_runs_observed` を見ない**（オーナーの要求仕様 2026-12-01）。
 
-    1 レプリカで `n_runs_observed` が 1 のままだと core に届かない。
-    ブロックで測れば届く。両方を固定して、どちらの経路も見えるようにする。
+    以前は `core` と `supporting` の両方が `n_runs_observed >= 2` を要求していた。
+    1 レプリカが既定で、時間ブロックで代用する設計なのに、**弱い接触では代用が
+    0 になる**（`reproducibility` が run 内占有率 0.1 以上を「観測」と数えるため。
+    実測で 30/96 行が 0）。その結果、下限が出ている行まで marginal に落ちていた。
+
+    再現性そのものは `reproducibility` 列と `reproducibility_basis` 列に出るので、
+    情報は失われない。**代用の機構（`replicate_axis`）はそのまま残す** — 消したのは
+    ティアがその数に依存することだけ。
     """
     config = Config(resources={"gpu_ids": "6,7"})  # type: ignore[arg-type]
-    metrics_one_run = {
-        "occupancy_ci95_lo": 0.9,
-        "n_runs_observed": 1,
-        "frame_verdict": "GREEN",
-        "occupancy": 0.9,
-    }
-    assert tier_of(metrics_one_run, config) == "marginal", (
-        "1 レプリカをそのまま測ると core に届かない（これが代用の動機）"
-    )
+    base = {"occupancy_ci95_lo": 0.9, "frame_verdict": "GREEN", "occupancy": 0.9}
 
-    metrics_blocked = dict(metrics_one_run, n_runs_observed=3)
-    assert tier_of(metrics_blocked, config) == "core"
+    # 観測単位の数が 0 でも 1 でも 3 でも、下限が同じなら同じティア。
+    for observed in (0, 1, 2, 3):
+        metrics = dict(base, n_runs_observed=observed)
+        assert tier_of(metrics, config) == "core", f"n_runs_observed={observed} で core を外した"
 
 
-def test_the_default_number_of_blocks_can_reach_the_tier_threshold() -> None:
-    """既定のブロック数が `n_runs_observed >= 2` を満たせること。
+def test_the_default_number_of_blocks_can_measure_reproducibility() -> None:
+    """既定のブロック数で**再現性が測れる**こと。
 
-    既定を 1 に下げると代用が効かなくなるので、設定とティア条件の整合を固定する。
+    ブロックが 1 本では「別の区間でも同じ接触が立つか」を比べる相手が無く、
+    `reproducibility` が測れない（`replicate_axis` も代用に落ちない）。
+    ティアはもうこの数に依存しないが、**測定としては 2 本以上が要る**。
     """
     config = Config(resources={"gpu_ids": "6,7"})  # type: ignore[arg-type]
-    assert config.analysis.reproducibility_blocks >= 2, (
-        "ブロック数が 2 未満だと 1 レプリカでは全て marginal になる"
-    )
+    assert config.analysis.reproducibility_blocks >= 2, "ブロックが 1 本では再現性を測る相手が無い"
 
 
 # --------------------------------------------------------------------------

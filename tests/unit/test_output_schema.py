@@ -984,7 +984,7 @@ def test_a_query_point_must_exist_in_the_input_pdb(tmp_path: Path) -> None:
 
     構成原子を入力 PDB に照合し、帰属できない点は必須点にも対応表にも出さない。
     """
-    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+    from kagigata.exports.query_points import _atoms_exist_in_input, input_atoms_of
 
     atoms = [
         ("R", 113, " ", "LEU", "CB"),
@@ -1178,7 +1178,7 @@ def test_both_sides_of_a_query_point_are_checked_against_the_input(tmp_path: Pat
     旧成果物から `R:ASN121 → L:ARG521, NE;NH1` が出た。入力の L:521 は GLU で、
     その原子は **L:ARG521A** のもの。残基名と**リガンド側**も照合する。
     """
-    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+    from kagigata.exports.query_points import _atoms_exist_in_input, input_atoms_of
 
     atoms = [
         ("R", 121, " ", "ASN", "ND2"),
@@ -1310,7 +1310,7 @@ def test_an_old_record_without_icodes_does_not_pick_the_same_numbered_neighbour(
     候補を残基名と重原子で絞り、**一意に決まるときだけ**認める。決まらなければ
     検索・対応表とも 0 行にして再解析を案内する。
     """
-    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+    from kagigata.exports.query_points import _atoms_exist_in_input, input_atoms_of
 
     input_pdb = tmp_path / "ppi.pdb"
     input_pdb.write_text(
@@ -1417,7 +1417,7 @@ def test_a_heavy_atom_only_input_still_verifies_a_hydrogen_bond_donor(tmp_path: 
     点を定めるのは**重原子**（`pharm/mapping.py`）で、水素の所属は調製記録と
     結合先で決まる。入力の水素の記載有無で結果を変えてはいけない。
     """
-    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+    from kagigata.exports.query_points import _atoms_exist_in_input, input_atoms_of
 
     heavy_only = tmp_path / "heavy.pdb"
     heavy_only.write_text(
@@ -1450,7 +1450,7 @@ def test_a_heavy_atom_only_input_still_verifies_a_hydrogen_bond_donor(tmp_path: 
     assert not _atoms_exist_in_input({**row, "ligand_atom_names": "H;NE"}, table)
 
     # 水素の綴りの判定。**単独の金属イオンは原子名が残基名と同じ**なので外す。
-    from kagigata.exports.kagiana_query import _is_hydrogen_name
+    from kagigata.exports.query_points import _is_hydrogen_name
 
     assert _is_hydrogen_name("H", "LEU") and _is_hydrogen_name("1HB", "LEU")
     assert _is_hydrogen_name("HD21", "LEU") and not _is_hydrogen_name("N", "LEU")

@@ -97,11 +97,19 @@ def _group_observations(
 
     excluded_lipids = 0
     excluded_out_of_range = 0
+    # **落とした数を数える。** 既に数えている 2 つ（範囲外・脂質）と同じ形にする。
+    # 理由が静的な表にあっても、**何件落ちたかは run ごとに違う**ので出す
+    # （オーナーの要求仕様 2026-12-01: 勝手な理由で黙って消さない）。
+    excluded_unmapped: dict[str, int] = {}
+    excluded_without_coordinates = 0
     for observation in fingerprint.observations:
         try:
             mapping = mapping_for(observation.interaction)
         except KeyError:
-            continue  # 採用していない相互作用（理由は mapping.EXCLUDED が持つ）
+            # 採用していない相互作用（理由は mapping.EXCLUDED が持つ）
+            name = str(observation.interaction)
+            excluded_unmapped[name] = excluded_unmapped.get(name, 0) + 1
+            continue
 
         # **リガンド側の残基範囲を出力に効かせる**（`LIGAND_RESID_RANGE`）。
         # 範囲外の残基は MD には要る（断片の立体配座を保つ）が、**設計の制約には
@@ -128,6 +136,8 @@ def _group_observations(
 
         coordinates = restored.get(observation.frame)
         if coordinates is None:
+            # そのフレームの参照座標系への復元が無い。座標を出せないので束ねない。
+            excluded_without_coordinates += 1
             continue
 
         # PPI は残基のどの官能基かまで鍵に入れる（主鎖 N と側鎖 NZ を
@@ -277,6 +287,25 @@ def _group_observations(
             note=(
                 "脂質との接触は設計の制約にならないので出力から除いた"
                 "（membrane.exclude_lipid_interactions）"
+            ),
+        )
+    if excluded_unmapped:
+        jsonio.progress(
+            "unmapped_interactions_excluded",
+            n_observations=sum(excluded_unmapped.values()),
+            by_type={name: count for name, count in sorted(excluded_unmapped.items())},
+            note=(
+                "ファーマコフォアの族に対応づけていない相互作用種なので束ねなかった"
+                "（対応表と除外の理由は analysis/mapping.py の EXCLUDED）"
+            ),
+        )
+    if excluded_without_coordinates:
+        jsonio.progress(
+            "observations_without_restored_coordinates",
+            n_observations=excluded_without_coordinates,
+            note=(
+                "そのフレームの参照座標系への復元が無いので束ねなかった。"
+                "多ければ復元の網羅率を疑うこと（provenance の frame_diagnostics）"
             ),
         )
     return list(groups.values())

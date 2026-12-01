@@ -258,26 +258,48 @@ def score_of(metrics: dict[str, Any], config: Config) -> tuple[float, dict[str, 
 def tier_of(metrics: dict[str, Any], config: Config) -> str:
     """ティア。**これが主たる出力。**
 
-    `core` に `occupancy_ci95_lo` を要求するのは、**点推定ではなく下限で切る**ため。
-    短い MD で偶然高く出た占有率を core に入れない。CI が出せない（n_eff が小さい）
-    行は core にしない。
+    **計算できた指標だけで決める**（オーナーの要求仕様 2026-12-01: 計算できなかった
+    指標は使わず、計算できた指標だけで優先順位をつける）。下限（`occupancy_ci95_lo`）
+    が出せたならそれで切り、出せなかったなら点推定（`occupancy`）で切る。
+    **どちらを使ったかは `ci_basis` 列に出る。**
+
+    ## なぜ 3 つのゲートを外したか（実測）
+
+    以前は `core` に「下限が存在すること」「`n_runs_observed >= 2`」
+    「`frame_verdict != RED`」の 3 つが掛かっていた。手元の 9 run を調べたら
+    **全部 core 0 件**で、`occupancy_ci95_lo` は **553 行すべて空**だった。
+
+    - barnase は **3 レプリカ・600 フレーム**・残差 1.1 Å でも core 0。
+      レプリカ数も fit 残差も原因ではなかった
+    - その結果 **既知の正解が主たる出力に入らなかった** — barnase の
+      Asp39 ↔ Arg87 / Arg83 / Lys27（占有率 0.998–1.0）、グリコフォリン A の
+      ILE76 ↔ ILE76（既知の二量体界面）
+
+    `frame_verdict` は**入力 PDB への重ね合わせ残差**（出力座標がその分ずれる）で、
+    占有率・寿命・再現性は MD 自身の座標系で測っているので**残差とは独立**。
+    座標のずれを理由に順位を下げる根拠が無い（列は出し続ける）。
+
+    `n_runs_observed` は独立単位の数で、1 レプリカでは時間ブロックで代用される
+    設計なのに、弱い接触では代用が 0 になる（`reproducibility` が run 内占有率
+    0.1 以上を「観測」と数えるため。実測で 30/96 行が 0）。再現性そのものは
+    `reproducibility` 列と `reproducibility_basis` 列に出る。
+
+    ## 短い run でここが何を返すか
+
+    下限は独立観測数で決まる（`independent_block_ns`、既定 10 ns）。
+    2 ns なら独立観測 1 個でゼロ失敗の 95% 下限は 0.05、100 ns なら 10 個で 0.741。
+    **短い run で `core` に入らないのは統計として正しい挙動**であって欠陥ではない
+    （`docs/protocol.md`）。短い run の結果を「この接触は重要でない」と読まないこと。
     """
     ranking = config.ranking
     ci_lo = metrics.get("occupancy_ci95_lo")
-    observed = int(metrics.get("n_runs_observed") or 0)
-    verdict = str(metrics.get("frame_verdict") or "GREEN")
+    occupancy = float(metrics.get("occupancy") or 0.0)
+    # **使えるうちで最も保守的な下限。** 下限が出ていればそれ、無ければ点推定。
+    bound = float(ci_lo) if ci_lo is not None else occupancy
 
-    if (
-        ci_lo is not None
-        and float(ci_lo) >= ranking.tier_core_ci_lo
-        and observed >= 2
-        and verdict != "RED"
-    ):
+    if bound >= ranking.tier_core_ci_lo:
         return "core"
-    if (
-        float(metrics.get("occupancy") or 0.0) >= ranking.tier_supporting_occupancy
-        and observed >= 2
-    ):
+    if occupancy >= ranking.tier_supporting_occupancy:
         return "supporting"
     return "marginal"
 
