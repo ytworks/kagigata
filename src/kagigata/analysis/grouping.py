@@ -30,6 +30,7 @@ from .fdef_points import (
     _fdef_features_by_atom,
     _fdef_point,
     _point_for,
+    _points_for,
 )
 from .fingerprint import FingerprintResult, Observation
 from .rank import FrameRecord, GroupedObservations
@@ -54,6 +55,8 @@ def _group_observations(
     classes_by_atom = {} if ligand_template is None else _symmetry_classes_by_atom(ligand_template)
     # **fdef フィーチャも 1 回だけ作る**（`PointRule.FEATURE_CENTROID` 用）。
     features_by_atom = {} if ligand_template is None else _fdef_features_by_atom(ligand_template)
+    # **(群, run, フレーム, フィーチャ) を 1 回だけ集計に積むための印。**
+    points_seen: set[tuple[Any, ...]] = set()
 
     def names_of(indices: Any) -> list[str]:
         """部分集合トポロジの番号 → 原子名。"""
@@ -190,18 +193,24 @@ def _group_observations(
         )
         series[observation.frame] = True
 
-        found = _point_for(
+        # **点は「観測ごと」ではなく「(run, フレーム, フィーチャ) ごとに 1 つ」。**
+        #
+        # ProLIF は 1 つのリガンドフィーチャに対して**タンパク質側の原子対ごとに**
+        # 観測を返す。実測（barnase、2 ns × 3 レプリカ）— Trp44 の疎水接触は
+        # 1 フレームに最大 12 件あり、12 件すべてが同じ `LumpedHydrophobe` の
+        # **同じ重心**を指していた。それを 12 回積むと、そのフレームが平均で
+        # 12 倍重くなる。40,800 の (run, フレーム, 群) のうち 5,747 が複数件で、
+        # 群の中心が最大 **0.2662 Å** 動いた（68 群のうち 23 群で 0.001 Å 超）。
+        record_points: list[tuple[float, float, float]] = []
+        for point, geometry_family, defining in _points_for(
             mapping.point_rule,
             coordinates,
             observation,
             is_hydrogen,
             features_by_atom,
             mapping.pharmacophore_type,
-        )
-        record_point: tuple[float, float, float] | None = None
-        if found is not None:
-            point, geometry_family = found
-            record_point = (float(point[0]), float(point[1]), float(point[2]))
+        ):
+            record_points.append((float(point[0]), float(point[1]), float(point[2])))
             # **点が fdef のフィーチャから出たか。** 出ていなければ検索用の
             # 点にはしない（族が fdef に無い化学に、その族の点を出していた）。
             if geometry_family:
@@ -209,6 +218,12 @@ def _group_observations(
             # 幾何に使った族を束に残す（出力する族名がこれになる）。
             if geometry_family and geometry_family != mapping.pharmacophore_type:
                 group.geometry_family = geometry_family
+            # 生記録（`frames.parquet`）は原子対ごとに残し、**集計に積むのは
+            # 1 回だけ**。記録を間引くと「どの原子対が何 Å だったか」が消える。
+            mark = (key, inputs.run_id, int(observation.frame), defining)
+            if mark in points_seen:
+                continue
+            points_seen.add(mark)
             group.points.append(point)
             # **点ごとに fdef 由来かを残す。** サブサイトごとに判定するため
             # （レビュー指摘 [P1]: 束のフラグが一致しなかったサブサイトにも
@@ -245,30 +260,38 @@ def _group_observations(
         # **観測を単位に生記録を残す。** `frames.parquet` の素
         # （レビュー指摘 [P1]: 以前は `(run, frame)` の辞書から書いていたので
         # 距離と角度が常に空で、同一フレームの 2 件目以降が消えていた）。
-        group.records.append(
-            FrameRecord(
-                run_id=inputs.run_id,
-                frame=int(observation.frame),
-                distance_a=float(observation.distance),
-                angle_deg=float(observation.angle),
-                strict=bool(observation.strict),
-                point=record_point,
-                protein_atoms=";".join(
-                    sorted(
-                        str(universe.atoms[int(i)].name).strip()
-                        for i in observation.protein_atoms
-                        if 0 <= int(i) < len(universe.atoms)
-                    )
-                ),
-                ligand_atoms=";".join(
-                    sorted(
-                        str(universe.atoms[int(i)].name).strip()
-                        for i in observation.ligand_atoms
-                        if 0 <= int(i) < len(universe.atoms)
-                    )
-                ),
+        #
+        # 点が複数ある観測（二座配位）は**点ごとに 1 行**書く。サブサイトへの
+        # 紐づけは座標の近さで行うので（`exports/cooccurrence.py`）、片方の点を
+        # 落とすとそのサブサイトを支持する記録が 0 件になり、共起が未検証に
+        # 倒れる。点が 1 つも定義できなかった観測も 1 行書く（座標は空）。
+        protein_atom_names = ";".join(
+            sorted(
+                str(universe.atoms[int(i)].name).strip()
+                for i in observation.protein_atoms
+                if 0 <= int(i) < len(universe.atoms)
             )
         )
+        ligand_atom_names = ";".join(
+            sorted(
+                str(universe.atoms[int(i)].name).strip()
+                for i in observation.ligand_atoms
+                if 0 <= int(i) < len(universe.atoms)
+            )
+        )
+        for record_point in record_points or [None]:
+            group.records.append(
+                FrameRecord(
+                    run_id=inputs.run_id,
+                    frame=int(observation.frame),
+                    distance_a=float(observation.distance),
+                    angle_deg=float(observation.angle),
+                    strict=bool(observation.strict),
+                    point=record_point,
+                    protein_atoms=protein_atom_names,
+                    ligand_atoms=ligand_atom_names,
+                )
+            )
 
     if excluded_out_of_range:
         jsonio.progress(

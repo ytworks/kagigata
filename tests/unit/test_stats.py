@@ -542,10 +542,32 @@ def test_subsite_radii_are_ordered() -> None:
     assert site.r68_a <= site.r90_a
 
 
-def test_too_few_points_is_not_split() -> None:
-    """点が少ないと、2 群に分かれて見えても偶然と区別が付かない。"""
-    points = np.vstack([_blob(3, 0.1, (0, 0, 0), 29), _blob(3, 0.1, (4, 0, 0), 30)])
+def test_a_lone_point_is_not_a_subsite() -> None:
+    """**1 点だけの塊はサブサイトにしない。** 外れ値と区別が付かない。
+
+    割合のしきい値（`MIN_FRACTION = 0.2`）は点が少ないと 1 点でも満たせるので、
+    点の数でも見る（`MIN_POINTS_PER_SUBSITE`）。
+    """
+    points = np.vstack([_blob(4, 0.1, (0, 0, 0), 29), _blob(1, 0.1, (4, 0, 0), 30)])
     assert split_point_cloud(points).n_subsites == 1
+
+
+def test_two_small_clusters_are_split() -> None:
+    """**点が少なくても、離れた 2 つの塊は 2 つである。**
+
+    以前は `n < 8` で点群ごと分割の対象外にしていた。ファーマコフォア抽出の
+    レビュー F2 の条件そのまま（中性酢酸の 2 つの酸素に 4 フレームで各 2 回の
+    H 結合）を流すと、2.3 Å 離れた 2 つの塊が 1 つに潰れ、中心が**各酸素から
+    1.1485 Å の中点**になった。そこには一度も原子が無い。
+    """
+    points = np.vstack([_blob(2, 0.01, (0, 0, 0), 29), _blob(2, 0.01, (2.3, 0, 0), 30)])
+    result = split_point_cloud(points)
+    assert result.n_subsites == 2, result.diagnostics
+    centres = np.array([site.centre for site in result.subsites])
+    # どの中心も、実際に観測した点のそばにある（中点ではない）。
+    for centre in centres:
+        nearest = float(np.min(np.linalg.norm(points - centre, axis=1)))
+        assert nearest < 0.1, f"観測点から {nearest:.3f} Å 離れた中心を出している"
 
 
 def test_empty_cloud() -> None:

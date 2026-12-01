@@ -47,6 +47,21 @@ LOCALIZED_SPREAD_A = 1.5
 #: （どこに置けばよいか決まらない）ので、そこで打ち切って localized=false にする。
 MAX_SUBSITES = 3
 
+#: サブサイトとして認めるのに要る最低の点の数。
+#:
+#: **以前は `n < 8` で点群ごと分割の対象外にしていた。** 割合のしきい値
+#: （`MIN_FRACTION`）は点が少ないと 1 点でも満たせるので、外れ値 1 個が
+#: サブサイトになるのを防ぐ意図だった。ところが**二峰そのものを見逃す**。
+#: 実測（ファーマコフォア抽出のレビュー F2 の条件そのまま）— 中性酢酸の
+#: 2 つの酸素に 4 フレームで各 2 回の H 結合を検出した入力で、
+#: `Acceptor` 1 行・占有率 1.0・`localized=true`・中心は**各酸素から 1.1485 Å**
+#: の中点になった。4 回しか見ていなくても、2.3 Å 離れた 2 つの塊は 2 つである。
+#:
+#: 「各塊が 2 点以上」に替えると、外れ値 1 個は依然サブサイトにならず、
+#: **n >= 8 では挙動が変わらない**（`MIN_FRACTION = 0.2` のとき 0.2 × 8 = 1.6
+#: なので、割合の条件が既に 2 点以上を要求している）。
+MIN_POINTS_PER_SUBSITE = 2
+
 
 @dataclass(frozen=True)
 class Subsite:
@@ -264,7 +279,8 @@ def split_point_cloud(
         )
 
     # 端から端が最小分離に届かないなら、条件を満たす2つのサブサイトは作れない。
-    if n < 8 or spread <= 1e-9 or extent < min_separation_a:
+    # 点が `MIN_POINTS_PER_SUBSITE` の 2 倍に届かないなら 2 つに割れない。
+    if n < 2 * MIN_POINTS_PER_SUBSITE or spread <= 1e-9 or extent < min_separation_a:
         return single_result("分けるほどの広がりが無い")
 
     # 分けてみる。**群内の広がりが十分縮むか**で判断する。
@@ -276,6 +292,10 @@ def split_point_cloud(
         if any(group.size == 0 for group in groups):
             continue
 
+        # **塊ごとに点が 2 個以上あること。** 割合だけでは、点が少ないときに
+        # 外れ値 1 個がサブサイトになる（`MIN_POINTS_PER_SUBSITE`）。
+        if min(group.size for group in groups) < MIN_POINTS_PER_SUBSITE:
+            continue
         fractions = [group.size / n for group in groups]
         if min(fractions) < min_fraction:
             continue

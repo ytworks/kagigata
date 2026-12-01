@@ -2348,3 +2348,265 @@ def test_the_cooccurrence_fractions_have_the_right_denominators(tmp_path: Path) 
     assert second["n_frames_analysed"] == n_frames
     assert second["n_frames_all_points"] == 0
     assert second["fraction_of_analysed"] == 0.0
+
+
+# --------------------------------------------------------------------------
+# 点は「原子対ごと」ではなく「(run, フレーム, フィーチャ) ごとに 1 つ」
+# （ファーマコフォア抽出のレビュー F2・F4）
+# --------------------------------------------------------------------------
+def _single_ligand_harness(smiles: str, seed: int = 5) -> tuple[Any, ...]:
+    """1 残基のリガンド 1 つを束ねる経路に流すための道具立て。
+
+    `_group_observations` → `rank_groups` → `rows_for` まで通す。座標は
+    埋め込んだ 1 配座を全フレームで使う（リガンドは動かさない。測るのは
+    **点の数え方**であって熱ゆらぎではない）。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=seed) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+
+    class _Atom:
+        def __init__(self, index: int, symbol: str) -> None:
+            self.name = f"X{index}"
+            self.element = type("E", (), {"symbol": symbol})()
+            self.segid = "B"
+            self.resid = 1
+
+    universe = type(
+        "U",
+        (),
+        {"atoms": [_Atom(i, a.GetSymbol()) for i, a in enumerate(molecule.GetAtoms())]},
+    )()
+
+    class _Template:
+        pass
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+    return molecule, coordinates, universe, template
+
+
+def _rows_from(observations: list[Any], n_frames: int, harness: tuple[Any, ...]) -> list[dict]:
+    """観測から出力行まで通す。"""
+    from kagigata.analysis.fingerprint import FingerprintResult
+    from kagigata.analysis.grouping import _group_observations
+    from kagigata.analysis.rank import rank_groups
+    from kagigata.config import Config
+    from kagigata.exports.csv_out import rows_for
+    from kagigata.stages.analyze import TrajectoryInput
+
+    _molecule, coordinates, universe, template = harness
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology="x.pdb",
+        trajectory="x.xtc",
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=False,
+    )
+    groups = _group_observations(
+        FingerprintResult(observations=observations, n_frames=n_frames),
+        dict.fromkeys(range(n_frames), coordinates),
+        universe,
+        inputs,
+        Config(),
+        coordinates,
+        template,
+    )
+    ranked = rank_groups(
+        groups, Config(), frame_interval_ns=0.01, md_ns_per_run=1.0, frame_verdict="GREEN"
+    )
+    return rows_for(
+        ranked,
+        source_mode="smallmol",
+        reference_pdb="ref.pdb",
+        n_poses=1,
+        n_replicas=1,
+        row_id="L1",
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "n_frames", "bidentate"),
+    [
+        # レビューの条件そのまま: 4 フレーム、=O と OH に各 2 回。
+        ("交互・4 フレーム", 4, False),
+        ("交互・100 フレーム", 100, False),
+        # ProLIF が 1 観測で 2 つの酸素を返す（二座配位）。
+        ("二座・4 フレーム", 4, True),
+        ("二座・100 フレーム", 100, True),
+    ],
+)
+def test_a_carboxylic_acid_reports_both_oxygens_not_their_midpoint(
+    name: str, n_frames: int, bidentate: bool
+) -> None:
+    """**退行テスト。2 つの酸素の中点に、原子の無い点を出していた。**
+
+    ファーマコフォア抽出のレビュー F2。原因は 2 つあった。
+
+    1. ProLIF が二座配位を**1 観測・2 原子**で返すと `_chosen_feature` の候補が
+       同点になり、`None` を返して呼び出し側が**接触原子の重心**に落ちていた。
+    2. 点が 8 個に届かない群は、`stats/cluster.py` が点群ごと分割の対象外に
+       していた（`n < 8`）。
+
+    実測（中性酢酸 `CC(=O)O`、O–O 間 2.297 Å）— どちらの原因でも
+    `Acceptor` 1 行・占有率 1.0・`localized=true`・サブサイト 0/1 になり、
+    中心は**各酸素から 1.1485 Å**。そこには一度も原子が無い。
+    `stats/cluster.py` が「単独で最も危険な失敗」と呼ぶものを、
+    点を作る段と分ける段で作っていた。
+
+    観測は**どちらの酸素も独立に決めている**（候補の原子集合が互いに素）ので
+    両方を点にし、サブサイトの機構が実在の 2 点に分ける。
+    """
+    import numpy as np
+
+    from kagigata.analysis.fingerprint import Observation
+
+    harness = _single_ligand_harness("CC(=O)O")
+    molecule, coordinates, _universe, _template = harness
+    oxygens = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "O"]
+    assert len(oxygens) == 2
+    gap = float(np.linalg.norm(coordinates[oxygens[0]] - coordinates[oxygens[1]]))
+    assert gap > 2.0, f"2 つの酸素が近すぎて中点との区別が付かない: {gap}"
+
+    def atoms_for(frame: int) -> tuple[int, ...]:
+        return tuple(oxygens) if bidentate else (oxygens[frame % 2],)
+
+    rows = _rows_from(
+        [
+            Observation(
+                frame=frame,
+                interaction="HBAcceptor",
+                protein_chain="A",
+                protein_resseq=22,
+                protein_resname="ARG",
+                ligand_atoms=atoms_for(frame),
+                protein_atoms=(0,),
+                ligand_chain="B",
+                ligand_resseq=1,
+                ligand_resname="LIG",
+                distance=2.9,
+                angle=160.0,
+            )
+            for frame in range(n_frames)
+        ],
+        n_frames,
+        harness,
+    )
+
+    assert len(rows) == 2, f"{name}: サブサイトに分かれていない（{len(rows)} 行）"
+    centres = [np.array([float(row["x"]), float(row["y"]), float(row["z"])]) for row in rows]
+    for oxygen in oxygens:
+        nearest = min(float(np.linalg.norm(centre - coordinates[oxygen])) for centre in centres)
+        assert nearest < 0.01, f"{name}: O{oxygen} の上に点が無い（最も近い点まで {nearest:.4f} Å）"
+    # **中点に点を出していない。**
+    midpoint = (coordinates[oxygens[0]] + coordinates[oxygens[1]]) / 2.0
+    for centre in centres:
+        assert float(np.linalg.norm(centre - midpoint)) > 1.0, f"{name}: 中点に点が出ている"
+    # 検索用の点として使えること（fdef のフィーチャから出した点である）。
+    assert all(str(row["point_from_fdef"]).lower() == "true" for row in rows), rows
+    # 接触は全フレームで成立しているので占有率は 1.0、各酸素の寄与が半分。
+    assert all(float(row["occupancy"]) == pytest.approx(1.0) for row in rows)
+    assert all(float(row["subsite_occupancy"]) == pytest.approx(0.5) for row in rows)
+
+
+def test_the_same_feature_in_one_frame_is_counted_once() -> None:
+    """**退行テスト。同一フレームの原子対の数だけ点を積んでいた。**
+
+    ファーマコフォア抽出のレビュー F4。ProLIF は 1 つのリガンドフィーチャに
+    対して**タンパク質側の原子対ごとに**観測を返す。実測（barnase、2 ns ×
+    3 レプリカ、`frames.parquet`）— Trp44 の疎水接触は 1 フレームに最大 12 件
+    あり、12 件すべてが同じ `LumpedHydrophobe` の**同じ重心**を指していた。
+    それを 12 回積むとそのフレームが平均で 12 倍重くなる。40,800 の
+    (run, フレーム, 群) のうち 5,747 が複数件で、群の中心が最大 **0.2662 Å**
+    動いた（68 群のうち 23 群で 0.001 Å 超）。
+
+    ここでは**原子対の数が中心を動かさないこと**を固定する。前半 50 フレームは
+    1 対・後半 50 フレームは 6 対にして、リガンドの座標は 2 つの位置を
+    行き来させる。数え方が対ごとなら中心は後半に寄る。
+    """
+    import numpy as np
+
+    from kagigata.analysis.fingerprint import FingerprintResult, Observation
+    from kagigata.analysis.grouping import _group_observations
+    from kagigata.config import Config
+    from kagigata.stages.analyze import TrajectoryInput
+
+    n_frames = 100
+    harness = _single_ligand_harness("c1ccccc1")  # ベンゼン（LumpedHydrophobe が 1 つ）
+    molecule, coordinates, universe, template = harness
+    carbons = tuple(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "C")
+
+    # フレームごとの座標。後半は +4 Å ずらす（2 つの位置を行き来する雲）。
+    shifted = coordinates + np.array([4.0, 0.0, 0.0])
+    restored = {frame: (coordinates if frame < 50 else shifted) for frame in range(n_frames)}
+
+    def observations(pairs_in_second_half: int) -> list[Observation]:
+        made: list[Observation] = []
+        for frame in range(n_frames):
+            n_pairs = 1 if frame < 50 else pairs_in_second_half
+            for pair in range(n_pairs):
+                made.append(
+                    Observation(
+                        frame=frame,
+                        interaction="Hydrophobic",
+                        protein_chain="A",
+                        protein_resseq=82,
+                        protein_resname="TRP",
+                        ligand_atoms=carbons,
+                        protein_atoms=(pair,),
+                        ligand_chain="B",
+                        ligand_resseq=1,
+                        ligand_resname="LIG",
+                        distance=4.0,
+                        angle=float("nan"),
+                    )
+                )
+        return made
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology="x.pdb",
+        trajectory="x.xtc",
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=False,
+    )
+
+    def points_of(n_pairs: int) -> np.ndarray:
+        groups = _group_observations(
+            FingerprintResult(observations=observations(n_pairs), n_frames=n_frames),
+            restored,
+            universe,
+            inputs,
+            Config(),
+            coordinates,
+            template,
+        )
+        assert len(groups) == 1, len(groups)
+        return np.asarray(groups[0].points, dtype=float)
+
+    one_pair = points_of(1)
+    six_pairs = points_of(6)
+    assert len(one_pair) == n_frames, len(one_pair)
+    assert len(six_pairs) == n_frames, (
+        f"原子対の数だけ点を積んでいる（{len(six_pairs)} 点 / {n_frames} フレーム）"
+    )
+    shift = float(np.linalg.norm(one_pair.mean(axis=0) - six_pairs.mean(axis=0)))
+    assert shift < 1e-9, f"原子対の数で中心が {shift:.4f} Å 動いている"
+    # 生記録は原子対ごとに残る（どの対が何 Å だったかを消さない）。
+    groups = _group_observations(
+        FingerprintResult(observations=observations(6), n_frames=n_frames),
+        restored,
+        universe,
+        inputs,
+        Config(),
+        coordinates,
+        template,
+    )
+    assert len(groups[0].records) == 50 + 50 * 6, len(groups[0].records)

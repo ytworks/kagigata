@@ -195,7 +195,12 @@ def read_coverage(path: str | Path) -> dict[str, Any]:
 def frame_rows(groups: list[Any], binding_mode_id: str = "") -> list[dict[str, Any]]:
     """束から**観測単位**の行を作る。
 
-    **1 行 = 1 観測**である。レビュー指摘 [P1]: 以前は `(run, frame)` を鍵に
+    **1 行 = 1 観測の 1 点**である。ほとんどの観測は点が 1 つなので 1 行だが、
+    二座配位（ProLIF が 1 観測で 2 つの酸素を返す）では点が 2 つになるので
+    2 行書く。サブサイトへの紐づけは座標の近さで行うので（`exports/cooccurrence.py`）、
+    片方を落とすとそのサブサイトを支持する記録が 0 件になり、共起が未検証に倒れる。
+
+    レビュー指摘 [P1]: 以前は `(run, frame)` を鍵に
     した辞書から書いていたので、(a) `distance_a` / `angle_deg` が常に空で、
     (b) **同一 run・同一フレームに 2 つの原子対があると最後の 1 件だけが
     残った**。`gc --level results` はこのファイルの存在だけで XTC を消すので、
