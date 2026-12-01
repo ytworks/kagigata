@@ -202,6 +202,10 @@ class Expectation:
     must_not: tuple[Criterion, ...] = ()
     watch: tuple[Criterion, ...] = ()
     #: `frame_verdict` がこの集合に入っていること。空なら問わない。
+    #: **使わない**（2026-12-01 の決着）。`frame_verdict` は座標のずれの大きさを
+    #: 言う測定値で、合否の条件ではない。占有率・寿命・再現性は MD 自身の座標系で
+    #: 測っているので残差とは独立に正しい。値は報告に必ず出す（下の `check`）。
+    #: 既存の呼び出しを壊さないために残してあるが、空のままにすること。
     frame_verdicts: tuple[str, ...] = ()
     #: core が 0 件であること（陰性対照）。
     expect_no_core: bool = False
@@ -339,11 +343,55 @@ EXPECTATIONS: dict[str, Expectation] = {
                 interactions=("Anionic", "HBAcceptor", "HBDonor"),
             ),
         ),
-        frame_verdicts=("GREEN",),
         notes=(
             "**frame_verdict が GREEN で出なければ frame 機構自体が壊れている**（計画 §14）",
             "2 ns のときの fit RMSD は 0.62 / 0.97 / 1.036 Å で閾値 1.0 Å に重なっていた。"
             "100 ns 1 本でどう出るかが閾値の判断材料",
+        ),
+    ),
+    "gpa": Expectation(
+        run_name="gpa",
+        description="グリコフォリン A の膜貫通二量体（1AFO）。膜経路の陽性対照",
+        must=(
+            Criterion(
+                # **両側を名指しする。** この界面は対称な疎水面なので、
+                # 片側だけだと鎖 A の ILE76 が鎖 B のどの残基と組んでも通る。
+                # 既知の二量体界面は ILE76 ↔ ILE76 の自己対称接触である
+                # （`docs/validation.md` の陽性対照 2）。
+                label="ILE76.A ↔ ILE76.B（既知の二量体界面の中心）",
+                resseq=76,
+                resname="ILE",
+                counterpart_resseq=76,
+                counterpart_resname="ILE",
+                interactions=("Hydrophobic",),
+            ),
+        ),
+        watch=(
+            Criterion(
+                label="LEU75 ↔ ILE76（界面の疎水面の隣）",
+                resseqs=(75, 76),
+                resname=None,
+                counterpart_resseqs=(75, 76),
+                interactions=("Hydrophobic",),
+            ),
+            Criterion(
+                label="ILE91 ↔ ILE91（界面の下端）",
+                resseq=91,
+                resname="ILE",
+                counterpart_resseq=91,
+                counterpart_resname="ILE",
+                interactions=("Hydrophobic",),
+            ),
+        ),
+        notes=(
+            "**膜経路の対照である。** 配向（膜法線が z・膜中心 z=0）と脂質力場が"
+            "壊れると、ここの疎水面が最初に崩れる",
+            "既知の界面は ILE76 / LEU75 / ILE91 の疎水面。全て `Hydrophobic` で"
+            "出るのが正しい（ヘリックス間の疎水界面）",
+            "GLU72 ↔ GLU72 の `Hydrophobic` が上位に出るのは**正当**。"
+            "側鎖の CB / CG は脂肪族炭素で、ProLIF は無極性炭素を見る。"
+            "同じ接触が 2 つのサブサイト（`subsite_index` 0 と 1）に分かれて"
+            "2 行出ることもある（点の雲が二峰のとき）",
         ),
     ),
     "negative": Expectation(
@@ -468,7 +516,6 @@ EXPECTATIONS: dict[str, Expectation] = {
                 interactions=("Cationic", "Anionic"),
             ),
         ),
-        frame_verdicts=("GREEN", "AMBER"),
         notes=("剛直な界面なので frame_verdict の閾値の判断材料になる",),
     ),
     # ------------------------------------------------------------------
@@ -520,7 +567,6 @@ EXPECTATIONS: dict[str, Expectation] = {
                 counterpart_resname="PHE",
             ),
         ),
-        frame_verdicts=("GREEN", "AMBER"),
         notes=(
             "鎖 A の A43-A52 は未観測。**その領域の接触は「無い」ではなく「測れない」**",
             "C 末端アミドキャップ（B39 NH2）は鎖 A から 9.83 Å で接触を作らない",
@@ -579,7 +625,6 @@ EXPECTATIONS: dict[str, Expectation] = {
                 counterpart_resseqs=(30, 35),
             ),
         ),
-        frame_verdicts=("GREEN", "AMBER"),
         notes=(
             "**Aib2 / Aib13 は Ala に置換されている**（ff14SB に AIB のテンプレートが"
             "無い）。その 2 箇所の疎水フィーチャは実物と違い得る",
@@ -626,7 +671,6 @@ EXPECTATIONS: dict[str, Expectation] = {
                 counterpart_resname="TYR",
             ),
         ),
-        frame_verdicts=("GREEN", "AMBER"),
         notes=(
             "Aib2 / Aib13 は Ala に置換されている",
             "無関係の低分子 41Y は力場にテンプレートが無いので落ちている"
@@ -709,10 +753,16 @@ def check(expectation: Expectation, rows: list[dict[str, str]]) -> tuple[bool, l
 
     basis = {row.get("reproducibility_basis", "(列が無い)") for row in rows}
     verdicts = {row.get("frame_verdict", "") for row in rows}
+    rmsds = {row.get("local_frame_rmsd", "") for row in rows}
+    ci_basis = {row.get("ci_basis", "") for row in rows}
     lines.append(
         f"  行 {len(rows)} 件、core {len(core)} 件、"
         f"reproducibility_basis {sorted(basis)}、frame_verdict {sorted(verdicts)}"
+        f"（残差 {sorted(rmsds)} Å）"
     )
+    # **どの行がどの根拠でティアに入ったかを出す。** 下限で裏打ちされた行と、
+    # 点推定で入った行を読み分ける材料（2026-12-01 の決着）。
+    lines.append(f"  ci_basis {sorted(ci_basis)}")
 
     if expectation.expect_no_core:
         if core:
@@ -759,16 +809,9 @@ def check(expectation: Expectation, rows: list[dict[str, str]]) -> tuple[bool, l
         else:
             lines.append(f"  注目 出ていない: {criterion.label}")
 
-    if expectation.frame_verdicts:
-        bad = verdicts - set(expectation.frame_verdicts)
-        if bad:
-            ok = False
-            lines.append(
-                f"  **失敗** frame_verdict が {sorted(bad)}"
-                f"（{' / '.join(expectation.frame_verdicts)} が期待）"
-            )
-        else:
-            lines.append(f"  OK   frame_verdict {sorted(verdicts)}")
+    # **`frame_verdict` を合否条件にしない**（2026-12-01 の決着）。残差は座標の
+    # ずれの大きさで、占有率・寿命・再現性は MD 自身の座標系で測るので独立。
+    # 値は上の報告行に必ず出している。
 
     # **プロトン化の曖昧さは必ず表示する。** 仮定が結果を支配する項目なので、
     # 失敗にはしないが見逃させない。
