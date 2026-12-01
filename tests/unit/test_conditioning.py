@@ -451,3 +451,62 @@ def test_every_entry_point_passes_the_site_reference() -> None:
             assert keyword in {item.arg for item in call.keywords}, (
                 f"{name} の prepare_protein 呼び出しに {keyword} が無い"
             )
+
+
+# --------------------------------------------------------------------------
+# 建てた原子の重なりの記録
+# --------------------------------------------------------------------------
+def _three_atom_topology() -> tuple[object, object]:
+    """結合した 2 原子と、離れた 1 原子。座標は Å で与える。"""
+    import numpy as np
+    from openmm import app, unit
+
+    topology = app.Topology()
+    chain = topology.addChain("A")
+    residue = topology.addResidue("GLU", chain)
+    first = topology.addAtom("CA", app.element.carbon, residue)
+    second = topology.addAtom("CB", app.element.carbon, residue)
+    other = topology.addResidue("TYR", chain)
+    topology.addAtom("O", app.element.oxygen, other)
+    topology.addBond(first, second)
+    positions = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    return topology, positions * 0.1 * unit.nanometer
+
+
+def test_a_built_atom_on_top_of_another_atom_is_recorded() -> None:
+    """**建てた重原子が既存の重原子に重なったら記録する。**
+
+    PDBFixer は未観測の側鎖をテンプレートから置くだけで衝突を見ない。
+    実測（2.9 Å の cryo-EM の GPCR）で 139 原子を建て、23 対が 2 Å 未満に
+    入った（最小 0.95 Å）。重なりは入力には無く、調製で生まれる。
+    """
+    from kagigata.prep.system import _built_atom_clashes
+
+    topology, positions = _three_atom_topology()
+    # CB(1.5 Å) を建てたことにする。O は 1.0 Å 先にいる。
+    records = _built_atom_clashes(topology, positions, [("A", "1", "CB")])
+    assert len(records) == 1, records
+    assert records[0]["built"] == "A:GLU1.CB"
+    assert records[0]["other"] == "A:TYR2.O"
+    assert records[0]["distance_a"] == 1.0
+
+
+def test_bonded_neighbours_are_not_called_a_clash() -> None:
+    """結合している相手は近いのが当たり前。数えない。
+
+    数えると全ての建てた原子が「重なっている」ことになり、記録が使えない。
+    """
+    from kagigata.prep.system import _built_atom_clashes
+
+    topology, positions = _three_atom_topology()
+    # CA は CB と 1.5 Å で結合している。O は 2.5 Å 先なので閾値の外。
+    assert _built_atom_clashes(topology, positions, [("A", "1", "CA")]) == []
+
+
+def test_a_pair_of_built_atoms_is_recorded_once() -> None:
+    """両方を建てた対を 2 回数えない。"""
+    from kagigata.prep.system import _built_atom_clashes
+
+    topology, positions = _three_atom_topology()
+    records = _built_atom_clashes(topology, positions, [("A", "1", "CB"), ("A", "2", "O")])
+    assert len(records) == 1, records

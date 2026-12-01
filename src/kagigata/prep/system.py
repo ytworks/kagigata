@@ -18,7 +18,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
+
+import numpy as np
 
 from ..config.schema import Config
 from ..engines.backend import REQUIRED_EWALD_TOLERANCE, Backend, StockOpenMM
@@ -88,6 +90,85 @@ def _describe_missing_residues(fixer: Any) -> list[dict[str, Any]]:
             }
         )
     return records
+
+
+#: 建てた重原子と既存の重原子が「重なっている」とみなす距離。vdW 接触は
+#: 3.0〜3.5 Å、水素結合の O–O は 2.7 Å なので、それらを拾わない値にする。
+BUILT_CLASH_A: Final = 2.0
+
+
+def _planned_atoms(fixer: Any) -> list[tuple[str, str, str]]:
+    """`findMissingAtoms` が「建てる」と言った原子の (鎖, 残基番号, 原子名)。
+
+    **`addMissingAtoms` はトポロジを作り直す**ので、Residue のオブジェクトでは
+    追えない。文字列の鍵で覚えてから建てる。
+    """
+    planned: list[tuple[str, str, str]] = []
+    for residue, atoms in fixer.missingAtoms.items():
+        for atom in atoms:
+            planned.append((str(residue.chain.id), str(residue.id), str(atom.name)))
+    return planned
+
+
+def _built_atom_clashes(
+    topology: Any, positions: Any, planned: Sequence[tuple[str, str, str]]
+) -> list[dict[str, Any]]:
+    """**建てた重原子が既存の重原子に重なっていないか。**
+
+    PDBFixer は未観測の側鎖をテンプレートの内部座標から置くだけで、周りとの
+    衝突を見ない。実測（2.9 Å の cryo-EM の GPCR）で 3 対が 1.031〜1.081 Å に
+    重なった。入力にその距離は無く、**調製で生まれる**。
+
+    重なりは最小化で解ける（stock で PE 1.58e6 → -3.24e6 kJ/mol）。だから
+    拒否はしない。**記録するのは、その側鎖の出発点が間違っていることと、
+    最小化がそこを大きく動かすこと（実測 8.1 Å）を結果の読み手に伝えるため。**
+    無言にしておくと、動いた側鎖を「構造が緩んだ」と読み違える。
+    """
+    from openmm import unit
+
+    if not planned:
+        return []
+    wanted = set(planned)
+    atoms = list(topology.atoms())
+    coordinates = np.asarray(positions.value_in_unit(unit.angstrom), dtype=float)
+    heavy = [
+        index
+        for index, atom in enumerate(atoms)
+        if (atom.element is not None and atom.element.symbol != "H")
+    ]
+    bonded: dict[int, set[int]] = {}
+    for left, right in topology.bonds():
+        bonded.setdefault(left.index, set()).add(right.index)
+        bonded.setdefault(right.index, set()).add(left.index)
+
+    def label(index: int) -> str:
+        atom = atoms[index]
+        chain = atom.residue.chain.id or "_"
+        return f"{chain}:{atom.residue.name}{atom.residue.id}.{atom.name}"
+
+    # 両方が建てた原子である対を 2 回数えないように、順序なしの対で持つ。
+    seen: dict[frozenset[int], dict[str, Any]] = {}
+    heavy_coordinates = coordinates[heavy]
+    for index in heavy:
+        atom = atoms[index]
+        key = (str(atom.residue.chain.id), str(atom.residue.id), str(atom.name))
+        if key not in wanted:
+            continue
+        exclude = set(bonded.get(index, set()))
+        for partner in list(exclude):
+            exclude |= bonded.get(partner, set())
+        exclude.add(index)
+        distances = np.linalg.norm(heavy_coordinates - coordinates[index], axis=1)
+        for position, distance in enumerate(distances):
+            other = heavy[position]
+            if other in exclude or distance >= BUILT_CLASH_A:
+                continue
+            seen[frozenset((index, other))] = {
+                "built": label(index),
+                "other": label(other),
+                "distance_a": round(float(distance), 3),
+            }
+    return sorted(seen.values(), key=lambda record: record["distance_a"])
 
 
 def _disulfide_labels(topology: Any) -> list[str]:
@@ -179,6 +260,8 @@ def prepare_protein(
         )
         fixer.replaceNonstandardResidues()
         fixer.findMissingAtoms()
+        # **何を建てるかを先に覚える。** `addMissingAtoms` はトポロジを作り直す。
+        planned = _planned_atoms(fixer)
         fixer.addMissingAtoms()
         fixer.addMissingHydrogens(config.prep.ph)
     except Exception as error:
@@ -197,6 +280,7 @@ def prepare_protein(
             if residue.name in {"HIS", "ASP", "GLU", "CYS", "LYS", "TYR"}
         }
     )
+    clashes = _built_atom_clashes(fixer.topology, fixer.positions, planned)
     provenance = {
         "ph": config.prep.ph,
         "keep_waters": config.prep.keep_waters,
@@ -206,6 +290,9 @@ def prepare_protein(
         "residues_not_built": not_built,
         "nonstandard_replaced": replaced,
         "disulfides": _disulfide_labels(fixer.topology),
+        "n_atoms_built": len(planned),
+        "n_built_atom_clashes": len(clashes),
+        "built_atom_clashes": clashes[:50],
         "note": (
             "プロトン化は結果ではなく仮定。His の誤りやタウトマーの誤りは "
             "Donor と Acceptor を反転させ、他のあらゆる誤差源を支配する"

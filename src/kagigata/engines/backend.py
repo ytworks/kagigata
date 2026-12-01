@@ -226,6 +226,12 @@ class CuPotential:
             if isinstance(force, mm.NonbondedForce)
         )
         source = system.getForce(index)
+        # **箱の余裕（`NonbondedForce` の第 2 引数）は渡さない。** 隣の cuFEP は
+        # 膜バロスタットのときだけ 1.3 を渡しているが、この版のプラグインは
+        # 既定が `AutoBoxSafety` で、222,614 原子の膜系に 1.3 を渡しても
+        # 渡さなくても同じように走る（実測。渡すと PME メッシュが
+        # 72,75,75 → 80,84,84 に増えるだけ）。**膜系が落ちていた原因は別**で、
+        # 建てた側鎖の重なりだった（`engines/minimize.py`）。
         converted = plugin.NonbondedForce(source)
         converted.setForceGroup(source.getForceGroup())
         system.removeForce(index)

@@ -21,6 +21,7 @@ XTC への追記は脆く、静かに誤った軌道を作る。
 
 from __future__ import annotations
 
+import copy
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -31,7 +32,8 @@ import numpy as np
 
 from .. import jsonio
 from ..config.schema import Config
-from ..engines.backend import Backend, resolve_backend
+from ..engines.backend import Backend, StockOpenMM, resolve_backend
+from ..engines.minimize import minimize
 from ..errors import KagigataError
 from ..files import atomic_write_json, quarantine_attempt, read_json
 from ..frame.subset import (
@@ -164,6 +166,11 @@ def run_md(
     # 持つ（cuPotential の力は XmlSerializer に proxy が無く直列化できないため。
     # `prep/system.py` と `engines/backend.py` に経緯）。おかげで同じ系を
     # どちらのバックエンドでも流せる。
+    # **最小化用に stock の系を取っておく。** 変換は破壊的なので変換前に取る。
+    # 理由は `engines/minimize.py`（プラグインは建てた側鎖の重なりから
+    # 最小化できない）。stock バックエンドでは要らない。複製は最大の系で
+    # 3.3 秒、run に 1 回。使い終わったら手放す（下）。
+    stock_system = copy.deepcopy(built.system) if engine.name != StockOpenMM.name else None
     system = engine.prepare_system(built.system)
 
     integrator = engine.make_integrator(
@@ -258,12 +265,15 @@ def run_md(
         _set_restraint_strength(simulation, restraint, 0.0)
     else:
         simulation.context.setPositions(built.positions)
-        simulation.minimizeEnergy(maxIterations=5000)
+        minimize(simulation, built, stock_system)
         # **拘束の参照を最小化後の座標に移す。** 移さないと、最小化が解いた
         # 重なりを拘束が引き戻して `Particle coordinate is NaN` で落ちる
         # （`_retarget_restraint` に実測の経緯）。
         _retarget_restraint(simulation, restraint)
         _equilibrate(simulation, built, config, seed, restraint)
+
+    # **系の複製を抱えたまま本番を走らせない。** 最小化が済めば用は無い。
+    stock_system = None
 
     # 部分集合のトポロジを書く。**解析はこれを読む。**（`subset` は上で決めた）
     subset_topology = job_dir / "subset_topology.pdb"
