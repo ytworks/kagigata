@@ -225,14 +225,20 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
                     within_type[key] = by_type[interaction]
                 before = (row.get("tier"), row.get("score"), row.get("rank"))
                 row["tier"] = tier
-                row["score"] = f"{score:.6f}"
+                # **最初の解析と同じ書き方にする。** あちらは `round(value, 6)` の
+                # 浮動小数をそのまま CSV に書く（`analysis/rank.py` → `csv_out.py`）
+                # ので `1.0` になる。ここで `f"{value:.6f}"` にしていたため、
+                # 値は同じなのに `1.000000` と出て、**成果物を文字列で突き合わせると
+                # 全行が差分として見えた**（実測。再ランクしただけで S_occ /
+                # S_rep / S_pers / S_geom が全行「変わった」ように見える）。
+                row["score"] = str(round(score, 6))
                 row["rank"] = str(ranks[key])
                 row["rank_within_type"] = str(within_type[key])
                 row["score_profile"] = config.ranking.profile
                 row["ranking_version"] = RANKING_VERSION
                 for name, value in components.items():
                     if name in row:
-                        row[name] = f"{value:.6f}"
+                        row[name] = str(round(value, 6))
                 if before != (row["tier"], row["score"], row["rank"]):
                     changed_rows += 1
 
