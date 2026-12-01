@@ -265,6 +265,10 @@ def run_md(
     else:
         simulation.context.setPositions(built.positions)
         simulation.minimizeEnergy(maxIterations=5000)
+        # **拘束の参照を最小化後の座標に移す。** 移さないと、最小化が解いた
+        # 重なりを拘束が引き戻して `Particle coordinate is NaN` で落ちる
+        # （`_retarget_restraint` に実測の経緯）。
+        _retarget_restraint(simulation, restraint)
         _equilibrate(simulation, built, config, seed, restraint)
 
     # 部分集合のトポロジを書く。**解析はこれを読む。**（`subset` は上で決めた）
@@ -467,6 +471,43 @@ def _add_position_restraint(system: Any, built: Any) -> Any:
     system.addForce(force)
     _ = unit
     return force
+
+
+def _retarget_restraint(simulation: Any, restraint: Any) -> float:
+    """拘束の参照位置を**最小化後**の座標に移す。返すのは最大の移動量（Å）。
+
+    **最小化前の座標に拘束してはいけない。** 入力に重なった原子があると、
+    最小化がそれを解いた直後に拘束が元の重なりへ引き戻し、1 段目
+    （10 kcal/mol/Å²）で `Particle coordinate is NaN` になる。
+
+    実測（GLP-1R + チルゼパチド、7RGP、222,039 原子）: 2.9 Å の cryo-EM が
+    部分的にしかモデルしていない側鎖を PDBFixer が補うため、同一残基内で
+    重原子が **0.90 Å** まで重なる（単点 PE 1.05e+07 kJ/mol）。最小化は
+    これを解く（PE −3.23e+06、4 fs で 1,000 ステップ回しても落ちない）が、
+    そのとき拘束対象は**中央 1.22 Å・最大 5.23 Å** 動く。最小化前を参照に
+    すると拘束エネルギーが **3.17e+05 kJ/mol** になり、落ちる（再現した）。
+
+    拘束の役目は「溶媒と脂質が緩和する間、溶質を動かさない」ことなので、
+    参照は**これから走らせる構造**でなければならない。
+    """
+    if restraint is None:
+        return 0.0
+    from openmm import unit
+
+    state = simulation.context.getState(getPositions=True)
+    positions = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+    worst = 0.0
+    for slot in range(restraint.getNumParticles()):
+        index, reference = restraint.getParticleParameters(slot)
+        point = positions[int(index)]
+        moved = sum((float(point[axis]) - float(reference[axis])) ** 2 for axis in range(3)) ** 0.5
+        worst = max(worst, 10.0 * moved)
+        restraint.setParticleParameters(
+            slot, int(index), [float(point[0]), float(point[1]), float(point[2])]
+        )
+    restraint.updateParametersInContext(simulation.context)
+    jsonio.progress("md_restraint_retargeted", max_moved_a=round(worst, 3))
+    return worst
 
 
 def _set_restraint_strength(simulation: Any, restraint: Any, kcal_per_mol_a2: float) -> None:

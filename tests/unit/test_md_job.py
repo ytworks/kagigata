@@ -1163,3 +1163,61 @@ def test_rounding_does_not_force_a_full_recompute(tmp_path: Path) -> None:
     assert _completion_evidence(build("ok", list(range(planned))), target_ns, save_ps)
     # 1 フレーム欠けていれば拒否（許容幅で緩めない）。
     assert not _completion_evidence(build("gap", [0, 1, 2, 3]), target_ns, save_ps)
+
+
+def test_the_restraint_reference_moves_to_the_minimised_positions() -> None:
+    """平衡化の位置拘束は**最小化後**の座標を参照する。
+
+    最小化前を参照すると、最小化が解いた重なりを拘束が引き戻して
+    `Particle coordinate is NaN` で落ちる。実測（GLP-1R + チルゼパチド、
+    222,039 原子）: PDBFixer が補った側鎖が同一残基内で 0.90 Å まで重なり、
+    最小化で拘束対象が中央 1.22 Å・最大 5.23 Å 動く。最小化前を参照にすると
+    拘束エネルギーが 3.17e+05 kJ/mol になって落ちた（再現済み）。
+
+    ここでは「動いた分だけ参照が追従し、拘束エネルギーがゼロに戻る」ことを
+    合成系で厳密に見る（実 MD では確かめにくい）。
+    """
+    from types import SimpleNamespace
+
+    import openmm
+    from openmm import unit
+
+    from kagigata.stages.md import RESTRAINT_FORCE_GROUP, _retarget_restraint
+
+    system = openmm.System()
+    system.addParticle(12.0)
+    system.addParticle(12.0)
+    system.setDefaultPeriodicBoxVectors(
+        openmm.Vec3(5, 0, 0) * unit.nanometer,
+        openmm.Vec3(0, 5, 0) * unit.nanometer,
+        openmm.Vec3(0, 0, 5) * unit.nanometer,
+    )
+    force = openmm.CustomExternalForce("k_restraint*periodicdistance(x, y, z, x0, y0, z0)^2")
+    force.setForceGroup(RESTRAINT_FORCE_GROUP)
+    force.addGlobalParameter("k_restraint", 0.0)
+    for name in ("x0", "y0", "z0"):
+        force.addPerParticleParameter(name)
+    force.addParticle(0, [0.0, 0.0, 0.0])
+    force.addParticle(1, [1.0, 0.0, 0.0])
+    system.addForce(force)
+
+    context = openmm.Context(
+        system,
+        openmm.VerletIntegrator(1e-6 * unit.picoseconds),
+        openmm.Platform.getPlatformByName("Reference"),
+    )
+    # 最小化が 1 原子を 3 Å 動かした状態（参照は元の位置のまま）。
+    context.setPositions([[0.3, 0.0, 0.0], [1.0, 0.0, 0.0]] * unit.nanometer)
+    context.setParameter("k_restraint", 10.0 * 418.4)
+
+    def restraint_energy() -> float:
+        state = context.getState(getEnergy=True, groups={RESTRAINT_FORCE_GROUP})
+        return float(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
+
+    assert restraint_energy() > 100.0, "引き戻す力が掛かっている状態を作れていない"
+
+    moved = _retarget_restraint(SimpleNamespace(context=context), force)
+    assert moved == pytest.approx(3.0, abs=0.01)
+    assert restraint_energy() == pytest.approx(0.0, abs=1e-6)
+    # 参照が無いとき（拘束する原子が無い系）は何もしない。
+    assert _retarget_restraint(SimpleNamespace(context=context), None) == 0.0
