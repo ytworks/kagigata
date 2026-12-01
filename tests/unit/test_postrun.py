@@ -1242,7 +1242,13 @@ def test_a_system_prepared_at_another_ph_is_not_reused(tmp_path: Path) -> None:
     meta = {
         "n_atoms": 11535,
         "has_membrane": False,
-        "prep": {"ph": 7.4, "keep_waters": False},
+        "prep": {
+            "ph": 7.4,
+            "keep_waters": False,
+            # **整形の閾値も系の中身を決める。** 鎖を分ける場所と切断端の処置
+            # （中性キャップか荷電末端か）が変わるので、原子数も電荷も違う系になる。
+            "conditioning": {"thresholds": {"chain_break_a": 2.0, "cap_breaks_within_a": 10.0}},
+        },
         "provenance": {
             "forcefields": ["amber14-all.xml", "amber14/tip3p.xml"],
             "ligand_forcefield": "なし",
@@ -1458,7 +1464,7 @@ def test_every_system_setting_is_either_checked_or_excused() -> None:
     （塩濃度・パディング、そのあと脂質力場・HMR）。だから足し忘れを
     機械に捕まえさせる。
 
-    `prep/system.py` と `prep/membrane.py` が読む設定は、
+    `prep/system.py`・`prep/membrane.py`・`prep/conditioning.py` が読む設定は、
     **照合する**か、`NOT_SYSTEM_SETTINGS` に理由付きで載っているか、
     力場の一覧で照合されるか（`COVERED_BY_FORCEFIELDS`）のどれかでなければ
     ならない。新しい設定が系に入るようになったら、このテストが落ちる。
@@ -1476,7 +1482,9 @@ def test_every_system_setting_is_either_checked_or_excused() -> None:
 
     root = _Path(__file__).resolve().parents[2] / "src" / "kagigata" / "prep"
     used: set[str] = set()
-    for name in ("system.py", "membrane.py"):
+    # **`conditioning.py` も入れる。** 入力を整形する段で読む設定（鎖を分ける
+    # 閾値・切断端をキャップにする距離）は、系の原子数と電荷を変える。
+    for name in ("system.py", "membrane.py", "conditioning.py"):
         source = (root / name).read_text(encoding="utf-8")
         used |= {
             f"{block}.{field}"
@@ -1518,7 +1526,13 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
     water = {
         "n_atoms": 5887,
         "has_membrane": False,
-        "prep": {"ph": 7.4, "keep_waters": False},
+        "prep": {
+            "ph": 7.4,
+            "keep_waters": False,
+            # **整形の閾値も系の中身を決める。** 鎖を分ける場所と切断端の処置
+            # （中性キャップか荷電末端か）が変わるので、原子数も電荷も違う系になる。
+            "conditioning": {"thresholds": {"chain_break_a": 2.0, "cap_breaks_within_a": 10.0}},
+        },
         "provenance": {
             "forcefields": ["amber14-all.xml", "amber14/tip3p.xml"],
             "ligand_forcefield": "openff",
@@ -1535,7 +1549,13 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
     membrane = {
         "n_atoms": 90000,
         "has_membrane": True,
-        "prep": {"ph": 7.4, "keep_waters": False},
+        "prep": {
+            "ph": 7.4,
+            "keep_waters": False,
+            # **整形の閾値も系の中身を決める。** 鎖を分ける場所と切断端の処置
+            # （中性キャップか荷電末端か）が変わるので、原子数も電荷も違う系になる。
+            "conditioning": {"thresholds": {"chain_break_a": 2.0, "cap_breaks_within_a": 10.0}},
+        },
         "provenance": {
             "forcefields": [
                 "amber14/protein.ff14SB.xml",

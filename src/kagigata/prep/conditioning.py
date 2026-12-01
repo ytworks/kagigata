@@ -139,8 +139,13 @@ class Conditioned:
     #: 入力に入っていた MODEL の数。先頭モデルだけを使う。
     n_models: int = 1
 
+    #: 判定に使った閾値。**系の使い回しの照合に要る** — 変えれば鎖を分ける場所も
+    #: 切断端の処置も変わるので、同じ設定で計算したことにならない。
+    thresholds: dict[str, float] = field(default_factory=dict)
+
     def as_record(self) -> dict[str, Any]:
         return {
+            "thresholds": dict(self.thresholds),
             "chain_breaks": [item.as_record() for item in self.breaks],
             "n_chain_breaks": len(self.breaks),
             "removed_residues": dict(sorted(self.removed.items())),
@@ -361,6 +366,10 @@ def condition_pdb(
         caps_kept=tuple(item.label for item in kept if item.name in CAP_RESIDUES),
         caps_added=tuple(caps_added),
         n_models=n_models,
+        thresholds={
+            "chain_break_a": float(config.prep.chain_break_a),
+            "cap_breaks_within_a": float(config.prep.cap_breaks_within_a),
+        },
     )
 
 
