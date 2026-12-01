@@ -54,6 +54,7 @@ FROZEN: tuple[str, ...] = (
     # pharmacophore — 仕様の「ファーマコフォアの種類」
     "pharmacophore_type",
     "ligand_feature_id",
+    "point_definition",
     "ligand_feature_env_smiles",
     "ligand_atom_names",
     "ligand_chain",

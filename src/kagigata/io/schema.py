@@ -110,6 +110,17 @@ _PHARMACOPHORE: Final[tuple[Column, ...]] = (
         "リガンド側フィーチャの同一性。対称等価原子は畳む",
     ),
     _c(
+        "point_definition",
+        "string",
+        "pharmacophore",
+        "座標を出した fdef フィーチャの型名（`PosN` / `Guanidine` / `RH6_6` など）。"
+        "**族名だけでは座標が決まらない** — グアニジニウムの `PosIonizable` には "
+        "単原子 `PosN` と基全体 `Guanidine` があり 1.2 Å 違う。同じ "
+        "(相手, 種, ligand_feature_id) で型名が違う行は**同じ接触の別の座標定義**で、"
+        "順位も同じ。kagiana はどちらで照合するかを選ぶ。空なら fdef 由来でない",
+        nullable=True,
+    ),
+    _c(
         "ligand_feature_env_smiles",
         "string",
         "pharmacophore",

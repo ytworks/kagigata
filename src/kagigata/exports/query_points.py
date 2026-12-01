@@ -224,6 +224,23 @@ def _unusable_reason(
     # **構成原子が入力 PDB に実在すること。** 旧成果物の誤統合を弾く。
     if not _atoms_exist_in_input(row, input_atoms, icode_trusted=icode_trusted):
         return "構成原子が入力 PDB に無い"
+    # **候補の行は必須点にしない。** 一覧には出すが、クエリは主の定義で作る。
+    #
+    # 一覧には、その部位が持つ特徴を行として出す（「その部位に無い」と「この run
+    # で観測されなかった」を区別するため。`analysis/candidates.py`）。
+    # クエリでは**代表の 1 つ**を選ぶ（レビューで許容された扱い）。理由は 2 つ:
+    #
+    # - 観測していない候補（占有率 0）を必須にするのは、測っていない制約の主張。
+    # - 同じ基の別の座標定義を 2 点出すと、**1 つの基を 2 箇所に置く条件**になり
+    #   どの分子も満たせない（実測: インドールの 2 環の接触で、クエリが期待の
+    #   2 点から 4 点に増えた）。
+    #
+    # これで点が空になることはない（候補の行は主の行に**足した**ものなので）。
+    flags = str(row.get("flags") or "")
+    if "candidate_not_observed" in flags:
+        return "一度も観測されていない候補"
+    if "alternative_point_definition" in flags:
+        return "同じ接触の別の座標定義（代表を 1 つ出す）"
     return None
 
 

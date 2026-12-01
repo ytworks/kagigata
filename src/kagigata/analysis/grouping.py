@@ -23,6 +23,7 @@ from ..config.schema import Config
 from ..pharm.mapping import DirectionKind, PointRule, mapping_for, residue_group
 from ..pharm.points import orient_towards, ring_normal
 from ..prep.membrane import is_lipid
+from .candidates import candidate_groups, fdef_definitions
 from .fdef_points import (
     FdefCandidates,
     FdefFeature,
@@ -55,6 +56,8 @@ def _group_observations(
     classes_by_atom = {} if ligand_template is None else _symmetry_classes_by_atom(ligand_template)
     # **fdef フィーチャも 1 回だけ作る**（`PointRule.FEATURE_CENTROID` 用）。
     features_by_atom = {} if ligand_template is None else _fdef_features_by_atom(ligand_template)
+    # (族, 原子集合) → fdef の型名。出力列 `point_definition` に出す。
+    definitions = {} if ligand_template is None else fdef_definitions(ligand_template)
     # **(群, run, フレーム, フィーチャ) を 1 回だけ集計に積むための印。**
     points_seen: set[tuple[Any, ...]] = set()
 
@@ -218,6 +221,7 @@ def _group_observations(
                 # **どの定義で点を置いたかを残す。** 族名だけでは座標が決まらない
                 # （`PosN` と `Guanidine` はどちらも `PosIonizable` で 1.2 Å 違う）。
                 group.point_feature_atoms.add((geometry_family, defining))
+                group.point_definition = definitions.get((geometry_family, defining), "")
             # 幾何に使った族を束に残す（出力する族名がこれになる）。
             if geometry_family and geometry_family != mapping.pharmacophore_type:
                 group.geometry_family = geometry_family
@@ -334,7 +338,18 @@ def _group_observations(
                 "多ければ復元の網羅率を疑うこと（provenance の frame_diagnostics）"
             ),
         )
-    return list(groups.values())
+    made = list(groups.values())
+    # **同じ部位の別の候補を行として足す。** 観測しなかった族と、同じ族の別の
+    # 座標定義（`PosN` と `Guanidine`）が一覧から読めなかった
+    # （レビュー指摘 F1・F3。`analysis/candidates.py` に実測）。
+    return made + candidate_groups(
+        made,
+        features_by_atom=features_by_atom,
+        definitions=definitions,
+        restored=restored,
+        run_id=inputs.run_id,
+        n_frames=fingerprint.n_frames,
+    )
 
 
 def _symmetry_classes_by_atom(ligand_template: Any) -> dict[int, int]:

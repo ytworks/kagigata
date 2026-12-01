@@ -212,6 +212,13 @@ def frame_rows(groups: list[Any], binding_mode_id: str = "") -> list[dict[str, A
     """
     rows: list[dict[str, Any]] = []
     for group in groups:
+        # **候補の行は書かない。** あれは主の行から導いたもので、観測そのものでは
+        # ない（`analysis/candidates.py`）。位置は「主の行が観測したフレーム」と
+        # fdef の定義（`point_definition` 列）から決まるので、ここに書かなくても
+        # 再現できる。書くとフレーム数 × 候補数の行が増えるだけで、新しい観測は
+        # 1 つも入らない（実測: インドールの 1 接触で記録が 200 → 1,400 行）。
+        if getattr(group, "candidate_of", None) is not None:
+            continue
         base = {
             "binding_mode_id": binding_mode_id,
             "protein_chain": group.protein_chain,

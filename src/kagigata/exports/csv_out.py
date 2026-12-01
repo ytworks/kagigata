@@ -71,6 +71,9 @@ def rows_for(
                     "pharmacophore_type": (
                         item.group.geometry_family or mapping.pharmacophore_type
                     ),
+                    # **座標を出した fdef の型名。** 族名だけでは座標が決まらない
+                    # （`PosN` は N 1 個、`Guanidine` は基全体で 1.2 Å 離れている）。
+                    "point_definition": item.group.point_definition,
                     "ligand_feature_id": item.group.ligand_feature_id,
                     "coord_frame": COORD_FRAME,
                     "dir_kind": str(mapping.direction),
@@ -98,8 +101,32 @@ def rows_for(
                 )
             _apply_metrics(row, item.metrics)
             _apply_extra(row, item.group.extra)
+            _mark_candidate(row, item)
             rows.append(row)
     return rows
+
+
+def _mark_candidate(row: dict[str, Any], item: RankedInteraction) -> None:
+    """候補の行に `flags` の印を付ける。
+
+    **ここで付ける。** `analysis/annotate.py` の `flags` に混ぜるだけでは、
+    注釈を通さずに `rank_groups` → `rows_for` と呼ぶ経路（テストと `rank`
+    サブコマンドの一部）で印が落ちる。印が落ちると検索クエリが候補の点を
+    必須条件に採り、**1 つの基を 2 箇所に置く条件**になる（実測: インドールの
+    2 環の接触でクエリが 2 点から 4 点に増えた）。
+
+    - `alternative_point_definition` — 同じ接触の別の座標定義。順位は主の行と同じ。
+    - `candidate_not_observed` — その族の接触を 1 フレームも観測していない。
+    """
+    if item.group.candidate_of is None:
+        return
+    try:
+        observed = float(row.get("occupancy") or 0.0) > 0.0
+    except (TypeError, ValueError):  # pragma: no cover - 占有率は必ず数値で入る
+        observed = False
+    mark = "alternative_point_definition" if observed else "candidate_not_observed"
+    current = str(row.get("flags") or "")
+    row["flags"] = f"{current};{mark}" if current else mark
 
 
 def _subsite_from_fdef(item: RankedInteraction, subsite: Any) -> bool:

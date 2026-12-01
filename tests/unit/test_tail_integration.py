@@ -801,9 +801,24 @@ def test_a_drifting_run_still_produces_rows_in_importance_order(
     """
     assert rows, "行が 0 件になっている（棄却が残っている）"
     # 重要順（ティア順 → スコア順）に並んでいる。
+    #
+    # **候補の行は除いて見る。** あれは独立な発見ではないので順位を主の行から
+    # 受け継ぎ、その直後に置く（同じ部位の別の座標定義と、観測されていない族。
+    # `analysis/candidates.py`）。印は `flags` に出る。
     order = {"core": 0, "supporting": 1, "marginal": 2}
-    tiers = [order[str(row["tier"])] for row in rows]
+    primaries = [
+        row
+        for row in rows
+        if "alternative_point_definition" not in str(row.get("flags") or "")
+        and "candidate_not_observed" not in str(row.get("flags") or "")
+    ]
+    assert primaries, "主の行が 1 つも無い"
+    tiers = [order[str(row["tier"])] for row in primaries]
     assert tiers == sorted(tiers), "ティア順に並んでいない"
+    # 候補の行は主の行の順位を受け継ぐ（独立な発見として順位を取らない）。
+    assert len(primaries) == len({int(row["rank"]) for row in primaries}), (
+        "主の行の順位が重複している"
+    )
 
     # **測った値が列に出ている。** 読み手がこれを見て自分で重みを付ける。
     first = rows[0]

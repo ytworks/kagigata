@@ -225,6 +225,9 @@ def annotate(
             flags.append("chain_break_terminus")
         if item.metrics["ambiguous_protonation_nearby"]:
             flags.append("ambiguous_protonation")
+        # **候補の行の印は `exports/csv_out.py` が付ける。** ここに混ぜるだけでは、
+        # 注釈を通さずに `rank_groups` → `rows_for` と呼ぶ経路で印が落ちる
+        # （`analysis/candidates.py` に経緯）。
         item.metrics["flags"] = ";".join(flags)
 
 

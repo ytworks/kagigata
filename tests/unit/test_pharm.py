@@ -1911,6 +1911,20 @@ def test_a_ppi_ring_is_identified_by_the_ring_the_coordinate_came_from() -> None
         """その環の原子名から作られるはずの特徴 ID。"""
         return "TRP23.B:" + "+".join(sorted(f"X{index}" for index in ring))
 
+    def observed(rows: list[dict]) -> list[dict]:
+        """観測した接触の行だけ。
+
+        同じ部位が持つ別の候補（インドールの NH の `Donor` など）も行として
+        出る（`analysis/candidates.py`）。あちらは**別の位置**を指すのが仕事
+        なので、「観測した環の中心そのもの」を固定する検査からは外す。
+        """
+        return [
+            row
+            for row in rows
+            if "candidate_not_observed" not in str(row.get("flags") or "")
+            and "alternative_point_definition" not in str(row.get("flags") or "")
+        ]
+
     # --- 別々の Phe に同時接触 → 2 つの特徴、2 点 -------------------------
     rows, n_records, points = tail(
         [observe(f, five, 19) for f in range(n_frames)]
@@ -1924,7 +1938,7 @@ def test_a_ppi_ring_is_identified_by_the_ring_the_coordinate_came_from() -> None
     # CSV は座標を小数 3 桁に丸めるので、許容は 1e-3 Å（取り違えは 2 Å 以上
     # ずれるので、これで十分に区別が付く）。
     by_id = {expected_id(ring): ring for ring in (five, six)}
-    for row in rows:
+    for row in observed(rows):
         ring = by_id[str(row["ligand_feature_id"])]
         gap = float(np.linalg.norm(centre_of(row) - centres[ring]))
         assert gap < 1e-3, f"観測した環の中心から {gap:.3f} Å ずれている"
@@ -1934,7 +1948,7 @@ def test_a_ppi_ring_is_identified_by_the_ring_the_coordinate_came_from() -> None
         [observe(f, five, 19) for f in range(50)]
         + [observe(f, six, 19) for f in range(50, n_frames)]
     )
-    assert sorted(round(float(row["occupancy"]), 3) for row in rows) == [0.5, 0.5], (
+    assert sorted(round(float(row["occupancy"]), 3) for row in observed(rows)) == [0.5, 0.5], (
         "交互に接触しているのに両方 100% になっている"
     )
     # **点は 2 つ出す**（有効な点を順位順に出すのが出力要件。
@@ -2432,36 +2446,43 @@ def _rows_from(observations: list[Any], n_frames: int, harness: tuple[Any, ...])
 
 
 @pytest.mark.parametrize(
-    ("name", "n_frames", "bidentate"),
+    ("name", "shares", "bidentate"),
     [
         # レビューの条件そのまま: 4 フレーム、=O と OH に各 2 回。
-        ("交互・4 フレーム", 4, False),
-        ("交互・100 フレーム", 100, False),
+        ("交互 2 対 2", (2, 2), False),
+        # **偏った配分**。畳んでいたときは 1 行・中点になっていた（下の docstring）。
+        ("交互 3 対 1", (3, 1), False),
+        ("交互 9 対 2", (9, 2), False),
+        ("交互 50 対 50", (50, 50), False),
         # ProLIF が 1 観測で 2 つの酸素を返す（二座配位）。
-        ("二座・4 フレーム", 4, True),
-        ("二座・100 フレーム", 100, True),
+        ("二座・4 フレーム", (4, 0), True),
+        ("二座・100 フレーム", (100, 0), True),
     ],
 )
 def test_a_carboxylic_acid_reports_both_oxygens_not_their_midpoint(
-    name: str, n_frames: int, bidentate: bool
+    name: str, shares: tuple[int, int], bidentate: bool
 ) -> None:
     """**退行テスト。2 つの酸素の中点に、原子の無い点を出していた。**
 
-    ファーマコフォア抽出のレビュー F2。原因は 2 つあった。
+    ファーマコフォア抽出のレビュー F2。原因は 3 つあった。
 
     1. ProLIF が二座配位を**1 観測・2 原子**で返すと `_chosen_feature` の候補が
        同点になり、`None` を返して呼び出し側が**接触原子の重心**に落ちていた。
     2. 点が 8 個に届かない群は、`stats/cluster.py` が点群ごと分割の対象外に
        していた（`n < 8`）。
+    3. **中性のカルボン酸の 2 つの酸素を同じ特徴 ID に畳んでいた。**
+       1 と 2 を直したあとも、**配分が偏ると 1 行・中点に戻った** — 位置の保持が
+       クラスタ分割の標本数と割合に依存していた（レビューの再指摘）。
 
-    実測（中性酢酸 `CC(=O)O`、O–O 間 2.297 Å）— どちらの原因でも
-    `Acceptor` 1 行・占有率 1.0・`localized=true`・サブサイト 0/1 になり、
-    中心は**各酸素から 1.1485 Å**。そこには一度も原子が無い。
-    `stats/cluster.py` が「単独で最も危険な失敗」と呼ぶものを、
-    点を作る段と分ける段で作っていた。
+    実測（固定配座の中性酢酸 `CC(=O)O`、O–O 間 2.297 Å、同じ相手が交互に H 結合）—
 
-    観測は**どちらの酸素も独立に決めている**（候補の原子集合が互いに素）ので
-    両方を点にし、サブサイトの機構が実在の 2 点に分ける。
+        2 対 2  → 2 行（サブサイトが割れる）
+        3 対 1  → **1 行**・中心はカルボニル O から 0.574 Å、OH の O から 1.723 Å
+        9 対 2  → **1 行**・中心はカルボニル O から 0.418 Å、OH の O から 1.879 Å
+
+    中性酸の 2 つの酸素は**化学的に別物**である（OH は供与も受容もできるが、
+    =O は受容だけ）。畳みを外したので、接触した酸素ごとに集計される。
+    共鳴で本当に等価な**脱プロトンしたカルボキシラート**は畳んだままにする。
     """
     import numpy as np
 
@@ -2474,8 +2495,15 @@ def test_a_carboxylic_acid_reports_both_oxygens_not_their_midpoint(
     gap = float(np.linalg.norm(coordinates[oxygens[0]] - coordinates[oxygens[1]]))
     assert gap > 2.0, f"2 つの酸素が近すぎて中点との区別が付かない: {gap}"
 
+    plan = (
+        [oxygens[0]] * shares[0] + [oxygens[1]] * shares[1]
+        if not bidentate
+        else [oxygens[0]] * shares[0]
+    )
+    n_frames = len(plan)
+
     def atoms_for(frame: int) -> tuple[int, ...]:
-        return tuple(oxygens) if bidentate else (oxygens[frame % 2],)
+        return tuple(oxygens) if bidentate else (plan[frame],)
 
     rows = _rows_from(
         [
@@ -2499,7 +2527,15 @@ def test_a_carboxylic_acid_reports_both_oxygens_not_their_midpoint(
         harness,
     )
 
-    assert len(rows) == 2, f"{name}: サブサイトに分かれていない（{len(rows)} 行）"
+    # **観測した接触の行だけを見る。** 同じ部位が持つ別の候補（OH の `Donor`、
+    # `NegIonizable` など）も行として出るので（`analysis/candidates.py`）、
+    # ここで固定するのは H 結合の受容体として観測した点である。
+    rows = [
+        row
+        for row in rows
+        if row["interaction_type"] == "HBAcceptor" and float(row["occupancy"]) > 0.0
+    ]
+    assert len(rows) == 2, f"{name}: 2 点に分かれていない（{len(rows)} 行）"
     centres = [np.array([float(row["x"]), float(row["y"]), float(row["z"])]) for row in rows]
     for oxygen in oxygens:
         nearest = min(float(np.linalg.norm(centre - coordinates[oxygen])) for centre in centres)
@@ -2510,9 +2546,24 @@ def test_a_carboxylic_acid_reports_both_oxygens_not_their_midpoint(
         assert float(np.linalg.norm(centre - midpoint)) > 1.0, f"{name}: 中点に点が出ている"
     # 検索用の点として使えること（fdef のフィーチャから出した点である）。
     assert all(str(row["point_from_fdef"]).lower() == "true" for row in rows), rows
-    # 接触は全フレームで成立しているので占有率は 1.0、各酸素の寄与が半分。
-    assert all(float(row["occupancy"]) == pytest.approx(1.0) for row in rows)
-    assert all(float(row["subsite_occupancy"]) == pytest.approx(0.5) for row in rows)
+
+    if bidentate:
+        # 1 観測が 2 原子を決めている。接触は全フレームで成立しているので
+        # 占有率は 1.0 で、位置の内訳はサブサイトが伝える。
+        assert {row["ligand_feature_id"] for row in rows} == {rows[0]["ligand_feature_id"]}
+        assert all(float(row["occupancy"]) == pytest.approx(1.0) for row in rows)
+        assert all(float(row["subsite_occupancy"]) == pytest.approx(0.5) for row in rows)
+        return
+
+    # **接触した酸素ごとに別の特徴 ID で集計される**（中性酸は畳まない）。
+    assert len({row["ligand_feature_id"] for row in rows}) == 2, rows
+    total = sum(shares)
+    by_centre = {}
+    for row, centre in zip(rows, centres, strict=True):
+        index = min(range(2), key=lambda i: float(np.linalg.norm(centre - coordinates[oxygens[i]])))
+        by_centre[index] = float(row["occupancy"])
+    assert by_centre[0] == pytest.approx(shares[0] / total), by_centre
+    assert by_centre[1] == pytest.approx(shares[1] / total), by_centre
 
 
 def test_the_same_feature_in_one_frame_is_counted_once() -> None:
@@ -2578,7 +2629,8 @@ def test_the_same_feature_in_one_frame_is_counted_once() -> None:
         ligand_is_protein=False,
     )
 
-    def points_of(n_pairs: int) -> np.ndarray:
+    def observed_groups(n_pairs: int) -> list:
+        """観測した接触の束だけ（候補の束は除く。`analysis/candidates.py`）。"""
         groups = _group_observations(
             FingerprintResult(observations=observations(n_pairs), n_frames=n_frames),
             restored,
@@ -2588,6 +2640,10 @@ def test_the_same_feature_in_one_frame_is_counted_once() -> None:
             coordinates,
             template,
         )
+        return [group for group in groups if group.candidate_of is None]
+
+    def points_of(n_pairs: int) -> np.ndarray:
+        groups = observed_groups(n_pairs)
         assert len(groups) == 1, len(groups)
         return np.asarray(groups[0].points, dtype=float)
 
@@ -2600,15 +2656,7 @@ def test_the_same_feature_in_one_frame_is_counted_once() -> None:
     shift = float(np.linalg.norm(one_pair.mean(axis=0) - six_pairs.mean(axis=0)))
     assert shift < 1e-9, f"原子対の数で中心が {shift:.4f} Å 動いている"
     # 生記録は原子対ごとに残る（どの対が何 Å だったかを消さない）。
-    groups = _group_observations(
-        FingerprintResult(observations=observations(6), n_frames=n_frames),
-        restored,
-        universe,
-        inputs,
-        Config(),
-        coordinates,
-        template,
-    )
+    groups = observed_groups(6)
     assert len(groups[0].records) == 50 + 50 * 6, len(groups[0].records)
 
 
@@ -2722,3 +2770,128 @@ def test_a_guanidinium_records_the_single_atom_candidate_too() -> None:
     assert types["PosN"][0] == 1, types
     assert types["PosN"][1] is False, "点は基中心から出している（計画 §3.2）"
     assert types["Guanidine"][1] is True, types
+
+
+# --------------------------------------------------------------------------
+# 同じ部位の別の特徴を **pharmacophores.csv** から辿れること
+# （ファーマコフォア抽出のレビュー F1・F3 の再指摘）
+# --------------------------------------------------------------------------
+def _rows_for_site(smiles: str, pairs: list[tuple[str, int]], n_frames: int) -> tuple:
+    """1 原子の接触を観測したときの (出力行, 座標)。`pairs` は (相互作用種, 原子)。"""
+    from kagigata.analysis.fingerprint import Observation
+
+    harness = _single_ligand_harness(smiles)
+    coordinates = harness[1]
+    observations = [
+        Observation(
+            frame=frame,
+            interaction=interaction,
+            protein_chain="A",
+            protein_resseq=129,
+            protein_resname="ASP",
+            ligand_atoms=(atom,),
+            protein_atoms=(0,),
+            ligand_chain="B",
+            ligand_resseq=1,
+            ligand_resname="LIG",
+            distance=3.0,
+            angle=165.0,
+        )
+        for interaction, atom in pairs
+        for frame in range(n_frames)
+    ]
+    return _rows_from(observations, n_frames, harness), coordinates
+
+
+def test_the_list_shows_an_unobserved_feature_type_on_the_same_atom() -> None:
+    """**退行テスト。観測しなかった種が一覧から読めなかった。**
+
+    ファーマコフォア抽出のレビュー F1（再指摘）。`C[NH3+]` と中性アセトアミドを
+    固定した 10 フレームでは H 結合を 10 回観測し、CSV は `Donor` 1 行だった。
+    その N には fdef の `PosIonizable / PosN` もあるのに、**CSV からその型を
+    読めなかった**（`provenance.json` に候補を書いても、一覧には出ていない）。
+
+    受け入れ条件は「同じ N の座標に `Donor` と `PosIonizable` を確認でき、
+    後者の塩橋の観測数は 0 と識別できること」。
+    """
+    import numpy as np
+    from rdkit import Chem
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("C[NH3+]"))
+    nitrogen = next(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "N")
+    rows, _coordinates = _rows_for_site("C[NH3+]", [("HBDonor", nitrogen)], 10)
+
+    by_type = {str(row["pharmacophore_type"]): row for row in rows}
+    assert set(by_type) == {"Donor", "PosIonizable"}, sorted(by_type)
+
+    donor, cation = by_type["Donor"], by_type["PosIonizable"]
+    # **同じ N の座標**。
+    gap = float(
+        np.linalg.norm(
+            np.array([float(donor[axis]) for axis in "xyz"])
+            - np.array([float(cation[axis]) for axis in "xyz"])
+        )
+    )
+    assert gap < 1e-3, f"同じ N なのに座標が {gap:.4f} Å 違う"
+    # **観測数は区別できる。** H 結合は 10 回、塩橋は 0 回。
+    assert float(donor["occupancy"]) == pytest.approx(1.0)
+    assert float(cation["occupancy"]) == 0.0, cation["occupancy"]
+    assert cation["interaction_type"] == "Cationic", cation["interaction_type"]
+    assert "candidate_not_observed" in str(cation["flags"]), cation["flags"]
+    # 型名が読めること（kagiana が同じ定義で候補分子を探す）。
+    assert donor["point_definition"] == "SingleAtomDonor", donor["point_definition"]
+    assert cation["point_definition"] == "PosN", cation["point_definition"]
+    # **観測していない点を検索の必須条件にしない。**
+    from kagigata.exports.kagiana_query import select_points
+
+    chosen = select_points(rows, 4)
+    assert [row["pharmacophore_type"] for row in chosen] == ["Donor"], chosen
+
+
+def test_the_list_shows_both_coordinate_definitions_of_one_ionic_site() -> None:
+    """**退行テスト。単原子の候補が一覧に出なかった。**
+
+    ファーマコフォア抽出のレビュー F3（再指摘）。`[NH2+]=C(N)N` と酢酸イオンの
+    12 フレームでは、同一の N が毎フレーム H 結合とイオン性接触を作る。CSV には
+    N 上の `Donor` と 4 原子中心の `PosIonizable` の 2 行が出たが、
+    **N 上の `PosIonizable` の点が無かった**。
+
+    受け入れ条件は「1 個のイオン性部位の代替座標定義として、N 上の候補と基中心の
+    候補を一覧で区別できること。イオン性接触の観測を二重に数える必要はない」。
+    """
+    import numpy as np
+    from rdkit import Chem
+
+    smiles = "[NH2+]=C(N)N"
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    charged = max(
+        atom.GetIdx()
+        for atom in molecule.GetAtoms()
+        if atom.GetSymbol() == "N" and atom.GetFormalCharge() > 0
+    )
+    rows, coordinates = _rows_for_site(smiles, [("HBDonor", charged), ("Cationic", charged)], 12)
+
+    ionic = [row for row in rows if str(row["pharmacophore_type"]) == "PosIonizable"]
+    definitions = {str(row["point_definition"]): row for row in ionic}
+    assert "PosN" in definitions, f"単原子の候補が一覧に無い: {sorted(definitions)}"
+    assert "Guanidine" in definitions, sorted(definitions)
+
+    single, whole = definitions["PosN"], definitions["Guanidine"]
+    nitrogen = np.asarray(coordinates[charged], dtype=float)
+
+    def centre(row: dict) -> np.ndarray:
+        return np.array([float(row[axis]) for axis in "xyz"])
+
+    # 単原子の候補は N の上、基中心はそこから 1 Å 以上離れている。
+    assert float(np.linalg.norm(centre(single) - nitrogen)) < 1e-3, centre(single)
+    assert float(np.linalg.norm(centre(whole) - nitrogen)) > 1.0, centre(whole)
+    # **イオン性接触を二重に数えない。** 順位は同じで、片方が候補の印を持つ。
+    assert int(single["rank"]) == int(whole["rank"]), (single["rank"], whole["rank"])
+    marks = {str(row["flags"] or "") for row in ionic}
+    assert any("alternative_point_definition" in mark for mark in marks), marks
+    assert any(mark == "" for mark in marks), marks
+    # クエリは代表を 1 つだけ出す（1 つの基を 2 箇所に置く条件にしない）。
+    from kagigata.exports.kagiana_query import select_points
+
+    chosen = select_points(rows, 4)
+    assert sum(1 for row in chosen if row["pharmacophore_type"] == "PosIonizable") == 1, chosen

@@ -103,6 +103,11 @@ def ligand_feature_record(groups: list[Any], universe: Any, ligand_template: Any
     # 部位ごとに、**点を決めた fdef フィーチャの原子集合**。
     used_atoms: dict[tuple[Any, ...], set[tuple[str, tuple[int, ...]]]] = {}
     for group in groups:
+        # **候補の行は数えない。** あれは主の行から導いたもので、観測した接触では
+        # ない（`analysis/candidates.py`）。数えると「観測した種」に観測して
+        # いない種が混ざる。
+        if getattr(group, "candidate_of", None) is not None:
+            continue
         indices = sorted(int(index) for index in getattr(group, "ligand_atom_indices", ()) or ())
         if not indices:
             continue

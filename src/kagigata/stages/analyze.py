@@ -443,7 +443,7 @@ def analyze(
         anchor_positions=runs[0].anchor_positions,
     )
 
-    merged: dict[tuple[str, int, str, str], GroupedObservations] = {}
+    merged: dict[tuple[Any, ...], GroupedObservations] = {}
     frames_by_run: dict[str, int] = {}
     diagnostics: dict[str, Any] = {}
     versions: dict[str, str] = {}

@@ -438,6 +438,10 @@ def _assign_ranks(ranked: list[RankedInteraction]) -> None:
     """ティア順→スコア順に並べ、3 種類の順位を振る。
 
     同点は `occupancy_ci95_lo` で解く（下限が高いほうを上に）。決定的にするため。
+
+    **候補の行は順位に並べない。** 同じ部位の別の座標定義や、観測されていない
+    族の行が独立な発見として並ぶと、1 つの部位が上位を占める。順位は属する主の
+    行から受け継ぎ、その直後に置く（`analysis/candidates.py` に経緯）。
     """
 
     def sort_key(item: RankedInteraction) -> tuple[Any, ...]:
@@ -450,21 +454,61 @@ def _assign_ranks(ranked: list[RankedInteraction]) -> None:
             item.group.interaction,
         )
 
-    ranked.sort(key=sort_key)
-    for position, item in enumerate(ranked, start=1):
+    primaries = [item for item in ranked if item.group.candidate_of is None]
+    candidates = [item for item in ranked if item.group.candidate_of is not None]
+
+    primaries.sort(key=sort_key)
+    for position, item in enumerate(primaries, start=1):
         item.rank = position
 
     # 種内順位。**種をまたいだ比較より確かなのはこちら。**
     by_type: dict[str, int] = {}
-    for item in ranked:
+    for item in primaries:
         by_type[item.group.interaction] = by_type.get(item.group.interaction, 0) + 1
         item.rank_within_type = by_type[item.group.interaction]
 
     # 占有率だけで並べた順位。スコアの効き方を見るための対照。
     for position, item in enumerate(
-        sorted(ranked, key=lambda x: -float(x.metrics.get("occupancy") or 0.0)), start=1
+        sorted(primaries, key=lambda x: -float(x.metrics.get("occupancy") or 0.0)), start=1
     ):
         item.rank_occupancy_only = position
+
+    # **候補は主の行の順位とスコアを受け継ぐ。**
+    by_key = {_primary_key(item): item for item in primaries}
+    attached: dict[int, list[RankedInteraction]] = {}
+    orphans: list[RankedInteraction] = []
+    for item in candidates:
+        primary = by_key.get(tuple(item.group.candidate_of or ()))
+        if primary is None:  # pragma: no cover - 主の行が消えることは無い
+            orphans.append(item)
+            continue
+        item.rank = primary.rank
+        item.rank_within_type = primary.rank_within_type
+        item.rank_occupancy_only = primary.rank_occupancy_only
+        item.score = primary.score
+        attached.setdefault(id(primary), []).append(item)
+
+    ranked.clear()
+    for item in primaries:
+        ranked.append(item)
+        ranked.extend(
+            sorted(
+                attached.get(id(item), ()),
+                key=lambda other: (other.group.geometry_family, other.group.point_definition),
+            )
+        )
+    ranked.extend(orphans)
+
+
+def _primary_key(item: RankedInteraction) -> tuple[Any, ...]:
+    """`candidate_of` が指す主の行の鍵。"""
+    return (
+        item.group.protein_chain,
+        item.group.protein_resseq,
+        item.group.protein_icode,
+        item.group.ligand_feature_id,
+        item.group.interaction,
+    )
 
 
 __all__ = [
