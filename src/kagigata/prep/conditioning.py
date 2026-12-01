@@ -288,7 +288,7 @@ def place_atom(
     `bond` は `c-d`、`angle_deg` は `b-c-d`、`torsion_deg` は二面角 `a-b-c-d`。
     """
     bc_hat = (c - b) / np.linalg.norm(c - b)
-    normal = np.cross(a - b, bc_hat)
+    normal = np.cross(b - a, bc_hat)
     length = np.linalg.norm(normal)
     if length < 1e-8:
         raise ValueError("a-b-c が一直線なので向きが決まらない")

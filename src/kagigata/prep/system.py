@@ -43,6 +43,26 @@ class BuiltSystem:
     provenance: dict[str, Any] = field(default_factory=dict)
 
 
+def _survey_unobserved_residues(pdb_path: str | Path) -> list[dict[str, Any]]:
+    """入力が「宣言しているが観測されていない」と言う残基。
+
+    **整形前の入力に対して数える。** 整形後のテキストでは鎖を切断で分けている
+    ので、同じ鎖 ID の断片が 2 本以上になり、PDBFixer の SEQRES 突き合わせが
+    先頭の断片だけを見て**観測済みの残基まで「未観測」に数える**（実測: 30 残基の
+    鎖を 9+17 に分けると、残り 21 残基が欠損として出た）。
+
+    読めなければ空で返す。これは記録であって、調製の成否ではない。
+    """
+    from pdbfixer import PDBFixer
+
+    try:
+        survey = PDBFixer(filename=str(pdb_path))
+        survey.findMissingResidues()
+    except Exception:
+        return []
+    return _describe_missing_residues(survey)
+
+
 def _describe_missing_residues(fixer: Any) -> list[dict[str, Any]]:
     """`findMissingResidues` が見つけた未観測の残基を読める形にする。
 
@@ -87,6 +107,29 @@ def _disulfide_labels(topology: Any) -> list[str]:
     return sorted(labels)
 
 
+def _solvate_or_name_the_failure(call: Any, *args: Any, **kwargs: Any) -> Any:
+    """力場が絡む呼び出しを `SYSTEM_BUILD_FAILED` に包む。
+
+    **包まないと「どの残基が当たらなかったか」が利用者に届かない。** OpenMM の
+    素の `ValueError` は `runner/pipeline.py` の `except Exception` に落ち、
+    `code="unexpected"` ＋「`--debug` を付けて再実行して報告すること」になる。
+    当たらなかった残基名は例外の本文にしか無いので、それを運ぶ。
+
+    `addSolvent` / `addMembrane` も包むのは、中和イオンの数を決めるために
+    **溶質のテンプレートを引く**ので、`createSystem` より先にここで落ちるため。
+    """
+    try:
+        return call(*args, **kwargs)
+    except Exception as error:
+        raise SystemBuildError(
+            ErrorCode.SYSTEM_BUILD_FAILED,
+            f"力場を割り当てられない: {type(error).__name__}: {error}",
+            "当たらなかった残基を入力から除くか、COFACTOR 列で明示すること。"
+            "キャップ残基（ACE / NME / NH2）と鎖の切断の扱いは "
+            "provenance の prep.conditioning に出る",
+        ) from error
+
+
 def prepare_protein(
     pdb_path: str | Path,
     config: Config,
@@ -124,10 +167,10 @@ def prepare_protein(
         site_points=site_points,
         cofactor_resnames=cofactor_resnames,
     )
+    not_built = _survey_unobserved_residues(pdb_path)
     try:
         fixer = PDBFixer(pdbfile=io.StringIO(conditioned.text))
         fixer.findMissingResidues()
-        not_built = _describe_missing_residues(fixer)
         fixer.missingResidues = {}
         fixer.findNonstandardResidues()
         replaced = sorted(
@@ -231,7 +274,8 @@ def build_system(
 
     if config.membrane.enabled:
         # **膜は箱を直方体にする。** 立方体のパディングは使えない。
-        modeller.addMembrane(
+        _solvate_or_name_the_failure(
+            modeller.addMembrane,
             forcefield,
             lipidType=config.membrane.lipid,
             minimumPadding=config.membrane.padding_nm * unit.nanometer,
@@ -252,7 +296,8 @@ def build_system(
             ),
         }
     else:
-        modeller.addSolvent(
+        _solvate_or_name_the_failure(
+            modeller.addSolvent,
             forcefield,
             padding=config.md.padding_a / 10.0 * unit.nanometer,
             ionicStrength=config.md.salt_molar * unit.molar,
@@ -264,27 +309,15 @@ def build_system(
             "salt_molar": config.md.salt_molar,
         }
 
-    # **力場テンプレートの不一致を名指しする。** 包まないと OpenMM の素の
-    # `ValueError` が `runner/pipeline.py` の `except Exception` に落ち、
-    # `code="unexpected"` ＋「`--debug` で再実行して報告」になる。どの残基が
-    # 当たらなかったかは例外の本文にしか無いので、それを運ぶ。
-    try:
-        system = forcefield.createSystem(
-            modeller.topology,
-            nonbondedMethod=app.PME,
-            nonbondedCutoff=1.0 * unit.nanometer,
-            constraints=app.HBonds,
-            rigidWater=True,
-            hydrogenMass=_hydrogen_mass(config),
-        )
-    except Exception as error:
-        raise SystemBuildError(
-            ErrorCode.SYSTEM_BUILD_FAILED,
-            f"力場を割り当てられない: {type(error).__name__}: {error}",
-            "当たらなかった残基を入力から除くか、COFACTOR 列で明示すること。"
-            "キャップ残基（ACE / NME / NH2）と鎖の切断の扱いは "
-            "provenance の prep.conditioning に出る",
-        ) from error
+    system = _solvate_or_name_the_failure(
+        forcefield.createSystem,
+        modeller.topology,
+        nonbondedMethod=app.PME,
+        nonbondedCutoff=1.0 * unit.nanometer,
+        constraints=app.HBonds,
+        rigidWater=True,
+        hydrogenMass=_hydrogen_mass(config),
+    )
 
     # **cuPotential は ewaldErrorTolerance を厳密に要求する。** 常に設定しておく
     # （stock でも害は無い）。
