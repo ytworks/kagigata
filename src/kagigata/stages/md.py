@@ -352,6 +352,10 @@ def run_md(
             # [P1]）。`md.keep_all_solute` を有効にすると 0 になる。
             "unsaved_near_frames": int(reporter.unsaved_near_frames),
             "unsaved_near_max_atoms": int(reporter.unsaved_near_max),
+            # **連結し直さなかった分子の数。** 書き出さない分子（水・脂質）は
+            # 触らない。全分子を毎フレーム辿ると膜系で本番が 4 倍遅くなる
+            # （実測 105 → 25 ns/day、`docs/validation.md`）。
+            "untouched_molecules": int(reporter.untouched_molecules),
         },
     )
     if reporter.unsaved_near_frames:
