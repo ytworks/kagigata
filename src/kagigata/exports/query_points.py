@@ -275,67 +275,42 @@ def select_points(
         candidates.append(row)
 
     chosen: list[dict[str, Any]] = []
-    seen_features: set[Any] = set()
-    # 既に選んだ点が**すべて同時に**成立していたフレームの集合。
-    shared: set[tuple[str, int]] | None = None
+    seen_points: set[Any] = set()
     for row in candidates:
-        # **同じリガンドフィーチャから 2 点出さない。**
+        # **同じ点を 2 回出さない。** 鍵は「リガンドの官能基」ではなく
+        # **(官能基, 族, 構成原子, 座標)** にする。
         #
-        # レビュー指摘: 同一モード内でも点は共起しなければならない。kagiana は
-        # 全点一致を要求するので、**1 つの基を 2 箇所に置く条件**を出すと、
-        # どの分子も満たせない。以前は (残基, フィーチャ) の組で見ていたので、
-        # 同じフィーチャが別の残基と組んだ 2 点が両方入れた — 時間的に交互に
-        # 起きている接触でも、クエリでは同時に要求される。
+        # レビュー指摘: 鍵が `ligand_feature_id` だけだったので、PPI では
+        # **同じ残基の主鎖 N（Donor）と O（Acceptor）が潰れた** — どちらも
+        # `ALA2.L:backbone` になる。実測 — Ala-Ala-Ala の主鎖 5 点（1=Ala2 N、
+        # 2=Ala2 O、3=Ala1 N、4=Ala1 O、5=Ala3 N）を同じフレームに置いても、
+        # 出力は **1, 3, 5 の 3 点**だった。化学も位置も違う点が消えていた。
         #
-        # フィーチャ ID が空のときは「同じ基」と断定できないので、
-        # (残基, フィーチャ) の組で見る従来の判定に落ちる。**空を全部同じ基と
-        # 見なして 1 点に潰すほうが危ない**（出せる点を黙って捨てる）。
-        feature = str(row.get("ligand_feature_id") or "")
-        key: Any = feature if feature else (row.get("protein_resseq"), feature)
-        if key in seen_features:
-            rejected["同じリガンド官能基の 2 点目"] = (
-                rejected.get("同じリガンド官能基の 2 点目", 0) + 1
+        # 元の意図は「1 つの基を 2 箇所に置く条件を出さない」ことなので、
+        # **位置と族と構成原子が違えば別の点**として扱う。
+        if (key := _point_identity(row)) in seen_points:
+            rejected["同じ点の 2 回目（族・構成原子・座標が同じ）"] = (
+                rejected.get("同じ点の 2 回目（族・構成原子・座標が同じ）", 0) + 1
             )
             continue
-        # **既に選んだ全ての点と同時に成立したフレームがあること。**
-        if cooccurrence is not None:
-            label = "他の点と同時に成立したフレームが無い"
-            entries = cooccurrence.get(_row_key(row))
-            if entries is None:
-                # 記録に無い点は共起を確かめられないので出さない
-                rejected["共起の記録が無い"] = rejected.get("共起の記録が無い", 0) + 1
-                continue
-            # **その座標の許容幅の中で**成立していたフレームだけを数える
-            # （別のサブサイトのフレームを混ぜない。レビュー指摘 [P1]）。
-            try:
-                centre = (float(row["x"]), float(row["y"]), float(row["z"]))
-            except (KeyError, TypeError, ValueError):
-                rejected["座標を読めない"] = rejected.get("座標を読めない", 0) + 1
-                continue
-            tolerance = _tolerance_of(row)
-            frames = _frames_near(entries, centre, tolerance)
-            if not frames:
-                # その座標では一度も成立していない
-                rejected[label] = rejected.get(label, 0) + 1
-                continue
-            if shared is not None and len(shared & frames) < min_cooccurring_frames:
-                rejected[label] = rejected.get(label, 0) + 1
-                continue
-            shared = frames if shared is None else (shared & frames)
-        seen_features.add(key)
+        seen_points.add(key)
         chosen.append(row)
         if len(chosen) >= top_k:
             break
 
-    # **空にしない。** 形式の条件を通った行があるのに、重複や共起で全部落ちた
-    # ときは最上位の 1 点を出す（1 点なら共起の問いが立たない）。
-    relaxed = ""
-    if not chosen and candidates:
-        chosen = [candidates[0]]
-        relaxed = (
-            "共起と同一官能基の条件では 1 点も残らなかったので、"
-            "最上位の 1 点だけを出した（1 点なら共起の問いが立たない）"
-        )
+    # **共起は点の採否に使わない**（オーナー判断 2026-12-01、レビュー指摘）。
+    #
+    # 以前は「既に選んだ全ての点と同時に成立したフレームがあること」を要求して
+    # いた。実測の帰結:
+    #
+    #     2 位だけ別フレーム             期待 1,2,3,4 → 出力 1,3,4,5
+    #     上位 4 点が別々のフレーム       期待 1,2,3,4 → 出力 1
+    #
+    # **2 位を 5 位に置き換える**のは「順位順に上位 K 点を出す」という出力要件に
+    # 反する。共起は**書き出した点集合に対する診断**として報告する（下の
+    # `support`）。何フレームで同時に成立したかは消費側の判断材料であって、
+    # こちらが点を捨てる根拠ではない。
+    support = _cooccurrence_support(chosen, cooccurrence, min_cooccurring_frames)
 
     if report is not None:
         report.update(
@@ -345,10 +320,86 @@ def select_points(
                 "n_usable": len(candidates),
                 "n_written": len(chosen),
                 "rejected": dict(rejected),
-                "relaxed": relaxed,
+                "cooccurrence_support": support,
             }
         )
     return chosen
+
+
+def _point_identity(row: dict[str, Any]) -> tuple[Any, ...]:
+    """**その点を一意に決めるもの。** リガンド側の官能基・族・構成原子。
+
+    **座標は入れない。** 同じリガンドの基が別の場所に 2 つ出るのは
+    「1 つの基を 2 箇所に置く条件」であり、どの分子も満たせない
+    （リガンドは 1 つの基を同時に 2 箇所に置けない）。座標を鍵に入れると
+    それが復活する（一度入れて、既存の退行テストで捕まえた）。
+
+    **族と構成原子は入れる。** PPI の `ligand_feature_id` は残基単位なので、
+    同じ残基の主鎖 N（Donor）と O（Acceptor）がどちらも `ALA2.L:backbone` に
+    なる。実測 — Ala-Ala-Ala の主鎖 5 点を同じフレームに置いても出力は
+    **1, 3, 5 の 3 点**で、化学も位置も違う点が消えていた（レビュー指摘）。
+    族と原子名で見れば別の点として残る。
+
+    フィーチャ ID が空のときは「同じ基」と断定できないので、受容体側の残基も
+    鍵に入れる（**空を全部同じ基と見なして潰すほうが危ない**）。
+    """
+    feature = str(row.get("ligand_feature_id") or "")
+    group: Any = feature if feature else (feature, row.get("protein_resseq"))
+    return (
+        group,
+        str(row.get("pharmacophore_type") or ""),
+        str(row.get("ligand_atom_names") or ""),
+    )
+
+
+def _cooccurrence_support(
+    chosen: list[dict[str, Any]],
+    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]] | None,
+    min_cooccurring_frames: int,
+) -> dict[str, Any]:
+    """書き出した点集合が**何フレームで同時に成立していたか**。
+
+    **診断である。** 点を捨てる根拠ではない（レビュー指摘）。kagiana は全点一致を
+    要求するので、同時に成立しない点を含むクエリはヒットが出にくい。それは
+    消費側が知るべきことなので、数で渡す。
+
+    記録が無い（`cooccurrence is None`）、または記録に無い点が含まれるときは
+    `verified=False` にして、確かめていないことを言う。
+    """
+    if cooccurrence is None or not chosen:
+        return {"verified": False, "reason": "共起の記録が無い", "n_frames_all_points": None}
+
+    shared: set[tuple[str, int]] | None = None
+    missing: list[str] = []
+    for row in chosen:
+        entries = cooccurrence.get(_row_key(row))
+        if entries is None:
+            missing.append(str(row.get("interaction_id") or ""))
+            continue
+        try:
+            centre = (float(row["x"]), float(row["y"]), float(row["z"]))
+        except (KeyError, TypeError, ValueError):
+            missing.append(str(row.get("interaction_id") or ""))
+            continue
+        frames = _frames_near(entries, centre, _tolerance_of(row))
+        shared = frames if shared is None else (shared & frames)
+
+    if missing:
+        return {
+            "verified": False,
+            "reason": "記録に無い点がある",
+            "missing": missing,
+            "n_frames_all_points": None,
+        }
+    count = len(shared or set())
+    return {
+        "verified": True,
+        "n_frames_all_points": count,
+        # 全点が同時に成立したフレームがこの数に届かないなら、kagiana では
+        # ヒットが出にくい（点を捨てずに、そう言う）。
+        "meets_minimum": count >= min_cooccurring_frames,
+        "min_cooccurring_frames": min_cooccurring_frames,
+    }
 
 
 __all__ = ["input_atoms_of", "select_points"]

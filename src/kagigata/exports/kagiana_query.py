@@ -309,7 +309,7 @@ def write_queries_per_mode(
         path, n_points = write_query(
             directory / name,
             [] if unverifiable_old else rows,
-            top_k=top_k if verified else 1,
+            top_k=top_k,
             cooccurrence=cooccurrence,
             input_atoms=input_atoms,
             # **帰属を直す前の版の挿入コードは信用しない**（レビュー指摘 [P1]）。
@@ -332,7 +332,7 @@ def write_queries_per_mode(
                 # 0 点のときは「再解析が要る」まで言う（`_empty_reason`）。
                 "points_note": _points_note(
                     selection,
-                    top_k=top_k if verified else 1,
+                    top_k=top_k,
                     empty_reason=(
                         ""
                         if n_points

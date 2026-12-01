@@ -1206,16 +1206,24 @@ def test_the_original_ligand_satisfies_its_own_query_families() -> None:
         assert ours <= theirs, f"{smiles}: fdef に無い族を引いている（{sorted(ours - theirs)}）"
 
 
-def test_points_that_never_co_occur_do_not_share_a_query() -> None:
-    """**退行テスト。共起 0 回の点が同じ必須クエリに入っていた。**
+def test_points_that_never_co_occur_are_reported_not_dropped() -> None:
+    """**共起 0 回を「報告する」**（オーナー判断 2026-12-01）。
 
-    レビュー指摘 [P1] `exports/kagiana_query.py:114`: 同じポーズの 100 フレームで
-    Donor が前半 50、Acceptor が後半 50 にしか存在しない（**共起 0 回**）場合でも、
-    両方が同じ必須クエリに出ていた。
+    ## 2 つのレビューが衝突した箇所である
 
-    **kagiana は全点一致を要求する**ので、一度も同時に起きなかった点の組は
-    どの分子も満たせない条件になる。排他的な状態は落とすだけで、行は CSV に
-    残る（実在する観測である。どちらを狙うかは利用者の仮説）。
+    以前のレビュー [P1] `exports/kagiana_query.py:114`: 同じポーズの 100 フレームで
+    Donor が前半 50、Acceptor が後半 50 にしか存在しない（**共起 0 回**）場合でも
+    両方が同じ必須クエリに出ていた。**kagiana は全点一致を要求する**ので、一度も
+    同時に起きなかった点の組はどの分子も満たせない条件になる — そこで落としていた。
+
+    今回のレビュー: 出力要件は「有効な点を順位順に最大 K 件」であり、共起は
+    **書き出した点集合に対する診断**として報告できる。実測の帰結 — 落とす規約では
+    「2 位だけ別フレーム」で出力が **1, 3, 4, 5** になり、**2 位が 5 位に
+    置き換わっていた**。上位 4 点を出すという要件に反する。
+
+    オーナー判断は後者。**以前のレビューの反例は捨てず、ここで報告の内容として
+    固定する** — 共起 0 回なら `n_frames_all_points == 0` と出る。
+    kagiana でヒットが出にくいことは、この数で消費側に伝わる。
     """
     from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
 
@@ -1258,15 +1266,20 @@ def test_points_that_never_co_occur_do_not_share_a_query() -> None:
 
     rows = [row(1, "HBDonor", "c0", 189), row(2, "HBAcceptor", "c1", 220)]
 
-    # 共起を見ないと両方入る（これが通っていた）。
-    assert len(select_points(rows, top_k=4)) == 2
-
-    # 共起を見れば 1 点だけ。
-    chosen = select_points(rows, top_k=4, cooccurrence=cooccurrence)
-    assert len(chosen) == 1, (
-        f"共起 0 回の点が同じクエリに入っている（{[c['ligand_feature_id'] for c in chosen]}）"
+    # **両方出す。** 有効な点を順位順に出すのが出力要件。
+    report: dict[str, object] = {}
+    chosen = select_points(rows, top_k=4, cooccurrence=cooccurrence, report=report)
+    assert [item["ligand_feature_id"] for item in chosen] == ["c0", "c1"], (
+        "順位順に上位 2 点が出ていない"
     )
-    assert chosen[0]["ligand_feature_id"] == "c0", "順位の高い方を残すこと"
+
+    # **共起 0 回を数で言う。** これが以前のレビューの反例の行き先。
+    support = report["cooccurrence_support"]
+    assert support["verified"] is True, support
+    assert support["n_frames_all_points"] == 0, support
+    assert support["meets_minimum"] is False, (
+        "同時に成立したフレームが無いことが伝わっていない（kagiana ではヒットしない）"
+    )
 
 
 def test_points_that_do_co_occur_are_kept_together() -> None:
@@ -1325,14 +1338,13 @@ def test_points_that_do_co_occur_are_kept_together() -> None:
     assert len(chosen) == 2, "同時に起きている点を落としている"
 
 
-def test_a_point_absent_from_the_records_is_not_required_alongside_others() -> None:
-    """記録に無い点は**他の点と並べて必須にしない**（共起を確かめられないため）。
+def test_a_point_absent_from_the_records_is_reported_as_unverified() -> None:
+    """記録に無い点があれば**「確かめていない」と言う**（点は捨てない）。
 
-    ただし**それで 0 点にはしない**（オーナーの要求仕様 2026-12-01）。
-    1 点だけなら共起の問いが立たないので、確かめられる点が 1 つも無ければ
-    最上位の 1 点を出し、緩めたことを `report` の `relaxed` に書く。
-    同じ考え方は `write_queries_per_mode` の `top_k if verified else 1` に
-    既にある。
+    以前は共起を確かめられない点を落とし、全部落ちたら 1 点だけ出していた。
+    今回のレビュー: 出力要件は「有効な点を順位順に最大 K 件」で、共起は
+    書き出した点集合に対する**診断**である。確かめられないことは
+    `cooccurrence_support.verified` で伝える。
     """
     from kagigata.exports.kagiana_query import select_points
 
@@ -1354,13 +1366,21 @@ def test_a_point_absent_from_the_records_is_not_required_alongside_others() -> N
     rows = [row(1, "c0"), row(2, "c1")]
     report: dict[str, object] = {}
     chosen = select_points(rows, top_k=4, cooccurrence={}, report=report)
-    assert len(chosen) == 1, f"記録が無いのに複数の必須点を出している: {chosen}"
-    assert chosen[0]["ligand_feature_id"] == "c0", "最上位の点を出していない"
-    assert report["relaxed"], "緩めたことが記録されていない"
-    assert report["rejected"] == {"共起の記録が無い": 2}, report
 
-    # 共起の表を渡さなければ従来どおり（記録を書く前の run）。
-    assert len(select_points(rows, top_k=4)) == 2
+    # **点は出す**（有効な点を順位順に出すのが出力要件）。
+    assert [item["ligand_feature_id"] for item in chosen] == ["c0", "c1"], chosen
+
+    # **確かめていないことを言う。** これが「確かめられない組を必須にしない」の
+    # 行き先。消費側は `verified` を見て判断できる。
+    support = report["cooccurrence_support"]
+    assert support["verified"] is False, support
+    assert support["reason"] == "記録に無い点がある", support
+    assert support["n_frames_all_points"] is None, support
+
+    # 共起の表を渡さない（記録を書く前の run）なら、確かめていないと言う。
+    none_report: dict[str, object] = {}
+    assert len(select_points(rows, top_k=4, report=none_report)) == 2
+    assert none_report["cooccurrence_support"]["verified"] is False
 
 
 def test_a_subsite_without_fdef_backing_is_not_queried() -> None:
@@ -1533,23 +1553,30 @@ def test_cooccurrence_is_judged_at_the_point_coordinate() -> None:
             "localized": True,
         }
 
-    # 後半の Donor（x=6）と前半だけの Acceptor（x=12）。
-    chosen = select_points(
+    # **共起は座標で見る。** 同じフィーチャの 2 つのサブサイトが同じフレーム集合を
+    # 共有してはいけない（これが以前のレビューの反例）。いまは点を落とさず、
+    # **報告する数**でその区別が付くことを検査する。
+    far: dict[str, object] = {}
+    select_points(
         [row(1, 189, "HBDonor", "c0", 6.0), row(2, 220, "HBAcceptor", "c1", 12.0)],
         top_k=4,
         cooccurrence=cooccurrence,
+        report=far,
     )
-    assert [item["x"] for item in chosen] == [6.0], (
-        f"同時に存在しない座標の組を選んでいる（{[item['x'] for item in chosen]}）"
+    assert far["cooccurrence_support"]["n_frames_all_points"] == 0, (
+        f"同時に存在しない座標の組が共起と報告されている（{far['cooccurrence_support']}）"
     )
 
     # 前半の Donor（x=0）なら Acceptor（x=12）と共起する。
+    near: dict[str, object] = {}
     both = select_points(
         [row(1, 189, "HBDonor", "c0", 0.0), row(2, 220, "HBAcceptor", "c1", 12.0)],
         top_k=4,
         cooccurrence=cooccurrence,
+        report=near,
     )
     assert [item["x"] for item in both] == [0.0, 12.0], "共起している組を落としている"
+    assert near["cooccurrence_support"]["n_frames_all_points"] > 0, near
 
 
 def test_cooccurrence_does_not_leak_across_poses() -> None:
@@ -1604,12 +1631,16 @@ def test_cooccurrence_does_not_leak_across_poses() -> None:
 
     rows = [row(1, 189, "HBDonor", "c0", 0.0), row(2, 220, "HBAcceptor", "c1", 3.0)]
 
-    # pose_0 の表では 1 点（排他的）。
-    assert len(select_points(rows, 4, cooccurrence_from_records(everything, "pose_0"))) == 1, (
-        "pose_1 の共起が pose_0 に流用されている"
+    # **点はどちらのポーズでも 2 点出す**（有効な点を順位順に出すのが出力要件）。
+    # 検査するのは**報告がポーズごとに違うこと** — ここが流用されていた箇所。
+    zero: dict[str, object] = {}
+    select_points(rows, 4, cooccurrence_from_records(everything, "pose_0"), report=zero)
+    assert zero["cooccurrence_support"]["n_frames_all_points"] == 0, (
+        f"pose_1 の共起が pose_0 に流用されている（{zero['cooccurrence_support']}）"
     )
-    # pose_1 の表では 2 点（共起する）。
-    assert len(select_points(rows, 4, cooccurrence_from_records(everything, "pose_1"))) == 2
+    one: dict[str, object] = {}
+    select_points(rows, 4, cooccurrence_from_records(everything, "pose_1"), report=one)
+    assert one["cooccurrence_support"]["n_frames_all_points"] > 0, one
 
 
 def test_the_ring_point_does_not_depend_on_the_sdf_atom_order() -> None:
@@ -1906,9 +1937,12 @@ def test_a_ppi_ring_is_identified_by_the_ring_the_coordinate_came_from() -> None
     assert sorted(round(float(row["occupancy"]), 3) for row in rows) == [0.5, 0.5], (
         "交互に接触しているのに両方 100% になっている"
     )
-    # **クエリは 1 点が正しい。** 2 つの環は同じフレームで接触しないので、
-    # 全点一致を要求する kagiana のクエリに両方を入れたら誰も満たせない。
-    assert len(points) == 1
+    # **点は 2 つ出す**（有効な点を順位順に出すのが出力要件。
+    # オーナー判断 2026-12-01）。2 つの環は同じフレームで接触しないので、
+    # 全点一致を要求する kagiana ではヒットが出にくい。それは**点を捨てる
+    # 理由ではなく報告する内容**で、共起の `n_frames_all_points` が 0 に
+    # なることで伝わる。
+    assert len(points) == 2, points
 
 
 def test_the_fdef_point_never_depends_on_the_atom_order() -> None:

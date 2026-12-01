@@ -545,13 +545,17 @@ def test_an_insertion_code_is_the_same_key_from_detection_to_the_query(tmp_path:
         row(2, "Acceptor", "HBAcceptor", "c1", 120, 5.0),
     ]
     written = write_queries_per_mode(tmp_path, {0: rows}, top_k=4, records=records)[0]
-    assert written["n_points"] == 1, (
-        "実際には同時に出ない 2 点を必須条件にしている"
-        "（`R:113A` の観測が `R:113` の鍵に混ざっている）"
+    # **点は 2 つ出す**（有効な点を順位順に出すのが出力要件。
+    # オーナー判断 2026-12-01）。挿入コードを鍵に含める意味は、
+    # **共起の報告が正しくなる**こと — `R:113A` の観測が `R:113` に混ざると、
+    # 同時に出ない組が「共起している」と報告される。
+    assert written["n_points"] == 2, written
+    assert written["cooccurrence"]["n_frames_all_points"] == 0, (
+        f"`R:113A` の観測が `R:113` の鍵に混ざって共起と報告されている: {written['cooccurrence']}"
     )
     with map_path_for(Path(written["path"])).open(encoding="utf-8") as handle:
         table = list(csv.DictReader(handle))
-    assert [entry["protein_resseq"] for entry in table] == ["113"]
+    assert [entry["protein_resseq"] for entry in table] == ["113", "120"]
 
 
 def test_residue_metrics_do_not_move_to_another_residue_on_renumbering() -> None:
@@ -737,8 +741,9 @@ def test_old_records_without_an_icode_column_are_not_verified(tmp_path: Path) ->
     old += [record(f, 113, "HBDonor", "c0", icode=None) for f in range(50, 100)]
     old += [record(f, 120, "HBAcceptor", "c1", icode=None) for f in range(50, 100)]
     written = write_queries_per_mode(tmp_path / "old", {0: rows}, top_k=4, records=old)[0]
-    assert not written["cooccurrence_verified"]
-    assert written["n_points"] == 1, "確かめられない組を 2 必須点で出している"
+    # **確かめられないことを言う。点は削らない**（オーナー判断 2026-12-01）。
+    assert not written["cooccurrence_verified"], written
+    assert written["n_points"] == 2, written
     assert "再解析" in written["cooccurrence_note"] or "reanalyze" in written["cooccurrence_note"]
 
     # 新形式（列がある。値は空でよい）なら共起を確かめられる。
@@ -746,8 +751,12 @@ def test_old_records_without_an_icode_column_are_not_verified(tmp_path: Path) ->
     new += [record(f, 120, "HBAcceptor", "c1", icode="") for f in range(50, 100)]
     (tmp_path / "new").mkdir(parents=True, exist_ok=True)
     written = write_queries_per_mode(tmp_path / "new", {0: rows}, top_k=4, records=new)[0]
-    assert written["cooccurrence_verified"]
-    assert written["n_points"] == 1, "同時に出ない 2 点を必須にしている"
+    assert written["cooccurrence_verified"], written
+    # **確かめられるようになったことの意味は、報告が正しくなること。**
+    # 点は順位順に出し、同時に出ないことは共起の数で言う
+    # （オーナー判断 2026-12-01）。
+    assert written["n_points"] == 2, written
+    assert written["cooccurrence"]["n_frames_all_points"] == 0, written["cooccurrence"]
 
 
 def test_a_small_molecule_ligand_does_not_need_a_pdb_residue() -> None:

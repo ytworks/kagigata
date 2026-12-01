@@ -119,16 +119,17 @@ def test_uncertainty_does_not_empty_the_query() -> None:
 
 
 def test_the_query_is_not_empty_when_cooccurrence_cannot_be_checked() -> None:
-    """**共起を確かめられなくても 1 点は出す。**
+    """**共起を確かめられなくても点は出す。**
 
-    1 点だけなら共起の問いが立たない（同じ考え方が `write_queries_per_mode` の
-    `top_k if verified else 1` に既にある）。緩めたことは `report` に出る。
+    共起は点の採否ではなく**書き出した点集合に対する診断**である
+    （オーナー判断 2026-12-01）。確かめられないことは
+    `cooccurrence_support.verified` で言う。
     """
     rows = [_point(1, "c0"), _point(2, "c1")]
     report: dict[str, Any] = {}
     chosen = select_points(rows, top_k=4, cooccurrence={}, report=report)
-    assert len(chosen) == 1, f"共起が確かめられないと 0 点になった: {chosen}"
-    assert report["relaxed"], "緩めたことが記録されていない"
+    assert len(chosen) == 2, f"共起が確かめられないと点が減った: {chosen}"
+    assert report["cooccurrence_support"]["verified"] is False, report
 
 
 def test_the_report_says_how_many_qualified_and_why_the_rest_fell() -> None:
@@ -192,3 +193,79 @@ def test_a_short_constant_series_gets_a_low_bound_not_an_empty_one() -> None:
         independent_block_ns=10.0,
     )
     assert full["ci_lo"] == pytest.approx(0.7411, abs=1e-4), full
+
+
+# --------------------------------------------------------------------------
+# 上位 K 点が順位どおりに出ること（レビューの受け入れ条件）
+# --------------------------------------------------------------------------
+def _cooccurrence_for(rows: list[dict[str, Any]], frames: dict[int, int]) -> dict[Any, list[Any]]:
+    """`rank -> フレーム` の指定から共起の記録を作る。座標は点そのもの。"""
+    from kagigata.exports.cooccurrence import _row_key
+
+    return {
+        _row_key(row): [
+            ("r0", frames[int(row["rank"])], (float(row["x"]), float(row["y"]), float(row["z"])))
+        ]
+        for row in rows
+    }
+
+
+def test_the_top_k_points_come_out_in_rank_order() -> None:
+    """**上位 K 点が順位どおりに出ること。**
+
+    レビューの受け入れ条件: 件数だけを検査すると「2 位を 5 位に置き換える」
+    ケースが通る。だから**どの順位が出たか**を検査する。実測した修正前の帰結:
+
+    | 与えたフレーム | 期待 | 修正前 |
+    |---|---|---|
+    | 5 点ともフレーム 0 | 1,2,3,4 | 1,2,3,4 |
+    | 2 位だけフレーム 1 | 1,2,3,4 | **1,3,4,5** |
+    | 上位 4 点がフレーム 1,2,3,4 | 1,2,3,4 | **1** |
+    | フレーム記録なし | 1,2,3,4 | 1,2,3,4 |
+
+    共起は点の採否ではなく診断なので、**どのフレーム配置でも上位 4 点が出る**。
+    """
+    rows = [_point(rank, f"c{rank}") for rank in range(1, 6)]
+
+    def ranks(frames: dict[int, int] | None) -> list[int]:
+        table = _cooccurrence_for(rows, frames) if frames else None
+        return [int(row["rank"]) for row in select_points(rows, 4, table)]
+
+    assert ranks(dict.fromkeys(range(1, 6), 0)) == [1, 2, 3, 4]
+    assert ranks({1: 0, 2: 1, 3: 0, 4: 0, 5: 0}) == [1, 2, 3, 4], "2 位が置き換わっている"
+    assert ranks({1: 1, 2: 2, 3: 3, 4: 4, 5: 0}) == [1, 2, 3, 4], "共起で点を削っている"
+    assert ranks(None) == [1, 2, 3, 4]
+
+
+def test_the_backbone_donor_and_acceptor_of_one_residue_are_two_points() -> None:
+    """**同じ残基の主鎖 N と O は別の点。**
+
+    PPI の `ligand_feature_id` は残基単位なので、主鎖 N（Donor）と O（Acceptor）が
+    どちらも `ALA2.L:backbone` になる。レビュー指摘 — ID だけで重複を見ていたので
+    **化学も位置も違う点が消えていた**（実測で 5 点中 1,3,5 の 3 点だけ出た）。
+    """
+    rows = [
+        _point(1, "ALA2.L:backbone", pharmacophore_type="Donor", ligand_atom_names="N"),
+        _point(2, "ALA2.L:backbone", pharmacophore_type="Acceptor", ligand_atom_names="O"),
+        _point(3, "ALA1.L:backbone", pharmacophore_type="Donor", ligand_atom_names="N"),
+        _point(4, "ALA1.L:backbone", pharmacophore_type="Acceptor", ligand_atom_names="O"),
+        _point(5, "ALA3.L:backbone", pharmacophore_type="Donor", ligand_atom_names="N"),
+    ]
+    chosen = select_points(rows, 4, _cooccurrence_for(rows, dict.fromkeys(range(1, 6), 0)))
+    assert [int(row["rank"]) for row in chosen] == [1, 2, 3, 4], chosen
+
+
+def test_one_ligand_group_is_not_asked_to_sit_in_two_places() -> None:
+    """**同じ基を 2 箇所に置く条件は出さない**（この規約は残す）。
+
+    リガンドは 1 つの基を同時に 2 箇所に置けないので、そういうクエリは
+    どの分子も満たせない。点の同一性に**座標を入れてはいけない**
+    （一度入れて、この検査で捕まえた）。
+    """
+    rows = [
+        _point(1, "c0", ligand_atom_names="N1", protein_resseq=189),
+        _point(2, "c0", ligand_atom_names="N1", protein_resseq=220),
+        _point(3, "c1", ligand_atom_names="O1", protein_resseq=57),
+    ]
+    chosen = select_points(rows, 4, _cooccurrence_for(rows, dict.fromkeys(range(1, 4), 0)))
+    assert [row["ligand_feature_id"] for row in chosen] == ["c0", "c1"], chosen
