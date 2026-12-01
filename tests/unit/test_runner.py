@@ -995,8 +995,25 @@ def test_an_unchanged_input_still_passes(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # 低分子のポケットアンカー
 # --------------------------------------------------------------------------
+def _unreadable_ligand_sdf(pose: Any) -> None:
+    """読めない `ligand.sdf` を置く。
+
+    **SDF が無いことと、SDF はあるが配座が読めないことは別の失敗である。**
+    前者は配位子の化学そのものが復元できないので `_ligand_sdf_for` が止める
+    （`tests/unit/test_pose_qc.py`）。後者は化学は手元にあり、アンカーの復元だけが
+    失敗するので、アンカーを名指しして止まる。アンカーのエラー経路を固定するには
+    こちらが要る。
+    """
+    from kagigata.stages.prep_smallmol import LIGAND_SDF
+
+    (pose.system_dir / LIGAND_SDF).write_text("これは分子ではない\n", encoding="utf-8")
+
+
 def _small_molecule_pose(tmp_path: Path) -> Any:
-    """低分子のポーズ 1 つ（系のディレクトリに SDF だけがある状態）。"""
+    """低分子のポーズ 1 つ（系のディレクトリは空）。
+
+    アンカーも SDF も置かない。各テストが必要なものだけを置く。
+    """
     from kagigata.specs import LigandSpec, PoseSpec
 
     system_dir = tmp_path / "pose_0" / "system"
@@ -1043,11 +1060,16 @@ def test_a_missing_anchor_is_recovered_from_the_saved_conformer(tmp_path: Path) 
 
 
 def test_an_unrecoverable_anchor_stops_with_the_row_named(tmp_path: Path) -> None:
-    """**復元できないなら止める。** 黙って進むと座標が数 Å ずれる。"""
+    """**復元できないなら止める。** 黙って進むと座標が数 Å ずれる。
+
+    `.npy` も無く、保存した配座も読めない状態。SDF 自体は置く（無い場合は
+    化学が復元できないという**別の**失敗で止まる — `test_pose_qc.py`）。
+    """
     from kagigata.runner.failure import PipelineError
     from kagigata.runner.pipeline import _anchor_for
 
     pose = _small_molecule_pose(tmp_path)
+    _unreadable_ligand_sdf(pose)
     with pytest.raises(PipelineError, match="アンカーが無い") as caught:
         _anchor_for(pose)
     assert "tryp1" in str(caught.value), "行を名指ししていない"
@@ -1147,8 +1169,9 @@ def test_an_invalid_anchor_array_is_rejected(tmp_path: Path, name: str, array: l
 
     pose = _small_molecule_pose(tmp_path / name)
     np.save(pose.frame_dir / ANCHOR_NPY, np.array(array, dtype=float))
+    _unreadable_ligand_sdf(pose)
 
-    # 配座も無いので、名指しのエラーに統一される。
+    # 配座も読めないので、名指しのエラーに統一される。
     with pytest.raises(PipelineError, match="アンカーが無い"):
         _anchor_for(pose)
 

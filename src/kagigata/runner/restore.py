@@ -184,17 +184,41 @@ def _input_conformer_for(pose: PoseSpec) -> Any:
 
 
 def _ligand_sdf_for(pose: PoseSpec) -> Path | None:
-    """低分子の化学を持つ SDF（あれば）。
+    """低分子の化学を持つ SDF。**低分子で無ければ止める。**
 
     PPI では `None`（リガンドはタンパク質鎖で、残基テンプレートから正しく
-    復元される）。低分子では**これが無いと電荷と芳香性が失われる**。
+    復元される）。
+
+    **低分子でこれが無いなら解析を止める**（レビュー指摘の致命的なバグ）。
+    結合次数と形式電荷は部分集合 PDB から復元できないので、黙って進むと
+    **化学構造が変わったまま結果が出る**。実測 — 明示水素つきの酢酸イオンを
+    トポロジ追加・部分集合 PDB の書き出し・テンプレート読み込みに通すと
+    `CC(=O)[O-]`（電荷 −1）が `CC(O)O`（電荷 0）になり、元の `NegIonizable` と
+    `ZnBinder` が特徴候補から消え、**元の分子に無い `Donor` が生じた**。
+    同じ軌道で ARG22 とのイオン性接触 1 群が **0 群**になった。
+
+    「電荷と芳香性が失われる」ことはこの docstring に以前から書いてあったのに、
+    `None` を返して解析を続けていた。**知っていて黙って進むのが最悪である。**
     """
     from ..stages.prep_smallmol import LIGAND_SDF
 
     if pose.ligand.is_protein:
         return None
     candidate = pose.system_dir / LIGAND_SDF
-    return candidate if candidate.exists() else None
+    if candidate.exists():
+        return candidate
+    raise PipelineError(
+        ErrorCode.RESUME_STATE_MISSING,
+        f"{pose.row_id} pose {pose.pose_index}: 低分子の化学を持つ {LIGAND_SDF} が無い"
+        f"（{candidate}）。結合次数と形式電荷は部分集合 PDB から復元できないので、"
+        "このまま解析すると**別の分子**の結果が出る"
+        "（実測: 酢酸イオン `CC(=O)[O-]` が `CC(O)O` になり、"
+        "`NegIonizable` と `ZnBinder` が消えて元に無い `Donor` が生じ、"
+        "イオン性接触が 1 群から 0 群になった）",
+        "`kagigata run` で系を作り直すこと（SDF を残す前に作られた run は"
+        "そのままでは再解析できない）",
+        locus={"row": pose.row_id, "pose": pose.pose_index, "dir": str(pose.system_dir)},
+    )
 
 
 def _frame_for_subset(frame: Any, subset_topology: Path) -> Any:
