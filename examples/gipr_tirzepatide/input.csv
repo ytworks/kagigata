@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS,NOTES
+gipr_tirzepatide,examples/gipr_tirzepatide/complex.pdb,P,R,GIPR（鎖 R）- チルゼパチド（鎖 P、32 残基がモデルされている）。cryo-EM 3.08 Å、OPM の配向済み座標。G タンパク質と Nb35 は外してある。**無関係の低分子 41Y（受容体に接触、ペプチドから 9.6 Å）は力場にテンプレートが無いので落ちる** — 記録は provenance に出る。Aib2 / Aib13 は Ala に置換される。鎖 R の切断は 1 件（9.7 Å）でペプチドから 33.7 Å なので荷電末端になる
