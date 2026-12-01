@@ -410,6 +410,13 @@ group?` になる。PPI 経路ではこれが `code="unexpected"` として出�
 Phe84↔Phe24、Phe110↔Trp35。**キャップや補完原子は 1 点も入っていない**
 （構成原子が入力 PDB に実在することを要求しているため）。
 
+**kagiana がそのまま消費した**（同じ RDKit の `BaseFeatures.fdef` で）:
+
+    kagiana validate --pharmacophore kagiana_query.csv --fdef BaseFeatures.fdef ...
+      → "check": "pharmacophore/fdef", "ok": true, "errors": []
+    kagiana pharm3d --pharmacophore kagiana_query.csv ... → exit 0
+      （10 分子の試験ライブラリでは 0 件通過。4 点を満たす分子が入っていない）
+
 ## 座標系の往復（本プロダクトの中核）
 
 `tests/unit/test_input_frame.py` が実際の調製経路（PDBFixer → 溶媒化）を通して
