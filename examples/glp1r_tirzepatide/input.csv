@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS,NOTES
+glp1r_tirzepatide,examples/glp1r_tirzepatide/complex.pdb,P,R,GLP-1R（鎖 R）- チルゼパチド（鎖 P、31 残基がモデルされている）。cryo-EM 2.9 Å、OPM の配向済み座標。**G タンパク質（鎖 A/B/G）と Nb35（鎖 N）は外してある** — 界面はペプチドと受容体なので。**Aib2 と Aib13 は pdbfixer が Ala に置換する**（ff14SB に AIB のテンプレートが無い）。置換は provenance に出る。脂肪酸リンカーはこの構造にモデルされていない。鎖 R に切断が 3 件（9.6 / 14.3 / 14.6 Å）あり、**R128/R136 の切断端はペプチドから 6.9 Å** なので中性キャップ（ACE / NME）が付く

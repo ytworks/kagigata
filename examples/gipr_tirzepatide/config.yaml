@@ -1,0 +1,11 @@
+# `examples/make_example.py` が書いた。膜系の最小の設定。
+membrane:
+  # 自動判定はしないので明示する。
+  enabled: true
+  # OPM の座標は配向済み（膜法線が z、膜中心が z=0）。組み込みの推定は
+  # 7RGP で 2 手法が 17.4 度違って合意しない（実測）ので、推定させない。
+  orientation: input
+md:
+  # 設定の検証が膜 + cuPotential を拒否する（実測で膜系の平衡化が
+  # CUDA_ERROR_LAUNCH_FAILED で落ちる）。膜系は stock OpenMM で流す。
+  backend: openmm

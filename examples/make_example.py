@@ -94,8 +94,19 @@ class PpiExample:
     receptor_chains: tuple[str, ...]
     note: str
     expected: str = ""
-    #: 残す HETATM の残基名（補因子など）。既定は全部落とす。
+    #: 残す HETATM の残基名（補因子・キャップ・非標準残基）。既定は全部落とす。
+    #:
+    #: **指定しないと消える。** C 末端アミド（`NH2`）を落とすと力場が当たらず、
+    #: 非標準残基（`AIB`）を落とすとペプチドの内部に切断ができる。
     keep_hetatms: tuple[str, ...] = field(default_factory=tuple)
+    #: 座標の出所。`opm` は配向済み（膜法線が z、膜中心が z=0）。
+    #:
+    #: **膜タンパク質は OPM から取る。** 組み込みの配向推定（2 手法の合意）は
+    #: 7RGP で 17.4 度違って一致しない（実測）。合意しない配向で膜を入れると
+    #: タンパク質が貫通しないまま平衡化が進むので、配向済みの座標を渡す。
+    source: str = "rcsb"
+    #: 膜系か。`config.yaml` を書き出す。
+    membrane: bool = False
 
     @property
     def mode(self) -> str:
@@ -169,16 +180,114 @@ EXAMPLES: dict[str, SmallMoleculeExample | PpiExample] = {
         ),
         expected="Bak Leu78 / Ile81 / Ile85 の疎水サブサイト。Asp83-Arg139 の塩橋",
     ),
+    "7jqd": PpiExample(
+        name="7jqd",
+        pdb_id="7JQD",
+        ligand_chains=("B",),
+        receptor_chains=("A",),
+        # **キャップを残す。** 落とすと C 末端が COO- になり、ペプチドの
+        # 電荷が 1 変わって力場テンプレートにも当たらない。
+        keep_hetatms=("NH2",),
+        note=(
+            "PAC1R 細胞外ドメイン（鎖 A）- ペプチド拮抗薬 Peptide-43（鎖 B、"
+            "38 残基、C 末端アミド）。X 線 2.70 Å。**鎖 A は A43-A52 が未観測**で、"
+            "A42.C-A53.N が 11.66 Å 離れている（調製が鎖を分ける。切断端は"
+            "ペプチドから 18-20 Å なので荷電末端になる）。ジスルフィドは 5 本"
+            "（A34-A63 / A54-A97 / A77-A113 / B1-B5 / B14-B27）。"
+            "MD_NS と REPLICAS を空にしてあるのは、既定（100 ns x 1）で流し、"
+            "試走では --ns で上書きできるようにするため"
+        ),
+        expected=(
+            "ペプチドの N 末端側ループ（Cys1-Cys5）と ECD 溝の接触が core。"
+            "未観測の A43-A52 の領域は「接触が無い」ではなく「測れない」"
+        ),
+    ),
+    "glp1r_tirzepatide": PpiExample(
+        name="glp1r_tirzepatide",
+        pdb_id="7RGP",
+        source="opm",
+        membrane=True,
+        ligand_chains=("P",),
+        receptor_chains=("R",),
+        # **AIB を残す。** 落とすとチルゼパチドの 2 番と 13 番が欠けて
+        # ペプチドの内部に切断が 2 つできる。pdbfixer が ALA に置換する。
+        keep_hetatms=("AIB",),
+        note=(
+            "GLP-1R（鎖 R）- チルゼパチド（鎖 P、31 残基がモデルされている）。"
+            "cryo-EM 2.9 Å、OPM の配向済み座標。**G タンパク質（鎖 A/B/G）と "
+            "Nb35（鎖 N）は外してある** — 界面はペプチドと受容体なので。"
+            "**Aib2 と Aib13 は pdbfixer が Ala に置換する**（ff14SB に AIB の"
+            "テンプレートが無い）。置換は provenance に出る。"
+            "脂肪酸リンカーはこの構造にモデルされていない。"
+            "鎖 R に切断が 3 件（9.6 / 14.3 / 14.6 Å）あり、**R128/R136 の切断端は"
+            "ペプチドから 6.9 Å** なので中性キャップ（ACE / NME）が付く"
+        ),
+        expected=(
+            "ペプチド N 末端側（Tyr1-Thr5）が TM コアに入る接触が core。"
+            "Aib2 は Ala になっているので、その位置の疎水フィーチャは実物と違い得る"
+        ),
+    ),
+    "gipr_tirzepatide": PpiExample(
+        name="gipr_tirzepatide",
+        pdb_id="7RBT",
+        source="opm",
+        membrane=True,
+        ligand_chains=("P",),
+        receptor_chains=("R",),
+        keep_hetatms=("AIB",),
+        note=(
+            "GIPR（鎖 R）- チルゼパチド（鎖 P、32 残基がモデルされている）。"
+            "cryo-EM 3.08 Å、OPM の配向済み座標。G タンパク質と Nb35 は外してある。"
+            "**無関係の低分子 41Y（受容体に接触、ペプチドから 9.6 Å）は力場に"
+            "テンプレートが無いので落ちる** — 記録は provenance に出る。"
+            "Aib2 / Aib13 は Ala に置換される。鎖 R の切断は 1 件（9.7 Å）で"
+            "ペプチドから 33.7 Å なので荷電末端になる"
+        ),
+        expected=(
+            "ペプチド N 末端側（Tyr1-Thr5）が TM コアに入る接触が core。"
+            "GLP-1R 系と同じペプチドなので、両系で共通する接触は受容体選択性の"
+            "議論に使える（片方だけに出る接触が選択性の候補）"
+        ),
+    ),
+}
+
+#: 膜系の設定。**`md.backend` を openmm にする。** 設定検証が膜 + cuPotential を
+#: 拒否する（cuPotential 0.3.5 が膜系で `CUDA_ERROR_LAUNCH_FAILED (719)`）。
+#: 配向は `input` — OPM の座標は既に膜法線が z・膜中心が z=0 で、組み込みの
+#: 推定は 7RGP で 2 手法が 17.4 度違って一致しない（実測）。
+MEMBRANE_CONFIG = """\
+# `examples/make_example.py` が書いた。膜系の最小の設定。
+membrane:
+  # 自動判定はしないので明示する。
+  enabled: true
+  # OPM の座標は配向済み（膜法線が z、膜中心が z=0）。組み込みの推定は
+  # 7RGP で 2 手法が 17.4 度違って合意しない（実測）ので、推定させない。
+  orientation: input
+md:
+  # 設定の検証が膜 + cuPotential を拒否する（実測で膜系の平衡化が
+  # CUDA_ERROR_LAUNCH_FAILED で落ちる）。膜系は stock OpenMM で流す。
+  backend: openmm
+"""
+
+
+#: 座標の出所。`opm` は膜に対して配向済み（膜法線が z、膜中心が z=0）で、
+#: 膜の厚みを示す `DUM` 原子が入っている（空白の鎖 ID なので鎖の選択で落ちる）。
+SOURCES = {
+    "rcsb": "https://files.rcsb.org/download/{upper}.pdb",
+    "opm": "https://opm-assets.storage.googleapis.com/pdb/{lower}.pdb",
 }
 
 
-def fetch(pdb_id: str, destination: Path) -> Path:
+def fetch(pdb_id: str, destination: Path, source: str = "rcsb") -> Path:
     """PDB を取る。既にあれば取り直さない。"""
-    path = destination / f"{pdb_id}.pdb"
+    path = destination / f"{pdb_id}.{source}.pdb"
     if path.exists():
         return path
     destination.mkdir(parents=True, exist_ok=True)
-    url = f"https://files.rcsb.org/download/{pdb_id}.pdb"
+    template = SOURCES.get(source)
+    if template is None:
+        raise SystemExit(f"{pdb_id}: 知らない出所 {source}（{', '.join(SOURCES)}）")
+    url = template.format(upper=pdb_id.upper(), lower=pdb_id.lower())
     print(f"  取得 {url}", file=sys.stderr)
     urllib.request.urlretrieve(url, path)
     return path
@@ -287,7 +396,8 @@ def write_complex(
 def build(example: SmallMoleculeExample | PpiExample, cache: Path) -> dict[str, object]:
     """1 つの検証系の入力を作る。"""
     print(f"== {example.name}（{example.pdb_id}）", file=sys.stderr)
-    pdb_path = fetch(example.pdb_id, cache)
+    source = getattr(example, "source", "rcsb")
+    pdb_path = fetch(example.pdb_id, cache, source)
     out_dir = ROOT / example.name
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -332,7 +442,10 @@ def build(example: SmallMoleculeExample | PpiExample, cache: Path) -> dict[str, 
             "RECEPTOR_CHAINS": ",".join(example.receptor_chains),
             "NOTES": example.note,
         }
-        print(f"  複合体 {n_atoms} 原子", file=sys.stderr)
+        print(f"  複合体 {n_atoms} 原子（出所 {source}）", file=sys.stderr)
+        if example.membrane:
+            (out_dir / "config.yaml").write_text(MEMBRANE_CONFIG, encoding="utf-8")
+            print("  config.yaml を書いた（膜 + stock OpenMM + 配向は input）", file=sys.stderr)
 
     with (out_dir / "input.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(row))
