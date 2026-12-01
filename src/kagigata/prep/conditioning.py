@@ -235,6 +235,16 @@ def _min_distance(points: np.ndarray, others: np.ndarray) -> float:
     return float(np.sqrt((diff * diff).sum(axis=-1)).min())
 
 
+def _serial_field(serial: int) -> str:
+    """通し番号の 5 桁（7-11 桁目）。
+
+    **桁をあふれさせてはいけない。** 6 桁になると以降の列が全部ずれ、座標が
+    別の桁から読まれる（黙って壊れる形）。PDB の 99,999 を超える入力では
+    番号を巡回させる — CONECT を落としてあるので番号は参照されない。
+    """
+    return f"{serial % 100000:5d}"
+
+
 def _format_atom(
     serial: int,
     name: str,
@@ -244,10 +254,15 @@ def _format_atom(
     position: np.ndarray,
     element: str,
 ) -> str:
-    """ATOM 行を桁で組む（13-16 原子名、18-20 残基名、23-26 残基番号、31-54 座標）。"""
+    """ATOM 行を桁で組む（13-16 原子名、18-20 残基名、23-26 残基番号、31-54 座標）。
+
+    **キャップ専用。** 原子名は 1 文字元素（N / C / O）だけを想定して 14 桁目から
+    置く。2 文字元素（CL・ZN）は 13 桁目からでなければならないので、ここで
+    組んではいけない。
+    """
     spelled = f" {name:<3s}" if len(name) < 4 else name
     return (
-        f"ATOM  {serial:5d} {spelled} {resname:>3s} {chain:1s}{seq:4d}    "
+        f"ATOM  {_serial_field(serial)} {spelled} {resname:>3s} {chain:1s}{seq:4d}    "
         f"{position[0]:8.3f}{position[1]:8.3f}{position[2]:8.3f}"
         f"  1.00  0.00          {element:>2s}\n"
     )
@@ -438,7 +453,7 @@ def _emit(
             emit_cap("ACE", residue.chain, caps_before[index])
         for position in residue.lines:
             serial += 1
-            body.append(f"{lines[position][:6]}{serial:5d}{lines[position][11:]}")
+            body.append(f"{lines[position][:6]}{_serial_field(serial)}{lines[position][11:]}")
         if index in caps_after:
             emit_cap("NME", residue.chain, caps_after[index])
         if index in split_after:

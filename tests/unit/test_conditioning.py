@@ -216,6 +216,20 @@ def test_the_conditioned_text_renumbers_serials_from_one(tmp_path: Path) -> None
     assert "CONECT" not in result.text
 
 
+def test_serial_numbers_never_overflow_their_column() -> None:
+    """通し番号は 5 桁を超えない。
+
+    **6 桁になると以降の列が全部ずれ、座標が別の桁から読まれる。** 10 万原子を
+    超える入力は実在する（膜系の溶媒化後は 20 万原子）。
+    """
+    from kagigata.prep.conditioning import _serial_field
+
+    assert _serial_field(1) == "    1"
+    assert _serial_field(99999) == "99999"
+    assert len(_serial_field(100000)) == 5
+    assert len(_serial_field(250001)) == 5
+
+
 def test_the_record_says_what_was_done(tmp_path: Path) -> None:
     record = condition_pdb(gapped(tmp_path), Config(), site_points=FAR_AWAY).as_record()
     assert record["n_chain_breaks"] == 1
