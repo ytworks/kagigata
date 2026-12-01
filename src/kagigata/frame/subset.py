@@ -192,12 +192,29 @@ class _PbcCorrectedXTCReporter:
         #: 保存外の溶質がリガンドの近傍に入ったフレーム数と、その最大個数。
         self.unsaved_near_frames = 0
         self.unsaved_near_max = 0
+        #: 連結し直す必要がある原子（書き出す部分集合＋近傍を数える対象）。
+        #: **ここに入らない分子は触らない。** 書き出さないので座標は使われない。
+        needed = (
+            {int(index) for index in self._subset}
+            | {int(index) for index in self._ligand}
+            | {int(index) for index in self._outside}
+        )
         # 受容体 = 部分集合のうちリガンドでないもの。重心の基準にする。
         self._receptor = np.array(
             [index for index in self._subset if index not in set(self._ligand.tolist())],
             dtype=int,
         )
-        self._molecules = molecule_indices(topology)
+        # **書き出す分子だけを連結し直す。** 全分子を毎フレーム辿ると、膜系では
+        # 水 7 万分子・脂質数百分子の幅優先探索が積分より高くつく（実測: 保存を
+        # 伴う本番が 25 ns/day、保存の無い平衡化が 105 ns/day で、**4 分の 3 が
+        # 書き出し側のコスト**。GPU は 0% で遊んでいた）。書き出すのは部分集合
+        # だけなので、そこに入らない分子の座標は誰も読まない。
+        everything = molecule_indices(topology)
+        self._molecules = [
+            members for members in everything if any(int(index) in needed for index in members)
+        ]
+        #: 触らなかった分子の数（診断。**無視したことを数えておく**）。
+        self.untouched_molecules = len(everything) - len(self._molecules)
         # **結合グラフも持つ。** 連結を原子の並び順でやると、PDB の行を
         # 入れ替えただけで共有結合が箱をまたいだまま書き出される。
         self._adjacency = bond_graph(topology)
@@ -241,9 +258,11 @@ class _PbcCorrectedXTCReporter:
             if near:
                 self.unsaved_near_frames += 1
                 self.unsaved_near_max = max(self.unsaved_near_max, near)
+        # **時刻は渡された state から取る。** `context.getState()` をもう一度
+        # 呼ぶと、フレームごとに余分な GPU 同期が入る。
         self._writer.write(
             fixed[self._subset].astype(np.float32),
-            time=simulation.context.getState().getTime().value_in_unit(unit.picosecond),
+            time=state.getTime().value_in_unit(unit.picosecond),
             box=box.astype(np.float32),
         )
 
