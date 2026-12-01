@@ -407,9 +407,7 @@ def test_a_chain_break_is_reported_before_the_md(tmp_path: Path) -> None:
     gapped = tmp_path / "gapped.pdb"
     gapped.write_text("".join(lines) + "END\n", encoding="utf-8")
 
-    report = validate_file(
-        write_csv(tmp_path / "in.csv", [ppi_row(PDB=str(gapped))]), "ppi"
-    )
+    report = validate_file(write_csv(tmp_path / "in.csv", [ppi_row(PDB=str(gapped))]), "ppi")
     assert report.ok, "切断は拒否ではなく警告"
     issue = next(i for i in report.warnings if "切れている" in i.message)
     assert "B:SER9" in issue.message and "B:ALA14" in issue.message
