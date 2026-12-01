@@ -29,6 +29,7 @@ OpenMM は分子ごとに箱の中へ畳む。**別々の分子は独立に畳�
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -158,11 +159,44 @@ _NEIGHBOUR_SHIFTS: np.ndarray = np.array(
 )
 
 
+def _closest_approach(right: np.ndarray) -> Callable[[np.ndarray], float]:
+    """`right` への最接近距離を測る道具を返す。**木は 1 度だけ作る。**
+
+    素朴な全対は `(n_left, n_right, 3)` の配列を作る。成分がポケット周辺だけの
+    頃は小さかったが、**タンパク質を全部保存するようにしたら 1 フレーム
+    29.5 秒になった**（実測、222k 原子の膜系。成分 6,700 原子 × 隣接 27 像 ×
+    Prim の反復で、1 回の呼び出しが 400 MB 超の一時配列を作る）。その間 GPU は
+    0% で、**本番が積分ではなく像選びで律速していた**。
+
+    KD 木は同じ答えを返す（厳密な最近傍）。`scipy` が無ければ素朴な計算に
+    落ちる（答えは同じ。遅いだけ）。
+    """
+    if len(right) == 0:
+        return lambda _left: float("inf")
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:  # pragma: no cover - scipy は MDAnalysis が連れてくる
+
+        def naive(left: np.ndarray) -> float:
+            if len(left) == 0:
+                return float("inf")
+            return float(np.min(np.linalg.norm(left[:, None, :] - right[None, :, :], axis=-1)))
+
+        return naive
+
+    tree = cKDTree(right)
+
+    def query(left: np.ndarray) -> float:
+        if len(left) == 0:
+            return float("inf")
+        return float(tree.query(left, k=1)[0].min())
+
+    return query
+
+
 def _nearest_distance(left: np.ndarray, right: np.ndarray) -> float:
-    """2 つの原子群の最接近距離。"""
-    if len(left) == 0 or len(right) == 0:
-        return float("inf")
-    return float(np.min(np.linalg.norm(left[:, None, :] - right[None, :, :], axis=-1)))
+    """2 つの原子群の最接近距離。1 回だけ測るとき用。"""
+    return _closest_approach(right)(left)
 
 
 def image_components_near(
@@ -204,9 +238,10 @@ def image_components_near(
         reference_atoms = fixed[anchors]
         best_shift = None
         best_distance = float("inf")
+        approach = _closest_approach(reference_atoms)
         for shift in _NEIGHBOUR_SHIFTS:
             candidate = fixed[members] - shift @ box
-            distance = _nearest_distance(candidate, reference_atoms)
+            distance = approach(candidate)
             if distance < best_distance - 1e-9:
                 best_distance, best_shift = distance, shift
         if best_shift is not None and np.any(best_shift != 0):
@@ -288,13 +323,17 @@ def _place_by_closest_contact(
     while pending:
         best = (float("inf"), 0, None)  # (距離, 候補の添字, シフト)
         anchors = fixed[np.concatenate(placed)]
+        # **木は置いた側に対して 1 度だけ作る。** 27 像 × 未配置の成分ぶん
+        # 作り直すと、作る費用が測る費用を超える。
+        approach = _closest_approach(anchors)
+        anchor_centre = anchors.mean(axis=0)
         for order, members in enumerate(pending):
             # まず重心で寄せる（何箱離れていても戻る）。その近傍 27 像を見る。
             centre = fixed[members].mean(axis=0)
-            coarse = np.round((centre - anchors.mean(axis=0)) @ inverse) @ box
+            coarse = np.round((centre - anchor_centre) @ inverse) @ box
             for shift in _NEIGHBOUR_SHIFTS:
                 candidate = fixed[members] - coarse - shift @ box
-                distance = _nearest_distance(candidate, anchors)
+                distance = approach(candidate)
                 if distance < best[0] - 1e-9:
                     best = (distance, order, coarse + shift @ box)
         _distance, order, shift = best

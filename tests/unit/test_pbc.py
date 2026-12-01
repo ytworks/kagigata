@@ -401,3 +401,30 @@ def test_the_reporter_only_unwraps_the_molecules_it_writes() -> None:
     assert np.array_equal(everything[subset], filtered[subset]), "絞り込みで書き出す座標が変わった"
     # 触らなかった分子は（当然）元のまま。
     assert not np.array_equal(everything[4:], filtered[4:])
+
+
+def test_the_kd_tree_gives_the_same_closest_approach_as_the_full_pair_loop() -> None:
+    """**KD 木に替えても答えが変わらないこと。**
+
+    `_closest_approach` は像選び（Prim の順序）の中で何百回も呼ばれるので、
+    素朴な全対（`(n_left, n_right, 3)` の一時配列）ではタンパク質を全部保存した
+    系で **1 フレーム 29.5 秒**かかった（実測、222k 原子の膜系。その間 GPU は
+    0% で、本番が積分ではなく像選びで律速していた）。KD 木で 32 倍速くなり、
+    実際のフレームで座標は完全一致した（最大差 0.0）。
+
+    ここで守るのは速さではなく**同じ答えであること**。距離が変われば選ぶ像が
+    変わり、界面が壊れる。
+    """
+    from kagigata.frame.pbc import _closest_approach
+
+    generator = np.random.default_rng(20261201)
+    for _trial in range(5):
+        left = generator.uniform(-3.0, 3.0, size=(40, 3))
+        right = generator.uniform(-3.0, 3.0, size=(55, 3))
+        expected = float(np.min(np.linalg.norm(left[:, None, :] - right[None, :, :], axis=-1)))
+        assert _closest_approach(right)(left) == pytest.approx(expected, abs=1e-12)
+
+    # 空の側は無限（置く相手がいない）。
+    empty = np.zeros((0, 3))
+    assert _closest_approach(empty)(np.zeros((3, 3))) == float("inf")
+    assert _closest_approach(np.zeros((3, 3)))(empty) == float("inf")
