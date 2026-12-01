@@ -243,21 +243,37 @@ def test_quality_without_a_thickness_does_not_claim_a_verdict() -> None:
 
 
 # --------------------------------------------------------------------------
-# 5. cuPotential は膜系で落ちる（実測）
+# 5. cuPotential と膜バロスタット
 # --------------------------------------------------------------------------
-def test_membrane_with_cupotential_is_refused() -> None:
-    """**実測で落ちる組み合わせを設定の段で拒否すること。**
+def test_membrane_with_cupotential_is_allowed() -> None:
+    """**膜系でも cuPotential を使う。** 拒否していたのは広すぎた。
 
-    cuPotential 0.3.5 は膜系（35,208 原子、POPC 108 残基）の平衡化の最初の段で
-    `CUDA_ERROR_LAUNCH_FAILED (719)` を出して落ちた（プラグイン自身が
-    「カーネルが死んだ」と報告する）。同じ系が stock OpenMM では完走する。
-
-    35,000 原子の系を組んで GPU を掴んでから落ちるより、設定を読んだ時点で
-    言うほうがよい。
+    落ちていたのはプラグインの半等方バロスタットで、非結合力ではない。
+    隣の cuFEP は `make_membrane_barostat` を基底クラスに 1 つだけ持ち、
+    「always the stock OpenMM class」と書いてある。同じ方式にしたところ、
+    グリコフォリン A の膜系（POPC、2 レプリカ）が cuPotential で完走した
+    （1 レプリカ 25.7 秒、`backend: cupotential` を記録）。
     """
-    with pytest.raises(ValueError, match="cupotential") as caught:
-        Config.model_validate({"membrane": {"enabled": True}, "md": {"backend": "cupotential"}})
-    assert "openmm" in str(caught.value), "対処法（stock に替える）を示していない"
+    config = Config.model_validate(
+        {"membrane": {"enabled": True}, "md": {"backend": "cupotential"}}
+    )
+    assert config.membrane.enabled is True
+    assert config.md.backend == "cupotential"
+
+
+def test_the_membrane_barostat_is_always_the_stock_class() -> None:
+    """膜バロスタットは**プラグインが持っていても stock を使う**。
+
+    ここが落ちると、膜系が平衡化の最初の段で
+    `CUDA_ERROR_LAUNCH_FAILED (719)` に戻る（実測で踏んだ症状）。
+    """
+    import openmm as mm
+    from openmm import unit
+
+    from kagigata.engines.backend import CuPotential
+
+    barostat = CuPotential().make_membrane_barostat(1.0 * unit.bar, 300.0 * unit.kelvin, 25, 7)
+    assert type(barostat) is mm.MonteCarloMembraneBarostat, "プラグインのバロスタットに戻っている"
 
 
 def test_membrane_with_stock_openmm_is_allowed() -> None:

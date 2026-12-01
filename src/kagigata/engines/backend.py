@@ -289,16 +289,17 @@ class CuPotential:
     def make_membrane_barostat(
         self, pressure: Any, temperature: Any, frequency: int = 25, seed: int = 0
     ) -> Any:
-        """膜バロスタット。プラグインが持たなければ stock に落ちる。
+        """膜バロスタットは**常に stock のものを使う**。
+
+        プラグインが持っていても使わない。実測で cuPotential 0.3.5 の膜系が
+        平衡化の最初の段で `CUDA_ERROR_LAUNCH_FAILED (719)` を出して落ちており、
+        半等方のバロスタットだけ stock に戻すのが隣の cuFEP の方式である
+        （あちらは `make_membrane_barostat` を基底クラスに 1 つだけ持ち、
+        「always the stock OpenMM class」と書いてある）。
 
         落としてよいのは、バロスタットの移動は MD の速度を支配しないため
         （支配するのは非結合力で、そちらはプラグインが受け持つ）。
         """
-        plugin = self._plugin()
-        if hasattr(plugin, "MonteCarloMembraneBarostat"):
-            return plugin.MonteCarloMembraneBarostat(
-                pressure, temperature, int(frequency), int(seed)
-            )
         return StockOpenMM(precision=self.precision).make_membrane_barostat(
             pressure, temperature, frequency, seed
         )
