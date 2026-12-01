@@ -404,6 +404,31 @@ def terminated_residue_indices(lines: Sequence[str], residues: Sequence[SourceRe
     return found
 
 
+def modres_parents(lines: Sequence[str]) -> dict[str, str]:
+    """入力の `MODRES` が宣言した「修飾残基 → 標準の親残基」。
+
+    **PDB は部位ごとに親残基を宣言できる**（wwPDB の `MODRES`）。pdbfixer の
+    固定の置換表（144 件）に無い残基でも、入力がこう書いていれば標準残基に
+    直せる。実測 — `MODRES ... MLI A 1 ILE` と宣言した入力を素の PDBFixer に
+    渡すと `findNonstandardResidues()` が `('MLI', 'ILE')` を返す。
+
+    レビュー指摘: 残基名が固定の表に無いと**その前に落としていた**ので、
+    PDBFixer が MODRES を読む機会が無かった（実測で `MLI` が消えた）。
+
+    桁は wwPDB の仕様（1-6 記録名 / 13-15 修飾残基名 / 25-27 標準の親残基名）。
+    親の名前が空、または修飾残基名と同じ行は無視する。
+    """
+    parents: dict[str, str] = {}
+    for line in lines:
+        if not line.startswith("MODRES"):
+            continue
+        name = line[12:15].strip().upper()
+        parent = line[24:27].strip().upper()
+        if name and parent and name != parent:
+            parents[name] = parent
+    return parents
+
+
 def keepable_residue_names(
     keep_waters: bool, cofactor_resnames: Sequence[str] = ()
 ) -> frozenset[str]:
@@ -525,6 +550,7 @@ __all__ = [
     "StructureReadError",
     "count_atoms_in_box",
     "count_interface_contacts",
+    "modres_parents",
     "read_structure",
     "terminated_residue_indices",
     "titratable_near",

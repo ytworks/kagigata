@@ -25,13 +25,12 @@ import pytest
 
 from kagigata.config.schema import Config
 from kagigata.prep import conditioning
+from kagigata.prep.caps import NME_N_ANGLE, NME_N_BOND, dihedral, place_atom
 from kagigata.prep.conditioning import (
     condition_pdb,
-    dihedral,
     find_chain_breaks,
     keepable_residue_names,
     parse_residues,
-    place_atom,
 )
 
 DATA = Path(__file__).parent.parent / "data"
@@ -99,8 +98,8 @@ def test_the_geometry_helper_reproduces_a_real_peptide_nitrogen() -> None:
             left.atoms["N"],
             left.atoms["CA"],
             left.atoms["C"],
-            conditioning.NME_N_BOND,
-            conditioning.NME_N_ANGLE,
+            NME_N_BOND,
+            NME_N_ANGLE,
             dihedral(left.atoms["N"], left.atoms["CA"], left.atoms["C"], left.atoms["O"]) + 180.0,
         )
         worst = max(worst, float(np.linalg.norm(placed - right.atoms["N"])))
@@ -305,8 +304,8 @@ def test_a_c_terminal_amide_cap_survives_and_the_force_field_accepts_it(tmp_path
         last["N"],
         last["CA"],
         last["C"],
-        conditioning.NME_N_BOND,
-        conditioning.NME_N_ANGLE,
+        NME_N_BOND,
+        NME_N_ANGLE,
         dihedral(last["N"], last["CA"], last["C"], last["O"]) + 180.0,
     )
     lines.append(
@@ -715,3 +714,75 @@ def test_a_conect_to_a_dropped_atom_is_not_written(tmp_path: Path) -> None:
     assert not [line for line in result.text.splitlines() if line.startswith("CONECT")], (
         "落とした原子を指す CONECT が書かれている"
     )
+
+
+def test_a_modres_declared_parent_keeps_the_residue(tmp_path: Path) -> None:
+    """**入力の `MODRES` が宣言した親残基を使う。**
+
+    pdbfixer の固定の置換表（144 件）に無い修飾残基でも、入力が標準の親を
+    `MODRES` で書いていれば `replaceNonstandardResidues` が直せる。
+    実測 — 素の PDBFixer は `MODRES ... MLI A 1 ILE` から
+    `('MLI', 'ILE')` を返す。
+
+    レビュー指摘の退行テスト。修正前は名前が表に無いと**その前に落としていた**
+    ので、PDBFixer が `MODRES` を読む機会が無かった（実測で `MLI` が消え、
+    `findNonstandardResidues()` が空になった）。
+    """
+    import io
+
+    from pdbfixer import PDBFixer
+
+    from kagigata.prep.conditioning import condition_pdb
+
+    ile = {
+        "N": (0.0, 0.0, 0.0),
+        "CA": (1.45, 0.0, 0.0),
+        "C": (2.0, 1.4, 0.0),
+        "O": (1.3, 2.4, 0.0),
+        "CB": (2.1, -1.2, 0.0),
+        "CG1": (3.6, -1.2, 0.0),
+        "CG2": (1.6, -2.4, 0.0),
+        "CD1": (4.2, -2.5, 0.0),
+    }
+    gly = {"N": (3.3, 1.45, 0.0), "CA": (4.0, 2.7, 0.0), "C": (5.5, 2.5, 0.0), "O": (6.1, 1.5, 0.0)}
+    lines = ["MODRES 1ABC MLI A    1  ILE  MODIFIED ISOLEUCINE\n"]
+    serial = 0
+    for resname, atoms, seq in (("MLI", ile, 1), ("GLY", gly, 2)):
+        for name, (x, y, z) in atoms.items():
+            serial += 1
+            lines.append(
+                f"ATOM  {serial:5d} {name:<4s} {resname} A{seq:4d}    "
+                f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {name[0]:>2s}\n"
+            )
+    source = tmp_path / "modres.pdb"
+    source.write_text("".join(lines) + "END\n")
+
+    result = condition_pdb(source, Config(), site_chains=("A",))
+    record = result.as_record()
+    assert "MLI" not in record["removed_residues"], f"MODRES の残基が落ちた: {record}"
+    assert record["modres_parents"] == {"MLI": "ILE"}, record
+
+    fixer = PDBFixer(pdbfile=io.StringIO(result.text))
+    assert [residue.name for residue in fixer.topology.residues()] == ["MLI", "GLY"]
+    fixer.findNonstandardResidues()
+    assert [(residue.name, new) for residue, new in fixer.nonstandardResidues] == [("MLI", "ILE")]
+
+
+def test_a_residue_with_no_declared_parent_is_still_dropped(tmp_path: Path) -> None:
+    """`MODRES` が無い未知の残基は従来どおり落とす。
+
+    力場に渡せない結晶リガンドを残すと `createSystem` がテンプレート照合で
+    落ちる。残す根拠は**入力の宣言**だけである。
+    """
+    from kagigata.prep.conditioning import condition_pdb
+
+    source = tmp_path / "unknown.pdb"
+    source.write_text(
+        "ATOM      1  N   GLY A   1       0.000   0.000   0.000  1.00  0.00           N\n"
+        "ATOM      2  CA  GLY A   1       1.450   0.000   0.000  1.00  0.00           C\n"
+        "HETATM    3  C1  41Y A   2       8.000   0.000   0.000  1.00  0.00           C\n"
+        "END\n"
+    )
+    record = condition_pdb(source, Config(), site_chains=("A",)).as_record()
+    assert record["removed_residues"] == {"41Y": 1}, record
+    assert record["modres_parents"] == {}, record

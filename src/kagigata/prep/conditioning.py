@@ -46,29 +46,15 @@ from ..inputs.structure import (
     SourceResidue,
     find_chain_breaks,
     keepable_residue_names,
+    modres_parents,
     parse_residues,
     terminated_residue_indices,
 )
+from .caps import ACE_TORSIONS, ace_atoms, nme_atoms
 
 #: 置いたキャップの重原子がこの距離（Å）以内に既存の重原子を持つなら、
 #: キャップを置かずに荷電末端へ落とす。**推測して黙って原子を重ねない。**
 CAP_CLASH_A: Final = 1.5
-
-#: ACE の向き（下流残基の φ に相当するねじれ）の候補（度）。
-#: 本当の φ は未観測なので決められない。衝突が最も少ない向きを選ぶ。
-ACE_TORSIONS: Final[tuple[int, ...]] = tuple(range(-180, 180, 30))
-
-#: キャップの内部座標（結合長 Å・結合角 度）。ff14SB の平衡値。
-NME_N_BOND: Final = 1.329
-NME_N_ANGLE: Final = 116.2
-NME_CH3_BOND: Final = 1.449
-NME_CH3_ANGLE: Final = 121.9
-ACE_C_BOND: Final = 1.335
-ACE_C_ANGLE: Final = 121.7
-ACE_CH3_BOND: Final = 1.508
-ACE_CH3_ANGLE: Final = 116.6
-ACE_O_BOND: Final = 1.229
-ACE_O_ANGLE: Final = 122.9
 
 #: キャップに使える残基番号の上限。これを超えたら採番を諦める。
 MAX_CAP_SEQUENCE: Final = 9000
@@ -147,12 +133,17 @@ class Conditioned:
     #: 切断端の処置も変わるので、同じ設定で計算したことにならない。
     thresholds: dict[str, float] = field(default_factory=dict)
 
+    #: 入力の `MODRES` が宣言した「修飾残基 → 標準の親残基」。**固定の置換表に
+    #: 無い残基を残す根拠**なので記録する（何を親として扱ったかを読み手に渡す）。
+    modres_parents: dict[str, str] = field(default_factory=dict)
+
     def as_record(self) -> dict[str, Any]:
         return {
             "thresholds": dict(self.thresholds),
             "chain_breaks": [item.as_record() for item in self.breaks],
             "n_chain_breaks": len(self.breaks),
             "removed_residues": dict(sorted(self.removed.items())),
+            "modres_parents": dict(sorted(self.modres_parents.items())),
             "caps_kept": list(self.caps_kept),
             "caps_added": list(self.caps_added),
             "n_models_in_input": self.n_models,
@@ -162,78 +153,6 @@ class Conditioned:
                 "キャップの原子は入力 PDB に無いので参照座標には使えない"
             ),
         }
-
-
-def place_atom(
-    a: np.ndarray,
-    b: np.ndarray,
-    c: np.ndarray,
-    bond: float,
-    angle_deg: float,
-    torsion_deg: float,
-) -> np.ndarray:
-    """`a-b-c` に続く原子 `d` を内部座標から置く（NeRF）。
-
-    `bond` は `c-d`、`angle_deg` は `b-c-d`、`torsion_deg` は二面角 `a-b-c-d`。
-    """
-    bc_hat = (c - b) / np.linalg.norm(c - b)
-    normal = np.cross(b - a, bc_hat)
-    length = np.linalg.norm(normal)
-    if length < 1e-8:
-        raise ValueError("a-b-c が一直線なので向きが決まらない")
-    normal = normal / length
-    in_plane = np.cross(normal, bc_hat)
-    angle, torsion = math.radians(angle_deg), math.radians(torsion_deg)
-    return c + (
-        -bond * math.cos(angle) * bc_hat
-        + bond * math.sin(angle) * math.cos(torsion) * in_plane
-        + bond * math.sin(angle) * math.sin(torsion) * normal
-    )
-
-
-def dihedral(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> float:
-    """二面角 `a-b-c-d`（度）。"""
-    b1_hat = (c - b) / np.linalg.norm(c - b)
-    v = (a - b) - np.dot(a - b, b1_hat) * b1_hat
-    w = (d - c) - np.dot(d - c, b1_hat) * b1_hat
-    return math.degrees(math.atan2(float(np.dot(np.cross(b1_hat, v), w)), float(np.dot(v, w))))
-
-
-def nme_atoms(residue: SourceResidue) -> dict[str, np.ndarray] | None:
-    """`residue` の C 末端側に置く NME の重原子。置けなければ None。
-
-    N は**本来の次残基の N と同じ sp2 位置**に置く（O の二面角から 180 度回す）。
-    CH3 はトランスアミドで決まるので、向きの自由度は無い。
-    """
-    try:
-        n, ca, c, o = (residue.atoms[name] for name in ("N", "CA", "C", "O"))
-    except KeyError:
-        return None
-    try:
-        amide = place_atom(n, ca, c, NME_N_BOND, NME_N_ANGLE, dihedral(n, ca, c, o) + 180.0)
-        methyl = place_atom(ca, c, amide, NME_CH3_BOND, NME_CH3_ANGLE, 180.0)
-    except ValueError:
-        return None
-    return {"N": amide, "CH3": methyl}
-
-
-def ace_atoms(residue: SourceResidue, torsion_deg: float) -> dict[str, np.ndarray] | None:
-    """`residue` の N 末端側に置く ACE の重原子。置けなければ None。
-
-    `torsion_deg` は下流残基の φ に相当する向き（未観測なので候補から選ぶ）。
-    O と CH3 はトランスペプチドの平面で決まる。
-    """
-    try:
-        n, ca, c = (residue.atoms[name] for name in ("N", "CA", "C"))
-    except KeyError:
-        return None
-    try:
-        carbonyl = place_atom(c, ca, n, ACE_C_BOND, ACE_C_ANGLE, torsion_deg)
-        methyl = place_atom(ca, n, carbonyl, ACE_CH3_BOND, ACE_CH3_ANGLE, 180.0)
-        oxygen = place_atom(ca, n, carbonyl, ACE_O_BOND, ACE_O_ANGLE, 0.0)
-    except ValueError:
-        return None
-    return {"CH3": methyl, "C": carbonyl, "O": oxygen}
 
 
 def _min_distance(points: np.ndarray, others: np.ndarray) -> float:
@@ -313,6 +232,16 @@ def condition_pdb(
     lines = Path(pdb_path).read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
     residues, n_models = parse_residues(lines)
     keepable = keepable_residue_names(config.prep.keep_waters, cofactor_resnames)
+
+    # **入力が `MODRES` で宣言した親残基を使う。** pdbfixer の固定の置換表に
+    # 無い修飾残基でも、入力が標準の親を書いていれば
+    # `replaceNonstandardResidues` が直せる。
+    #
+    # レビュー指摘: 以前は表に無い名前をここで落としていたので、**PDBFixer が
+    # MODRES を読む機会が無かった**。実測 — `MODRES ... MLI A 1 ILE` の入力で、
+    # 素の PDBFixer は `('MLI', 'ILE')` を返すのに、整形後は残基ごと消えていた。
+    declared_parents = modres_parents(lines)
+    keepable = keepable | frozenset(declared_parents)
 
     removed: dict[str, int] = {}
     kept: list[SourceResidue] = []
@@ -417,6 +346,7 @@ def condition_pdb(
             "chain_break_a": float(config.prep.chain_break_a),
             "cap_breaks_within_a": float(config.prep.cap_breaks_within_a),
         },
+        modres_parents=dict(declared_parents),
     )
 
 
@@ -573,18 +503,13 @@ def _conect_lines(lines: Sequence[str], renumbered: dict[int, int]) -> list[str]
 
 
 __all__ = [
-    "ACE_TORSIONS",
     "CAP_CLASH_A",
     "CAP_RESIDUES",
     "ChainBreak",
     "Conditioned",
     "SourceResidue",
-    "ace_atoms",
     "condition_pdb",
-    "dihedral",
     "find_chain_breaks",
     "keepable_residue_names",
-    "nme_atoms",
     "parse_residues",
-    "place_atom",
 ]
