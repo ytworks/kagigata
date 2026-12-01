@@ -188,7 +188,8 @@ def test_a_declared_cofactor_is_kept(tmp_path: Path) -> None:
     """`COFACTOR` 列は救済策として実装されている（以前はヒントだけだった）。"""
     result = condition_pdb(WITH_METAL, Config(), cofactor_resnames=("ZN",))
     assert result.removed == {}
-    assert "ZN" in keepable_residue_names(Config(), ("ZN",))
+    assert "ZN" in keepable_residue_names(keep_waters=False, cofactor_resnames=("ZN",))
+    assert "ZN" not in keepable_residue_names(keep_waters=False)
 
 
 def test_the_split_keeps_the_chain_id(tmp_path: Path) -> None:

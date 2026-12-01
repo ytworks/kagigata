@@ -38,13 +38,13 @@ from typing import Any, Final
 import numpy as np
 
 from ..config.schema import Config
-from ..inputs.structure import WATER_RESIDUES
-from .orient import AMINO_ACIDS
-
-#: キャップ残基。**落とすと力場に当たらない。** `NH2` は PDB の綴り、`NHE` は
-#: Amber の綴りで、ff14SB は結合シグネチャで照合するのでどちらでも `NHE`
-#: テンプレートに当たる（実測: `NH2`（N, HN1, HN2）が通る）。
-CAP_RESIDUES: Final[frozenset[str]] = frozenset({"NH2", "NHE", "ACE", "NME"})
+from ..inputs.structure import (
+    CAP_RESIDUES,
+    SourceResidue,
+    find_chain_breaks,
+    keepable_residue_names,
+    parse_residues,
+)
 
 #: 置いたキャップの重原子がこの距離（Å）以内に既存の重原子を持つなら、
 #: キャップを置かずに荷電末端へ落とす。**推測して黙って原子を重ねない。**
@@ -86,30 +86,6 @@ _COORDINATE_RECORDS: Final[tuple[str, ...]] = (
     "MODEL ",
     "ENDMDL",
 )
-
-
-@dataclass
-class SourceResidue:
-    """入力 PDB の 1 残基。行の位置と重原子の座標を持つ。"""
-
-    chain: str
-    seq: int
-    icode: str
-    name: str
-    #: この残基の座標行の添字（入力の順序のまま）。
-    lines: list[int] = field(default_factory=list)
-    #: 重原子の名前 → 座標（Å）。同じ名前が複数あれば最初のもの（altloc A）。
-    atoms: dict[str, np.ndarray] = field(default_factory=dict)
-
-    @property
-    def label(self) -> str:
-        return f"{self.chain}:{self.name}{self.seq}{self.icode.strip()}"
-
-    def heavy(self) -> np.ndarray:
-        """重原子の座標（n, 3）。"""
-        if not self.atoms:
-            return np.zeros((0, 3))
-        return np.asarray(list(self.atoms.values()), dtype=float)
 
 
 @dataclass(frozen=True)
@@ -177,102 +153,6 @@ class Conditioned:
                 "キャップの原子は入力 PDB に無いので参照座標には使えない"
             ),
         }
-
-
-def _is_hydrogen(name: str, element: str) -> bool:
-    """原子名・元素欄から水素を判定する（`frame/inputframe.py` と同じ規則）。"""
-    if element:
-        return element.upper() == "H"
-    stripped = name.strip()
-    return bool(stripped) and (stripped[0] == "H" or stripped[0].isdigit())
-
-
-def parse_residues(lines: Sequence[str]) -> tuple[list[SourceResidue], int]:
-    """座標行を残基に束ねる。**先頭モデルだけ**を読む。
-
-    返すのは `(残基の並び, 入力に入っていた MODEL の数)`。並びは入力の行順で、
-    これは OpenMM が `createStandardBonds` で結合を張る順序と同じ。
-    """
-    n_models = sum(1 for line in lines if line.startswith("MODEL "))
-    residues: list[SourceResidue] = []
-    index: dict[tuple[str, int, str], SourceResidue] = {}
-    for position, line in enumerate(lines):
-        if line.startswith("ENDMDL"):
-            break
-        if not line.startswith(("ATOM  ", "HETATM")):
-            continue
-        try:
-            seq = int(line[22:26])
-        except ValueError:
-            continue
-        name = line[17:20].strip()
-        key = (line[21], seq, line[26])
-        residue = index.get(key)
-        if residue is None or residue.name != name:
-            residue = SourceResidue(chain=line[21], seq=seq, icode=line[26], name=name)
-            index[key] = residue
-            residues.append(residue)
-        residue.lines.append(position)
-        atom_name = line[12:16].strip()
-        element = line[76:78].strip() if len(line) >= 78 else ""
-        if not _is_hydrogen(atom_name, element) and atom_name not in residue.atoms:
-            try:
-                residue.atoms[atom_name] = np.array(
-                    [float(line[30:38]), float(line[38:46]), float(line[46:54])], dtype=float
-                )
-            except ValueError:
-                continue
-    return residues, max(1, n_models)
-
-
-def keepable_residue_names(config: Config, cofactor_resnames: Sequence[str]) -> frozenset[str]:
-    """力場まで到達させる残基名。
-
-    **pdbfixer 自身の表を使う。** `removeHeterogens` が残すのは標準の
-    タンパク質・DNA・RNA 残基だけなので、同じ表を引けば従来の挙動を保てる。
-    置換表（`MSE→MET` など 144 件）の残基も残す — `replaceNonstandardResidues`
-    が標準名に直すので落としてはいけない（**チルゼパチドの `AIB` がこれ**）。
-    """
-    from pdbfixer.pdbfixer import (  # pdbfixer 1.12
-        dnaResidues,
-        proteinResidues,
-        rnaResidues,
-        substitutions,
-    )
-
-    names = set(proteinResidues) | set(dnaResidues) | set(rnaResidues)
-    names |= set(substitutions)
-    names |= set(AMINO_ACIDS)
-    names |= set(CAP_RESIDUES)
-    names |= {name.strip().upper() for name in cofactor_resnames if name.strip()}
-    if config.prep.keep_waters:
-        names |= set(WATER_RESIDUES)
-    return frozenset(names)
-
-
-def find_chain_breaks(
-    residues: Sequence[SourceResidue], threshold_a: float
-) -> list[tuple[int, int, float]]:
-    """連続残基の C(i)–N(i+1) 距離が閾値を超える箇所。
-
-    **番号の飛びでは判定しない。** 7RBT の「411→501」は切断ではなくリガンド
-    `41Y` の残基番号で、番号で判定すると誤検出する。逆に番号が連続していても
-    座標が離れていることがある。見るのは距離だけ。
-
-    `C` と `N` の両方を持つ残基の対だけを見るので、核酸や遊離分子は対象外。
-    """
-    found: list[tuple[int, int, float]] = []
-    for position in range(len(residues) - 1):
-        left, right = residues[position], residues[position + 1]
-        if left.chain != right.chain:
-            continue
-        carbon, nitrogen = left.atoms.get("C"), right.atoms.get("N")
-        if carbon is None or nitrogen is None:
-            continue
-        distance = float(np.linalg.norm(carbon - nitrogen))
-        if distance > threshold_a:
-            found.append((position, position + 1, distance))
-    return found
 
 
 def place_atom(
@@ -408,7 +288,7 @@ def condition_pdb(
     """
     lines = Path(pdb_path).read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
     residues, n_models = parse_residues(lines)
-    keepable = keepable_residue_names(config, cofactor_resnames)
+    keepable = keepable_residue_names(config.prep.keep_waters, cofactor_resnames)
 
     removed: dict[str, int] = {}
     kept: list[SourceResidue] = []
