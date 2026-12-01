@@ -306,20 +306,23 @@ scripts/in_docker.sh --gpus 6,7 kagigata --format json \
 **陽性対照は修正後も保った**（3 本すべてで見えているので母数を正しても落ちない）。
 つまりこの修正で初めて、陽性と陰性が占有率で分かれるようになった。
 
-## 新しい標的 2 系（2026-12-01）— 膜タンパク質・未観測の欠損・非天然残基
+## 新しい標的 3 系（2026-12-01）— 膜タンパク質・未観測の欠損・キャップ・非天然残基
 
-**この 2 系を通そうとして、調製と平衡化に 3 つの欠陥が見つかった。** 既存 5 系が
-一度も持っていなかった入力の表現（未観測の内部ループ、非天然残基、配向が要る
-膜タンパク質、部分的にしかモデルされていない側鎖）が含まれるため。
+**この 3 系を通そうとして、調製と平衡化に 4 つの欠陥が見つかった。** 既存 5 系が
+一度も持っていなかった入力の表現（未観測の内部ループ、C 末端アミドキャップ、
+非天然残基、配向が要る膜タンパク質、部分的にしかモデルされていない側鎖）が
+含まれるため。
 
 | 系 | 入力 | 受容体 / リガンド |
 |---|---|---|
+| PAC1R | 7JQD（X 線 2.70 Å） | 鎖 A = PAC1R ECD / 鎖 B = Peptide-43（38 残基、**C 末端アミド**） |
 | GLP-1R | 7RGP（cryo-EM 2.9 Å、**OPM 配向版**） | 鎖 R = GLP-1R / 鎖 P = チルゼパチド（31 残基モデル） |
 | GIPR | 7RBT（cryo-EM 3.08 Å、**OPM 配向版**） | 鎖 R = GIPR / 鎖 P = チルゼパチド（32 残基モデル） |
 
 再現:
 
-    python examples/make_example.py glp1r_tirzepatide gipr_tirzepatide
+    python examples/make_example.py 7jqd glp1r_tirzepatide gipr_tirzepatide
+    kagigata run --mode ppi --input examples/7jqd/input.csv --output runs/7jqd --gpu-ids 0
     kagigata run --mode ppi --input examples/glp1r_tirzepatide/input.csv \
         --config examples/glp1r_tirzepatide/config.yaml --output runs/glp1r --gpu-ids 0
 
@@ -353,8 +356,12 @@ pdbfixer の `proteinResidues` は標準 20 残基だけなので、`removeHeter
 capping group?` で、PPI 経路ではこれが `code="unexpected"` になっていた。
 
 修正後はキャップが残り、ff14SB が**結合シグネチャ**で `NHE` テンプレートに
-当てる（新しい力場 XML は要らない）。`tests/unit/test_conditioning.py` が
-在リポジトリのフィクスチャにキャップを足して固定している。
+当てる（新しい力場 XML は要らない）。実測（7JQD、C 末端アミドを持つ 38 残基
+ペプチド）: キャップを落とすと `createSystem` が上のエラーで落ち、残すと
+1,901 原子の系が通る。キャップの N は鎖 A から **9.83 Å** で接触を作らないので、
+この系では出力に影響しないが、**落とすとペプチドの電荷が 1 変わる**。
+`tests/unit/test_conditioning.py` が在リポジトリのフィクスチャにキャップを
+足して固定している。
 
 ### 見つけた欠陥 3（NaN）— 平衡化の拘束が最小化前の座標を参照していた
 
@@ -378,6 +385,7 @@ capping group?` で、PPI 経路ではこれが `code="unexpected"` になって
 
 | 系 | 切断 | リガンドからの距離 | 処置 |
 |---|---|---|---|
+| 7JQD | A42 / A53（A43–A52 が未観測、11.66 Å） | 18.7 Å | 荷電末端 |
 | 7RGP | R56 / R61 | 21.3 Å | 荷電末端 |
 | 7RGP | **R128 / R136** | **6.9 Å** | **中性キャップ（ACE / NME）** |
 | 7RGP | R339 / R344 | 35.8 Å | 荷電末端 |
@@ -424,10 +432,43 @@ capping group?` で、PPI 経路ではこれが `code="unexpected"` になって
 あって、新しい接触を当てる検査ではない。未観測の領域（下記）の接触は、そもそも
 基準に入れられない。
 
-### 残る限界（この 2 系について）
+### 結果: 7JQD（試走 2 ns × 1 レプリカ）
 
-- **未観測の領域の接触は測れない。** 7RGP の 3 箇所、7RBT の 1 箇所。
-  「接触が無い」ではない
+| | |
+|---|---|
+| 終了 | **exit 0**、259 秒（MD 208 秒）、22,541 原子 |
+| 出力 | 77 行、**検索点 4 点**、共起検証あり（43/200 フレームで 4 点同時成立） |
+| ティア | core 0 — **2 ns では CI が出ない**（n_eff < 10）ので設計どおり |
+| `frame_verdict` | AMBER |
+| 調製の記録 | 切断 1 件（荷電末端）、キャップ 1 個保持、**ジスルフィド 5 本**、置換 0、建てた未観測残基 0 |
+| 切断端 | MD 後も **13.66 Å** で開いたまま（修正前は最小化だけで 1.34 Å） |
+
+固定した期待値 4 件は**すべて見つかった**（2 ns なので core ではなく supporting）:
+
+| 期待（構造から固定） | 実測 |
+|---|---|
+| Phe7 の疎水・芳香（Tyr109 / Phe110 の箱） | rank 1、`Hydrophobic`、占有率 **1.0** |
+| Asp12 – Ser23 OG の H 結合 | rank 2、`HBAcceptor`、占有率 **1.0** |
+| Trp35 – Phe110 の芳香接触 | rank 5、`Hydrophobic`、占有率 **1.0** |
+| Arg8 – Asp24 側鎖のイオン性接触 | rank 22、`Cationic`、占有率 **0.755** |
+
+検索クエリ 4 点（`query_map.csv`）: Tyr109↔Phe7、Ser23 OG↔Asp12 OD1、
+Phe84↔Phe24、Phe110↔Trp35。**キャップや補完原子は 1 点も入っていない**
+（構成原子が入力 PDB に実在することを要求しているため）。
+
+**kagiana がそのまま消費した**（同じ RDKit の `BaseFeatures.fdef` で）:
+
+    kagiana validate --pharmacophore kagiana_query.csv --fdef BaseFeatures.fdef ...
+      → "check": "pharmacophore/fdef", "ok": true, "errors": []
+    kagiana pharm3d --pharmacophore kagiana_query.csv ... → exit 0
+
+**この結果は軌道の保存範囲を変える前のものである**（当時はリガンドから 10 Å。
+いまはタンパク質とリガンド全部）。数値を更新するには流し直しが要る。
+
+### 残る限界（3 系について）
+
+- **未観測の領域の接触は測れない。** 7JQD の A43–A52、7RGP の 3 箇所、
+  7RBT の 1 箇所。「接触が無い」ではない
 - **チルゼパチドは 2 箇所で Ala に置換されている**（Aib2 / Aib13。ff14SB に AIB の
   テンプレートが無く、pdbfixer の置換表が倒す）。Aib2 は TM コアの深部にあるので、
   その位置の疎水フィーチャは実物と違い得る。置換は provenance に出る
