@@ -236,6 +236,70 @@ def _points_note(selection: dict[str, Any], *, top_k: int, empty_reason: str) ->
     return "。".join(parts)
 
 
+def _verification_of(
+    cooccurrence: dict[Any, Any] | None, selection: dict[str, Any]
+) -> tuple[bool, list[str]]:
+    """**書き出した点を照合できたか**と、記録に無かった点の名前。
+
+    レビュー指摘: 判定が「共起の表を作れたか」だけだったので、
+    **選んだ点の記録が無くても `cooccurrence_verified=true`** になっていた。
+    実測 — 3 点のうち 1 点の記録を抜くと
+
+        cooccurrence_verified: true
+        cooccurrence.n_frames_all_points: 0
+        cooccurrence_note: （空）
+
+    になり、「照合して、一度も同時に成立しなかった」場合と**出力が同じ形**に
+    なる。前者は「確かめた結果」、後者は「確かめられていない」で、クエリを
+    読む側の判断が変わる。`select_points` 自身は
+    `verified=False, reason="記録に無い点がある", missing=[…]` と正しく
+    返していたので、その判定を使う。
+    """
+    if cooccurrence is None:
+        return False, []
+    support = selection.get("cooccurrence_support") or {}
+    missing = [str(name) for name in (support.get("missing") or ())]
+    return bool(support.get("verified")), missing
+
+
+def _cooccurrence_note(*, verified: bool, has_table: bool, missing: list[str]) -> str:
+    """共起を確かめられなかったときに、**何が足りないか**を言う。
+
+    以前の文は「必須点は 1 点に留める」と書いていたが、**点は順位どおりに
+    上位 K 点出すようになっている**（オーナー判断 2026-12-01、共起は診断）。
+    文だけが古い状態で残っていた（レビュー指摘）。
+    """
+    if verified:
+        return ""
+    if not has_table:
+        return (
+            "フレーム記録が結合モードか残基の挿入コードを持たない、"
+            "または成果物が帰属を直す前の解析版なので、"
+            "点が同時に成立していたかを確かめられない。"
+            "点は順位どおりに出しているが、kagiana は全点一致を要求するので"
+            "同時に成立しない点が含まれているかもしれない。"
+            "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
+        )
+    named = "、".join(missing) if missing else "（名前が取れない点）"
+    return (
+        f"書き出した点のうち {len(missing)} 点がフレーム記録に無いので、"
+        f"同時に成立していたかを確かめられない（{named}）。"
+        "**「確かめて 0 フレームだった」ではない。**"
+        "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
+    )
+
+
+def _report_with_missing(report: dict[str, Any], missing: list[str]) -> dict[str, Any]:
+    """共起の報告に、**記録に無かった点の名前**を添える。
+
+    `n_frames_all_points` は記録に無い点を空集合として扱うので、そのままでは
+    「照合して一度も同時に成立しなかった」と見分けが付かない。
+    """
+    if not missing:
+        return report
+    return {**report, "missing_points": list(missing), "verified": False}
+
+
 def write_queries_per_mode(
     exports_dir: Any,
     rows_by_pose: dict[int, list[dict[str, Any]]],
@@ -286,7 +350,8 @@ def write_queries_per_mode(
             and _version_is_recent(analysis_version or str(ANALYSIS_VERSION))
         ):
             cooccurrence = cooccurrence_from_records(records, f"pose_{pose_index}")
-        verified = cooccurrence is not None
+        # `verified` は書き出した点を照合したあとに決める（`_verification_of`）。
+        # **表が作れたことと、選んだ点を照合できたことは別である。**
         # **共起を確かめられないなら、複数の必須点を出さない。**
         #
         # レビュー指摘 [P1]: 旧形式（ポーズ列や挿入コード列が無い記録）でも
@@ -316,6 +381,8 @@ def write_queries_per_mode(
             icode_trusted=recent,
             report=selection,
         )
+        # **選んだ点を照合できたかで判定する**（レビュー指摘）。
+        verified, missing = _verification_of(cooccurrence, selection)
         written.append(
             {
                 "path": str(path),
@@ -339,36 +406,35 @@ def write_queries_per_mode(
                         else _empty_reason(unverifiable_old=unverifiable_old, recent=recent)
                     ),
                 ),
-                # 未検証のときは**何が足りないか**を言う（黙って 1 点にしない）。
-                "cooccurrence_note": (
-                    ""
-                    if verified
-                    else (
-                        "フレーム記録が結合モードか残基の挿入コードを持たない、"
-                        "または成果物が帰属を直す前の解析版なので、"
-                        "点が同時に成立していたかを確かめられない。必須点は 1 点に"
-                        "留める。複数点のクエリには "
-                        "`kagigata analyze --output <dir> --reanalyze` で記録を"
-                        "作り直すこと"
-                    )
+                # 未検証のときは**何が足りないか**を言う。
+                "cooccurrence_note": _cooccurrence_note(
+                    verified=verified, has_table=cooccurrence is not None, missing=missing
                 ),
                 # **どれだけ共起したかも出す。** レビュー指摘: 同時出現が
                 # 1/1,000 でも 500/1,000 でも同じ「2 必須点・確認済み」に
                 # 見えていた。希少な配座と繰り返し出た配座を区別できるように、
                 # 組み合わせの run 別共起率と支持する独立 run 数を併記する。
-                "cooccurrence": _cooccurrence_report(
-                    cooccurrence,
-                    select_points(
-                        rows,
-                        top_k,
+                #
+                # **表が作れたなら、点の 1 つが記録に無くても数は出す。**
+                # 測れた分を捨てない（オーナーの要求仕様）。記録に無かった点は
+                # `missing_points` に名前で出すので、「照合して 0 フレーム」と
+                # 「照合できていない」を機械が区別できる。
+                "cooccurrence": _report_with_missing(
+                    _cooccurrence_report(
                         cooccurrence,
-                        input_atoms=input_atoms,
-                        icode_trusted=recent,
+                        select_points(
+                            rows,
+                            top_k,
+                            cooccurrence,
+                            input_atoms=input_atoms,
+                            icode_trusted=recent,
+                        ),
+                        records,
+                        f"pose_{pose_index}",
                     ),
-                    records,
-                    f"pose_{pose_index}",
+                    missing,
                 )
-                if verified
+                if cooccurrence is not None
                 else None,
             }
         )

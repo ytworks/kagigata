@@ -1778,3 +1778,131 @@ def test_a_replica_that_saved_the_residue_still_proves_the_rebuilt_atom(tmp_path
     for order, label in (([v1, v2], "v1→v2"), ([v2, v1], "v2→v1")):
         found = rebuilt_for(order)
         assert found == expected, f"{label}: {sorted(found)}"
+
+
+def test_a_point_missing_from_the_records_is_not_called_verified(tmp_path: Path) -> None:
+    """**退行テスト。選んだ点の記録が無くても「検証済み」にしていた。**
+
+    レビュー指摘 C。判定が「共起の表を作れたか」だけだったので、
+    書き出した点の記録が 1 つも無くても `cooccurrence_verified=true` に
+    なった。実測（3 点のうち 1 点の記録を抜く）—
+
+        cooccurrence_verified: true
+        cooccurrence.n_frames_all_points: 0
+        cooccurrence_note: （空）
+
+    これは「照合して、一度も同時に成立しなかった」場合と**出力が同じ形**で
+    ある。前者は確かめた結果、後者は確かめていない。`select_points` 自身は
+    `verified=False, missing=[…]` と正しく返していたのに、上の層が捨てていた。
+
+    **測れた数は出す。** 表が作れたなら共起の数は出し、記録に無かった点は
+    `missing_points` に名前で出す（オーナーの要求仕様: 結果を空にしない）。
+    """
+    from kagigata.exports.kagiana_query import write_queries_per_mode
+
+    def record(frame: int, resseq: int, interaction: str, feature: str, x: float) -> dict:
+        return {
+            "run_id": "rep0",
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "R",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "LEU",
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": True,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "CB",
+            "ligand_atoms": "N1",
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    def row(rank: int, kind: str, interaction: str, feature: str, resseq: int, x: float) -> dict:
+        return {
+            "pharmacophore_type": kind,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "rank": rank,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": f"R{resseq}-{interaction}-{feature}-s0",
+            "interaction_type": interaction,
+            "protein_chain": "R",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "LEU",
+            "ligand_feature_id": feature,
+            "ligand_atom_names": "N1",
+            "binding_mode_id": "pose_0",
+            "subsite_index": "0",
+        }
+
+    rows = [
+        row(1, "Donor", "HBDonor", "c0", 113, 0.0),
+        row(2, "Acceptor", "HBAcceptor", "c1", 120, 5.0),
+        # 3 点目は**記録に無い**。
+        row(3, "Aromatic", "PiStacking", "c2", 150, 9.0),
+    ]
+    records = [record(f, 113, "HBDonor", "c0", 0.0) for f in range(50)]
+    records += [record(f, 120, "HBAcceptor", "c1", 5.0) for f in range(50)]
+
+    written = write_queries_per_mode(tmp_path, {0: rows}, top_k=4, records=records)[0]
+    assert written["n_points"] == 3, "点を削ってはいけない"
+    assert not written["cooccurrence_verified"], "記録に無い点があるのに検証済みにしている"
+    assert "R150-PiStacking-c2-s0" in written["cooccurrence_note"], written["cooccurrence_note"]
+    # 測れた数は出ている（空にしない）。
+    report = written["cooccurrence"]
+    assert report is not None and report["n_points"] == 3, report
+    assert report["missing_points"] == ["R150-PiStacking-c2-s0"], report
+
+
+def test_the_unverified_note_does_not_claim_a_single_point(tmp_path: Path) -> None:
+    """**退行テスト。文だけが古く、書いていることと違っていた。**
+
+    レビュー指摘 D。共起を確かめられないときの説明が「必須点は 1 点に留める」と
+    言い続けていたが、点は**順位どおりに上位 K 点**出すようになっている
+    （オーナー判断 2026-12-01。共起は点を捨てる根拠ではなく診断）。
+    実測では 4 点書き出しながらこの文が付いていた。
+    """
+    from kagigata.exports.kagiana_query import write_queries_per_mode
+
+    def row(rank: int, kind: str, interaction: str, feature: str, x: float) -> dict:
+        return {
+            "pharmacophore_type": kind,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "rank": rank,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": f"i{rank}",
+            "interaction_type": interaction,
+            "protein_chain": "R",
+            "protein_resseq": 100 + rank,
+            "protein_icode": "",
+            "protein_resname": "LEU",
+            "ligand_feature_id": feature,
+            "ligand_atom_names": "N1",
+            "binding_mode_id": "pose_0",
+            "subsite_index": "0",
+        }
+
+    rows = [row(index, "Donor", "HBDonor", f"c{index}", float(index)) for index in range(1, 5)]
+    # 記録を渡さない = 共起の表が作れない（未検証）。
+    written = write_queries_per_mode(tmp_path, {0: rows}, top_k=4, records=None)[0]
+    assert not written["cooccurrence_verified"]
+    assert written["n_points"] == 4, "点は順位どおりに出す"
+    note = written["cooccurrence_note"]
+    assert "1 点に" not in note, f"書いていることと違う説明が残っている: {note}"
+    assert "順位どおり" in note, note
+    assert "reanalyze" in note, note
