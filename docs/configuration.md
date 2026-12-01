@@ -49,8 +49,6 @@ md:
   equilibration_ns: 1.1
   hmr_solute_only: true
   independent_equilibration: true
-  keep_all_solute: false
-  keep_cutoff_a: 10.0
   ns: 100.0
   padding_a: 10.0
   replicas: 1
@@ -71,6 +69,8 @@ output:
   keep: analysis
   pymol_script: true
 prep:
+  cap_breaks_within_a: 10.0
+  chain_break_a: 2.0
   keep_waters: false
   ligand_forcefield: openff
   ph: 7.4
@@ -127,14 +127,12 @@ seed: 0
 
 | 項目 | 既定 | 根拠 |
 |---|---|---|
-| `backend` | cupotential | **実測で stock の約 2.4 倍**（実タンパク質系）。無い環境では stock に落ちる。**膜系では使えない**（下記） |
+| `backend` | cupotential | **実測で stock の約 2.4 倍**（実タンパク質系）。無い環境では stock に落ちる。**膜系でも使える**（膜バロスタットだけ stock。下記） |
 | `ns` | 100.0 | 1 run の長さ。20 ns では**ループ・側鎖の再配置を分解できない**。実測スループット（cuPotential、49k 原子で 3300 ns/day）なら 1 GPU で約 45 分 |
 | `replicas` | 1 | **1 ポーズあたりの**レプリカ数。既定 1 はオーナーの判断で、予算をレプリカ数ではなく 1 本の長さに寄せたもの。`top_n` で増えるのはポーズなので、ここが 1 だと**どの結合仮説も軌道が 1 本**になる。**`reproducibility` が独立な軌道間の一致ではなくなる**ので `analysis.reproducibility_blocks` が時間ブロックで代用し、`reproducibility_basis` 列に `time_blocks` と出る。`sigma_between_run` は**計算できない（空のまま）**。2 以上にすれば全部本来の意味に戻る |
 | `equilibration_ns` | 1.1 | 平衡化の合計。`stages/md.py` の `EQUILIBRATION_STAGES`（拘束 10 → 2 → 0 kcal/mol/Å² を 0.1 / 0.4 / 0.6 ns）に比例配分される。既定はその段の合計そのもので、**設定を足す前と同じ挙動**（単体テストで縛っている）。膜があるときは代わりに `membrane.equilibration_ns` を使う。**設定にした理由**: 以前は固定値で抜け道が膜の経路だけだった。4 fs 刻みで 275,000 ステップ相当なので、短い本番だけ試したいテストが平衡化の全額を払っていた（実測で 1 件が単体スイートの 97% を占めた） |
 | `independent_equilibration` | true | **共有平衡化から分岐させてはいけない。** 分岐させると再現性指標が同語反復に膨れる |
 | `save_interval_ps` | 10.0 | 占有率の精度は独立サンプル数で決まるので 20 ps でも足りるが、**寿命とイベント数の分解能は保存間隔が床になる**。部分集合化で 10 ps でも 1 run 約 30 MB |
-| `keep_cutoff_a` | 10.0 | 保存するのはリガンド＋ポケット 10 Å 以内の残基**全体**。ProLIF は 6 Å しか要らないが、広いカットオフでの再解析のための余白 |
-| `keep_all_solute` | false | 範囲は**調製時の距離**で決まるので、あとからポケットに入る残基は解析に存在しない（実測: 調製時 12 Å の残基が次のフレームで 3 Å でも、10 Å 保存では両方欠落）。可動部を持つ系では有効にする。ディスクは約 35 倍。無効のままでも、保存外の溶質が近づいたフレーム数を `md_result.json` に記録するので「接触なし」と「保存しなかった」は区別できる |
 | `hmr_solute_only` | true | **HMR を水に適用してはいけない。** 水の再配向が約 1.5 倍遅くなり、水媒介解析が壊れる |
 
 ### `membrane` — 脂質二重膜（既定で無効）
@@ -146,10 +144,23 @@ seed: 0
 | `equilibration_ns` | 10.0 | 脂質の再配列は遅く、短いと膜の面積が落ち着かないまま本番に入る。水系の 1 ns では足りない |
 | `exclude_lipid_interactions` | true | 脂質はリガンドの周りに大量にあり、設計の制約にならない接触で順位付けが埋まる |
 
-**`md.backend: cupotential` と組み合わせられない。** 実測で cuPotential 0.3.5 が
-膜系（35,208 原子、POPC 108 残基）の平衡化の最初の段で
-`CUDA_ERROR_LAUNCH_FAILED (719)` を出して落ちた。同じ系が stock OpenMM では完走する。
-設定の検証が拒否する。
+**膜系でも `md.backend: cupotential` を使う。** 以前は組み合わせを拒否していたが、
+落ちていたのは**プラグインの半等方バロスタット**で、非結合力ではなかった。
+`make_membrane_barostat` が常に stock の `MonteCarloMembraneBarostat` を返すように
+したところ、膜系がプラグインで完走する（グリコフォリン A の POPC 系で 1 レプリカ
+25.7 秒）。隣の cuFEP も同じ方式で、基底クラスに「always the stock OpenMM class」と
+書いてある。**膜そのものはプラグインが受け持たないが、系の大半（タンパク質・水・
+脂質の非結合力）は受け持つ。**
+
+### `prep` — 受容体・配位子の準備
+
+| 項目 | 既定 | 根拠 |
+|---|---|---|
+| `ph` | 7.4 | PDBFixer のプロトン化 pH。**これは結果ではなく仮定である。** His の誤りやリガンドのタウトマーの誤りは Donor と Acceptor を反転させ、他のあらゆる誤差源を支配する。採用した値と滴定可能な結合サイト残基は provenance と出力列に出る |
+| `keep_waters` | false | 結晶水を保持するか。軌道のディスクが約 10 倍になる |
+| `ligand_forcefield` | openff | 配位子の力場。失敗時は gaff2 に落ちる。PPI では使わない |
+| `chain_break_a` | 2.0 | 連続残基の C(i)–N(i+1) 距離がこれを超えたら**鎖の切断**とみなし、鎖を分けて終端処理する。**この検査が無いと黙って間違う**: OpenMM の `createStandardBonds` は同じ鎖の連続残基を距離を見ずに繋ぐので、未観測のループを跨いでペプチド結合が張られる（在リポジトリのフィクスチャで 6.22 Å、初期 PE 6.39e+04 kJ/mol）。それでも `createSystem` は成功し、最小化で両断片が **1.34 Å** まで引き寄せられる — 折りたたみを縫い合わせた受容体で MD が走り、エラーは一度も出ない（検出して分割すれば同じ最小化のあとも 2.88 Å で開いたまま）。既定 2.0 Å の根拠は、実在のペプチド結合が 1.33 Å、実測した切断が 9.6–14.6 Å で、試した構造で誤検出 0 だったこと。**番号の飛びでは判定しない** — 7RBT の「411→501」は切断ではなくリガンドの残基番号で、番号で判定すると誤検出する |
+| `cap_breaks_within_a` | 10.0 | 切断端がリガンド・結合部位からこの距離以内なら**中性キャップ**（ACE / NME）を置き、超えていれば荷電末端（OXT / NH3+）にする。**荷電末端を結合ポケットの隣に置くと偽の `Anionic` / `Cationic` が出る**ので距離で分ける（実測で GPCR の切断端はペプチドから 6.9 Å に来る一方、別の切断は 21–36 Å と遠い）。既定 10 Å の根拠は、ProLIF の最長カットオフが約 6 Å で、100 ns の側鎖・ループの動きに余裕を見ること。0 にすると常に荷電末端。**キャップの原子は入力 PDB に無い**ので参照座標には使えず、置いた場所は provenance の `prep.conditioning.caps_added` に出る。既存原子と 1.5 Å 以内で重なるときはキャップを置かず荷電末端に落ちる（`cap_fallback_clash`） |
 
 ### `analysis` — 相互作用の検出
 
