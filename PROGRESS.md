@@ -914,6 +914,25 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
 直し: `-e PYTHONPATH=/work/src` を追加。イメージが持つのは科学スタックの版であって
 製品コードではない、というのが本来の意図。
 
+## 棄却の概念を外した（2026-12-01、オーナー判断）
+
+**棄却という概念は製品に無い。** 品質管理は測るだけで、行は必ず重要順に出す。
+100 ns の通しで barnase（界面は保持・後半 RMSD 1.60 Å・接触ゼロ 0%）と陰性対照が
+出力 0 行・`no_stable_pose` になったため。計画 §14 の陰性対照の合格条件は
+「低占有率・低再現性で core が出ないこと」= 行が出ることで、0 行ではない。
+
+- `qc.*` の 3 閾値は**報告のみ**。超えたら `flags` に `pose_drifted`
+- 測定値を列に出す: `ligand_rmsd_from_start_a` / `ligand_rmsd_second_half_a` /
+  `box_excursion_a` / `zero_contact_fraction`（その行に寄与した run の最悪値）
+- 列 `n_runs_qc_pass` → `n_runs_analysed`
+- `no_stable_pose` は品質管理では使わない（ドッキングでポーズが出ない／軌道が無い、だけ）
+
+**計画に無かった副産物が 2 つあった**（計画に書き足した）: `query_map.csv`
+（検索点の出どころ。`pharmacophores.csv` 上位 K 行の写し）と
+`frames_coverage.json`（記録と軌道の突き合わせ。`gc` が使う）。
+逆に計画にあって出していないものが 3 つ: `pharmacophore.json` /
+`pharmacophore.pdb` / `qc.md`。
+
 ## 次にやること
 
 1. **新しい既定（上位 4 ポーズ・各 1 レプリカ・100 ns）で検証系を通し直す。**

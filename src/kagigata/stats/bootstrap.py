@@ -350,7 +350,7 @@ def occupancy_with_ci_by_run(
     `ci_basis` で正直に言うほうが、出さないより情報量が多い。
 
     返り値には `n_runs`（実 run 数）と `n_time_blocks`（物理時間ブロック数）を
-    **別に**入れる。1 本の軌道に `n_runs_qc_pass=3` と出す誤解を避けるため。
+    **別に**入れる。1 本の軌道に `n_runs_analysed=3` と出す誤解を避けるため。
     """
     usable = {name: np.asarray(series, dtype=float) for name, series in series_by_run.items()}
     usable = {name: series for name, series in usable.items() if series.size}

@@ -1,16 +1,12 @@
-"""ポーズの品質管理。**設定にあるのに読む経路が無かった。**
+"""ポーズの挙動を測る。**判定はしない。**
 
-レビュー指摘 [P1] `stages/analyze.py:505`: `qc.max_ligand_rmsd_a` /
-`qc.box_margin_a` / `qc.max_zero_contact_fraction` は設定にあるのに、
-**どこからも読まれていなかった**。完全に離脱した軌道も `n_runs_qc_pass` の母数に
-入り、**結合中の相互作用の占有率を静かに引き下げていた**。
+棄却という概念は無い（計画 §5、オーナー判断 2026-12-01）。run を落とすと、その
+run で起きていたことが出力から消え、読み手には「相互作用が無かった」と区別が
+付かない。だから**測った値を全部出し、行は必ず出す**。
 
-計画 §5 が挙げる 2 つの壊れ方をどちらも止める必要がある:
-
-(a)「リガンドが出て行く前の 2 ns」から自信満々の core ティア表が作られる
-(b) 非結合 run を黙って落とすと見かけの合意が水増しされる
-
-(a) は棄却で、(b) は**母数を残すこと**で止める。
+ここで固定するのは測定そのもの: 投入ポーズ基準と後半基準の RMSD が別の量で
+あること、対称等価の入れ替えで膨らまないこと、ボックス逸脱が出ること、
+閾値を超えた基準が `exceeded` に名前で残ること（**行を消す根拠ではない**）。
 """
 
 from __future__ import annotations
@@ -21,12 +17,10 @@ import numpy as np
 import pytest
 
 from kagigata.analysis.pose_qc import (
-    RunVerdict,
     centre_excursion,
-    judge_run,
     ligand_rmsd_from_start,
     ligand_rmsd_second_half,
-    summarise,
+    measure_run,
 )
 from kagigata.config.schema import Config
 
@@ -37,65 +31,57 @@ def _positions(n_frames: int, drift_a: float) -> np.ndarray:
     return np.stack([np.array([[value, 0.0, 0.0]]) for value in steps])
 
 
-def test_a_run_that_leaves_the_pocket_is_rejected() -> None:
-    """**離脱した run を棄却すること。** 放置すると残りの占有率を引き下げる。"""
-    config = Config()
-    verdict = judge_run(
+def test_a_run_that_leaves_the_pocket_is_measured_not_dropped() -> None:
+    """**離脱した run も測って返すだけ。** 落とさない（計画 §5）。"""
+    measurement = measure_run(
         "rep0",
         ligand_positions=_positions(100, drift_a=40.0),
         zero_contact_fraction=0.0,
-        config=config,
+        config=Config(),
     )
-    assert verdict.passed is False
-    assert any("RMSD" in reason for reason in verdict.reasons), verdict.reasons
-    assert "ligand_rmsd_second_half_a" in verdict.measured
+    assert measurement.measured["ligand_rmsd_second_half_a"] > 4.0
+    # 超えた基準は記録に残る。**行を消す根拠ではない。**
+    assert any("RMSD" in item for item in measurement.exceeded), measurement.exceeded
+    assert not hasattr(measurement, "passed"), "判定が残っている"
 
 
-def test_a_stable_run_passes() -> None:
-    """動いていない run は通ること（偽の棄却をしない）。"""
-    verdict = judge_run(
+def test_a_stable_run_has_nothing_to_report() -> None:
+    """動いていない run では `exceeded` が空になること。"""
+    measurement = measure_run(
         "rep0",
         ligand_positions=_positions(100, drift_a=0.1),
         zero_contact_fraction=0.0,
         config=Config(),
     )
-    assert verdict.passed is True, verdict.reasons
+    assert measurement.exceeded == (), measurement.exceeded
 
 
-def test_too_many_contactless_frames_is_rejected() -> None:
-    """**接触ゼロのフレームが多い run を棄却する。**
-
-    放置すると、その run の相互作用が「本当に存在しない」として扱われ、
-    全占有率を静かに引き下げる。
-    """
-    verdict = judge_run(
+def test_the_contactless_fraction_is_measured() -> None:
+    """接触ゼロの割合が測って出ること。"""
+    measurement = measure_run(
         "rep0",
         ligand_positions=_positions(100, drift_a=0.1),
         zero_contact_fraction=0.5,
         config=Config(),
     )
-    assert verdict.passed is False
-    assert any("接触ゼロ" in reason for reason in verdict.reasons), verdict.reasons
+    assert measurement.measured["zero_contact_fraction"] == pytest.approx(0.5)
+    assert any("接触ゼロ" in item for item in measurement.exceeded), measurement.exceeded
 
 
 def test_all_criteria_are_measured_even_after_the_first_violation() -> None:
-    """**最初の違反で止めない。** どの基準でどれだけ外れたかを記録に残す。
-
-    「RMSD で落ちた」だけでは、接触ゼロも同時に起きていたのか分からない。
-    """
-    verdict = judge_run(
+    """**最初の超過で止めない。** どの基準でどれだけ外れたかを全部残す。"""
+    measurement = measure_run(
         "rep0",
         ligand_positions=_positions(100, drift_a=40.0),
         zero_contact_fraction=0.9,
         config=Config(),
     )
-    # 接触ゼロ・投入ポーズからのずれ・後半の落ち着き、の 3 件が出る。
-    assert len(verdict.reasons) == 3, verdict.reasons
+    assert len(measurement.exceeded) == 3, measurement.exceeded
     assert {
         "zero_contact_fraction",
         "ligand_rmsd_from_start_a",
         "ligand_rmsd_second_half_a",
-    } <= set(verdict.measured)
+    } <= set(measurement.measured)
 
 
 def test_the_second_half_reference_is_the_second_half() -> None:
@@ -122,26 +108,6 @@ def test_leaving_the_box_is_detected() -> None:
     assert centre_excursion(outside, centre, edges) == pytest.approx(10.0)
 
 
-def test_the_rejection_rate_keeps_the_denominator() -> None:
-    """**棄却を黙って母数から外さない。**
-
-    外すと「見かけの合意が水増しされる」（計画 §5）。3 本投入して 1 本棄却したら、
-    母数 3・通過 2・離脱率 1/3 が全部出ること。
-    """
-    summary = summarise(
-        [
-            RunVerdict("r0", passed=True),
-            RunVerdict("r1", passed=True),
-            RunVerdict("r2", passed=False, reasons=("出て行った",)),
-        ]
-    )
-    assert summary["n_runs_submitted"] == 3
-    assert summary["n_runs_qc_pass"] == 2
-    assert summary["n_runs_rejected"] == 1
-    assert summary["rejection_fraction"] == pytest.approx(1 / 3, abs=1e-4)
-    assert any(not entry["passed"] for entry in summary["verdicts"]), "理由が残っていない"
-
-
 def test_a_run_that_moves_to_another_site_and_settles_is_rejected() -> None:
     """**退行テスト。別の場所へ 12 Å 動いて安定した run が 0 Å で合格していた。**
 
@@ -164,12 +130,11 @@ def test_a_run_that_moves_to_another_site_and_settles_is_rejected() -> None:
     # 投入ポーズ基準では 12 Å 動いている。
     assert ligand_rmsd_from_start(positions) == pytest.approx(12.0, abs=1e-6)
 
-    verdict = judge_run(
+    measurement = measure_run(
         "rep0", ligand_positions=positions, zero_contact_fraction=0.0, config=config
     )
-    assert verdict.passed is False, "別のサイトへ移った run が合格している"
-    assert any("投入ポーズ" in reason for reason in verdict.reasons), verdict.reasons
-    assert verdict.measured["ligand_rmsd_from_start_a"] == pytest.approx(12.0, abs=1e-4)
+    assert measurement.measured["ligand_rmsd_from_start_a"] == pytest.approx(12.0, abs=1e-4)
+    assert any("投入ポーズ" in item for item in measurement.exceeded), measurement.exceeded
 
 
 def test_the_box_check_runs_in_the_production_path() -> None:
@@ -201,8 +166,7 @@ def test_the_box_check_runs_in_the_production_path() -> None:
         "ボックスの検査を通っていない（設定にあるのに効かない）"
     )
     assert result["measured"]["box_excursion_a"] == pytest.approx(25.0)
-    assert result["passed"] is False
-    assert any("ボックス" in reason for reason in result["reasons"]), result["reasons"]
+    assert any("ボックス" in item for item in result["exceeded"]), result["exceeded"]
 
 
 def test_a_flipped_symmetric_group_does_not_fail_qc() -> None:
@@ -244,19 +208,18 @@ def test_a_move_during_equilibration_is_caught(tmp_path: Path) -> None:
     # 投入ポーズ基準では 12 Å。
     assert ligand_rmsd_from_start(positions, submitted=submitted) == pytest.approx(12.0, abs=1e-6)
 
-    verdict = judge_run(
+    measurement = measure_run(
         "rep0",
         ligand_positions=positions,
         zero_contact_fraction=0.0,
         config=Config(),
         submitted_positions=submitted,
     )
-    assert verdict.passed is False, "平衡化中に 12 Å 動いた run が合格している"
-    assert verdict.measured["rmsd_reference"] == "submitted_pose"
-    assert verdict.measured["ligand_rmsd_from_start_a"] == pytest.approx(12.0, abs=1e-4)
+    assert measurement.measured["rmsd_reference"] == "submitted_pose"
+    assert measurement.measured["ligand_rmsd_from_start_a"] == pytest.approx(12.0, abs=1e-4)
 
     # **基準が無いときは、そうと記録に残す**（平衡化中の移動は見えない）。
-    without = judge_run(
+    without = measure_run(
         "rep0", ligand_positions=positions, zero_contact_fraction=0.0, config=Config()
     )
     assert without.measured["rmsd_reference"] == "first_saved_frame"
@@ -292,7 +255,6 @@ def test_the_submitted_pose_is_read_from_the_saved_conformer(tmp_path: Path) -> 
     result = pose_qc_of(_Inputs(), Config(), _Fingerprint(), restored, _Template(), reference)
     assert result["measured"]["rmsd_reference"] == "submitted_pose", result["measured"]
     assert result["measured"]["ligand_rmsd_from_start_a"] == pytest.approx(12.0, abs=1e-4)
-    assert result["passed"] is False
 
 
 def test_equivalent_atom_swaps_do_not_inflate_the_second_half_spread() -> None:

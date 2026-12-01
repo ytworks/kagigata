@@ -237,7 +237,7 @@ def test_runs_that_agree_still_get_the_exact_bound() -> None:
 
 
 def test_one_real_run_is_reported_as_one_run_not_three_blocks() -> None:
-    """**退行テスト。実 run 1 本の軌道に `n_runs_qc_pass=3` と出ていた。**
+    """**退行テスト。実 run 1 本の軌道に `n_runs_analysed=3` と出ていた。**
 
     レビュー指摘 [P1] `analysis/rank.py:421`: `reproducibility()` に渡すのは
     時間ブロックで代用した列なので（1 run のとき）、そのままだと「品質管理を
@@ -265,8 +265,8 @@ def test_one_real_run_is_reported_as_one_run_not_three_blocks() -> None:
     metrics = ranked.metrics
 
     assert metrics["reproducibility_basis"] == "time_blocks"
-    assert metrics["n_runs_qc_pass"] == 1, (
-        f"実 run は 1 本なのに n_runs_qc_pass={metrics['n_runs_qc_pass']}"
+    assert metrics["n_runs_analysed"] == 1, (
+        f"実 run は 1 本なのに n_runs_analysed={metrics['n_runs_analysed']}"
     )
     # ブロック数は別の列に、実際の値で出る。
     assert float(metrics["n_time_blocks"]) == pytest.approx(10.0), metrics["n_time_blocks"]
@@ -291,7 +291,7 @@ def test_two_real_runs_report_two_runs() -> None:
     group.series_by_run = {"r0": np.ones(5000, dtype=bool), "r1": np.ones(5000, dtype=bool)}
     metrics = rank_groups([group], Config(), frame_interval_ns=0.01, md_ns_per_run=50.0)[0].metrics
     assert metrics["reproducibility_basis"] == "runs"
-    assert metrics["n_runs_qc_pass"] == 2
+    assert metrics["n_runs_analysed"] == 2
     assert metrics["n_runs_observed"] == 2
 
 

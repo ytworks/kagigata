@@ -253,7 +253,7 @@ scripts/in_docker.sh --gpus 6,7 kagigata --format json \
 
 - `occupancy` が見えた run の中だけの平均になる（**過大評価**）
 - `reproducibility` が 1/1 = 1.0 になる
-- `n_runs_qc_pass` が 1 と報告される（実際は 3 本とも通っている）
+- `n_runs_analysed` が 1 と報告される（実際は 3 本解析している）
 - `sigma_between_run` が空になる（run 間のばらつきが測れない）
 
 `reproducibility` は `S_rep`（重み 0.25）に入るので、**1 本だけのまぐれが
@@ -266,7 +266,7 @@ scripts/in_docker.sh --gpus 6,7 kagigata --format json \
 |---|---|---|
 | 陰性対照の 1 位の占有率 | 0.870 | **0.163** |
 | 同じ行の再現性 | 1.0 | **0.667** |
-| 同じ行の `n_runs_qc_pass` | 1 | **3** |
+| 同じ行の `n_runs_analysed` | 1 | **3** |
 | トリプシンの ASP189 `Cationic`（pose_3） | — | **占有率 0.998、CI 下限 0.995、3/3 run、core** |
 
 **陽性対照は修正後も保った**（3 本すべてで見えているので母数を正しても落ちない）。

@@ -24,10 +24,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Final
 
 from .claims import CLAIMS
+from .columns import CONTEXT, HONESTY, Column, _c
 from .versions import ANALYSIS_VERSION, RANKING_VERSION
 from .vocabulary import (
     DIRECTION_KINDS,
@@ -40,56 +40,6 @@ from .vocabulary import (
 
 COORD_FRAME: Final = "input_pdb"
 
-DType = Literal["string", "int", "float", "bool", "json"]
-
-
-@dataclass(frozen=True)
-class Column:
-    """出力 CSV の1列。"""
-
-    name: str
-    dtype: DType
-    group: str
-    description: str
-    unit: str | None = None
-    #: 人間が最初に見る列。`--format text` と要約表示はこれだけを見せる。
-    core: bool = False
-    #: 値が無いことがある列（低分子モードでの PPI 専用列など）。
-    nullable: bool = False
-
-    def to_payload(self) -> dict[str, object]:
-        payload: dict[str, object] = {
-            "name": self.name,
-            "dtype": self.dtype,
-            "group": self.group,
-            "description": self.description,
-            "core": self.core,
-            "nullable": self.nullable,
-        }
-        if self.unit:
-            payload["unit"] = self.unit
-        return payload
-
-
-# --------------------------------------------------------------------------
-# 語彙
-# --------------------------------------------------------------------------
-def _c(
-    name: str,
-    dtype: DType,
-    group: str,
-    description: str,
-    unit: str | None = None,
-    *,
-    core: bool = False,
-    nullable: bool = False,
-) -> Column:
-    return Column(name, dtype, group, description, unit, core, nullable)
-
-
-# --------------------------------------------------------------------------
-# 列（この並びが出力の並び）
-# --------------------------------------------------------------------------
 _IDENTITY: Final[tuple[Column, ...]] = (
     _c("ID", "string", "identity", "入力 CSV の ID。行の帰属先", core=True),
     _c("tier", "string", "identity", f"重要度の段階。{'/'.join(TIERS)}", core=True),
@@ -358,10 +308,10 @@ _METRICS: Final[tuple[Column, ...]] = (
         "`reproducibility_basis` が `time_blocks` のときは**ブロックの数**",
     ),
     _c(
-        "n_runs_qc_pass",
+        "n_runs_analysed",
         "int",
         "metrics",
-        "品質管理を通った**実 run** の数。棄却された run は除外される。"
+        "解析した**実 run** の数。**棄却という概念は無いので、落ちた run は無い**。"
         "`reproducibility_basis` が `time_blocks` でも、ここは実 run の数である"
         "（ブロック数は `n_time_blocks`）",
     ),
@@ -490,50 +440,6 @@ _METRICS: Final[tuple[Column, ...]] = (
     _c("S_prec", "float", "metrics", "スコアの位置精度成分"),
 )
 
-_HONESTY: Final[tuple[Column, ...]] = (
-    _c("protein_in_rigid_core", "bool", "honesty", "この残基が重ね合わせの剛直コアに入っているか"),
-    _c(
-        "protein_sidechain_rmsf",
-        "float",
-        "honesty",
-        "タンパク質側側鎖のゆらぎ。大きいと位置が緩い",
-        "Å",
-    ),
-    _c(
-        "rebuilt_region",
-        "bool",
-        "honesty",
-        "PDBFixer が再構築した領域に紐づくか。真なら観測値のように扱わない",
-    ),
-    _c(
-        "ambiguous_protonation_nearby",
-        "bool",
-        "honesty",
-        "近傍に滴定可能な残基があるか。**プロトン化の誤りは Donor と Acceptor を反転させる**",
-        core=True,
-    ),
-    _c("n_frames_analyzed", "int", "honesty", "この行の統計に使ったフレーム数"),
-    _c(
-        "point_from_fdef",
-        "bool",
-        "honesty",
-        "点の座標を fdef の定義（原子と重み）から出せたか。"
-        "false の行は接触としては実在するが、**検索クエリには出さない** — "
-        "kagiana は同じ fdef で候補分子のフィーチャを探すので、その族が fdef に"
-        "無い化学（例: フェノキシドの NegIonizable）には原理的に当たらない",
-    ),
-    _c("flags", "json", "honesty", "品質上の注意（配列）", nullable=True),
-    _c("notes", "string", "honesty", "人間向けの但し書き", nullable=True),
-)
-
-_CONTEXT: Final[tuple[Column, ...]] = (
-    _c("source_mode", "string", "context", f"入力のモード。{'/'.join(SOURCE_MODES)}"),
-    _c("md_ns_per_run", "float", "context", "1 run あたりの MD の長さ", "ns"),
-    _c("n_poses", "int", "context", "MD を流したポーズの数"),
-    _c("n_replicas", "int", "context", "1 ポーズあたりのレプリカ数"),
-    _c("reference_pdb", "string", "context", "座標系の基準にした入力 PDB"),
-)
-
 #: 出力 CSV の全列。**この並びが出力の並び。**
 COLUMNS: Final[tuple[Column, ...]] = (
     _IDENTITY
@@ -543,8 +449,8 @@ COLUMNS: Final[tuple[Column, ...]] = (
     + _GEOMETRY
     + _SUBSITE
     + _METRICS
-    + _HONESTY
-    + _CONTEXT
+    + HONESTY
+    + CONTEXT
 )
 
 #: 列名だけの組。CSV のヘッダであり、テストが凍結する対象。

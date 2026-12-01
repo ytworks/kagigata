@@ -19,7 +19,6 @@ from typing import Any
 
 import numpy as np
 
-from .. import jsonio
 from ..analysis.annotate import annotate, summarise_directions
 from ..analysis.charge_record import _charge_record
 from ..analysis.fingerprint import FingerprintResult, run_fingerprint
@@ -104,12 +103,9 @@ class AnalyzeResult:
     #: 照合するのに要る（レビュー指摘 [P1]: 40 フレームの軌道に対して
     #: フレーム 0 だけを記録しても `gc` が軌道を消せた）。
     #:
-    #: 棄却された run は入らない（束に入れていないので記録にも出ない）。
+    #: **解析した全ての run が入る。** 棄却という概念は無いので、落ちる run は
+    #: 無い（計画 §5）。
     frames_by_run: dict[str, int] = field(default_factory=dict)
-    #: QC で棄却された run の `(run_id, 理由)`。**空でなく、かつ
-    #: `frames_by_run` が空なら「全棄却」**で、結果 0 件は科学的な結論では
-    #: なく判定不能である（レビュー指摘 [P1]）。
-    rejected_runs: list[dict[str, Any]] = field(default_factory=list)
 
 
 def run_job_dir(inputs: Any) -> Any:
@@ -404,7 +400,6 @@ def analyze(
 
     merged: dict[tuple[str, int, str, str], GroupedObservations] = {}
     frames_by_run: dict[str, int] = {}
-    rejected: list[dict[str, Any]] = []
     diagnostics: dict[str, Any] = {}
     versions: dict[str, str] = {}
     parameters: dict[str, Any] = {}
@@ -432,20 +427,8 @@ def analyze(
             run, config, reference_positions=reference_for_run, core=run_core
         )
         diagnostics[run.run_id] = run_diagnostics
-        # **棄却された run は束に入れない。** 入れると「本当に存在しない」として
-        # 扱われ、残りの run の占有率を引き下げる（計画 §5）。母数は
-        # `qc` の集計に残るので、黙って捨てたことにはならない。
-        if not run_diagnostics.get("qc", {}).get("passed", True):
-            reasons = list(run_diagnostics["qc"].get("reasons", []))
-            jsonio.progress("run_rejected", run=run.run_id, reasons=reasons)
-            rejected.append(
-                {
-                    "run_id": run.run_id,
-                    "reasons": reasons,
-                    "measured": run_diagnostics["qc"].get("measured", {}),
-                }
-            )
-            continue
+        # **どの run も束に入れる。** 棄却という概念は無い（計画 §5）。測った値は
+        # 列に出すので、読み手はポーズが動いた run を見分けられる。
         frames_by_run[run.run_id] = fingerprint.n_frames
         versions = fingerprint.versions
         parameters = fingerprint.parameters
@@ -526,7 +509,6 @@ def analyze(
         parameters=parameters,
         n_frames=n_frames,
         frames_by_run=dict(frames_by_run),
-        rejected_runs=rejected,
     )
 
 

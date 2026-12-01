@@ -307,10 +307,6 @@ def analyse_and_export(
     # どちらも `frames_coverage.json` に書き、`gc` が突き合わせる。
     coverage: dict[str, int] = {}
     segments: dict[str, list[dict[str, Any]]] = {}
-    # QC で棄却された run と、データが残ったポーズの数。**全棄却を
-    # 「結果 0 件の成功」として扱わない**ため（レビュー指摘 [P1]）。
-    rejected: list[dict[str, Any]] = []
-    n_poses_with_data = 0
     n_ranked = 0
     n_runs_analyzed = 0
     for pose_index in sorted(inputs_by_pose):
@@ -341,17 +337,12 @@ def analyse_and_export(
         # **解析したセグメントを記録する。** あとからセグメントが増えた run の
         # 軌道を `gc` が消さないため（レビュー指摘 [P1]）。
         for run in runs:
-            if run.run_id not in analysis.frames_by_run:
-                continue  # 棄却された run は解析していない
             paths = (
                 run.trajectory if isinstance(run.trajectory, (list, tuple)) else [run.trajectory]
             )
             segments[run.run_id] = [
                 segment_identity(path, run_dir.row_dir(row.row_id)) for path in paths
             ]
-        rejected.extend(analysis.rejected_runs)
-        if analysis.frames_by_run:
-            n_poses_with_data += 1
     analysis_versions = versions
     csv_path = write_csv(exports / "pharmacophores.csv", rows)
     pml_path = write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
@@ -364,7 +355,7 @@ def analyse_and_export(
     # **何を解析したかを宣言する。** `gc --level results` はこれと記録を
     # 突き合わせてから軌道を消す（レビュー指摘 [P1]: 記録に run ID があるか
     # だけを見ていたので、40 フレームの軌道にフレーム 0 だけの記録でも
-    # 消せた）。棄却された run は入らない（記録にも出ない）。
+    # 消せた）。**解析した全ての run が入る**（棄却は無い）。
     write_coverage(exports / COVERAGE_NAME, coverage, segments)
 
     # **kagiana のクエリは結合モードごとに出す。** 1 つにまとめると、
@@ -398,30 +389,6 @@ def analyse_and_export(
     )
     provenance_path = write_provenance(exports / "provenance.json", provenance)
 
-    # **全棄却は「判定不能」である。** 結果 0 件を科学的な結論（この行には
-    # 重要な相互作用が無い）として読まれてはいけない。
-    #
-    # レビュー指摘 [P1]: 全 run が QC 棄却された行が `row_done`・解析 run 数 1・
-    # 出力 0 件になっていた。棄却の理由は残っているのに、呼び出し側からは
-    # 「空の結果」と区別が付かなかった。
-    if rejected and n_poses_with_data == 0:
-        raise PipelineError(
-            ErrorCode.NO_STABLE_POSE,
-            f"{row.row_id}: 解析できる run が無い"
-            f"（{len(rejected)} 本すべてがポーズ品質管理で棄却された）。"
-            "**これは「重要な相互作用が無い」という科学的な結論ではなく、"
-            "判定不能である**",
-            "棄却の理由を見ること（リガンドが投入ポーズから離れた／接触ゼロが"
-            "多い／ボックスの外へ出た）。ドッキングのボックスとポーズを"
-            "確かめ、必要なら `--force-rerun dock` でやり直すこと",
-            locus={
-                "row": row.row_id,
-                "rejected": [
-                    {"run_id": item["run_id"], "reasons": item["reasons"]} for item in rejected[:4]
-                ],
-            },
-        )
-
     jsonio.progress(
         "row_done",
         row=row.row_id,
@@ -436,9 +403,6 @@ def analyse_and_export(
         "n_poses": len(poses),
         "n_binding_modes": len(inputs_by_pose),
         "n_runs_analyzed": n_runs_analyzed,
-        # **棄却を黙って母数から外さない**（計画 §5）。
-        "n_runs_rejected": len(rejected),
-        "rejected_runs": rejected,
         "n_ranked": n_ranked,
         "n_csv_rows": len(rows),
         "md": md_summary,

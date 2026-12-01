@@ -1,20 +1,20 @@
-"""ポーズの品質管理。**棄却した run は理由付きで記録し、黙って捨てない。**
+"""ポーズの挙動を**測る**。判定はしない。
 
-レビュー指摘 [P1] `stages/analyze.py:505`: `qc.max_ligand_rmsd_a` /
-`qc.box_margin_a` / `qc.max_zero_contact_fraction` は設定にあるのに**読む経路が
-無かった**。完全に離脱した軌道も `n_runs_qc_pass` の母数に入り、
-**結合中の相互作用の占有率を静かに引き下げていた**。
+**棄却という概念は無い**（計画 §5、オーナー判断 2026-12-01）。このプロダクトの
+目的はどの相互作用が重要かを**重要順に出す**ことで、run を落とすとその run で
+起きていたことが出力から消え、読み手には「相互作用が無かった」と区別が付かない。
 
-計画 §5 が求めているのはこれである:
+ここで測るもの（出力 CSV の列と `provenance.json` に出る）:
 
 - ポケット局所フィット後の**対称性補正済み**リガンド重原子 RMSD
-- ボックス＋余白からの逸脱
-- 接触ゼロのフレーム割合
-- **棄却した run は理由付きで記録**し、ランキングから除外する
+  （投入ポーズ基準 `ligand_rmsd_from_start_a` と後半 50% の `ligand_rmsd_second_half_a`。
+  別の量なので両方出す — 投入ポーズの近くで暴れている run と、別の場所で
+  静止している run は違う）
+- ボックス＋余白からの重心の逸脱（`box_excursion_a`）
+- 接触ゼロのフレーム割合（`zero_contact_fraction`）
 
-放置すると 2 つの壊れ方をする: (a)「リガンドが出て行く前の 2 ns」から自信満々の
-core ティア表が作られる、(b) 非結合 run を黙って落とすと見かけの合意が水増しされる。
-だから**全投入 run に対する離脱率と、結合状態に条件付けた占有率を併記**する。
+`qc.*` の 3 閾値は**報告のためだけに使う**。超えた基準は `exceeded` に記録し、
+出力 CSV の `flags` に `pose_drifted` として出す。**行は消さない。**
 """
 
 from __future__ import annotations
@@ -26,21 +26,20 @@ import numpy as np
 
 
 @dataclass(frozen=True)
-class RunVerdict:
-    """1 本の run の品質判定。**理由を持つ。**"""
+class RunMeasurement:
+    """1 本の run で測った値。**判定は持たない。**"""
 
     run_id: str
-    passed: bool
-    reasons: tuple[str, ...] = ()
-    #: 測った値。判定が変わったときに何が効いたか追えるようにする。
+    #: 測った値。これが成果物に出る。
     measured: dict[str, Any] = field(default_factory=dict)
+    #: 報告用の閾値を超えた基準。**行を消す根拠ではない。**
+    exceeded: tuple[str, ...] = ()
 
     def to_payload(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
-            "passed": self.passed,
-            "reasons": list(self.reasons),
             "measured": self.measured,
+            "exceeded": list(self.exceeded),
         }
 
 
@@ -207,7 +206,7 @@ def centre_excursion(positions: np.ndarray, box_centre: np.ndarray, box_edges: n
     return float(max(0.0, outside.max()))
 
 
-def judge_run(
+def measure_run(
     run_id: str,
     *,
     ligand_positions: np.ndarray | None,
@@ -218,11 +217,11 @@ def judge_run(
     heavy: np.ndarray | None = None,
     symmetry_classes: np.ndarray | None = None,
     submitted_positions: np.ndarray | None = None,
-) -> RunVerdict:
-    """1 本の run を判定する。**全部の基準を測ってから返す**（最初の違反で止めない）。
+) -> RunMeasurement:
+    """1 本の run の挙動を測る。**全部の基準を測る。行を消す判定はしない。**
 
-    止めないのは、どの基準でどれだけ外れたかを記録に残すため。「RMSD で落ちた」
-    だけでは、接触ゼロも同時に起きていたのか分からない。
+    閾値を超えたものは `exceeded` に名前で残す（報告のため）。「RMSD で超えた」
+    だけでは接触ゼロも同時に起きていたのか分からないので、全部測ってから返す。
     """
     reasons: list[str] = []
     measured: dict[str, Any] = {"zero_contact_fraction": round(float(zero_contact_fraction), 4)}
@@ -274,30 +273,7 @@ def judge_run(
                     f"（許容 {config.qc.box_margin_a:.2f} Å）"
                 )
 
-    return RunVerdict(run_id=run_id, passed=not reasons, reasons=tuple(reasons), measured=measured)
-
-
-def summarise(verdicts: list[RunVerdict]) -> dict[str, Any]:
-    """判定の集計。**全投入 run に対する離脱率を出す。**
-
-    棄却した run を黙って母数から外すと「見かけの合意が水増しされる」（計画 §5）。
-    だから母数も分子も両方出す。
-    """
-    total = len(verdicts)
-    rejected = [verdict for verdict in verdicts if not verdict.passed]
-    return {
-        "n_runs_submitted": total,
-        "n_runs_qc_pass": total - len(rejected),
-        "n_runs_rejected": len(rejected),
-        # **離脱率。** 0 でないなら、残った run の占有率は「結合状態に条件付けた」
-        # 値であって、全投入 run に対する値ではない。
-        "rejection_fraction": round(len(rejected) / total, 4) if total else 0.0,
-        "verdicts": [verdict.to_payload() for verdict in verdicts],
-        "note": (
-            "棄却した run はランキングから除外したが、母数（n_runs_submitted）は"
-            "残してある。棄却を黙って母数から外すと見かけの合意が水増しされる"
-        ),
-    }
+    return RunMeasurement(run_id=run_id, measured=measured, exceeded=tuple(reasons))
 
 
 def pose_qc_of(
@@ -308,7 +284,7 @@ def pose_qc_of(
     ligand_template: Any,
     reference_positions: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """この run のポーズ品質を判定する。**設定の 3 基準を実際に当てる。**
+    """この run のポーズの挙動を測る。**判定はしない。**
 
     接触ゼロの割合は指紋から数える（1 件も相互作用が出なかったフレームの割合）。
     リガンド座標は復元済みのものを使う（並進・回転を除いてあるので、
@@ -322,7 +298,7 @@ def pose_qc_of(
     """
     n_frames = int(getattr(fingerprint, "n_frames", 0) or 0)
     if n_frames <= 0:
-        return {"passed": True, "reasons": [], "measured": {}, "note": "フレームが無い"}
+        return {"measured": {}, "exceeded": [], "note": "フレームが無い"}
 
     with_contact = {int(observation.frame) for observation in fingerprint.observations}
     zero_fraction = 1.0 - len(with_contact) / n_frames
@@ -333,8 +309,8 @@ def pose_qc_of(
         if restored and indices.size
         else None
     )
-    # **ボックスを判定器に渡す。** レビュー指摘 [P1]: 本番経路が渡していな
-    # かったので、`qc.box_margin_a` の検査が死んでいた（設定にあるのに効かない）。
+    # **ボックスを渡す。** 渡さないと `box_excursion_a` が測れない
+    # （レビュー指摘 [P1]: 本番経路が渡していなかったので値が出ていなかった）。
     box_centre = getattr(inputs, "box_centre", None)
     box_edges = getattr(inputs, "box_edges", None)
     heavy, symmetry_classes = _ligand_atom_properties(ligand_template)
@@ -342,7 +318,7 @@ def pose_qc_of(
         # テンプレートと部分集合の原子数が合わないなら使わない。
         heavy, symmetry_classes = None, None
     # **投入ポーズの座標を基準にする。** 有限でない（低分子で入力 PDB に
-    # リガンドが無い）ときは None に落ち、`judge_run` が最初の保存フレームを
+    # リガンドが無い）ときは None に落ち、`measure_run` が最初の保存フレームを
     # 使う — そのときは「平衡化中の移動は見えない」と記録に残す。
     submitted = None
     if reference_positions is not None and indices.size:
@@ -366,7 +342,7 @@ def pose_qc_of(
     if submitted is None:
         submitted = _submitted_from_conformer(inputs, indices.size)
 
-    verdict = judge_run(
+    measurement = measure_run(
         inputs.run_id,
         ligand_positions=positions,
         submitted_positions=submitted,
@@ -377,7 +353,7 @@ def pose_qc_of(
         heavy=heavy,
         symmetry_classes=symmetry_classes,
     )
-    return verdict.to_payload() | {"n_frames": n_frames}
+    return measurement.to_payload() | {"n_frames": n_frames}
 
 
 def _submitted_from_conformer(inputs: Any, n_atoms: int) -> np.ndarray | None:
@@ -424,11 +400,10 @@ def _ligand_atom_properties(ligand_template: Any) -> tuple[np.ndarray | None, np
 
 
 __all__ = [
-    "RunVerdict",
+    "RunMeasurement",
     "centre_excursion",
-    "judge_run",
     "ligand_rmsd_from_start",
     "ligand_rmsd_second_half",
+    "measure_run",
     "pose_qc_of",
-    "summarise",
 ]

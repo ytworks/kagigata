@@ -50,15 +50,11 @@ def analysed() -> Any:
             ligand_is_protein=True,
         )
     ]
-    # **このフィクスチャは品質管理を通らない。** 占有率 0.5 を仕込むために
-    # 後半でリガンドを離しているので、接触ゼロのフレームが 50% あり、
-    # **投入ポーズからの RMSD も 8 Å 出る**（実測）。製品の規則に照らすと
-    # どちらも**正しく棄却される**が、ここで検証したいのは尾部の統計なので
-    # QC だけ外す。棄却そのものは `test_pose_qc.py` で別に検査している。
-    config = Config(
-        qc={"max_zero_contact_fraction": 1.0, "max_ligand_rmsd_a": 1e6}  # type: ignore[arg-type]
-    )
-    return analyze(runs, config, md_ns_per_run=20.0)
+    # **既定の設定で走らせる。** 占有率 0.5 を仕込むために後半でリガンドを
+    # 離しているので、接触ゼロのフレームが 50% あり、投入ポーズからの RMSD も
+    # 8 Å 出る（実測）。**棄却という概念は無いので、それでも行は出る**
+    # （計画 §5）。報告用の閾値は超えるので `flags` に `pose_drifted` が入る。
+    return analyze(runs, Config(), md_ns_per_run=20.0)
 
 
 @pytest.fixture(scope="module")
@@ -309,7 +305,7 @@ def test_absent_runs_are_counted_in_occupancy_and_reproducibility() -> None:
     before = reproducibility(group.series_by_run)
     assert before_occupancy == pytest.approx(0.9)
     assert before["reproducibility"] == pytest.approx(1.0)
-    assert before["n_runs_qc_pass"] == 1
+    assert before["n_runs_analysed"] == 1
 
     _fill_absent_runs([group], frames)
 
@@ -320,7 +316,7 @@ def test_absent_runs_are_counted_in_occupancy_and_reproducibility() -> None:
     )
     assert after["reproducibility"] == pytest.approx(1 / 3)
     assert after["n_runs_observed"] == 1
-    assert after["n_runs_qc_pass"] == 3, "母数が全 run になっていない"
+    assert after["n_runs_analysed"] == 3, "母数が全 run になっていない"
     assert after["occupancy_between_run_sd"] > 0, "run 間のばらつきが 0 のままである"
 
 
@@ -382,11 +378,8 @@ def test_multiple_segments_are_chained_not_stringified(tmp_path: Path) -> None:
     # フィクスチャは後半でリガンドを離すので QC を外す（上の `analysed` と同じ理由）。
     result = analyze(
         runs,
-        # **QC を全部外す。** 2 本を連結したフィクスチャは継ぎ目でリガンドが
-        # 戻るので、後半のリガンド RMSD が 4 Å を超えて正しく棄却される。
-        # ここで見たいのはセグメントの連結なので、判定は外す。
-        Config(qc={"max_zero_contact_fraction": 1.0, "max_ligand_rmsd_a": 1e6}),
-        md_ns_per_run=20.0,  # type: ignore[arg-type]
+        Config(),
+        md_ns_per_run=20.0,
     )
     frames = {int(item.metrics["n_frames_analyzed"]) for item in result.ranked}
     single = len(mda_frames(TOPOLOGY, TRAJECTORY))
@@ -483,6 +476,9 @@ def test_every_output_column_is_either_filled_or_structurally_empty(
         # 空欄は「測れなかった」の意味で 0 とは違う（レビュー指摘 [P2]）。
         # 到達する場合に値が入ることは `test_stats.py` が固定している。
         "median_lifetime_ns",
+        # **PPI にはドッキングボックスが無い。** 低分子経路だけで埋まる列で、
+        # 空は「測れなかった」の意味（0 = ボックスの内側、とは違う）。
+        "box_excursion_a",
     }
     always_empty = {
         name for name in rows[0] if all(str(row.get(name, "")).strip() == "" for row in rows)
@@ -545,16 +541,7 @@ def test_the_ligand_residue_range_limits_the_output() -> None:
                 ligand_resid_range=resid_range,
             )
         ]
-        result = analyze(
-            runs,
-            Config(
-                qc={  # type: ignore[arg-type]
-                    "max_zero_contact_fraction": 1.0,
-                    "max_ligand_rmsd_a": 1e6,
-                }
-            ),
-            md_ns_per_run=20.0,
-        )
+        result = analyze(runs, Config(), md_ns_per_run=20.0)
         out = rows_for(
             result.ranked,
             source_mode="ppi",
@@ -693,16 +680,7 @@ def test_frame_records_from_every_run_survive_the_merge(tmp_path: Path) -> None:
             ligand_is_protein=True,
         )
 
-    result = analyze(
-        [run_input("rep0"), run_input("rep1")],
-        Config(
-            qc={  # type: ignore[arg-type]
-                "max_zero_contact_fraction": 1.0,
-                "max_ligand_rmsd_a": 1e6,
-            }
-        ),
-        md_ns_per_run=20.0,
-    )
+    result = analyze([run_input("rep0"), run_input("rep1")], Config(), md_ns_per_run=20.0)
     rows = frame_rows([item.group for item in result.ranked])
     runs = {row["run_id"] for row in rows if row["present"]}
     assert runs == {"rep0", "rep1"}, f"合流で run が落ちている: {sorted(runs)}"
@@ -793,3 +771,33 @@ def test_the_residue_range_excludes_residue_zero_and_reads_the_old_format() -> N
     payload["ligand"] = {"kind": "chain", "chains": ["B"], "resid_range": [5, 9]}
     assert PoseSpec.from_payload(payload).ligand.resid_range == (5, 9)
     _ = replace
+
+
+def test_a_drifting_run_still_produces_rows_in_importance_order(
+    rows: list[dict[str, Any]],
+) -> None:
+    """**退行テスト。ポーズが動いた run が出力 0 行になっていた。**
+
+    このフィクスチャは後半でリガンドを離すので、接触ゼロが 50%・投入ポーズから
+    の RMSD が 8 Å 出る（実測）。以前はこれが「棄却」に当たり、1 本しかない
+    run が落ちて行が 0 件・`no_stable_pose` になっていた。100 ns の通しでは
+    barnase–barstar（界面は保たれ、後半 RMSD 1.60 Å・接触ゼロ 0%）と陰性対照が
+    同じ終わり方をした。
+
+    **棄却という概念は無い**（計画 §5）。行は必ず重要順に出し、測った値を列に
+    出して、報告用の閾値を超えたことは `flags` の `pose_drifted` で伝える。
+    """
+    assert rows, "行が 0 件になっている（棄却が残っている）"
+    # 重要順（ティア順 → スコア順）に並んでいる。
+    order = {"core": 0, "supporting": 1, "marginal": 2}
+    tiers = [order[str(row["tier"])] for row in rows]
+    assert tiers == sorted(tiers), "ティア順に並んでいない"
+
+    # **測った値が列に出ている。** 読み手がこれを見て自分で重みを付ける。
+    first = rows[0]
+    assert float(first["zero_contact_fraction"]) > 0.2, first["zero_contact_fraction"]
+    assert float(first["ligand_rmsd_from_start_a"]) > 4.0, first["ligand_rmsd_from_start_a"]
+    assert str(first["ligand_rmsd_second_half_a"]).strip(), "後半 RMSD が空"
+
+    # **報告用の閾値を超えたことは印で伝える。**
+    assert all("pose_drifted" in str(row["flags"]) for row in rows), first["flags"]

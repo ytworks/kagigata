@@ -474,27 +474,34 @@ class Ranking(_Block):
 
 
 class QualityControl(_Block):
-    """ポーズと界面の品質管理。棄却した run は理由付きで記録し、黙って捨てない。"""
+    """ポーズと界面の挙動。**測って記録するだけで、run を落とすことはしない。**
+
+    棄却という概念は無い（計画 §5）。ここの 3 つは**報告のための目安**で、
+    超えた基準は出力 CSV の `flags` に `pose_drifted` として出る。測定値そのものは
+    `ligand_rmsd_from_start_a` などの列に出る。**どの値でも行は消さない。**
+    """
 
     max_ligand_rmsd_a: float = Field(
         default=4.0,
         gt=0,
         description=(
-            "後半 50% の平均リガンド RMSD の上限。超えた run を棄却する。"
+            "リガンド RMSD の目安。超えた run は `pose_drifted` として記録する。"
             "**対称性補正済みの RMSD を使う** — 反転するフェニルが 1.5 Å のドリフトに"
-            "見えて偽の棄却を起こす"
+            "見える"
         ),
     )
     box_margin_a: float = Field(
-        default=5.0, gt=0, description="リガンド重心がボックス＋この距離を出たら棄却"
+        default=5.0,
+        gt=0,
+        description="リガンド重心がボックス＋この距離を出たら `pose_drifted` として記録する",
     )
     max_zero_contact_fraction: float = Field(
         default=0.20,
         gt=0,
         le=1,
         description=(
-            "接触ゼロのフレームの許容割合。これを超えたら棄却。放置すると、その run の"
-            "相互作用が『本当に存在しない』として扱われ、**全占有率を静かに引き下げる**"
+            "接触ゼロのフレームの割合の目安。超えたら `pose_drifted` として記録する。"
+            "割合そのものは `zero_contact_fraction` 列に出る"
         ),
     )
 

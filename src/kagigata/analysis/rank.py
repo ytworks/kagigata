@@ -122,7 +122,7 @@ def reproducibility(series_by_run: dict[str, np.ndarray], threshold: float = 0.1
         return {
             "reproducibility": 0.0,
             "n_runs_observed": 0,
-            "n_runs_qc_pass": 0,
+            "n_runs_analysed": 0,
             "occupancy_between_run_sd": 0.0,
             "occupancy_per_run": {},
         }
@@ -130,7 +130,7 @@ def reproducibility(series_by_run: dict[str, np.ndarray], threshold: float = 0.1
     return {
         "reproducibility": len(observed) / len(per_run),
         "n_runs_observed": len(observed),
-        "n_runs_qc_pass": len(per_run),
+        "n_runs_analysed": len(per_run),
         "occupancy_between_run_sd": float(np.std(list(per_run.values()))),
         "occupancy_per_run": {name: round(value, 4) for name, value in per_run.items()},
     }
@@ -341,7 +341,7 @@ def rank_groups(
             "tau_int_ns": (ci["tau_int"] or 0.0) * frame_interval_ns,
             "n_eff": ci["n_eff"],
             # **実 run 数と物理時間ブロック数を別に出す。** 1 本の軌道に
-            # `n_runs_qc_pass=3` と出す誤解を避ける（レビュー指摘 [P1]）。
+            # `n_runs_analysed=3` と出す誤解を避ける（レビュー指摘 [P1]）。
             "n_time_blocks": ci.get("n_time_blocks", ""),
             # **区間の根拠を出す。** 空の区間を見たときに「なぜ出ていないか」が
             # 分かるようにする（レビュー指摘 [P1]）。
@@ -359,17 +359,16 @@ def rank_groups(
             # **再現性だけは軸を差し替える。** 収束列（前半・後半）は run 内の
             # 時間依存性を見るものなので、こちらは実際の run のまま。
             **reproducibility(repro_series),
-            # **`n_runs_qc_pass` は実 run の数にする。**
+            # **`n_runs_analysed` は実 run の数にする。**
             #
             # レビュー指摘 [P1]: `reproducibility()` に渡すのは時間ブロックで
             # 代用した列なので（1 run のとき）、そのままだと**実 run 1 本の
-            # 軌道に `n_runs_qc_pass=3` と出た**。「品質管理を通った run の数」
-            # という列の意味と食い違う。
+            # 軌道に 3 と出た**。
             #
             # ブロックの数は `n_time_blocks` に、観測されたブロック／run の数は
             # `n_runs_observed` に出る（後者はティア判定の入力なので代用の値で
             # 正しい。`reproducibility_basis` でどちらかが分かる）。
-            "n_runs_qc_pass": len([s for s in group.series_by_run.values() if len(s)]),
+            "n_runs_analysed": len([s for s in group.series_by_run.values() if len(s)]),
             "reproducibility_basis": basis,
             **convergence(group.series_by_run),
             **lifetime,

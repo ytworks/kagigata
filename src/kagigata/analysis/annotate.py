@@ -106,6 +106,9 @@ def annotate(
     for item in ranked:
         mapping = mapping_for(item.group.interaction)
         item.metrics.update(summarise_directions(item.group, mapping.direction))
+        # **ポーズの挙動を列に出す。** 棄却はしないので、読み手がこの数字を見て
+        # 自分で重みを付ける（計画 §5）。その行に寄与した run の**最悪値**。
+        item.metrics.update(_pose_behaviour(item.group, diagnostics))
         # **下位種を出す。** `FaceToFace` と `EdgeToFace` は環の置き方が違うので、
         # 潰すと設計指示が失われる（計画 §1.3）。合成版の `PiStacking` を使わず
         # 下位種を別の相互作用として取っているので、ここに写すだけでよい。
@@ -130,6 +133,10 @@ def annotate(
             item.group.protein_icode,
         )
         flags: list[str] = []
+        # **ポーズが報告用の閾値を超えた run から出た行。** 行は消さない
+        # （計画 §5）。読み手が測定値の列と併せて判断するための印である。
+        if item.metrics.pop("_pose_drifted", False):
+            flags.append("pose_drifted")
         if item.metrics.get("frame_verdict") == "RED":
             flags.append("frame_unreliable")
         if residue in rebuilt:
@@ -417,6 +424,42 @@ def _residue_key_in_residue(
                 chain, resseq, icode, _resname, _name = found
                 return residue_key(chain, resseq, icode)
     return residue_key(chain_of(atom), int(getattr(atom, "resid", 0)))
+
+
+#: ポーズの挙動として出す列。どれも**大きいほど動いた**ので最悪値は max。
+POSE_BEHAVIOUR_COLUMNS = (
+    "ligand_rmsd_from_start_a",
+    "ligand_rmsd_second_half_a",
+    "box_excursion_a",
+    "zero_contact_fraction",
+)
+
+
+def _pose_behaviour(group: Any, diagnostics: dict[str, Any]) -> dict[str, Any]:
+    """その行に寄与した run のポーズ挙動（最悪値）と、閾値超過の有無。
+
+    **棄却はしない**（計画 §5）。測った値を列に出すだけで、行は消さない。
+    寄与した run が分からない（記録が無い）列は空のままにする — 0 を入れると
+    「動いていない」と読まれる。
+    """
+    contributing = [str(key) for key in getattr(group, "series_by_run", {}) or {}]
+    found: dict[str, Any] = {}
+    drifted = False
+    for run_id in contributing:
+        qc = (diagnostics.get(run_id) or {}).get("qc") or {}
+        measured = qc.get("measured") or {}
+        if qc.get("exceeded"):
+            drifted = True
+        for column in POSE_BEHAVIOUR_COLUMNS:
+            value = measured.get(column)
+            if value is None:
+                continue
+            current = found.get(column)
+            found[column] = float(value) if current is None else max(current, float(value))
+    if drifted:
+        # `annotate` が `flags` に写してから捨てる（出力列ではない）。
+        found["_pose_drifted"] = True
+    return found
 
 
 def _prep_identities_of(run: Any) -> dict[int, tuple[str, int, str, str, str]]:

@@ -103,8 +103,8 @@ def _no_inputs_error(row: Row, md_summary: dict[str, Any]) -> PipelineError:
     return PipelineError(
         ErrorCode.NO_STABLE_POSE,
         f"{row.row_id}: MD は完走したが、解析できる軌道が 1 本も無い{counts}。"
-        "ポーズが品質管理で棄却されたか、軌道が捨てられている",
-        "`kagigata status --output DIR` で棄却の理由を見ること。"
+        "軌道が書かれていないか、捨てられている",
+        "`kagigata status --output DIR` でジョブの状態を見ること。"
         "`gc --level results` で軌道を捨てていないかも確かめること",
         details={"md": md_summary},
     )

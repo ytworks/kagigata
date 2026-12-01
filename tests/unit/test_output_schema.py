@@ -108,7 +108,7 @@ FROZEN: tuple[str, ...] = (
     # 同じ列に入れないために足した（`docs/protocol.md`）。
     "reproducibility_basis",
     "n_runs_observed",
-    "n_runs_qc_pass",
+    "n_runs_analysed",
     "n_time_blocks",
     "occupancy_between_run_sd",
     "occupancy_per_run",
@@ -142,6 +142,11 @@ FROZEN: tuple[str, ...] = (
     "point_from_fdef",
     "flags",
     "notes",
+    # ポーズの挙動（測定。棄却は無いので、この値で行は消えない）
+    "ligand_rmsd_from_start_a",
+    "ligand_rmsd_second_half_a",
+    "box_excursion_a",
+    "zero_contact_fraction",
     # context
     "source_mode",
     "md_ns_per_run",

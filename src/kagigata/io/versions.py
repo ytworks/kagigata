@@ -18,6 +18,20 @@ from typing import Final
 
 #: 解析の版。フレームから指標を作る過程が変わって数値が動いたら上げる。
 #:
+#: 27 — **棄却という概念を外した**（オーナー判断）。以前は出力 0 行だった行が
+#: 出る。品質管理は測るだけで、run を落とさない。
+#: (a) 占有率・再現性の母数が**解析した全 run** になる（以前は「QC を通った
+#: run」だった）ので、同じ軌道から出る占有率と再現性が動く。
+#: (b) 列 `n_runs_qc_pass` を `n_runs_analysed` に改名した。
+#: (c) 測定値を列に出す: `ligand_rmsd_from_start_a` / `ligand_rmsd_second_half_a` /
+#: `box_excursion_a` / `zero_contact_fraction`（その行に寄与した run の最悪値）。
+#: 報告用の閾値を超えた run があれば `flags` に `pose_drifted` が入る。
+#: (d) 全 run 棄却で返していた `no_stable_pose` を廃止した。実測 — 100 ns の
+#: barnase–barstar は界面が保たれている（後半リガンド RMSD 1.60 Å・接触ゼロ 0%・
+#: fit RMSD 平均 1.0964 Å）のに、投入ポーズからの RMSD 4.49 Å だけで 0 行になった。
+#: 陰性対照（結晶パッキング接触）も同じで、計画 §14 の合格条件「低占有率・
+#: 低再現性で core が出ないこと」を満たせなかった。
+#:
 #: 26 — 16 巡目のレビュー。**保存範囲の違うレプリカを統合した補完の印が変わる。**
 #: 15 巡目で「所属を記録した run（`prep_residues`）を優先する」ようにしたので、
 #: **v2 が 1 本あると v1 を丸ごと除いた**。保存範囲は run ごとに違ってよく、
@@ -280,7 +294,7 @@ from typing import Final
 #: （`analysis/charges.py`）。核酸骨格・チオラート・リン酸エステル・スルホン酸・
 #: フェノラートに電荷が付くようになったので、**同じ軌道から出る `Anionic` /
 #: `Cationic` の件数が変わる**。実測で 1BNA の 1 本鎖が 0 → −11。
-ANALYSIS_VERSION: Final = "26"
+ANALYSIS_VERSION: Final = "27"
 
 #: 順位付けの版。スコア式・重み・ティアの境界が変わったら上げる。
 #:
