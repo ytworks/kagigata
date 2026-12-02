@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -129,6 +130,7 @@ def candidate_groups(
     restored: dict[int, np.ndarray],
     run_id: str,
     n_frames: int,
+    names_of: Callable[[Any], list[str]] | None = None,
 ) -> list[GroupedObservations]:
     """主の行に出ていない (族, 定義) の候補を束にして返す。"""
     if not features_by_atom:
@@ -146,7 +148,19 @@ def candidate_groups(
     made: dict[tuple[Any, ...], GroupedObservations] = {}
     for site, found in sorted(primary_by_site.items(), key=lambda item: str(item[0])):
         primaries = sorted(found, key=lambda group: (group.interaction, -len(group.points)))
+        # **接触原子だけでなく、観測した点の定義原子も探索に入れる。**
+        #
+        # レビュー指摘 [P1]: 接触原子（`ligand_atom_indices`）からしか候補を
+        # 集めていなかった。実測（グアニジニウム `[NH2+]=C(N)N` の固定 12
+        # フレーム）— RDKit は 3 個の N すべてに `SingleAtomDonor` を定義し、
+        # 観測された `Guanidine` の点も C と 3 個の N から出ているのに、
+        # ProLIF が接触を返した N は 2 個だったので、**3 個目の N には 0% の行
+        # すら出なかった**。点の定義に入っている原子は、その観測が「この基を
+        # 指している」と言っているのだから、探索に含める。
         indices = {int(index) for group in primaries for index in group.ligand_atom_indices}
+        for group in primaries:
+            for _family, atoms in group.point_feature_atoms:
+                indices.update(int(index) for index in atoms)
         if not indices:
             continue
         by_family: dict[str, dict[tuple[int, ...], tuple[float, ...]]] = {}
@@ -190,6 +204,7 @@ def candidate_groups(
                         atoms=atoms,
                         weights=weights,
                         definition=definitions.get((family, atoms), ""),
+                        atom_names="+".join(sorted(names_of(atoms))) if names_of else "",
                         interaction=interaction,
                         restored=restored,
                         run_id=run_id,
@@ -293,6 +308,7 @@ def _make_candidate(
     atoms: tuple[int, ...],
     weights: tuple[float, ...],
     definition: str,
+    atom_names: str,
     interaction: str,
     restored: dict[int, np.ndarray],
     run_id: str,
@@ -331,6 +347,7 @@ def _make_candidate(
     group.point_feature_atoms = {(family, atoms)}
     group.geometry_family = family
     group.point_definition = definition
+    group.point_atom_names = atom_names
     group.candidate_of = (*_site_key(source), source.interaction)
     group.protein_atom_names = set(source.protein_atom_names)
     group.ligand_atom_names = set(source.ligand_atom_names)

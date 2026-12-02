@@ -148,6 +148,9 @@ class GroupedObservations:
     #: 点を出した fdef フィーチャの**型名**（`PosN` / `Guanidine` / `RH6_6` …）。
     #: 出力列 `point_definition`。族名だけでは座標が決まらないので列に出す。
     point_definition: str = ""
+    #: 点を出した fdef フィーチャの**原子名**（`+` 区切り）。候補の `interaction_id`
+    #: に入れる。番号は部分集合トポロジのもので入力 PDB に戻せないので名前で持つ。
+    point_atom_names: str = ""
     #: 候補の行なら、どの主の行に属するか（相手・部位・種）。
     #:
     #: **順位を主の行から受け継ぐ印。** 同じ部位の別の座標定義や、観測されて
@@ -181,6 +184,12 @@ class GroupedObservations:
         2 レプリカ）— POP102 ↔ TYR93 の疎水接触で、主の行の中心が
         **0.39 Å 動き、順位が 33 位から 36 位に落ちた**。主の行の鍵は
         空文字なので、**候補を足す前と完全に同じ**になる（実測で確認した）。
+
+        **定義原子まで入れる。** 族と型だけでは足りない — 同じ `SingleAtomDonor`
+        が別の原子に 3 つあると 1 つの鍵に潰れる。実測（グアニジニウム＋GLU4 の
+        12 フレーム、3 個の N すべてで塩橋を 1 フレーム検出）— CSV が
+        **3 個の N の重心 (−2.3178, 15.0228, 11.0952 Å) に Donor を 1 行だけ**
+        出した。レプリカを分けると統合の順序で行が増えたり消えたりした。
         """
         return (
             self.protein_chain,
@@ -188,8 +197,18 @@ class GroupedObservations:
             self.protein_icode,
             self.interaction,
             self.ligand_feature_id,
-            "" if self.candidate_of is None else f"{self.geometry_family}:{self.point_definition}",
+            "" if self.candidate_of is None else self.candidate_tag,
         )
+
+    @property
+    def candidate_tag(self) -> str:
+        """候補の行を区別する印: **族・型・定義原子**。主の行では空。"""
+        if self.candidate_of is None:
+            return ""
+        atoms = ",".join(
+            str(index) for _family, found in sorted(self.point_feature_atoms) for index in found
+        )
+        return f"{self.geometry_family}:{self.point_definition}:{atoms}"
 
 
 @dataclass

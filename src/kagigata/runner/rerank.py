@@ -32,7 +32,7 @@ from ..analysis.rank import TIER_ORDER, score_of, tier_of
 from ..config.schema import Config
 from ..exports import write_csv
 from ..io.schema import RANKING_VERSION
-from .rows import find_rows, read_rows
+from .rows import find_rows, read_analysis_version, read_rows
 
 
 def _number(row: dict[str, Any], key: str) -> float | None:
@@ -79,10 +79,15 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
     """
     changed_rows = 0
     touched: list[str] = []
+    skipped: list[dict[str, Any]] = []
     for row_output in find_rows(run_dir):
         rows = read_rows(row_output.csv_path)
         if not rows:
             continue
+        # **元の解析版を保つ。** 再順位付けは軌道を触らないので、解析版が
+        # 上がるのは嘘である（レビュー指摘 [P2]: 版 30 の CSV に掛けると
+        # ヘッダが 31 になり、再解析したように見えた）。
+        version = read_analysis_version(row_output.csv_path)
         scored: list[tuple[dict[str, Any], dict[str, Any], float, str]] = []
         for row in rows:
             metrics = _metrics_from_row(row)
@@ -105,16 +110,64 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
         # 同じ N 上の未観測 `PosN` がともに 1 位・0.948671 なのに、設定を変えずに
         # `kagigata rank` を掛けると **PosN だけ 2 位・0.098671** になった。
         # 親は `candidate_of` 列で引く（重みを変えたときも親の新しい値になる）。
-        candidates_by_parent: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+        #
+        # **鍵にポーズを含める。** レビュー指摘 [P2]: 親の ID はポーズ間で
+        # 共通なので、含めないと**別のポーズのスコアを引き継ぐ**。実測 —
+        # 同じ GLN5 への H 結合が pose_0 で 2/2・pose_1 で 1/2 フレームの入力で、
+        # 初回は各ポーズの Donor と未観測 PosN が 0.948671 / 0.725 で揃うのに、
+        # 設定を変えずに掛けると **pose_1 の PosN だけが pose_0 の 0.948671**
+        # になった。
+        candidates_by_parent: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, Any]]]]
+        candidates_by_parent = {}
+        unresolved: list[tuple[dict[str, Any], dict[str, Any], float, str]] = []
+        # 旧版の成果物（`candidate_of` 列が無い）で親を復元するための索引:
+        # (ポーズ, 部位) → その部位の**実測の行**の鍵。
+        primary_keys: dict[tuple[str, ...], set[str]] = {}
+        for entry in scored:
+            if _is_candidate(entry[0]):
+                continue
+            primary_keys.setdefault(_site_of(entry[0]), set()).add(_interaction_key(entry[0]))
+
         for mode, entries in list(by_mode.items()):
             primaries: list[tuple[dict[str, Any], dict[str, Any], float, str]] = []
             for entry in entries:
                 parent = str(entry[0].get("candidate_of") or "")
+                if not parent and _is_candidate(entry[0]):
+                    # **親が書かれていない候補**（解析版 30 以前の成果物）。
+                    # その部位に実測の行が 1 つだけなら、親は一意に決まる。
+                    found = primary_keys.get(_site_of(entry[0])) or set()
+                    parent = next(iter(found)) if len(found) == 1 else ""
                 if parent:
-                    candidates_by_parent.setdefault(parent, []).append((entry[0], entry[1]))
+                    candidates_by_parent.setdefault((mode, parent), []).append((entry[0], entry[1]))
+                elif _is_candidate(entry[0]):
+                    # 復元できない。実測の行として採番してはいけない
+                    # （レビュー指摘 [P2]）。
+                    unresolved.append(entry)
                 else:
                     primaries.append(entry)
             by_mode[mode] = primaries
+
+        if unresolved:
+            # **親を復元できない候補があるなら、この CSV は書き換えない。**
+            #
+            # 旧版の成果物には `candidate_of` 列が無い。独立の順位を振ると
+            # 「観測していない候補」が実測の行として並び（実測: 未観測 PosN が
+            # 2 位・0.098671）、さらに書き戻しで解析版が 31 に見える
+            # （軌道を再解析していないのに）。触らずに理由を言う。
+            skipped.append(
+                {
+                    "row_id": row_output.row_id,
+                    "reason": "candidate_parent_unknown",
+                    "n_candidates": len(unresolved),
+                    "analysis_version": version,
+                    "hint": (
+                        "この成果物は候補の行の親（`candidate_of` 列）を持たない"
+                        "解析版で作られている。`kagigata analyze --output <dir> "
+                        "--reanalyze` で保存済みの軌道から解析をやり直すこと"
+                    ),
+                }
+            )
+            continue
 
         for entries in by_mode.values():
             # **ティア順 → スコア順。同点は `occupancy_ci95_lo` で解く**
@@ -182,7 +235,9 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
                     changed_rows += 1
                 # **候補は親の順位とスコアを受け継ぐ。** ティアは候補自身の
                 # 占有率で決める（観測していない候補を `core` にしてはいけない）。
-                for child, child_components in candidates_by_parent.pop(key, ()):
+                for child, child_components in candidates_by_parent.pop(
+                    (str(row.get("binding_mode_id") or ""), key), ()
+                ):
                     was = (child.get("tier"), child.get("score"), child.get("rank"))
                     child["tier"] = tier_of(_metrics_from_row(child), config)
                     child["score"] = row["score"]
@@ -210,7 +265,11 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
 
         scored = [entry for entries in by_mode.values() for entry in entries]
 
-        write_csv(row_output.csv_path, [row for row, _c, _s, _t in scored])
+        write_csv(
+            row_output.csv_path,
+            [row for row, _c, _s, _t in scored],
+            analysis_version=version or None,
+        )
         touched.append(row_output.row_id)
 
     weights = {
@@ -222,6 +281,8 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
     }
     return {
         "reranked_rows": touched,
+        # **触らなかった行とその理由。** 黙って素通りしない。
+        "skipped_rows": skipped,
         "n_rows_changed": changed_rows,
         "score_profile": config.ranking.profile,
         "ranking_version": RANKING_VERSION,
@@ -252,3 +313,20 @@ def _interaction_key(row: dict[str, Any]) -> str:
 
 
 __all__ = ["rerank"]
+
+
+def _is_candidate(row: dict[str, Any]) -> bool:
+    """候補の行か（`flags` の印で見る）。`candidate_of` 列の無い旧版でも効く。"""
+    flags = str(row.get("flags") or "")
+    return "candidate_not_observed" in flags or "alternative_point_definition" in flags
+
+
+def _site_of(row: dict[str, Any]) -> tuple[str, ...]:
+    """候補と実測の行を結びつける単位: **ポーズ・相手の残基・リガンド側の部位。**"""
+    return (
+        str(row.get("binding_mode_id") or ""),
+        str(row.get("protein_chain") or ""),
+        str(row.get("protein_resseq") or ""),
+        str(row.get("protein_icode") or ""),
+        str(row.get("ligand_feature_id") or ""),
+    )

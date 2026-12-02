@@ -2998,3 +2998,94 @@ def test_a_candidate_that_shadows_a_real_row_is_dropped() -> None:
     # 定義原子や型が違う候補は残す。
     assert present(other_atom)
     assert present(other_type)
+
+
+def test_every_nitrogen_of_the_contacted_group_gets_a_row() -> None:
+    """**退行テスト。接触を返さなかった 3 個目の窒素が一覧から漏れていた。**
+
+    レビュー指摘 [P1]。グアニジニウム `[NH2+]=C(N)N` の固定 12 フレームで、
+    RDKit は 3 個の各窒素に `SingleAtomDonor` を定義し、観測された `Guanidine`
+    の点も C と 3 個の N から出ている。ところが ProLIF が直接接触を返した N は
+    2 個だったので、**3 個目の N には 0% の行すら無かった** — 候補を接触原子
+    （`ligand_atom_indices`）からしか集めていなかった。
+
+    点の定義に入っている原子は、その観測が「この基を指している」と言っている
+    のだから、探索に含める。
+    """
+    import numpy as np
+    from rdkit import Chem
+
+    smiles = "[NH2+]=C(N)N"
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    nitrogens = sorted(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "N")
+    assert len(nitrogens) == 3
+    # 塩橋だけを 3 フレーム、相手は 1 個の N。H 結合は 1 度も観測しない。
+    rows, coordinates = _rows_for_site(smiles, [("Cationic", nitrogens[0])], 3)
+
+    def centre(row: dict) -> np.ndarray:
+        return np.array([float(row[axis]) for axis in "xyz"])
+
+    donors = [row for row in rows if str(row["pharmacophore_type"]) == "Donor"]
+    on_atom = {
+        min(nitrogens, key=lambda index: np.linalg.norm(centre(row) - coordinates[index]))
+        for row in donors
+    }
+    assert on_atom == set(nitrogens), f"窒素の一部に行が無い: {sorted(on_atom)}"
+    # どの行も**実在の N の上**にある（3 個の重心ではない）。
+    middle = coordinates[nitrogens].mean(axis=0)
+    for row in donors:
+        nearest = min(
+            float(np.linalg.norm(centre(row) - coordinates[index])) for index in nitrogens
+        )
+        assert nearest < 0.01, f"N の上に無い（最も近い N まで {nearest:.4f} Å）"
+        assert float(np.linalg.norm(centre(row) - middle)) > 0.5, "3 個の N の重心に出ている"
+    # H 結合は観測していないので全部 0%。
+    assert all(float(row["occupancy"]) == 0.0 for row in donors), donors
+    # 識別子は原子まで入って重ならない。
+    identifiers = [str(row["interaction_id"]) for row in rows]
+    assert len(identifiers) == len(set(identifiers)), identifiers
+
+
+def test_candidates_on_different_atoms_survive_the_run_merge() -> None:
+    """**退行テスト。同名別原子の候補が統合で 1 点に潰れ、順序で消えていた。**
+
+    レビュー指摘 [P1]。run をまたぐ統合の鍵が「族 + 型」だったので、同じ
+    `SingleAtomDonor` が別の原子に 3 つあると 1 つの鍵に潰れた。実測
+    （グアニジニウム＋GLU4 の 12 フレーム、3 個の N すべてで塩橋を 1 フレーム
+    検出）— CSV が **3 個の N の重心 (−2.3178, 15.0228, 11.0952 Å) に Donor を
+    1 行だけ**出した。レプリカを分けると統合の順序で行が増えたり消えたりした。
+
+    ここでは**鍵が原子ごとに分かれていること**を固定する（統合そのものは
+    `stages/analyze.py` が行う）。
+    """
+    import numpy as np
+
+    from kagigata.analysis.groups import GroupedObservations
+
+    def candidate(atoms: tuple[int, ...]) -> GroupedObservations:
+        made = GroupedObservations(
+            protein_chain="A",
+            protein_resseq=4,
+            protein_resname="GLU",
+            interaction="HBDonor",
+            ligand_feature_id="c1",
+        )
+        made.candidate_of = ("A", 4, "", "c1", "Cationic")
+        made.geometry_family = "Donor"
+        made.point_definition = "SingleAtomDonor"
+        made.point_feature_atoms = {("Donor", atoms)}
+        made.series_by_run = {"rep0": np.zeros(2, dtype=bool)}
+        return made
+
+    keys = {candidate((index,)).key for index in (0, 2, 3)}
+    assert len(keys) == 3, f"3 個の N の候補が同じ鍵に潰れている: {keys}"
+    # 主の行の鍵は**空の印**のまま（候補を足す前と同じであること）。
+    primary = GroupedObservations(
+        protein_chain="A",
+        protein_resseq=4,
+        protein_resname="GLU",
+        interaction="HBDonor",
+        ligand_feature_id="c1",
+    )
+    primary.point_feature_atoms = {("Donor", (0,))}
+    assert primary.key[-1] == "", primary.key

@@ -349,6 +349,7 @@ def _group_observations(
         restored=restored,
         run_id=inputs.run_id,
         n_frames=fingerprint.n_frames,
+        names_of=names_of,
     )
 
 

@@ -153,10 +153,14 @@ def _subsite_from_fdef(item: RankedInteraction, subsite: Any) -> bool:
 def _interaction_id(item: RankedInteraction, subsite: int) -> str:
     """再順位付けしても安定する識別子。
 
-    **候補の行は座標の定義まで入れる。** 入れないと、同じ相互作用の別の定義が
-    主の行と**同じ ID** になる（実測: グアニジニウムで `A4-Cationic-c1-s0` が
-    2 行に付いた）。ID は検索対応表と再順位付けの鍵なので、重なると行が
-    取り違えられる。
+    **候補の行は座標の定義と定義原子まで入れる。** 入れないと、同じ相互作用の
+    別の定義が主の行と**同じ ID** になる（実測: グアニジニウムで
+    `A4-Cationic-c1-s0` が 2 行に付いた）。族と型だけでも足りない — 同じ
+    `SingleAtomDonor` が別の原子に 3 つあると 3 行が同じ ID になる。
+    ID は検索対応表と再順位付けの鍵なので、重なると行が取り違えられる。
+
+    原子は**名前**で書く（番号は部分集合トポロジのもので、読み手が入力 PDB に
+    戻せない）。
     """
     group = item.group
     base = (
@@ -164,7 +168,8 @@ def _interaction_id(item: RankedInteraction, subsite: int) -> str:
         f"-{group.interaction}-{group.ligand_feature_id}"
     )
     if group.candidate_of is not None:
-        base = f"{base}-{group.geometry_family}.{group.point_definition or 'none'}"
+        atoms = group.point_atom_names or "none"
+        base = f"{base}-{group.geometry_family}.{group.point_definition or 'none'}.{atoms}"
     return f"{base}-s{subsite}"
 
 
@@ -214,12 +219,21 @@ def _apply_extra(row: dict[str, Any], extra: dict[str, Any]) -> None:
             row[name] = value
 
 
-def write_csv(path: str | Path, rows: list[dict[str, Any]]) -> Path:
-    """CSV を書く。先頭に但し書きのコメントを入れる。"""
+def write_csv(
+    path: str | Path, rows: list[dict[str, Any]], *, analysis_version: str | None = None
+) -> Path:
+    """CSV を書く。先頭に但し書きのコメントを入れる。
+
+    `analysis_version` を渡すとヘッダのその値を差し替える。**再順位付けは
+    軌道を触らないので、解析版を上げてはいけない**（レビュー指摘 [P2]: 版 30 の
+    CSV に `kagigata rank` を掛けるとヘッダが 31 になり、再解析していない結果が
+    新版の解析済みとして表示された）。
+    """
     target = Path(path)
+    version = analysis_version or ANALYSIS_VERSION
     with atomic_write(target, newline="") as handle:
         handle.write("# kagigata pharmacophores.csv\n")
-        handle.write(f"# analysis_version={ANALYSIS_VERSION} ranking_version={RANKING_VERSION}\n")
+        handle.write(f"# analysis_version={version} ranking_version={RANKING_VERSION}\n")
         handle.write(f"# coord_frame={COORD_FRAME}\n")
         for line in _wrap(CLAIMS, 92):
             handle.write(f"# {line}\n")
