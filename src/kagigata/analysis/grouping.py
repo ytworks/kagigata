@@ -204,7 +204,10 @@ def _group_observations(
         # **同じ重心**を指していた。それを 12 回積むと、そのフレームが平均で
         # 12 倍重くなる。40,800 の (run, フレーム, 群) のうち 5,747 が複数件で、
         # 群の中心が最大 **0.2662 Å** 動いた（68 群のうち 23 群で 0.001 Å 超）。
-        record_points: list[tuple[float, float, float]] = []
+        # **点と、その点を決めた定義原子**を対で持つ（`frames.parquet` に書く）。
+        # 接触原子（`ligand_atoms`）とは別の量で、「同じ点か」の判定はこちらに
+        # 依る（`analysis/groups.py` の `FrameRecord.point_atoms` に実測）。
+        record_points: list[tuple[tuple[float, float, float], str]] = []
         for point, geometry_family, defining in _points_for(
             mapping.point_rule,
             coordinates,
@@ -213,7 +216,12 @@ def _group_observations(
             features_by_atom,
             mapping.pharmacophore_type,
         ):
-            record_points.append((float(point[0]), float(point[1]), float(point[2])))
+            record_points.append(
+                (
+                    (float(point[0]), float(point[1]), float(point[2])),
+                    ";".join(sorted(names_of(defining))) if geometry_family else "",
+                )
+            )
             # **点が fdef のフィーチャから出たか。** 出ていなければ検索用の
             # 点にはしない（族が fdef に無い化学に、その族の点を出していた）。
             if geometry_family:
@@ -300,7 +308,7 @@ def _group_observations(
                 if 0 <= int(i) < len(universe.atoms)
             )
         )
-        for record_point in record_points or [None]:
+        for record_point, defining_names in record_points or [(None, "")]:
             group.records.append(
                 FrameRecord(
                     run_id=inputs.run_id,
@@ -311,6 +319,7 @@ def _group_observations(
                     point=record_point,
                     protein_atoms=protein_atom_names,
                     ligand_atoms=ligand_atom_names,
+                    point_atoms=defining_names,
                 )
             )
 

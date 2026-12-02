@@ -350,6 +350,7 @@ def write_queries_per_mode(
     #: 成果物の解析版（出力 CSV のヘッダから）。空ならいまの版とみなす。
     #: **帰属を直した版より古い成果物からは検証済みの必須点を作らない。**
     analysis_version: str = "",
+    frames_by_run: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """**結合モードごとに** kagiana のクエリを出す。
 
@@ -390,7 +391,14 @@ def write_queries_per_mode(
             # 帰属そのものが誤っている。レビュー指摘 [P1]）。
             and _version_is_recent(analysis_version or str(ANALYSIS_VERSION))
         ):
-            cooccurrence = cooccurrence_from_records(records, f"pose_{pose_index}")
+            cooccurrence = cooccurrence_from_records(
+                records,
+                f"pose_{pose_index}",
+                # **照合の基準は照合対象から作らない**（レビュー指摘 [P2]）。
+                # 解析時は解析側の宣言、再出力時は同梱の
+                # `frames_coverage.json`。無ければ記録から数えるしかない。
+                frames_by_run=frames_by_run,
+            )
         # `verified` は書き出した点を照合したあとに決める（`_verification_of`）。
         # **表が作れたことと、選んだ点を照合できたことは別である。**
         # **共起を確かめられないなら、複数の必須点を出さない。**

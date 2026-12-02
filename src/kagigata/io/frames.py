@@ -57,6 +57,14 @@ FRAME_COLUMNS: tuple[str, ...] = (
     # その距離だったのかが要る。**
     "protein_atoms",
     "ligand_atoms",
+    # **その点の座標を決めた fdef フィーチャの定義原子**（`;` 区切り）。
+    #
+    # 接触原子（`ligand_atoms`）とは別の量である。レビュー指摘 [P1]:
+    # 「同じ点か」を接触原子で判定して両方向に誤った — トルエンの同じ環への
+    # C2 と C4 の接触は接触原子が互いに素なので 1 つの環中心に 2 点を要求し、
+    # 中性酢酸の二座観測では 2 つの酸素の記録に観測全体の `X2;X3` が共通で
+    # 書かれるので 2.30 Å 離れた 2 座標を 1 点に畳んだ。
+    "point_atoms",
     # 参照座標系に戻した点。**座標まで残すので、別のブロック長での位置統計も
     # 再計算できる。**
     "x",
@@ -73,6 +81,9 @@ COVERAGE_NAME = "frames_coverage.json"
 #: `gc` が「古い形式で原子対・幾何の列が足りない記録」や「セグメントの一覧を
 #: 持たない網羅性の記録」を受け取らないようにするための番号（レビュー指摘 [P1]）。
 #:
+#: 8 — フレーム記録に `point_atoms`（その点の座標を決めた fdef フィーチャの
+#: 定義原子）を足した。接触原子しか無かったので、「同じ点か」の判定が
+#: 両方向に誤っていた（同じ環への別面の接触を 2 点、二座観測の 2 座標を 1 点）。
 #: 7 — 出力 CSV に `ligand_icode` を足した（PPI の `505` と `505A`）。
 #: 6 — フレーム記録に `protein_icode` を足した。無かったので、記録から
 #: 入力 PDB の残基へ戻れなかった（`113` と `113A` が同じ行に見えた）。
@@ -82,7 +93,7 @@ COVERAGE_NAME = "frames_coverage.json"
 #: 4 — フレーム記録に `binding_mode_id` を足した（共起の照合をポーズに絞る）。
 #: 3 — 網羅性の記録に `segments`（解析したセグメントの名前と大きさ）を足した。
 #: 2 — フレーム記録に原子対と幾何の列を足した。
-FRAMES_FORMAT = 7
+FRAMES_FORMAT = 8
 
 #: この列が無い記録は使えない。**再解析に必須の列だけ**を挙げる。
 #: 統計を再計算するには (run, frame) と成立・幾何・関与原子が要る。
@@ -246,6 +257,7 @@ def frame_rows(groups: list[Any], binding_mode_id: str = "") -> list[dict[str, A
                     "angle_deg": _finite(record.angle_deg),
                     "protein_atoms": record.protein_atoms,
                     "ligand_atoms": record.ligand_atoms,
+                    "point_atoms": record.point_atoms,
                     "x": float(point[0]) if point is not None else None,
                     "y": float(point[1]) if point is not None else None,
                     "z": float(point[2]) if point is not None else None,
@@ -267,6 +279,7 @@ def frame_rows(groups: list[Any], binding_mode_id: str = "") -> list[dict[str, A
                         "angle_deg": None,
                         "protein_atoms": "",
                         "ligand_atoms": "",
+                        "point_atoms": "",
                         "x": None,
                         "y": None,
                         "z": None,

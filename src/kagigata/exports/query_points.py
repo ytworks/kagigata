@@ -337,6 +337,13 @@ def select_points(
         for cluster in clusters:
             if cluster.key == key and cluster.holds(centre):
                 cluster.rows.append(row)
+                # **内訳に出す。** レビュー指摘 [P3]: 同じ座標にまとめた行が
+                # `points_note` から抜けていた（15 行のうち適格 3・出力 2 点で、
+                # 内訳は「一度も観測されていない候補 12」だけだった）。
+                # 支持接触として残すが、数えないと読む側が勘定を合わせられない。
+                rejected["同じ座標に統合（支持接触として数える）"] = (
+                    rejected.get("同じ座標に統合（支持接触として数える）", 0) + 1
+                )
                 break
         else:
             clusters.append(_Cluster(key=key, rows=[row]))
@@ -364,8 +371,25 @@ def select_points(
                     same = point
                     break
         else:
-            # 記録が無いと原子を照合できないので、同じ鍵は 1 点に畳む（保守側）。
-            same = next((point for point in kept if point.key == cluster.key), None)
+            # **記録が無いときは履歴ラベルに退避する。** `point_atoms` はその行の
+            # 定義原子の**総体**なので、2 つの座標のラベルが互いに素なら別の
+            # フィーチャである（ヒドロキノンの `O1` と `O2`、Trp の 5 員環と
+            # 6 員環）。重なる・等しい・空のときは同じ原子かもしれないので畳む
+            # （同じ基が 2 箇所に出たときの `N1` と `N1`）。
+            #
+            # **ラベルを鍵には入れない**（レビュー指摘 [P1] 3 巡目）。鍵に入れると
+            # 接触相手ごとの履歴の違い（`O1` と `O1|O2`）で**同じ座標**が別点に
+            # 割れる。同じ座標は段 1 で既にまとまっているので、ここでラベルを
+            # 見るのは「別の座標同士」だけである。
+            same = next(
+                (
+                    point
+                    for point in kept
+                    if point.key == cluster.key
+                    and not _labels_are_disjoint(point.rows[0], cluster.rows[0])
+                ),
+                None,
+            )
         if same is not None:
             reason = (
                 "同じ (族, 座標を決めた定義原子) の別座標（同じ原子が担うので 1 点）"
@@ -428,28 +452,43 @@ def select_points(
     return chosen
 
 
+def _labels_are_disjoint(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """2 行の `point_atoms` が**互いに素**か（記録が無いときの退避）。
+
+    `point_atoms` は `|` で区切られた定義の並びで、各定義は `+` で繋いだ原子名。
+    原子の集合が重ならなければ、座標を決めたのは別のフィーチャである。
+    どちらかが空なら判定できないので偽（＝畳む。保守側）。
+    """
+
+    def atoms(row: dict[str, Any]) -> set[str]:
+        label = str(row.get("point_atoms") or "")
+        return {
+            name
+            for definition in label.split("|")
+            for name in definition.split("+")
+            if name.strip()
+        }
+
+    one, two = atoms(left), atoms(right)
+    return bool(one) and bool(two) and one.isdisjoint(two)
+
+
 def _point_identity(row: dict[str, Any]) -> tuple[Any, ...]:
-    """**その点を一意に決めるもの。** リガンド側の官能基と族の 2 つだけ。
+    """**同じ点になり得る行をまとめる鍵。** 族と、リガンド側の残基。
 
-    規則は 1 つ: **1 つの基から 1 つの族につき点は 1 つ**。
+    鍵が合った行は、そのあと**座標**でまとめられ（同じ座標＝1 点）、別の座標
+    同士は**記録の実原子**で 1 点か 2 点かを決める（`select_points`）。
+    つまり鍵の仕事は「比べる相手を絞る」ことだけで、同一性そのものは決めない。
 
-    - **座標は入れない。** 同じ基が別の場所に 2 点出るのは「1 つの基を 2 箇所に
-      置く条件」で、どの分子も満たせない（リガンドは 1 つの基を同時に 2 箇所に
-      置けない）。座標を鍵に入れるとそれが復活する（一度入れて退行テストで
-      捕まえた）。
-    - **観測原子名も入れない。** 入れていたので、**同じ基・同じ族・同じ座標の点が
-      2 行**出た。実測（7JQD の 100 ns、`runs/7jqd-100ns`）—
+    ## `point_atoms` は入れない（レビュー指摘 [P1] 3 巡目）
 
-          点 1  Tyr109 ↔ Phe7  LumpedHydrophobe (15.330, -1.128, -1.227)
-                基 `PHE7.B:CD1+CD2+CE1+CE2+CG+CZ`  観測原子 CD1;CD2;CE1;CE2;CG;CZ
-          点 2  Phe110 ↔ Phe7  LumpedHydrophobe **同じ座標**
-                基 **同じ**                        観測原子 CD1;CE1;CG
-
-      ProLIF が返す接触原子は受容体側の残基ごとに違う部分集合になる（Tyr109 には
-      環 6 原子、Phe110 には片面 3 原子）。だが**点は同じ `LumpedHydrophobe` の
-      環重心そのもので、同一の点**である。上限 4 点のうち 1 枠が無駄になり、
-      実質 3 点の条件になっていた。同じ基の `Donor` が受容体の別残基と当たった
-      `ARG8.B:NE+NH1+NH2`（順位 4 と 13）も同じ形である。
+    これは**接触相手ごとの履歴**で、その接触が覆ったフレームによって変わる。
+    実測（反転ヒドロキノン。A10 が左、A11 が右を全 12 フレーム支持し、A9 は
+    偶数フレームの左側だけ接触。A9 が接触する 6 フレームでは A9 と A10 は毎回
+    同じ O1）— 履歴が `O1` と `O1|O2` に分かれるので**同じ座標が別の鍵**になり、
+    クエリは左を 2 回・右を 1 回で 3 点、共起も 12/12 が 6/12 になった。
+    もう 1 つの対照（左の支持が A9 から A10 に交代し、A10 がフレーム 8・10 に
+    だけ成立）では左を 2 回出して右を消し、2/12 を 0/12 と報告した。
 
     **族は入れる。** PPI の `ligand_feature_id` は残基単位なので、同じ残基の
     主鎖 N（Donor）と O（Acceptor）がどちらも `ALA2.L:backbone` になる。実測 —
@@ -458,47 +497,24 @@ def _point_identity(row: dict[str, Any]) -> tuple[Any, ...]:
     **同じ座標に族の違う点が重なるのは正しい**（環重心の `LumpedHydrophobe` と
     `Aromatic` など）ので、そこは畳まない。
 
-    ## 鍵は **(族, 定義原子)**。`ligand_feature_id` では足りない
+    ## リガンド側の残基を入れる（レビュー指摘 [P1]）
 
-    レビュー指摘 [P1]: 低分子の `ligand_feature_id` は**接触原子の対称クラス**で、
-    座標を決めた RDKit フィーチャを識別できない。実 ProLIF を通した 12 フレームの
-    2 例（`spikes/out/review_toluene.py` で再現）—
+    ペプチド／タンパク質のリガンドでは**別の残基**の点を混ぜてはいけない。
+    実測（同梱 7JQD の鎖 B、結晶座標を固定した 2 フレーム）— Phe7 と Phe24 は
+    どちらも環原子名が `CD1+CD2+CE1+CE2+CG+CZ` で、環中心は **9.13 Å
+    離れている**のに同じ鍵になり、上限 4 に空きがあるのに Phe24（2 位）が消えた。
 
-        トルエン      環の C2 と C4 が別残基と疎水接触 → ID は `c2` / `c4` に
-                      分かれるが、どちらも**同じ 6 原子から同じ環重心**
-                      (-0.675, -0.024, 0.057)。2 点出るのは誤り。
-        ヒドロキノン  2 つの OH（**5.49 Å 離れて 12/12 フレーム同時に成立**）は
-                      **どちらも `c0`**。1 点に畳むのは誤り。
-
-    座標を決めた定義原子（`point_atoms` 列）で見れば、前者は同じラベルなので
-    1 点、後者は別のラベルなので 2 点になる。**同じ原子が別の場所に 2 つ出る**
-    （サブサイトで割れた同じ基）ときは同じ鍵になり 1 点に畳まれる — これが元の
-    「1 つの基を 2 箇所に置く条件は作れない」である。
-
-    ## 原子名だけでは足りない — **リガンド側の残基まで入れる**
-
-    レビュー指摘 [P1]: ペプチド／タンパク質のリガンドでは、**別の残基の同名原子**
-    が同じラベルになる。実測（同梱 7JQD の鎖 B、結晶座標を固定した 2 フレーム）—
-    Phe7 と Phe24 はどちらも環原子名が `CD1+CD2+CE1+CE2+CG+CZ` で、環中心は
-    **9.13 Å 離れている**のに同じ鍵になり、上限 4 に空きがあるのに Phe24（2 位）が
-    消えた。リガンド側の鎖・残基番号・挿入コードを鍵に入れる。
-
-    低分子ではリガンドが 1 残基なので、残基の部分は定数になり**原子名だけで
-    決まる**（ヒドロキノンの O1 と O2 は別の点、トルエンの環は 1 点）。
-
-    `point_atoms` が空のとき（fdef 由来でない点、列を持たない旧成果物）は
-    判断できないので、**従来の (基, 族) に落ちる**（空を全部同じ点と見なして
-    潰すほうが危ない）。
+    `ligand_chain` を持たない旧成果物では、**従来の (基, 族)** に落ちる
+    （リガンド側の残基が分からないので、基で絞るしかない）。
     """
     family = str(row.get("pharmacophore_type") or "")
-    atoms = str(row.get("point_atoms") or "")
-    if atoms:
+    chain = str(row.get("ligand_chain") or "")
+    if chain or row.get("ligand_resseq") is not None:
         return (
             family,
-            str(row.get("ligand_chain") or ""),
+            chain,
             str(row.get("ligand_resseq") or ""),
             str(row.get("ligand_icode") or ""),
-            atoms,
         )
     feature = str(row.get("ligand_feature_id") or "")
     group: Any = feature if feature else (feature, row.get("protein_resseq"))

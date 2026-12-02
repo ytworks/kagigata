@@ -369,6 +369,10 @@ def analyse_and_export(
         rows_by_pose,
         top_k=config.output.kagiana_top_k,
         records=frame_records,
+        # **解析した run ごとのフレーム数は解析側が宣言する。** 記録から
+        # 数え直すと、記録が欠けたときに分母も一緒に縮んで欠落が見えない
+        # （レビュー指摘 [P2]: `rep1` の 1 フレームを抜くと 23/23 になった）。
+        frames_by_run=coverage,
     )
     query_path = queries[0]["path"] if queries else ""
     n_points = sum(int(entry["n_points"]) for entry in queries)

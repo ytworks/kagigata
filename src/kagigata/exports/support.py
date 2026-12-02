@@ -108,19 +108,37 @@ def carried_by_different_atoms(
     left: dict[tuple[str, int], frozenset[str]],
     right: dict[tuple[str, int], frozenset[str]],
 ) -> bool:
-    """2 つの座標が**同じフレームで別の原子に**支持されていたか。
+    """2 つの座標を**別の原子が**担ったか（＝別の点として出してよいか）。
 
-    リガンドが両方の座標を同時に満たせるのはこのときだけである
-    （1 つの原子は同時に 2 箇所に居られない）。原子名が記録に無いときは
-    判定できないので偽（＝同じ点として畳む。保守側）。
+    1 つの原子は同時に 2 箇所に居られないので、**同じ原子が担った 2 座標は
+    1 つの点**である（元の「1 つの基を 2 箇所に置く条件は作れない」）。
+
+    判定は 2 段。**一緒に観測できたならその観測が決め、できないなら原子が決める**:
+
+    1. **両方が成立したフレームがあるなら、そこで定義原子が違うか。** 同じ座標に
+       同じフィーチャが見えているだけ（トルエンの同じ環への C2 と C4 の接触。
+       `point_atoms` はどちらも同じ 6 原子）なら一致するので 1 点になる。
+       反転するヒドロキノンのように毎フレーム別々の酸素が担っていれば 2 点。
+    2. **一度も一緒に成立していないなら、担った原子の集合が違うか。**
+       レビュー指摘 [P2]: リガンドが 7.5 Å 平行移動した入力では、採用した
+       2 座標は一度も同時に成立しない（0/12）が、担ったのは別々の酸素なので
+       **2 点として書き、共起 0/12 と報告する**のが正しい。同じ原子が時系列で
+       2 箇所を行き来しただけなら集合が一致するので 1 点になる。
+
+    **「互いに素か」ではなく「違うか」で見る。** 融合環は原子を共有するが
+    別のフィーチャである — インドールの 5 員環と 6 員環は 2 原子を共有するので、
+    素かどうかで見ると 1 点に潰れる（別々の Phe に同時接触した実測で、2 つの
+    環中心が 1 点になった）。問いは「**同じフィーチャが両方を担ったか**」であり、
+    定義原子集合がそのフィーチャの同一性そのものである。
+
+    原子名が記録に無いときは判定できないので偽（＝畳む。保守側）。
     """
-    for at, atoms in left.items():
-        other = right.get(at)
-        if not atoms or not other:
-            continue
-        if atoms.isdisjoint(other):
-            return True
-    return False
+    shared = set(left) & set(right)
+    if shared:
+        return any(left[at] and right[at] and left[at] != right[at] for at in sorted(shared))
+    one: set[str] = set().union(*left.values()) if left else set()
+    two: set[str] = set().union(*right.values()) if right else set()
+    return bool(one) and bool(two) and one != two
 
 
 def frames_supporting(
