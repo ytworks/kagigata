@@ -252,7 +252,12 @@ def _residue_shape_of(
     out: dict[str, Any] = {}
     codes = [str(item["secondary_structure"]) for item in records if "secondary_structure" in item]
     if codes:
-        out["secondary_structure"] = max(set(codes), key=codes.count)
+        # **並べてから選ぶ。** 集合をそのまま `max` に渡すと、同数のときの
+        # 勝者が**文字列のハッシュ順**で決まる。ハッシュはプロセスごとに
+        # 変わるので、**同じ軌道から違う出力が出る**。実測 — 本番 GLP-1R の
+        # 再解析で `secondary_structure` が 3 行だけ `C` から `H` に変わった
+        # （`PYTHONHASHSEED` を 0〜7 で振ると C C C C C C H H）。
+        out["secondary_structure"] = max(sorted(set(codes)), key=codes.count)
     burials = [float(item["rel_burial"]) for item in records if "rel_burial" in item]
     if burials:
         out["rel_burial"] = round(sum(burials) / len(burials), 4)

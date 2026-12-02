@@ -13,12 +13,8 @@ from __future__ import annotations
 from typing import Any
 
 from ..io.schema import PHARMACOPHORE_TYPES
-from .cooccurrence import (
-    _frames_near,
-    _is_true,
-    _row_key,
-    _tolerance_of,
-)
+from .cooccurrence import _is_true
+from .support import cooccurrence_support, frames_of, frames_supporting
 
 
 def _rank_of(row: dict[str, Any]) -> int:
@@ -292,10 +288,56 @@ def select_points(
         candidates.append(row)
 
     chosen: list[dict[str, Any]] = []
-    seen_points: dict[Any, dict[str, Any]] = {}
+    # 鍵ごとに**選んだ点**（同じ鍵で複数あり得る。下の「同時に成り立つか」）。
+    seen_points: dict[Any, list[dict[str, Any]]] = {}
     # **その点を支持する「適格な」行**（代表自身を含む）。選点と公開レポートで
     # 同じものを使うために、ここで 1 回だけ作る（レビュー指摘 [P2]）。
     folded: dict[int, list[dict[str, Any]]] = {}
+    frames_cache: dict[int, set[tuple[str, int]]] = {}
+
+    def _frames(row: dict[str, Any]) -> set[tuple[str, int]]:
+        if cooccurrence is None:
+            return set()
+        if id(row) not in frames_cache:
+            frames_cache[id(row)] = frames_of(row, cooccurrence)
+        return frames_cache[id(row)]
+
+    def _definitions(row: dict[str, Any]) -> int:
+        """その座標を担い得た**定義の数**（`point_atoms` の `|` 区切り）。
+
+        1 なら、その座標を出したのは**ただ 1 つの原子（の組）**である。
+        """
+        label = str(row.get("point_atoms") or "")
+        return len({part for part in label.split("|") if part})
+
+    def _same_point_as(row: dict[str, Any], key: Any) -> dict[str, Any] | None:
+        """同じ鍵で**既に選んだ点**のうち、`row` と同じ点であるもの。
+
+        問いは「リガンドは**両方の座標を同時に**満たせるか」である。満たせるのは
+        **別の原子がそれぞれを支持した**ときだけで、両方の条件が要る:
+
+        1. **定義が 2 つ以上あること。** `point_atoms` が `O1|O2` なら「この座標を
+           O1 または O2 が担った」という履歴なので、別の原子が居られる。
+           **1 つしか無ければ同じ原子**なので、記録が何を言っていても 1 点に畳む
+           （1 つの原子は同時に 2 箇所に居られない。これが元の「1 つの基を
+           2 箇所に置く条件は作れない」）。
+        2. **同じ (run, フレーム) に両方成立していたこと。** 時系列で行き来して
+           いるだけなら、どのフレームでも片方しか無いので同時には満たせない。
+
+        レビュー指摘 [P1]: `O1|O2` を**座標の同一性**として使っていた。実測
+        （ヒドロキノンに対する 2 つの供与体を固定し、リガンドを 180° 反転させて
+        O1 と O2 の位置を交替させた 12 フレーム）— ProLIF は 5.53 Å 離れた
+        **両位置**に毎フレーム別々の酸素の H 結合を検出し、一覧にも占有率 100% の
+        行が 2 本出るのに、どちらも `O1|O2` なので同一と判定し、上限 4 に空きが
+        あるのにクエリが 1 点になった。
+
+        記録が無いときは 2 を判定できないので、従来どおり畳む（保守側）。
+        """
+        for point in seen_points.get(key) or ():
+            if _definitions(row) < 2 or not (_frames(point) & _frames(row)):
+                return point
+        return None
+
     for row in candidates:
         # **同じ点を 2 回出さない。** 鍵は「リガンドの官能基」ではなく
         # **(官能基, 族, 構成原子, 座標)** にする。
@@ -311,7 +353,8 @@ def select_points(
         # **理由は実際に照合した条件を書く。** レビュー指摘 [P3]: 判定は
         # (族, 定義原子) なのに「族・構成原子・座標が同じ」と出していたので、
         # 座標が 7.5 Å 離れた 2 行を畳んだときに説明が嘘になった。
-        if (key := _point_identity(row)) in seen_points:
+        key = _point_identity(row)
+        if (same := _same_point_as(row, key)) is not None:
             reason = (
                 "同じ (族, 座標を決めた定義原子) の 2 行目（代表の 1 点だけ出す）"
                 if row.get("point_atoms")
@@ -319,14 +362,21 @@ def select_points(
             )
             rejected[reason] = rejected.get(reason, 0) + 1
             # **畳んだ行も「その点を支持する接触」として覚える。** 代表の記録だけ
-            # 見ると代表の選び方で共起数が変わる（`_cooccurrence_support`）。
-            folded.setdefault(id(seen_points[key]), []).append(row)
+            # 見ると代表の選び方で共起数が変わる（`cooccurrence_support`）。
+            folded.setdefault(id(same), []).append(row)
             continue
-        seen_points[key] = row
+        # **上限に達しても走り切る。** `break` すると、ここから下にある
+        # 「既に選んだ点を支持する接触」も一緒に打ち切られる（レビュー指摘 [P2]:
+        # 同じ点を支持する行を 2 位から 5 位へ動かすだけで、クエリ CSV は
+        # バイト単位で同一なのに共起が 1/2 から 0/2 に変わった）。
+        if len(chosen) >= top_k:
+            rejected[f"上限 {top_k} 点に達した後の点"] = (
+                rejected.get(f"上限 {top_k} 点に達した後の点", 0) + 1
+            )
+            continue
+        seen_points.setdefault(key, []).append(row)
         chosen.append(row)
         folded.setdefault(id(row), []).append(row)
-        if len(chosen) >= top_k:
-            break
 
     # **共起は点の採否に使わない**（オーナー判断 2026-12-01、レビュー指摘）。
     #
@@ -340,7 +390,7 @@ def select_points(
     # 反する。共起は**書き出した点集合に対する診断**として報告する（下の
     # `support`）。何フレームで同時に成立したかは消費側の判断材料であって、
     # こちらが点を捨てる根拠ではない。
-    support = _cooccurrence_support(chosen, cooccurrence, min_cooccurring_frames, folded=folded)
+    support = cooccurrence_support(chosen, cooccurrence, min_cooccurring_frames, folded=folded)
 
     if report is not None:
         report.update(
@@ -436,107 +486,6 @@ def _point_identity(row: dict[str, Any]) -> tuple[Any, ...]:
     feature = str(row.get("ligand_feature_id") or "")
     group: Any = feature if feature else (feature, row.get("protein_resseq"))
     return (group, family)
-
-
-def frames_supporting(
-    row: dict[str, Any],
-    supporting: list[dict[str, Any]],
-    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]],
-) -> tuple[set[tuple[str, int]], list[str]]:
-    """その点が成立していた (run, フレーム) と、**記録が無かった支持行の名前**。
-
-    `supporting` は**選点が適格と判断した行だけ**（代表自身を含む）。
-    `select_points` が畳むときに作る（`folded`）。
-
-    ## なぜ和集合にするか（実測）
-
-    レビュー指摘 [P2]: 1 点にまとめた接触のうち代表の行の記録だけを見ていたので、
-    **代表の選び方で共起数が変わった**。同じ Phe7 の環重心をフレーム 0 では
-    Tyr109、フレーム 1 では Phe110 との接触で検出し、別の Donor もフレーム 1 で
-    検出した入力で、Tyr109 代表なら `n_frames_all_points=0`、Phe110 代表なら 1。
-
-    ## なぜ「適格な行」だけを見るか（実測）
-
-    レビュー指摘 [P2]: 全行から再集計していたので、**選点が除外した行**で点が
-    支持された。Phe110 の行を `identity_unresolved`（原子の帰属が決まらない）に
-    すると、選点の診断は正しく除外して共起 0 回なのに、公開レポートは同じ 2 点を
-    「確認済み・共起 1 回」と報告した。
-
-    ## なぜ 1 件でも記録が欠けたら未検証か（実測）
-
-    レビュー指摘 [P2]: 1 行でも記録が見つかれば「確認済み」にしていた。
-    Tyr109 / Phe110 が各 1 フレームで同じ環中心を支持し、Phe110 のフレーム記録
-    だけを抜くと、**`n_frames_all_points=0` と `cooccurrence_verified=true`** を
-    同時に返した。支持行ごとに記録の有無を見て、欠けた接触を名指しする。
-
-    数えるのは**その座標の許容範囲にある**フレームだけ（別の場所で成立した
-    同じ基の接触を混ぜない）。
-    """
-    try:
-        centre = (float(row["x"]), float(row["y"]), float(row["z"]))
-    except (KeyError, TypeError, ValueError):
-        return set(), [str(row.get("interaction_id") or "")]
-    tolerance = _tolerance_of(row)
-    found: set[tuple[str, int]] = set()
-    missing: list[str] = []
-    for other in supporting or [row]:
-        entries = cooccurrence.get(_row_key(other))
-        if entries is None:
-            missing.append(str(other.get("interaction_id") or ""))
-            continue
-        found |= _frames_near(entries, centre, tolerance)
-    return found, missing
-
-
-def _cooccurrence_support(
-    chosen: list[dict[str, Any]],
-    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]] | None,
-    min_cooccurring_frames: int,
-    folded: dict[int, list[dict[str, Any]]] | None = None,
-) -> dict[str, Any]:
-    """書き出した点集合が**何フレームで同時に成立していたか**。
-
-    **診断である。** 点を捨てる根拠ではない（レビュー指摘）。kagiana は全点一致を
-    要求するので、同時に成立しない点を含むクエリはヒットが出にくい。それは
-    消費側が知るべきことなので、数で渡す。
-
-    記録が無い（`cooccurrence is None`）、または記録に無い点が含まれるときは
-    `verified=False` にして、確かめていないことを言う。
-    """
-    if cooccurrence is None or not chosen:
-        return {"verified": False, "reason": "共起の記録が無い", "n_frames_all_points": None}
-
-    shared: set[tuple[str, int]] | None = None
-    missing: list[str] = []
-    per_point: list[set[tuple[str, int]]] = []
-    for row in chosen:
-        # **畳んだ適格な行の記録も数える**（`frames_supporting` に実測）。
-        frames, absent = frames_supporting(row, (folded or {}).get(id(row)) or [row], cooccurrence)
-        per_point.append(frames)
-        missing.extend(absent)
-        shared = frames if shared is None else (shared & frames)
-
-    if missing:
-        # **1 件でも欠けたら確定値にしない。** 共起数は出さない（`None`）。
-        return {
-            "verified": False,
-            "reason": "記録に無い接触がある",
-            "missing": missing,
-            "n_frames_all_points": None,
-            "frames_per_point": per_point,
-        }
-    count = len(shared or set())
-    return {
-        "verified": True,
-        "n_frames_all_points": count,
-        # **公開レポートはこれを使う。** 再集計すると選点の判断（適格な行だけ、
-        # 記録の欠落）と食い違う（レビュー指摘 [P2]）。
-        "frames_per_point": per_point,
-        # 全点が同時に成立したフレームがこの数に届かないなら、kagiana では
-        # ヒットが出にくい（点を捨てずに、そう言う）。
-        "meets_minimum": count >= min_cooccurring_frames,
-        "min_cooccurring_frames": min_cooccurring_frames,
-    }
 
 
 __all__ = ["frames_supporting", "input_atoms_of", "select_points"]

@@ -828,3 +828,41 @@ def test_a_drifting_run_still_produces_rows_in_importance_order(
 
     # **報告用の閾値を超えたことは印で伝える。**
     assert all("pose_drifted" in str(row["flags"]) for row in rows), first["flags"]
+
+
+def test_the_modal_secondary_structure_does_not_depend_on_the_hash_seed() -> None:
+    """**退行テスト。同じ軌道から違う `secondary_structure` が出ていた。**
+
+    最頻値を `max(set(column), key=column.count)` で取っていたので、**同数のときの
+    勝者が集合の走査順＝文字列のハッシュ順**で決まっていた。ハッシュはプロセス
+    ごとに変わるので、**同じ入力から違う出力が出る**。
+
+    実測 — 本番 GLP-1R（100 ns）を再解析して全列を突き合わせたら、
+    `secondary_structure` が 3 行だけ `C` から `H` に変わった。`PYTHONHASHSEED`
+    を 0〜7 で振ると `C C C C C C H H`。
+
+    判定は**実行した子プロセスの出力だけ**に依存する（時間や速度には依存しない）。
+    """
+    import subprocess
+    import sys
+
+    program = (
+        "from kagigata.analysis.annotate import _residue_shape_of, residue_key\n"
+        "key = residue_key('A', 1, '')\n"
+        # **C と H を同数**にする（同数のときだけハッシュ順が効く）。
+        "runs = {name: {'residue_shape': {key: {'secondary_structure': code}}}\n"
+        "        for name, code in (('a', 'C'), ('b', 'H'))}\n"
+        "print(_residue_shape_of(runs, 'A', 1)['secondary_structure'])\n"
+    )
+    seen = set()
+    for seed in range(8):
+        done = subprocess.run(
+            [sys.executable, "-c", program],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"PYTHONHASHSEED": str(seed), "PATH": "/usr/bin:/bin", "PYTHONPATH": "src"},
+        )
+        assert done.returncode == 0, done.stderr
+        seen.add(done.stdout.strip())
+    assert len(seen) == 1, f"ハッシュ種で出力が変わる: {sorted(seen)}"

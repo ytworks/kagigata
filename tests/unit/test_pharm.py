@@ -3567,6 +3567,276 @@ def test_a_point_that_is_not_from_the_fdef_has_no_defining_atoms() -> None:
     assert str(chosen[0]["point_from_fdef"]) == "True"
 
 
+def _acceptor_row(
+    rank: int,
+    resseq: int,
+    x: float,
+    point_atoms: str,
+    *,
+    per_run: Any = None,
+    kind: str = "Acceptor",
+    interaction: str = "HBAcceptor",
+    feature: str = "LIG1.B:OH",
+) -> dict[str, Any]:
+    """合成の出力行（同じリガンド残基・同じ族。座標と定義原子だけを変える）。"""
+    row: dict[str, Any] = {
+        "rank": rank,
+        "interaction_id": f"i{rank}",
+        "pharmacophore_type": kind,
+        "point_from_fdef": True,
+        "localized": True,
+        "x": x,
+        "y": 0.0,
+        "z": 0.0,
+        "r68": 0.5,
+        "protein_chain": "A",
+        "protein_resseq": resseq,
+        "protein_icode": "",
+        "protein_resname": "SER",
+        "protein_atoms": "OG",
+        "ligand_feature_id": feature,
+        "ligand_atom_names": "O",
+        "ligand_chain": "B",
+        "ligand_resseq": 1,
+        "ligand_icode": "",
+        "ligand_resname": "LIG",
+        "point_atoms": point_atoms,
+        "interaction_type": interaction,
+        "binding_mode_id": "pose_0",
+        "subsite_index": "0",
+        "occupancy": "1.0",
+    }
+    if per_run is not None:
+        row["occupancy_per_run"] = per_run
+    return row
+
+
+def _frame_record(
+    frame: int,
+    resseq: int,
+    x: float,
+    *,
+    run_id: str = "rep0",
+    interaction: str = "HBAcceptor",
+    feature: str = "LIG1.B:OH",
+) -> dict[str, Any]:
+    """合成のフレーム記録（`frames.parquet` の 1 行）。"""
+    return {
+        "run_id": run_id,
+        "frame": frame,
+        "binding_mode_id": "pose_0",
+        "protein_chain": "A",
+        "protein_resseq": resseq,
+        "protein_icode": "",
+        "protein_resname": "SER",
+        "interaction_type": interaction,
+        "ligand_feature_id": feature,
+        "present": True,
+        "strict": False,
+        "distance_a": 3.0,
+        "angle_deg": 160.0,
+        "protein_atoms": "OG",
+        "ligand_atoms": "O",
+        "x": x,
+        "y": 0.0,
+        "z": 0.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("label", "frames_a", "frames_b", "expected"),
+    [
+        # 定義が 2 つあり、**毎フレーム両方の座標**に別の酸素が居た（反転）。
+        ("O1|O2", range(12), range(12), 2),
+        # 定義が 2 つあるが、**同時に成立したフレームが無い**（行き来）。
+        ("O1|O2", range(0, 6), range(6, 12), 1),
+        # 定義が 1 つ = 同じ原子。記録が何を言っていても 1 点。
+        ("O1", range(12), range(12), 1),
+    ],
+    ids=["交替して同時", "同時でない", "定義が1つ"],
+)
+def test_two_coordinates_are_two_points_only_if_another_atom_supported_them(
+    label: str, frames_a: Any, frames_b: Any, expected: int
+) -> None:
+    """**退行テスト。別々の 2 座標をクエリで 1 点にまとめていた。**
+
+    レビュー指摘 [P1]。`O1|O2` は「この座標を O1 **または** O2 が担った」という
+    履歴であって、座標の同一性ではない。実測（ヒドロキノンに対する 2 つの供与体を
+    固定し、リガンドを 180° 反転させて O1 と O2 の位置を交替させた 12 フレーム）—
+    ProLIF は **5.53 Å 離れた両位置**に毎フレーム別々の酸素の H 結合を検出し、
+    一覧にも占有率 100% の行が 2 本出るのに、`point_atoms` がどちらも `O1|O2` な
+    ので同一と判定し、上限 4 に空きがあるのにクエリが 1 点になった。
+
+    リガンドが両方を同時に満たせるのは、**別の原子がそれぞれを支持した**ときだけ。
+    条件は 2 つ（定義が 2 つ以上あること、同じフレームに両方成立していたこと）で、
+    対照 2 つがそれぞれを外す。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    far = 5.53
+    rows = [
+        _acceptor_row(1, 9, 0.0, label),
+        _acceptor_row(2, 10, far, label),
+    ]
+    records = [_frame_record(frame, 9, 0.0) for frame in frames_a]
+    records += [_frame_record(frame, 10, far) for frame in frames_b]
+    table = cooccurrence_from_records(records, "pose_0")
+    chosen = select_points(rows, 4, table)
+    assert len(chosen) == expected, [(c["interaction_id"], c["x"]) for c in chosen]
+    if expected == 2:
+        assert {round(float(c["x"]), 2) for c in chosen} == {0.0, far}
+
+
+def test_support_is_still_collected_after_the_top_k_cut() -> None:
+    """**退行テスト。上限に達した時点で支持接触の収集も打ち切っていた。**
+
+    レビュー指摘 [P2]。同じ点を支持する行の**順位**で共起数が変わった。実測 —
+    Phe7 の同じ環をフレーム 0 では Tyr109、フレーム 1 では Phe110 との接触で
+    検出し、ほかの 3 点はすべてフレーム 1 に置いた入力で、Phe110 の行が 2 位なら
+    共起は 1/2、**同じ行を 5 位にするだけで「検証済み・0/2」**になった
+    （4 点のクエリ CSV はバイト単位で同一）。`break` が点の追加と支持接触の収集を
+    同時に打ち切っていた。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    ring = "CD1+CD2+CE1+CE2+CG+CZ"
+
+    def ring_row(rank: int, resseq: int) -> dict[str, Any]:
+        return _acceptor_row(
+            rank,
+            resseq,
+            0.0,
+            ring,
+            kind="LumpedHydrophobe",
+            interaction="Hydrophobic",
+            feature="PHE7.B:ring",
+        )
+
+    def other(rank: int, x: float) -> dict[str, Any]:
+        return _acceptor_row(rank, 50 + rank, x, f"O{rank}", feature=f"LIG{rank}.B:OH")
+
+    records = [
+        # 環はフレーム 0 で Tyr109、フレーム 1 で Phe110 が支持する。
+        _frame_record(0, 109, 0.0, interaction="Hydrophobic", feature="PHE7.B:ring"),
+        _frame_record(1, 110, 0.0, interaction="Hydrophobic", feature="PHE7.B:ring"),
+    ]
+    # ほかの 3 点はフレーム 1 だけ。
+    records += [
+        _frame_record(1, 50 + rank, float(rank), feature=f"LIG{rank}.B:OH") for rank in (2, 3, 4)
+    ]
+    table = cooccurrence_from_records(records, "pose_0")
+
+    def published(duplicate_rank: int) -> dict[str, Any]:
+        """環の 2 行目を 2 位に置いた場合と 5 位に置いた場合。"""
+        others = [other(rank, float(rank)) for rank in (2, 3, 4)]
+        if duplicate_rank == 2:
+            rows = [ring_row(1, 109), ring_row(2, 110), *others]
+            for shift, row in enumerate(rows[2:], start=3):
+                row["rank"] = shift
+        else:
+            rows = [ring_row(1, 109), *others, ring_row(5, 110)]
+        report: dict[str, Any] = {}
+        chosen = select_points(rows, 4, table, report=report)
+        support = report["cooccurrence_support"]
+        return {
+            "points": [round(float(row["x"]), 3) for row in chosen],
+            "verified": support["verified"],
+            "n_frames_all_points": support.get("n_frames_all_points"),
+        }
+
+    early, late = published(2), published(5)
+    assert early["points"] == late["points"], (early, late)
+    # **同じクエリなら同じ共起数。** 修正前は 5 位のとき 0 になっていた。
+    assert early == late, (early, late)
+    assert late["verified"] is True and late["n_frames_all_points"] == 1, late
+
+
+def test_a_replica_without_frame_records_is_named_and_left_unverified() -> None:
+    """**退行テスト。記録の有無を run の単位で見ていなかった。**
+
+    レビュー指摘 [P2]。鍵に記録が 1 件でもあれば「在る」としていた。実測 —
+    2 レプリカ各 12 フレームでヒドロキノンの O1・O2 が両方とも全フレームで
+    H 結合し、CSV の両行に `occupancy_per_run` が `rep0=1.0, rep1=1.0` と出る
+    入力で、**A10 側の接触の `rep1` の記録だけ**を `frames.parquet` から抜くと、
+    `rep0` に同じ接触の記録があるので検査を通り、`cooccurrence_verified=true`・
+    全体 12/24・`rep1` 0/12 と報告した。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    far = 5.53
+    both = {"rep0": 1.0, "rep1": 1.0}
+    rows = [
+        _acceptor_row(1, 9, 0.0, "O1", per_run=both, feature="LIG1.B:O1"),
+        # CSV の値は文字で来る経路もある（`report --query`）。
+        _acceptor_row(2, 10, far, "O2", per_run=str(both), feature="LIG1.B:O2"),
+    ]
+    records = [
+        _frame_record(frame, 9, 0.0, run_id=run, feature="LIG1.B:O1")
+        for run in ("rep0", "rep1")
+        for frame in range(12)
+    ]
+    # **A10 側は rep0 だけ。** rep1 の記録を抜く。
+    records += [
+        _frame_record(frame, 10, far, run_id="rep0", feature="LIG1.B:O2") for frame in range(12)
+    ]
+    report: dict[str, Any] = {}
+    chosen = select_points(rows, 4, cooccurrence_from_records(records, "pose_0"), report=report)
+    assert len(chosen) == 2, chosen
+    support = report["cooccurrence_support"]
+    assert support["verified"] is False, support
+    assert support["n_frames_all_points"] is None, support
+    assert support["missing"] == ["i2@rep1"], support
+    assert support["missing_runs"] == ["rep1"], support
+
+
+def test_a_frame_count_that_is_only_a_lower_bound_is_blanked() -> None:
+    """**退行テスト。欠落を検出した後も下限の数を確定値として出していた。**
+
+    レビュー指摘 [P3]。支持接触の記録が欠けると、その接触が支持したフレームを
+    数えられないので `per_run.n_frames_any_point` は**下限**にしかならない。実測 —
+    フレーム 0 で Tyr109 が環を支持し別の Donor も成立、フレーム 1 で Phe110 だけ
+    が同じ環を支持する入力で Phe110 の記録を抜くと、共起数は正しく `null` なのに
+    `n_frames_any_point` が 1 と出た（完全な記録では 2）。
+
+    **影響していない run の値は残す**（測れた分を捨てない）。解析フレーム数は
+    記録全体から数える分母なので影響しない。
+    """
+    from kagigata.exports.kagiana_query import _report_with_missing
+
+    def entry(any_point: int) -> dict[str, Any]:
+        return {
+            "n_frames_analysed": 2,
+            "n_frames_any_point": any_point,
+            "n_frames_all_points": 1,
+            "fraction_of_analysed": 0.5,
+            "fraction_of_frames_with_any_point": 0.5,
+        }
+
+    report = {
+        "n_points": 2,
+        "n_runs_supporting": 1,
+        "n_frames_all_points": 1,
+        "n_frames_analysed": 4,
+        "per_run": {"rep0": entry(1), "rep1": entry(2)},
+    }
+    blanked = _report_with_missing(dict(report), ["i2@rep0"], ["rep0"])
+    assert blanked["verified"] is False
+    assert blanked["n_frames_all_points"] is None
+    assert blanked["n_runs_supporting"] is None
+    # **分母は影響しない。**
+    assert blanked["n_frames_analysed"] == 4
+    assert blanked["per_run"]["rep0"]["n_frames_any_point"] is None, blanked["per_run"]
+    assert blanked["per_run"]["rep0"]["n_frames_analysed"] == 2
+    # **記録が完全な run の値は残す。**
+    assert blanked["per_run"]["rep1"]["n_frames_any_point"] == 2, blanked["per_run"]
+    # どの run か分からないときは全 run を空にする。
+    unknown = _report_with_missing(dict(report), ["i2"], [""])
+    assert unknown["per_run"]["rep1"]["n_frames_any_point"] is None, unknown["per_run"]
+
+
 def test_a_folded_points_cooccurrence_counts_every_supporting_contact() -> None:
     """**退行テスト。代表の選び方で共起数が変わった。**
 

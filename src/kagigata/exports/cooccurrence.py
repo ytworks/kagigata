@@ -218,12 +218,19 @@ def _records_have_modes(records: list[dict[str, Any]]) -> bool:
     **`None` を文字にしてはいけない。** parquet / CSV は欠けた列を `None` で
     埋めるので、`str(None)` = `"None"` が「モードがある」と読まれ、
     照合で全部外れて**点が黙って消える**。
+
+    **全ての記録が持っていることを要求する。** 1 件でも持っていれば「ある」と
+    していたので、新旧の記録が混ざった成果物では、持っていない記録が
+    `cooccurrence_from_records` のポーズ絞り込みで**黙って落ちる**。
+    1 本の解析は全記録に同じ列を書くので、混ざっているのは成果物が壊れている
+    ときだけである。そのときは未検証に倒すのが正しい。
     """
-    for record in records:
-        value = record.get("binding_mode_id")
-        if value is not None and str(value).strip():
-            return True
-    return False
+    if not records:
+        return False
+    return all(
+        (value := record.get("binding_mode_id")) is not None and bool(str(value).strip())
+        for record in records
+    )
 
 
 def _tolerance_of(row: dict[str, Any]) -> float:

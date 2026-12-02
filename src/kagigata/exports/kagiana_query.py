@@ -290,20 +290,36 @@ def _cooccurrence_note(*, verified: bool, has_table: bool, missing: list[str]) -
 
 
 #: 共起の報告のうち、**照合できたときだけ意味がある**値。
+#:
+#: `n_frames_any_point` も入る（レビュー指摘 [P3]）。支持接触の記録が欠けると
+#: **その接触が支持したフレームを数えられない**ので、残った値は下限にしかならない。
+#: 実測 — フレーム 0 で Tyr109、フレーム 1 で Phe110 が同じ環を支持する入力で
+#: Phe110 の記録だけを抜くと、共起数は正しく `null` なのに
+#: `n_frames_any_point` は 1 と出た（完全な記録では 2）。
+#:
+#: `n_frames_analysed` は入らない。**記録全体から数える分母**なので、1 つの接触の
+#: 記録が欠けても変わらない（上の例では 2 のまま正しい）。
 _COUNTED_KEYS = (
     "n_frames_all_points",
+    "n_frames_any_point",
     "fraction_of_analysed",
     "fraction_of_frames_with_any_point",
 )
 
 
-def _report_with_missing(report: dict[str, Any], missing: list[str]) -> dict[str, Any]:
-    """共起の報告に、**記録に無かった接触の名前**を添え、数を空にする。
+def _report_with_missing(
+    report: dict[str, Any], missing: list[str], missing_runs: list[str]
+) -> dict[str, Any]:
+    """共起の報告に、**記録が欠けた (接触, run)** を添え、数えられない値を空にする。
 
     記録に無い接触は空集合として扱われるので、そのままでは **0 が「照合して
     一度も同時に成立しなかった」に見える**（レビュー指摘 [P2]: `verified=true`・
     `n_frames_all_points=0` を同時に返していた）。**数えられないものは空にする** —
     占有率の CI を出せないときに列を空にするのと同じ扱いである。
+
+    **空にするのは影響した run だけ。** 記録が完全な run の数は測れているので
+    捨てない（オーナーの要求仕様）。どの run が影響したか分からないとき
+    （`occupancy_per_run` を持たない旧成果物）は全 run を空にする。
     """
     if not missing:
         return report
@@ -311,8 +327,14 @@ def _report_with_missing(report: dict[str, Any], missing: list[str]) -> dict[str
     for key in _COUNTED_KEYS:
         if key in blanked:
             blanked[key] = None
+    # 空文字が混ざっていたら「どの run か分からない」なので全 run を空にする。
+    affected = {run for run in missing_runs if run}
+    blank_all = not affected or any(not run for run in missing_runs)
     blanked["per_run"] = {
-        run: {name: (None if name in _COUNTED_KEYS else value) for name, value in entry.items()}
+        run: {
+            name: (None if (blank_all or run in affected) and name in _COUNTED_KEYS else value)
+            for name, value in entry.items()
+        }
         for run, entry in (report.get("per_run") or {}).items()
     }
     blanked["n_runs_supporting"] = None
@@ -459,6 +481,7 @@ def write_queries_per_mode(
                         frames_per_point=frames_per_point,
                     ),
                     missing,
+                    [str(run) for run in (support.get("missing_runs") or ())],
                 )
                 if cooccurrence is not None
                 else None,

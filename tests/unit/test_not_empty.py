@@ -149,7 +149,14 @@ def test_the_report_says_how_many_qualified_and_why_the_rest_fell() -> None:
     assert report["n_rows"] == 3
     assert report["n_usable"] == 2, report
     assert report["n_written"] == 1
-    assert report["rejected"] == {"fdef にその族の定義が無い": 1}, report
+    # **上限で落ちた点も理由として数える。** 以前は上限に達した時点で走査を
+    # 打ち切っていたので、残りの行が内訳に出なかった（レビュー指摘 [P2] で
+    # 打ち切りをやめた。「出せる点が他に無かったのか、上限で切ったのか」を
+    # 読む側が区別できる必要がある）。
+    assert report["rejected"] == {
+        "fdef にその族の定義が無い": 1,
+        "上限 1 点に達した後の点": 1,
+    }, report
 
 
 def test_only_the_consumer_format_can_empty_the_query() -> None:
