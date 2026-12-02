@@ -347,7 +347,7 @@ def _make_candidate(
     group.point_feature_atoms = {(family, atoms)}
     group.geometry_family = family
     group.point_definition = definition
-    group.point_atom_names = atom_names
+    group.point_atom_labels = {atom_names} if atom_names else set()
     group.candidate_of = (*_site_key(source), source.interaction)
     group.protein_atom_names = set(source.protein_atom_names)
     group.ligand_atom_names = set(source.ligand_atom_names)

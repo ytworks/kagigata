@@ -222,6 +222,11 @@ def _group_observations(
                 # （`PosN` と `Guanidine` はどちらも `PosIonizable` で 1.2 Å 違う）。
                 group.point_feature_atoms.add((geometry_family, defining))
                 group.point_definition = definitions.get((geometry_family, defining), "")
+                # **定義原子のラベル。** これが「同じ点か」を決める
+                # （`analysis/groups.py` の `point_atom_labels` に実測）。
+                label = "+".join(sorted(names_of(defining)))
+                if label:
+                    group.point_atom_labels.add(label)
             # 幾何に使った族を束に残す（出力する族名がこれになる）。
             if geometry_family and geometry_family != mapping.pharmacophore_type:
                 group.geometry_family = geometry_family

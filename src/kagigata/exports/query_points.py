@@ -305,10 +305,16 @@ def select_points(
         #
         # 元の意図は「1 つの基を 2 箇所に置く条件を出さない」ことなので、
         # **位置と族と構成原子が違えば別の点**として扱う。
+        # **理由は実際に照合した条件を書く。** レビュー指摘 [P3]: 判定は
+        # (族, 定義原子) なのに「族・構成原子・座標が同じ」と出していたので、
+        # 座標が 7.5 Å 離れた 2 行を畳んだときに説明が嘘になった。
         if (key := _point_identity(row)) in seen_points:
-            rejected["同じ点の 2 回目（族・構成原子・座標が同じ）"] = (
-                rejected.get("同じ点の 2 回目（族・構成原子・座標が同じ）", 0) + 1
+            reason = (
+                "同じ (族, 座標を決めた定義原子) の 2 行目（代表の 1 点だけ出す）"
+                if row.get("point_atoms")
+                else "同じ (リガンドの基, 族) の 2 行目（`point_atoms` が無いので基で判定）"
             )
+            rejected[reason] = rejected.get(reason, 0) + 1
             continue
         seen_points.add(key)
         chosen.append(row)
@@ -327,7 +333,7 @@ def select_points(
     # 反する。共起は**書き出した点集合に対する診断**として報告する（下の
     # `support`）。何フレームで同時に成立したかは消費側の判断材料であって、
     # こちらが点を捨てる根拠ではない。
-    support = _cooccurrence_support(chosen, cooccurrence, min_cooccurring_frames)
+    support = _cooccurrence_support(chosen, cooccurrence, min_cooccurring_frames, rows=candidates)
 
     if report is not None:
         report.update(
@@ -373,18 +379,78 @@ def _point_identity(row: dict[str, Any]) -> tuple[Any, ...]:
     **同じ座標に族の違う点が重なるのは正しい**（環重心の `LumpedHydrophobe` と
     `Aromatic` など）ので、そこは畳まない。
 
-    フィーチャ ID が空のときは「同じ基」と断定できないので、受容体側の残基も
-    鍵に入れる（**空を全部同じ基と見なして潰すほうが危ない**）。
+    ## 鍵は **(族, 定義原子)**。`ligand_feature_id` では足りない
+
+    レビュー指摘 [P1]: 低分子の `ligand_feature_id` は**接触原子の対称クラス**で、
+    座標を決めた RDKit フィーチャを識別できない。実 ProLIF を通した 12 フレームの
+    2 例（`spikes/out/review_toluene.py` で再現）—
+
+        トルエン      環の C2 と C4 が別残基と疎水接触 → ID は `c2` / `c4` に
+                      分かれるが、どちらも**同じ 6 原子から同じ環重心**
+                      (-0.675, -0.024, 0.057)。2 点出るのは誤り。
+        ヒドロキノン  2 つの OH（**5.49 Å 離れて 12/12 フレーム同時に成立**）は
+                      **どちらも `c0`**。1 点に畳むのは誤り。
+
+    座標を決めた定義原子（`point_atoms` 列）で見れば、前者は同じラベルなので
+    1 点、後者は別のラベルなので 2 点になる。**同じ原子が別の場所に 2 つ出る**
+    （サブサイトで割れた同じ基）ときは同じ鍵になり 1 点に畳まれる — これが元の
+    「1 つの基を 2 箇所に置く条件は作れない」である。
+
+    `point_atoms` が空のとき（fdef 由来でない点、列を持たない旧成果物）は
+    判断できないので、**従来の (基, 族) に落ちる**（空を全部同じ点と見なして
+    潰すほうが危ない）。
     """
+    family = str(row.get("pharmacophore_type") or "")
+    atoms = str(row.get("point_atoms") or "")
+    if atoms:
+        return (family, atoms)
     feature = str(row.get("ligand_feature_id") or "")
     group: Any = feature if feature else (feature, row.get("protein_resseq"))
-    return (group, str(row.get("pharmacophore_type") or ""))
+    return (group, family)
+
+
+def frames_supporting(
+    row: dict[str, Any],
+    rows: list[dict[str, Any]],
+    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]],
+) -> tuple[set[tuple[str, int]], bool]:
+    """その点が**どの (run, フレーム) で成立していたか**と、記録があったか。
+
+    **畳んだ行の記録も数える。** レビュー指摘 [P2]: 1 点にまとめた接触のうち
+    代表の行の記録だけを見ていたので、**代表の選び方で共起数が変わった**。
+    実測 — 同じ Phe7 の環重心をフレーム 0 では Tyr109、フレーム 1 では Phe110
+    との接触で検出し、別の Donor もフレーム 1 で検出した入力で、Tyr109 を代表に
+    すると `n_frames_all_points=0`、Phe110 を代表にすると 1 になった
+    （2 つのクエリ CSV はバイト単位で同一）。
+
+    数えるのは**その座標の許容範囲にある**フレームだけ（別の場所で成立した
+    同じ基の接触を混ぜない）。畳んだ行の記録を和集合にしてから、別の点との
+    共通フレームを取る。
+    """
+    identity = _point_identity(row)
+    try:
+        centre = (float(row["x"]), float(row["y"]), float(row["z"]))
+    except (KeyError, TypeError, ValueError):
+        return set(), False
+    tolerance = _tolerance_of(row)
+    found: set[tuple[str, int]] = set()
+    known = False
+    for other in rows:
+        if _point_identity(other) != identity:
+            continue
+        entries = cooccurrence.get(_row_key(other))
+        if entries is None:
+            continue
+        known = True
+        found |= _frames_near(entries, centre, tolerance)
+    return found, known
 
 
 def _cooccurrence_support(
     chosen: list[dict[str, Any]],
     cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]] | None,
     min_cooccurring_frames: int,
+    rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """書き出した点集合が**何フレームで同時に成立していたか**。
 
@@ -401,16 +467,11 @@ def _cooccurrence_support(
     shared: set[tuple[str, int]] | None = None
     missing: list[str] = []
     for row in chosen:
-        entries = cooccurrence.get(_row_key(row))
-        if entries is None:
+        # **畳んだ行の記録も数える**（`frames_supporting` に実測）。
+        frames, known = frames_supporting(row, rows if rows is not None else chosen, cooccurrence)
+        if not known:
             missing.append(str(row.get("interaction_id") or ""))
             continue
-        try:
-            centre = (float(row["x"]), float(row["y"]), float(row["z"]))
-        except (KeyError, TypeError, ValueError):
-            missing.append(str(row.get("interaction_id") or ""))
-            continue
-        frames = _frames_near(entries, centre, _tolerance_of(row))
         shared = frames if shared is None else (shared & frames)
 
     if missing:
@@ -431,4 +492,4 @@ def _cooccurrence_support(
     }
 
 
-__all__ = ["input_atoms_of", "select_points"]
+__all__ = ["frames_supporting", "input_atoms_of", "select_points"]

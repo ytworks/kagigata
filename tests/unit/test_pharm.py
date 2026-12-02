@@ -3402,3 +3402,244 @@ def test_the_same_group_and_family_is_one_required_point() -> None:
         2,
     )
     assert [r["interaction_id"] for r in chosen] == ["i1", "i3"], chosen
+
+
+# --------------------------------------------------------------------------
+# 同じ点かどうかは**座標を決めた定義原子**で決まる（レビュー指摘 [P1]）
+# --------------------------------------------------------------------------
+def _query_for(smiles: str, pairs: list[tuple[str, int, tuple[int, ...]]], n_frames: int = 12):
+    """実 ProLIF 相当の観測から、一覧とクエリまで通す。"""
+    from kagigata.analysis.fingerprint import Observation
+    from kagigata.exports.kagiana_query import select_points
+
+    harness = _single_ligand_harness(smiles)
+    observations = [
+        Observation(
+            frame=frame,
+            interaction=interaction,
+            protein_chain="A",
+            protein_resseq=resseq,
+            protein_resname="PHE",
+            ligand_atoms=tuple(atoms),
+            protein_atoms=(0,),
+            ligand_chain="B",
+            ligand_resseq=1,
+            ligand_resname="LIG",
+            distance=3.5,
+            angle=160.0,
+        )
+        for interaction, resseq, atoms in pairs
+        for frame in range(n_frames)
+    ]
+    rows = _rows_from(observations, n_frames, harness)
+    return harness, rows, select_points(rows, 4)
+
+
+def test_the_same_ring_centre_is_one_point_even_with_different_feature_ids() -> None:
+    """**退行テスト。同じ環重心が 2 点出ていた（低分子）。**
+
+    レビュー指摘 [P1]。低分子の `ligand_feature_id` は**接触原子の対称クラス**
+    なので、座標を決めた RDKit フィーチャを識別できない。実測（トルエン、
+    12 フレーム）— 環の C2 と C4 が別残基と疎水接触すると ID は `c2` / `c4` に
+    分かれるが、**どちらも同じ 6 原子から同じ環重心** (−0.675, −0.024, 0.057) を
+    出す。クエリに 2 行とも残っていた。
+    """
+    import numpy as np
+    from rdkit import Chem
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("Cc1ccccc1"))
+    ring = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetIsAromatic()]
+    assert len(ring) == 6
+    _harness, rows, chosen = _query_for(
+        "Cc1ccccc1", [("Hydrophobic", 10, (ring[0],)), ("Hydrophobic", 20, (ring[2],))]
+    )
+
+    observed = [
+        row
+        for row in rows
+        if row["pharmacophore_type"] == "LumpedHydrophobe" and float(row["occupancy"]) > 0
+    ]
+    assert len(observed) == 2, "一覧には接触した残基ごとに行が出る"
+    assert len({str(row["ligand_feature_id"]) for row in observed}) == 2, "ID は分かれている"
+    # **同じ座標・同じ定義原子なので、クエリは 1 点。**
+    centres = {tuple(round(float(row[axis]), 3) for axis in "xyz") for row in observed}
+    assert len(centres) == 1, f"環重心が 1 つでない: {centres}"
+    assert len({str(row["point_atoms"]) for row in observed}) == 1, "定義原子が分かれている"
+    assert len(chosen) == 1, [c["interaction_id"] for c in chosen]
+    assert str(chosen[0]["pharmacophore_type"]) == "LumpedHydrophobe"
+    del np
+
+
+def test_two_hydroxyls_that_bind_at_once_stay_two_points() -> None:
+    """**退行テスト。同時に成立する 2 つの OH を 1 点に畳んでいた。**
+
+    レビュー指摘 [P1]。ヒドロキノンの 2 つの OH は **5.49 Å 離れて 12/12
+    フレーム同時に**別の相手と H 結合するのに、対称クラスが同じ（`c0`）なので
+    `ligand_feature_id` で畳むと 1 点になった。**定義原子が違うので 2 点**。
+    """
+    import numpy as np
+    from rdkit import Chem
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("Oc1ccc(O)cc1"))
+    oxygens = sorted(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "O")
+    assert len(oxygens) == 2
+    harness, rows, chosen = _query_for(
+        "Oc1ccc(O)cc1",
+        [("HBAcceptor", 10, (oxygens[0],)), ("HBAcceptor", 20, (oxygens[1],))],
+    )
+    coordinates = harness[1]
+    gap = float(np.linalg.norm(coordinates[oxygens[0]] - coordinates[oxygens[1]]))
+    assert gap > 5.0, f"2 つの O が近すぎて検査にならない: {gap}"
+
+    acceptors = [
+        row
+        for row in rows
+        if row["pharmacophore_type"] == "Acceptor" and float(row["occupancy"]) > 0
+    ]
+    assert len(acceptors) == 2, acceptors
+    assert len({str(row["ligand_feature_id"]) for row in acceptors}) == 1, (
+        "対称クラスは同じはず（この検査の前提）"
+    )
+    assert len({str(row["point_atoms"]) for row in acceptors}) == 2, "定義原子が分かれていない"
+    # **2 点とも出る。**
+    assert len(chosen) == 2, [c["interaction_id"] for c in chosen]
+    for oxygen in oxygens:
+        nearest = min(
+            float(
+                np.linalg.norm(np.array([float(c[axis]) for axis in "xyz"]) - coordinates[oxygen])
+            )
+            for c in chosen
+        )
+        assert nearest < 0.01, f"O{oxygen} の上に点が無い（{nearest:.3f} Å）"
+
+
+def test_a_folded_points_cooccurrence_counts_every_supporting_contact() -> None:
+    """**退行テスト。代表の選び方で共起数が変わった。**
+
+    レビュー指摘 [P2]。1 点にまとめた接触のうち**代表の行の記録だけ**を見ていた。
+    実測 — 同じ Phe7 の環重心をフレーム 0 では Tyr109、フレーム 1 では Phe110 と
+    の接触で検出し、別の Donor もフレーム 1 で検出した入力で、**Tyr109 を代表に
+    すると `n_frames_all_points=0`、Phe110 を代表にすると 1**（2 つのクエリ CSV は
+    バイト単位で同一）。畳んだ行の記録を和集合にしてから、別の点との共通フレーム
+    を数える。
+    """
+
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(rank: int, resseq: int, kind: str, x: float, point_atoms: str) -> dict[str, Any]:
+        return {
+            "rank": rank,
+            "interaction_id": f"i{rank}",
+            "pharmacophore_type": kind,
+            "point_from_fdef": True,
+            "localized": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "r68": 0.5,
+            "protein_chain": "A",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "PHE",
+            "protein_atoms": "CG",
+            "ligand_feature_id": "PHE7.B:ring" if kind != "Donor" else "ARG8.B:NE+NH1+NH2",
+            "ligand_atom_names": "CG",
+            "point_atoms": point_atoms,
+            "interaction_type": "Hydrophobic" if kind != "Donor" else "HBDonor",
+            "binding_mode_id": "pose_0",
+            "subsite_index": "0",
+            "occupancy": "1.0",
+        }
+
+    def record(frame: int, resseq: int, interaction: str, feature: str, x: float) -> dict[str, Any]:
+        return {
+            "run_id": "rep0",
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "A",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "PHE",
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": True,
+            "strict": False,
+            "distance_a": 3.5,
+            "angle_deg": 160.0,
+            "protein_atoms": "CG",
+            "ligand_atoms": "CG",
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    ring = "CD1+CD2+CE1+CE2+CG+CZ"
+    records = [
+        record(0, 109, "Hydrophobic", "PHE7.B:ring", 0.0),
+        record(1, 110, "Hydrophobic", "PHE7.B:ring", 0.0),
+        record(1, 60, "HBDonor", "ARG8.B:NE+NH1+NH2", 5.0),
+    ]
+    table = cooccurrence_from_records(records, "pose_0")
+
+    # どちらの行が代表でも同じ数になること。
+    for first, second in ((109, 110), (110, 109)):
+        rows = [
+            row(1, first, "LumpedHydrophobe", 0.0, ring),
+            row(2, second, "LumpedHydrophobe", 0.0, ring),
+            row(3, 60, "Donor", 5.0, "N"),
+        ]
+        report: dict[str, Any] = {}
+        chosen = select_points(rows, 4, table, report=report)
+        assert len(chosen) == 2, chosen
+        assert int(chosen[0]["protein_resseq"]) == first
+        support = report["cooccurrence_support"]
+        assert support["verified"] is True, support
+        assert support["n_frames_all_points"] == 1, (
+            f"代表を res{first} にすると共起が {support['n_frames_all_points']} になる"
+        )
+
+
+def test_the_folding_reason_names_what_was_compared() -> None:
+    """**退行テスト。棄却理由が実際の判定と食い違っていた。**
+
+    レビュー指摘 [P3]。判定は `(族, 定義原子)` なのに「族・構成原子・座標が
+    同じ」と出していたので、**座標が 7.5 Å 離れた 2 行を畳んだときに説明が嘘**
+    になった。
+    """
+
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(rank: int, x: float, atoms: str) -> dict[str, Any]:
+        return {
+            "rank": rank,
+            "interaction_id": f"i{rank}",
+            "pharmacophore_type": "LumpedHydrophobe",
+            "point_from_fdef": True,
+            "localized": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "protein_chain": "A",
+            "protein_resseq": 100 + rank,
+            "protein_resname": "PHE",
+            "protein_atoms": "CG",
+            "ligand_feature_id": "PHE7.B:ring",
+            "ligand_atom_names": atoms,
+            "point_atoms": "CD1+CD2+CE1+CE2+CG+CZ",
+            "interaction_type": "Hydrophobic",
+            "binding_mode_id": "pose_0",
+            "subsite_index": "0",
+            "occupancy": "1.0",
+        }
+
+    report: dict[str, Any] = {}
+    chosen = select_points(
+        [row(1, 0.0, "CD1;CD2;CE1;CE2;CG;CZ"), row(2, 7.5, "CD1;CE1;CG")], 4, report=report
+    )
+    assert len(chosen) == 1, chosen
+    reasons = list(report["rejected"])
+    assert len(reasons) == 1, reasons
+    assert "定義原子" in reasons[0], reasons
+    # **座標が同じとは書かない**（7.5 Å 離れている）。
+    assert "座標が同じ" not in reasons[0], reasons

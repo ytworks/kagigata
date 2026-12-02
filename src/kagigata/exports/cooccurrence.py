@@ -93,6 +93,7 @@ def _cooccurrence_report(
     chosen: list[dict[str, Any]],
     records: list[dict[str, Any]] | None = None,
     binding_mode_id: str = "",
+    frames_per_point: list[set[tuple[str, int]]] | None = None,
 ) -> dict[str, Any]:
     """選んだ点が**どれだけ一緒に出たか**。run 別の共起率と支持 run 数。
 
@@ -104,11 +105,14 @@ def _cooccurrence_report(
     if len(chosen) < 2:
         # 1 点のクエリに共起の概念は無い（全点一致は自明に満たされる）。
         return {"n_points": len(chosen), "n_runs_supporting": 0, "per_run": {}}
-    frames_per_point: list[set[tuple[str, int]]] = []
-    for row in chosen:
-        entries = cooccurrence.get(_row_key(row)) or []
-        centre = (float(row["x"]), float(row["y"]), float(row["z"]))
-        frames_per_point.append(_frames_near(entries, centre, _tolerance_of(row)))
+    # **畳んだ行の記録も数える。** 呼び出し側が計算して渡す（`frames_supporting`）。
+    # 渡されないときは代表の行の記録だけで数える（旧来の経路）。
+    if frames_per_point is None:
+        frames_per_point = []
+        for row in chosen:
+            entries = cooccurrence.get(_row_key(row)) or []
+            centre = (float(row["x"]), float(row["y"]), float(row["z"]))
+            frames_per_point.append(_frames_near(entries, centre, _tolerance_of(row)))
     together = set.intersection(*frames_per_point) if frames_per_point else set()
     any_point = set().union(*frames_per_point) if frames_per_point else set()
     # **解析したフレーム数は記録から数える。** レビュー指摘: 分母が「少なくとも

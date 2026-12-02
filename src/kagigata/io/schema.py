@@ -121,6 +121,18 @@ _PHARMACOPHORE: Final[tuple[Column, ...]] = (
         nullable=True,
     ),
     _c(
+        "point_atoms",
+        "string",
+        "pharmacophore",
+        "座標を決めた fdef フィーチャの**定義原子**（原子名を `+` で繋いだラベル。"
+        "複数の定義から点が出た行は `|` で並ぶ）。**同じ点かどうかはこれで決まる** — "
+        "低分子の `ligand_feature_id` は接触原子の対称クラスなので、座標を決めた"
+        "フィーチャを識別できない（トルエンの環の C2 と C4 の接触は ID が分かれるが"
+        "同じ環重心、ヒドロキノンの 2 つの OH は同じ ID だが 5.49 Å 離れた別の点）。"
+        "検索クエリは `(族, これ)` が同じ行から 1 点だけ出す",
+        nullable=True,
+    ),
+    _c(
         "candidate_of",
         "string",
         "pharmacophore",

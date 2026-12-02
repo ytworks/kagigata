@@ -74,6 +74,10 @@ def rows_for(
                     # **座標を出した fdef の型名。** 族名だけでは座標が決まらない
                     # （`PosN` は N 1 個、`Guanidine` は基全体で 1.2 Å 離れている）。
                     "point_definition": item.group.point_definition,
+                    # **座標を決めた定義原子。** 「同じ点か」の判定に使う
+                    # （低分子の `ligand_feature_id` は接触原子の対称クラスなので
+                    # 座標を決めたフィーチャを識別できない）。
+                    "point_atoms": _point_atoms(item.group),
                     # **候補の行が属する主の行。** 空なら主の行自身。
                     "candidate_of": _candidate_of(item),
                     "ligand_feature_id": item.group.ligand_feature_id,
@@ -168,9 +172,14 @@ def _interaction_id(item: RankedInteraction, subsite: int) -> str:
         f"-{group.interaction}-{group.ligand_feature_id}"
     )
     if group.candidate_of is not None:
-        atoms = group.point_atom_names or "none"
+        atoms = _point_atoms(group) or "none"
         base = f"{base}-{group.geometry_family}.{group.point_definition or 'none'}.{atoms}"
     return f"{base}-s{subsite}"
+
+
+def _point_atoms(group: Any) -> str:
+    """座標を決めた定義原子のラベル。複数の定義から出た群は `|` で並べる。"""
+    return "|".join(sorted(group.point_atom_labels))
 
 
 def _candidate_of(item: RankedInteraction) -> str:

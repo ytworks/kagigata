@@ -36,7 +36,7 @@ from .cooccurrence import (
 # **選び方は `query_points.py` が持つ。** ここは書き出しだけ。
 # `input_atoms_of` と `select_points` は呼び出し側（テストを含む）が
 # この名前で引いているので再輸出する（`__all__` に入れる）。
-from .query_points import input_atoms_of, select_points
+from .query_points import frames_supporting, input_atoms_of, select_points
 
 #: kagiana の feature-point CSV の列。
 COLUMNS = ("feature_type", "X", "Y", "Z")
@@ -383,6 +383,13 @@ def write_queries_per_mode(
         )
         # **選んだ点を照合できたかで判定する**（レビュー指摘）。
         verified, missing = _verification_of(cooccurrence, selection)
+        # **選び直さない。** 共起の報告も同じ点集合で作る（2 回選ぶと、選び方を
+        # 変えたときに報告とクエリがずれる）。
+        chosen_points = (
+            select_points(rows, top_k, cooccurrence, input_atoms=input_atoms, icode_trusted=recent)
+            if cooccurrence is not None
+            else []
+        )
         written.append(
             {
                 "path": str(path),
@@ -422,15 +429,13 @@ def write_queries_per_mode(
                 "cooccurrence": _report_with_missing(
                     _cooccurrence_report(
                         cooccurrence,
-                        select_points(
-                            rows,
-                            top_k,
-                            cooccurrence,
-                            input_atoms=input_atoms,
-                            icode_trusted=recent,
-                        ),
+                        chosen_points,
                         records,
                         f"pose_{pose_index}",
+                        frames_per_point=[
+                            frames_supporting(point, rows, cooccurrence)[0]
+                            for point in chosen_points
+                        ],
                     ),
                     missing,
                 )
