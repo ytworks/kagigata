@@ -63,8 +63,11 @@ interaction), `pharmacophores.pml`, `kagiana_query.csv` and
 **Coordinates are in the input PDB's
 frame**, so loading the `.pml` over the input PDB confirms them visually in ten seconds.
 
-The CSVs under `examples/` override `MD_NS` and `REPLICAS` to keep validation runs short, so
-running one as-is computes less than the defaults — check the `--dry-run` numbers.
+Most CSVs under `examples/` override `MD_NS` and `REPLICAS` to keep validation runs short, so
+running one as-is computes less than the defaults — check the `--dry-run` numbers. The newer
+ones (`glp1r_tirzepatide`, `gipr_tirzepatide`) leave those columns empty and run at the
+defaults; pass `--ns` to shorten them. Passing a flag that contradicts a filled column is
+refused rather than silently resolved.
 
 **Give SMILES in its pH 7.4 protonation state.** Make the `[NH2+]` above neutral and the Asp189
 salt bridge is reported as a hydrogen bond instead (protonation is an assumption, not a result —

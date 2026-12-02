@@ -32,8 +32,15 @@ def build_provenance(
     gpu_uuids: list[str],
     frame_diagnostics: dict[str, Any] | None = None,
     qc: dict[str, Any] | None = None,
+    preparation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """provenance の中身を組み立てる。"""
+    """provenance の中身を組み立てる。
+
+    `preparation` は調製の記録（ポーズごと）。**入力の構造に何をしたか**が
+    入る: 鎖の切断とその処置、建てなかった未観測の残基、落とした残基、
+    残した/置いたキャップ、置換した非標準残基、張られたジスルフィド。
+    これが無いと「接触が無い」と「測れない」を読者が区別できない。
+    """
     return {
         "kagigata_version": __version__,
         "analysis_version": ANALYSIS_VERSION,
@@ -47,6 +54,7 @@ def build_provenance(
             "platform": platform.platform(),
         },
         "inputs": inputs,
+        "preparation": preparation or {},
         "software_versions": versions,
         "gpu_uuids": gpu_uuids,
         "seeds": seeds,

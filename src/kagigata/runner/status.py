@@ -146,10 +146,10 @@ def status_report(output_dir: str | Path) -> dict[str, Any]:
     manifest = Manifest.load(run_dir.path)
     config: Config | None = None
     if run_dir.config_path.exists():
-        from ..config.load import load_config
+        from ..config.load import load_recorded_config
 
         try:
-            config = load_config(str(run_dir.config_path), {})
+            config = load_recorded_config(str(run_dir.config_path), {})
         except Exception:
             # **設定が読めなくても status は返す。** ここで落ちると、壊れた run を
             # 調べる手段そのものが無くなる。ETA だけ省く。

@@ -355,3 +355,76 @@ def test_unwrapping_follows_bonds_not_atom_order() -> None:
             shuffled.append(members)
         got = measure(make_whole(wrapped, box, shuffled, adjacency))
         assert got == expected, f"原子順 {seed} で結合長か接触が変わる: {got}"
+
+
+def test_the_reporter_only_unwraps_the_molecules_it_writes() -> None:
+    """書き出す分子だけを連結し直す。**書き出す座標は変わらない。**
+
+    全分子を毎フレーム辿ると、膜系では水 7 万分子の幅優先探索が積分より
+    高くつく。実測（GLP-1R、222,039 原子）: 保存を伴う本番が **25 ns/day**、
+    保存の無い平衡化が **105 ns/day** で、4 分の 3 が書き出し側のコストだった
+    （GPU は 0% で遊んでいた）。
+
+    ここで守るのは「速くしたことで出力が変わっていない」こと。部分集合に
+    入らない分子を触らなくても、**書き出す原子の座標は 1 ビットも変わらない**。
+    """
+    # 書き出す 2 分子（界面を作る）と、触る必要のない「水」を 50 個。
+    positions = [
+        [1.0, 1.0, 1.0],
+        [1.2, 1.0, 1.0],  # 分子 0（受容体）
+        [5.9, 1.0, 1.0],
+        [0.1, 1.0, 1.0],  # 分子 1（リガンド。箱をまたいでいる）
+    ]
+    bonds = [(0, 1), (2, 3)]
+    for water in range(50):
+        base = len(positions)
+        # 箱をまたいだ水。連結すれば動くが、書き出さないので誰も読まない。
+        positions += [[5.95, 0.1 * water, 2.0], [0.05, 0.1 * water, 2.0]]
+        bonds.append((base, base + 1))
+    coords = np.array(positions, dtype=float)
+
+    subset = np.array([0, 1, 2, 3], dtype=int)
+    ligand = np.array([2, 3], dtype=int)
+    receptor = np.array([0, 1], dtype=int)
+    molecules = [np.array(pair, dtype=int) for pair in bonds]
+    adjacency: dict[int, list[int]] = {}
+    for left, right in bonds:
+        adjacency.setdefault(left, []).append(right)
+        adjacency.setdefault(right, []).append(left)
+
+    needed = set(subset.tolist()) | set(ligand.tolist())
+    only_written = [m for m in molecules if any(int(i) in needed for i in m)]
+    assert len(only_written) == 2, "絞り込めていない"
+
+    everything = fix_frame(coords, BOX, molecules, ligand, receptor, adjacency)
+    filtered = fix_frame(coords, BOX, only_written, ligand, receptor, adjacency)
+    assert np.array_equal(everything[subset], filtered[subset]), "絞り込みで書き出す座標が変わった"
+    # 触らなかった分子は（当然）元のまま。
+    assert not np.array_equal(everything[4:], filtered[4:])
+
+
+def test_the_kd_tree_gives_the_same_closest_approach_as_the_full_pair_loop() -> None:
+    """**KD 木に替えても答えが変わらないこと。**
+
+    `_closest_approach` は像選び（Prim の順序）の中で何百回も呼ばれるので、
+    素朴な全対（`(n_left, n_right, 3)` の一時配列）ではタンパク質を全部保存した
+    系で **1 フレーム 29.5 秒**かかった（実測、222k 原子の膜系。その間 GPU は
+    0% で、本番が積分ではなく像選びで律速していた）。KD 木で 32 倍速くなり、
+    実際のフレームで座標は完全一致した（最大差 0.0）。
+
+    ここで守るのは速さではなく**同じ答えであること**。距離が変われば選ぶ像が
+    変わり、界面が壊れる。
+    """
+    from kagigata.frame.pbc import _closest_approach
+
+    generator = np.random.default_rng(20261201)
+    for _trial in range(5):
+        left = generator.uniform(-3.0, 3.0, size=(40, 3))
+        right = generator.uniform(-3.0, 3.0, size=(55, 3))
+        expected = float(np.min(np.linalg.norm(left[:, None, :] - right[None, :, :], axis=-1)))
+        assert _closest_approach(right)(left) == pytest.approx(expected, abs=1e-12)
+
+    # 空の側は無限（置く相手がいない）。
+    empty = np.zeros((0, 3))
+    assert _closest_approach(empty)(np.zeros((3, 3))) == float("inf")
+    assert _closest_approach(np.zeros((3, 3)))(empty) == float("inf")

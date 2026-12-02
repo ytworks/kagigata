@@ -7,7 +7,3 @@ membrane:
   orientation: auto      # 2 手法の合意を要求する。OPM 由来なら input が確実
   lipid: POPC
   equilibration_ns: 0.2  # 本番は 10.0
-md:
-  # **膜系では stock OpenMM を使う。** cuPotential 0.3.5 は膜系で
-  # CUDA_ERROR_LAUNCH_FAILED を出して落ちる（実測）。設定の検証が拒否する。
-  backend: openmm

@@ -66,6 +66,12 @@ def check_reference_unchanged(frame: Any, pdb_path: str | Path, *, row_id: str, 
 SYSTEM_CONDITIONS: tuple[tuple[str, str, str], ...] = (
     ("ph", "prep.ph", "prep"),
     ("keep_waters", "prep.keep_waters", "prep"),
+    # **整形の閾値は系の中身を決める。** `chain_break_a` を変えれば鎖を分ける
+    # 場所が変わり、`cap_breaks_within_a` を変えれば切断端が中性キャップから
+    # 荷電末端に変わる（原子数も電荷も違う系になる）。照合しないと
+    # 「設定したつもりの条件で計算していない」という上と同じ壊れ方になる。
+    ("chain_break_a", "prep.chain_break_a", "prep.conditioning.thresholds"),
+    ("cap_breaks_within_a", "prep.cap_breaks_within_a", "prep.conditioning.thresholds"),
     # **水素質量再配分は系に入る。** レビュー指摘 [P1]: HMR を無効にしても
     # 4.0 amu の系が再利用された（同じ設定で新規調製すると 1.008 amu）。
     # 質量が違えば運動が違うので、同じ設定で計算したことにならない。

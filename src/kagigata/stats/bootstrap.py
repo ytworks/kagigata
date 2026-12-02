@@ -108,7 +108,6 @@ def _constant_series_interval(
     *,
     occupancy: float,
     confidence: float,
-    min_n_eff: float,
     n_independent: float | None = None,
 ) -> dict[str, float | None]:
     """定数列の占有率と区間。**ゼロ失敗の厳密な下限を使う。**
@@ -140,9 +139,22 @@ def _constant_series_interval(
         "ci_lo": None,
         "ci_hi": None,
     }
-    if n_blocks < min_n_eff:
-        # 短すぎる定数列には区間を出さない（既存の方針どおり）。
-        return result
+    # **`min_n_eff` でこの下限を捨てない**（オーナーの要求仕様 2026-12-01）。
+    #
+    # ここで出すのは Clopper-Pearson のゼロ失敗の厳密な境界で、**自己相関の
+    # 推定を必要としない**。独立観測数は物理時間で数えた `n_blocks` そのもので、
+    # 標本が少なければ下限が小さく出るだけ（n=1 なら 0.05、n=10 なら 0.741）。
+    # 偽の精度ではなく、標本数を正直に反映した区間である。
+    #
+    # 以前はここに `if n_blocks < min_n_eff: return result` があり、**厳密に
+    # 計算できた下限を捨てて列を空にしていた**。実測で手元の 9 run すべてで
+    # `occupancy_ci95_lo` が空（553 行）、`core` が 0 件になっていた。
+    # `occupancy_with_ci_by_run` の docstring が「区間を黙って消さないのは、
+    # 主たる出力が消えるから」と書いているのに、その直後の経路で消していた。
+    #
+    # 相関した標本からブートストラップで狭すぎる区間を作る経路（非定数列）には
+    # `min_n_eff` を**そのまま残す**。あちらは推定した τ に依存するので、
+    # 標本が足りなければ区間そのものが信用できない。
     if occupancy >= 1.0:
         result["ci_lo"] = bound
         result["ci_hi"] = 1.0
@@ -241,9 +253,7 @@ def occupancy_with_ci(
     # 下限値に固定する）。これは区間を作っているが、**標本数を正直に反映した
     # 区間**であって偽の精度ではない。
     if _is_constant(values):
-        return _constant_series_interval(
-            values, occupancy=occupancy, confidence=confidence, min_n_eff=min_n_eff
-        )
+        return _constant_series_interval(values, occupancy=occupancy, confidence=confidence)
 
     tau = integrated_autocorrelation_time(values)
     n_eff = float(values.size / tau)
@@ -390,7 +400,6 @@ def occupancy_with_ci_by_run(
             np.concatenate(list(usable.values())),
             occupancy=occupancy,
             confidence=confidence,
-            min_n_eff=min_n_eff,
             n_independent=n_time_blocks,
         )
         result["n_runs"] = len(usable)

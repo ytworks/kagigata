@@ -179,7 +179,7 @@ def test_frame_records_are_published_atomically(tmp_path: Path) -> None:
 def test_quarantine_moves_the_subset_topology_and_the_atom_table(tmp_path: Path) -> None:
     """**退行テスト。軌道だけ退避して、古い部分集合 PDB が残っていた。**
 
-    レビュー指摘 [P1]（9 巡目）: 同じ出力先で `keep_all_solute: true` に
+    レビュー指摘 [P1]（9 巡目）: 同じ出力先で別の原子集合に
     切り替えて再計算すると、**XTC と対応表は 642 原子・PDB は 325 原子**の
     ままになり、ジョブは `done` なのに解析が mdtraj のトポロジ不一致で落ちた。
 

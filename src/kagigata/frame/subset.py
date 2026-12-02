@@ -6,7 +6,7 @@ PBC 修正」「原子対応表」で、どれも**軌道の中身の同一性**
 
 押さえること:
 
-**軌道は部分集合で書く。** リガンド＋ポケット 10 Å 以内の残基全体だけ。全系を
+**軌道は部分集合で書く。** タンパク質とリガンドの全原子だけ（水と脂質は書かない）。全系を
 書くと 1 run 1.2 GB になり、低分子 1 行で 18 GB、4 行でディスクが埋まる。
 
 **PBC 修正は書き出し時に一度だけ。** 分子を連結し、リガンドを受容体の隣に
@@ -26,11 +26,11 @@ from typing import Any
 import numpy as np
 
 from .. import jsonio
+from ..inputs.structure import LIPID_RESNAMES
 from .pbc import (
     bond_graph,
     box_matrix,
     fix_frame,
-    minimum_image_distances,
     molecule_indices,
 )
 
@@ -38,8 +38,26 @@ from .pbc import (
 NON_SOLUTE_RESIDUES = frozenset({"HOH", "WAT", "TIP3", "NA", "CL", "K"})
 
 
+def excluded_from_trajectory(residue_name: str, *, keep_lipids: bool = False) -> bool:
+    """軌道に出さない残基か。**水・イオン、そして既定では脂質。**
+
+    脂質を外すのは、既定では膜が解析の対象ではないため
+    （`membrane.exclude_lipid_interactions` が既定 true で出力からも除く）。
+    膜系では脂質が原子数の大半を占めるので、保存すると軌道が何倍にもなる。
+
+    **`keep_lipids=True` のときは脂質も出す。** レビュー指摘:
+    `exclude_lipid_interactions=false` は設定の説明でも「脂質接触を出力する」
+    指定なのに、軌道に脂質が無いので**その設定が働けなかった**。
+    保存する／しないの判断は、解析が脂質を見るかどうかに従う。
+    """
+    name = residue_name.strip().upper()
+    if name in NON_SOLUTE_RESIDUES:
+        return True
+    return name in LIPID_RESNAMES and not keep_lipids
+
+
 def solute_indices(topology: Any) -> np.ndarray:
-    """溶質（水とイオンでないもの）の原子番号。`keep_all_solute` と照合に使う。"""
+    """溶質（水とイオンでないもの）の原子番号。照合に使う。"""
     import numpy as np_
 
     keep: list[int] = []
@@ -51,42 +69,35 @@ def solute_indices(topology: Any) -> np.ndarray:
 
 
 def subset_selection(
-    topology: Any,
-    ligand_indices: np.ndarray,
-    keep_cutoff_a: float,
-    positions: Any,
-    keep_all_solute: bool = False,
+    topology: Any, ligand_indices: np.ndarray, *, keep_lipids: bool = False
 ) -> np.ndarray:
-    """軌道に残す原子。リガンド＋近傍の残基**全体**、水は除く。
+    """軌道に残す原子。**タンパク質とリガンドは全部、水と脂質は出さない。**
 
-    残基全体にするのは、半端な残基だと ProLIF が結合次数を取れなくなるため。
+    `keep_lipids=True`（`membrane.exclude_lipid_interactions=false`）なら
+    **脂質も残す** — 解析が脂質接触を出す設定なので、座標が無ければ出せない。
 
-    **`keep_all_solute=True` なら溶質を全部残す。** レビュー指摘 [P1]:
-    保存範囲は**調製時の距離**で一度決まるので、あとからポケットに入る残基が
-    解析に存在しなくなる。実測 — 調製時にリガンドから 12 Å 離れた Asp の OD1 を
-    次のフレームで 3 Å に置くと、既定 10 Å の保存では**両フレームから欠落**した
-    （15 Å 保存なら両方読めた）。ループが後から閉じる系では、出力から
-    「接触なし」と「相手を保存しなかった」を区別できない。
+    **距離で切らない。** 以前はリガンドから `keep_cutoff_a` 以内の残基だけを
+    残していたが、保存範囲は**調製時の距離**で一度決まるので、あとからポケットに
+    入る残基が解析に存在しなくなる。実測 — 調製時にリガンドから 12 Å 離れた Asp の
+    OD1 を次のフレームで 3 Å に置くと、既定 10 Å の保存では**両フレームから欠落**
+    した。出力から「接触なし」と「相手を保存しなかった」を区別できない。
+
+    溶質の全部ではなく**タンパク質とリガンド**にするのは、膜系では脂質が原子数の
+    大半を占め、しかも**既定では**解析の対象ではないため
+    （`exclude_lipid_interactions` が既定で出力からも除いている）。
+    水は常に出さない（解析の対象にならない）。
+
+    残基は**全体**を残す。半端な残基だと ProLIF が結合次数を取れない。
     """
     import numpy as np_
-    from openmm import unit
 
-    if keep_all_solute:
-        return solute_indices(topology)
-
-    coordinates = np_.array(positions.value_in_unit(unit.angstrom))
-    ligand = coordinates[ligand_indices]
-
-    residues = list(topology.residues())
     keep: list[int] = []
-    for residue in residues:
-        indices = [atom.index for atom in residue.atoms()]
-        if residue.name in NON_SOLUTE_RESIDUES:
+    for residue in topology.residues():
+        if excluded_from_trajectory(residue.name, keep_lipids=keep_lipids):
             continue
-        points = coordinates[indices]
-        distance = float(np_.min(np_.linalg.norm(points[:, None, :] - ligand[None, :, :], axis=-1)))
-        if distance <= keep_cutoff_a:
-            keep.extend(indices)
+        keep.extend(atom.index for atom in residue.atoms())
+    # リガンドは残基名に関わらず必ず入れる（低分子の `LIG`、金属など）。
+    keep.extend(int(index) for index in np_.asarray(ligand_indices, dtype=int))
     return np_.array(sorted(set(keep)), dtype=int)
 
 
@@ -171,33 +182,32 @@ class _PbcCorrectedXTCReporter:
         subset: np.ndarray,
         topology: Any,
         ligand_indices: np.ndarray,
-        outside_solute: np.ndarray | None = None,
-        near_cutoff_a: float = 6.0,
     ) -> None:
         import mdtraj
 
         self._interval = int(interval)
         self._subset = np.asarray(subset, dtype=int)
         self._ligand = np.asarray(ligand_indices, dtype=int)
-        # **保存しない溶質のうち、リガンドに近づいたものを毎フレーム数える。**
-        # レビュー指摘 [P1]: 保存範囲は調製時の距離で決まるので、あとから
-        # ポケットに入る残基は解析に存在しない。数えておけば、出力から
-        # 「接触なし」と「相手を保存しなかった」を区別できる。
-        self._outside = (
-            np.asarray(outside_solute, dtype=int)
-            if outside_solute is not None
-            else np.empty(0, int)
-        )
-        self._near_cutoff_a = float(near_cutoff_a)
-        #: 保存外の溶質がリガンドの近傍に入ったフレーム数と、その最大個数。
-        self.unsaved_near_frames = 0
-        self.unsaved_near_max = 0
+        #: 連結し直す必要がある原子（書き出す部分集合）。
+        #: **ここに入らない分子は触らない。** 書き出さないので座標は使われない。
+        needed = {int(index) for index in self._subset} | {int(index) for index in self._ligand}
         # 受容体 = 部分集合のうちリガンドでないもの。重心の基準にする。
+        # **集合は内包の外で作る。** 中に書くと要素ごとに作り直す（実測 0.06 秒 →
+        # 0.0008 秒。1 回なので害は小さいが、意図した書き方ではない）。
+        ligand_set = {int(index) for index in self._ligand}
         self._receptor = np.array(
-            [index for index in self._subset if index not in set(self._ligand.tolist())],
-            dtype=int,
+            [index for index in self._subset if int(index) not in ligand_set], dtype=int
         )
-        self._molecules = molecule_indices(topology)
+        # **書き出す分子だけを連結し直す。** 全分子を毎フレーム辿ると、膜系では
+        # 水数万分子・脂質数百分子の幅優先探索が積分より高くつく（実測で本番の
+        # 壁時計の 4 分の 3 が書き出し側に消え、その間 GPU は 0% だった）。
+        # 書き出すのはタンパク質とリガンドだけなので、水と脂質の座標は誰も読まない。
+        everything = molecule_indices(topology)
+        self._molecules = [
+            members for members in everything if any(int(index) in needed for index in members)
+        ]
+        #: 触らなかった分子の数（診断。**無視したことを数えておく**）。
+        self.untouched_molecules = len(everything) - len(self._molecules)
         # **結合グラフも持つ。** 連結を原子の並び順でやると、PDB の行を
         # 入れ替えただけで共有結合が箱をまたいだまま書き出される。
         self._adjacency = bond_graph(topology)
@@ -223,27 +233,16 @@ class _PbcCorrectedXTCReporter:
         fixed = fix_frame(
             positions, box, self._molecules, self._ligand, self._receptor, self._adjacency
         )
-        if len(self._outside) and len(self._ligand):
-            # nm → Å で比べる（座標は nm）。**最小像距離**で測る。
-            #
-            # レビュー指摘 [P1]: 素の距離で数えていたので、同じ物理配置でも
-            # 保存範囲外の鎖が別の周期像にあると警告が消えた（実測: 通常像では
-            # 1 フレーム・9 原子、同じ鎖を箱 1 個分動かすと 0 フレーム・0 原子）。
-            # ここで数えるのは `fix_frame` が戻す対象の外にある原子なので、
-            # 周期境界を考慮しないと「近づいていない」ことになる。
-            cutoff_nm = self._near_cutoff_a / 10.0
-            near = int(
-                np.count_nonzero(
-                    minimum_image_distances(fixed[self._outside], fixed[self._ligand], box)
-                    <= cutoff_nm
-                )
-            )
-            if near:
-                self.unsaved_near_frames += 1
-                self.unsaved_near_max = max(self.unsaved_near_max, near)
+        # **「保存しなかった相手が近づいた」を数える必要はもう無い。**
+        # タンパク質とリガンドは全部保存するので、接触し得る溶質はすべて軌道に
+        # 入っている（除くのは水と脂質で、どちらも解析の対象ではない）。
+        # 以前は距離で保存範囲を切っていたため、この区別が要った。
+        #
+        # **時刻は渡された state から取る。** `context.getState()` をもう一度
+        # 呼ぶと、フレームごとに余分な GPU 同期が入る。
         self._writer.write(
             fixed[self._subset].astype(np.float32),
-            time=simulation.context.getState().getTime().value_in_unit(unit.picosecond),
+            time=state.getTime().value_in_unit(unit.picosecond),
             box=box.astype(np.float32),
         )
 

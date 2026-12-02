@@ -10,7 +10,8 @@ kagiana のクエリは**全点一致**を要求するので、同時に成立�
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple
 
 
 def _is_true(value: Any) -> bool:
@@ -24,14 +25,212 @@ def _is_true(value: Any) -> bool:
 DEFAULT_COORD_TOLERANCE_A = 1.5
 
 
+class Occupied(NamedTuple):
+    """記録 1 行＝「その接触が、この run のこのフレームで、ここに、この原子で」。
+
+    **原子名まで持つ。** レビュー指摘 [P1]: 同じフレームに 2 つの接触があっても
+    **別の原子を使ったとは限らない**（ヒドロキノンの片側の酸素に A9 と A10 が
+    同時に H 結合する）。「同じ点か」は実原子で決まるので、ここで捨ててはいけない。
+
+    `atoms` は**その座標を決めた fdef フィーチャの定義原子**（記録の
+    `point_atoms`）であって、ProLIF が返した接触原子ではない。レビュー指摘 [P1]
+    2 巡目 — 接触原子で判定して両方向に誤った: トルエンの同じ環に C2 と C4 から
+    接触すると接触原子が互いに素なので**同じ環中心に 2 点**を要求し（`RH6_6` は
+    1 個）、中性酢酸の二座観測では 2 つの酸素の記録に**観測全体の `X2;X3` が
+    共通で**書かれるので 2.30 Å 離れた 2 座標を 1 点に畳んだ。
+    """
+
+    run_id: str
+    frame: int
+    point: tuple[float, float, float]
+    #: その座標を決めた fdef フィーチャの定義原子（記録の `point_atoms`）。
+    #: この列を持たない旧記録では空。
+    atoms: frozenset[str]
+    #: ProLIF が返した接触原子（記録の `ligand_atoms`）。**定義原子とは別の量**で、
+    #: `atoms` が空な旧記録から**単原子の定義を復元する**ためだけに使う
+    #: （レビュー指摘 [P2]: 版 33 の Parquet にはフレームごとの原子名と座標が
+    #: 残っているのに読んでいなかったので、反転するリガンドの Donor が 1 点に
+    #: 潰れた）。
+    contact_atoms: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class Occupancy:
+    """記録の**失わない**投影。共起と同一性の判定はすべてこれを通す。
+
+    以前は `dict[鍵, [(run, frame, 座標)]]` だけを作っていた。そこで捨てた
+    2 つを、あとから代用物で推測していたのが欠陥の根だった（レビュー指摘 4 件）:
+
+    - **実原子**（`atoms`）— 捨てたので「定義が 2 つ以上あるか」と「フレームが
+      重なるか」で推測した。同じ酸素に 2 つの接触がある例で誤った。
+    - **成立しなかったフレーム**（`recorded`）— `present=False` の行を落として
+      いたので、「記録が 1 件でもあるか」でしか欠落を見られなかった。
+      run 内の 1 フレームだけ記録を抜いても「検証済み」になった。
+    """
+
+    #: 鍵 → 成立した記録（`present=True` で座標が読めるもの）。
+    occupied: dict[tuple[str, ...], list[Occupied]] = field(default_factory=dict)
+    #: (鍵, run) → **何が起きたか分かる**フレーム。欠落の検出に使う。
+    #:
+    #: 入るのは「成立しなかった」（`present=False`）と「成立して座標が読めた」の
+    #: 2 つだけ。**`present=True` で座標が空の行は入れない** — レビュー指摘 [P2]:
+    #: 先に `recorded` へ入れてから座標を読めない観測を捨てていたので、
+    #: A10 の `rep1`・フレーム 11 の座標だけを空にすると「検証済み・23/24」に
+    #: なった。接触を観測しても座標を出せない形の行は出力形式が許しているので、
+    #: **そのフレームは「分からない」**として扱う。
+    recorded: dict[tuple[tuple[str, ...], str], frozenset[int]] = field(default_factory=dict)
+    #: run → そのポーズで**解析したフレーム数**。
+    #:
+    #: **照合の基準は、照合対象とは独立した記録から取る**（レビュー指摘 [P2]）。
+    #: 残った行から作っていたので、`rep1` のフレーム 5 を全接触の行から抜くと
+    #: 分母も 23 に縮んで「検証済み・23/23」になった。解析時は解析側の宣言、
+    #: 再出力時は同梱の `frames_coverage.json` を渡す。渡されないときだけ
+    #: 記録から数える（その場合 run まるごとの欠落しか見えない）。
+    analysed: dict[str, int] = field(default_factory=dict)
+    #: (鍵, run) → **座標が読めなかった成立観測**（フレーム, その観測の定義原子）。
+    #:
+    #: レビュー指摘 [P2]: 「照合できたか」を鍵と run の単位で見ていたので、
+    #: **同じ接触・同じフレームの別の観測**が代わりに照合済みにした。実測
+    #: （酢酸の二座観測。同じ鍵・同じフレームに O1 と O2 の別々の座標行がある）—
+    #: フレーム 11 の O2 行だけを座標 `null` にすると、O1 の座標が読めるので
+    #: キー全体が照合済みになり「検証済み・11/12」と報告した。
+    #: 観測の単位で持ち、**その点の定義原子に当たるものだけ**を欠測にする。
+    unresolved: dict[tuple[tuple[str, ...], str], frozenset[tuple[int, frozenset[str]]]] = field(
+        default_factory=dict
+    )
+    #: **所属が矛盾する run**（記録が複数の結合モードに現れたもの）。
+    #:
+    #: レビュー指摘 [P2]: 1 本の run に矛盾したポーズ名が付いた成果物で、
+    #: その run に依存する共起を検証済みと報告していた。所属が決まらない記録は
+    #: どちらのポーズのものとも言えないので、**分母には残したまま未検証に
+    #: 落とす**（落とすと分母が検証対象から作り直され、もっと悪い）。
+    contradictory: dict[str, frozenset[str]] = field(default_factory=dict)
+    #: (鍵, run) → **結合モードを問わず**記録があるフレーム。
+    #:
+    #: 所属が矛盾する run の網羅性を見るために要る。モードで絞ると「どちらの
+    #: ポーズの記録か決まらない」ものを落としてしまうので、矛盾した run では
+    #: **全モードを合わせた**記録と宣言を照合する（レビュー指摘 [P3]: 矛盾した
+    #: run の網羅性検査を飛ばしていたのに、診断文が「フレームが欠けているので
+    #: はない」と**断定**していた。実際にフレーム 11 が欠けている入力でも
+    #: そう出た）。
+    recorded_any_mode: dict[tuple[tuple[str, ...], str], frozenset[int]] = field(
+        default_factory=dict
+    )
+    #: 基準が独立した記録から来たか。来ていなければ欠落の検出は弱い。
+    coverage_declared: bool = False
+
+    def entries(self, key: tuple[str, ...]) -> list[Occupied] | None:
+        """その接触の成立記録。無ければ `None`（「記録が無い」と「0 件」は別）。"""
+        return self.occupied.get(key)
+
+    def near(
+        self,
+        key: tuple[str, ...],
+        centre: tuple[float, float, float],
+        tolerance: float,
+    ) -> dict[tuple[str, int], frozenset[str]]:
+        """**その中心の許容幅の中で**成立した (run, frame) → 使われた原子。
+
+        中心は**採用した点**のもの、記録は**その接触**のものを渡す。
+        2 つを混ぜると、別の場所で成立したフレームを点の支持として数える
+        （レビュー指摘 [P2]: リガンドが 7.5 Å 動いた後のフレームを数えて
+        0/12 を 4/12 と報告した）。
+        """
+        found: dict[tuple[str, int], set[str]] = {}
+        for at, atoms, _place in self.near_with_points(key, centre, tolerance):
+            found.setdefault(at, set()).update(atoms)
+        return {at: frozenset(atoms) for at, atoms in found.items()}
+
+    def near_with_points(
+        self,
+        key: tuple[str, ...],
+        centre: tuple[float, float, float],
+        tolerance: float,
+    ) -> list[tuple[tuple[str, int], frozenset[str], tuple[float, float, float]]]:
+        """`near` と同じだが、**記録そのものの座標も返す**。
+
+        呼び出し側が「この記録はどちらの点を支持したのか」を近さで決められる
+        ようにする（レビュー指摘 [P1]: 許容幅の中の記録を全部足していたので、
+        1.318 Å 離れた 2 つの点の定義原子が同じ集合になった）。
+        """
+        limit = tolerance * tolerance
+        found: list[tuple[tuple[str, int], frozenset[str], tuple[float, float, float]]] = []
+        for entry in self.occupied.get(key) or ():
+            gap = sum((entry.point[axis] - centre[axis]) ** 2 for axis in range(3))
+            if gap <= limit:
+                found.append(((entry.run_id, entry.frame), entry.atoms, entry.point))
+        return found
+
+    def runs_with_gaps(
+        self,
+        key: tuple[str, ...],
+        runs: set[str],
+        definitions: set[frozenset[str]] | None = None,
+    ) -> list[str]:
+        """`runs` のうち、その接触の記録が**解析したフレームを覆っていない** run。
+
+        レビュー指摘 [P2]: run 内に 1 件でも記録が残っていれば「在る」として
+        いたので、同じ接触の 1 フレームだけ抜いても検証済みになった
+        （2 レプリカ × 12 フレームで `rep1` のフレーム 11 だけを抜くと
+        `cooccurrence_verified=true`・全体 23/24・`rep1` 11/12 と出た）。
+        成立の有無を問わない `recorded` と比べるので、**接触していない
+        フレームを「欠落」と誤認しない**。
+        """
+        gaps: list[str] = []
+        for run in sorted(runs):
+            total = int(self.analysed.get(run, 0))
+            if run in self.contradictory:
+                # **所属の矛盾そのものは別の理由**（`conflicts`）で報告する。
+                # ただし網羅性は見る — 飛ばすと「欠けていない」と断定できない
+                # のに診断文がそう言ってしまう（レビュー指摘 [P3]）。
+                # モードで絞らない記録と宣言を照合する。
+                if total > 0 and not set(range(total)) <= self.recorded_any_mode.get(
+                    (key, run), frozenset()
+                ):
+                    gaps.append(run)
+                continue
+            if total <= 0:
+                # その run を解析したという記録が無い。
+                gaps.append(run)
+                continue
+            # **番号で照合する。** 個数だけ比べていたので、範囲外の番号が
+            # 欠けた番号の代わりになった（レビュー指摘 [P2]: 宣言 0〜11 の
+            # `rep1` でフレーム 5 の記録を番号 12 に変えると、12 種類あるので
+            # 検査を通り「検証済み・23/24」になった）。
+            if not set(range(total)) <= self.recorded.get((key, run), frozenset()):
+                gaps.append(run)
+                continue
+            # **座標が読めなかった観測**がその点の定義原子に当たるなら、
+            # そのフレームは照合できていない。
+            blurred = self.unresolved.get((key, run)) or frozenset()
+            if any(
+                frame < total and (not atoms or definitions is None or atoms in definitions)
+                for frame, atoms in blurred
+            ):
+                gaps.append(run)
+        return gaps
+
+    def conflicts(self, runs: set[str]) -> dict[str, frozenset[str]]:
+        """`runs` のうち**所属が矛盾する** run → そこに付いていたポーズ名。
+
+        記録は揃っているのに照合できない、という別の理由である。実際にフレームが
+        欠けた場合と区別して報告する（レビュー指摘 [P3]: 同じ列に入れていたので、
+        12 フレームが揃っている 2 接触を「フレーム記録に無い」と説明した）。
+        """
+        return {run: self.contradictory[run] for run in sorted(runs) if run in self.contradictory}
+
+
 def cooccurrence_from_records(
     records: list[dict[str, Any]],
     binding_mode_id: str = "",
-) -> dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]:
-    """記録から「どの点がどの (run, frame) で、どこに成立したか」を作る。
+    frames_by_run: dict[str, int] | None = None,
+) -> Occupancy:
+    """記録から `Occupancy` を作る。**間引かない。**
 
-    鍵は出力 CSV と同じ (残基番号, 相互作用種, リガンドフィーチャ)。値は
-    `(run_id, frame, 座標)` の列で、**座標まで持つのが要点**である。
+    鍵は出力 CSV と同じ (鎖, 残基番号, 挿入コード, 相互作用種, リガンド
+    フィーチャ)。成立した行は座標と原子名ごと `occupied` に、**成立の有無を
+    問わず**何が起きたか分かるフレームは `recorded` に入る。解析したフレーム数は
+    `frames_by_run`（解析側の宣言、または同梱の `frames_coverage.json`）から取る。
 
     レビュー指摘 [P1]: 鍵だけで照合していたので、**同じフィーチャの 2 つの
     サブサイトが同じフレーム集合を共有**していた。実測の反例 — Donor が前半
@@ -43,10 +242,18 @@ def cooccurrence_from_records(
     ポーズ間で照合表が流用され、`pose_1` で共起する 2 点があると `pose_0`
     にも 2 点が出る（同じ指摘の前半）。
     """
-    occupied: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]] = {}
+    occupied: dict[tuple[str, ...], list[Occupied]] = {}
+    recorded: dict[tuple[tuple[str, ...], str], set[int]] = {}
+    recorded_any_mode: dict[tuple[tuple[str, ...], str], set[int]] = {}
+    unresolved: dict[tuple[tuple[str, ...], str], set[tuple[int, frozenset[str]]]] = {}
+    seen_frames: dict[str, set[int]] = {}
+    declared = {str(name): int(count) for name, count in (frames_by_run or {}).items() if count}
+    # **所属が矛盾する run を先に見つける。** 1 本の run の記録が複数の結合
+    # モードに現れたら、どちらのものとも言えない（レビュー指摘 [P2]）。
+    contradictory = _contradictory_runs(records) if binding_mode_id else {}
     for record in records:
-        if not _is_true(record.get("present")):
-            continue
+        # **モードを問わない記録**も作る（矛盾した run の網羅性に使う）。
+        _remember_any_mode(record, declared, recorded_any_mode)
         if binding_mode_id:
             # **`None` を文字にしない。** parquet / CSV は欠けた列を `None` で
             # 埋めるので、`str(None)` = `"None"` が比較に乗ると全部外れ、
@@ -55,44 +262,123 @@ def cooccurrence_from_records(
             if mode is None or str(mode) != binding_mode_id:
                 continue
         key = _record_key(record)
+        run_id = str(record.get("run_id", ""))
         try:
             frame = int(record.get("frame"))
-            point = (
-                float(record.get("x")),
-                float(record.get("y")),
-                float(record.get("z")),
-            )
         except (TypeError, ValueError):
             continue
-        occupied.setdefault(key, []).append((str(record.get("run_id", "")), frame, point))
-    return occupied
+        # **宣言はそのポーズの run を定める。** 宣言にある run だけを見る
+        # （レビュー指摘 [P2]: 1 本の run に矛盾したポーズ名が付いた成果物で、
+        # 別ポーズの run の記録が混ざって `pose_0` が 13/13 になった）。
+        if declared and run_id not in declared:
+            continue
+        # **宣言の範囲外のフレームは数えない**（レビュー指摘 [P2]: 範囲外の
+        # 番号が欠けた番号の代わりになっていた。観測数にも入っていた）。
+        total = declared.get(run_id)
+        if total is not None and not 0 <= frame < total:
+            continue
+        seen_frames.setdefault(run_id, set()).add(frame)
+        atoms = _atoms_of(record.get("point_atoms"))
+        if not _is_true(record.get("present")):
+            # **成立しなかったことは「分かっている」。** 照合済みの不成立。
+            recorded.setdefault((key, run_id), set()).add(frame)
+            continue
+        point = _finite_point(record)
+        if point is None:
+            # **成立したが座標が無い（または有限でない）。** そのフレームで
+            # 採用座標を支持したかは判定できない（レビュー指摘 [P2]）。
+            # 同じ鍵・同じフレームの別の観測に照合させないため、観測の単位で残す。
+            unresolved.setdefault((key, run_id), set()).add((frame, atoms))
+            continue
+        # 成立して座標も読めた = そのフレームのことは分かっている。
+        recorded.setdefault((key, run_id), set()).add(frame)
+        occupied.setdefault(key, []).append(
+            Occupied(run_id, frame, point, atoms, _atoms_of(record.get("ligand_atoms")))
+        )
+    return Occupancy(
+        occupied=occupied,
+        recorded={at: frozenset(frames) for at, frames in recorded.items()},
+        unresolved={at: frozenset(items) for at, items in unresolved.items()},
+        contradictory=contradictory,
+        recorded_any_mode={at: frozenset(frames) for at, frames in recorded_any_mode.items()},
+        # **基準は独立した記録から。** 無いときだけ記録から数える。
+        analysed=declared or {run: len(frames) for run, frames in seen_frames.items()},
+        coverage_declared=bool(declared),
+    )
 
 
-def _frames_near(
-    entries: list[tuple[str, int, tuple[float, float, float]]],
-    centre: tuple[float, float, float],
-    tolerance: float,
-) -> set[tuple[str, int]]:
-    """その座標の**許容幅の中で**成立していた (run, frame)。
+def _remember_any_mode(
+    record: dict[str, Any],
+    declared: dict[str, int],
+    found: dict[tuple[tuple[str, ...], str], set[int]],
+) -> None:
+    """**結合モードを問わず**「何が起きたか分かるフレーム」を覚える。
 
-    出力行の座標はサブサイトの中心なので、その近くで成立した観測だけを
-    「この点が存在したフレーム」と数える。別のサブサイトのフレームを
-    混ぜると、同時に存在しない点の組を共起と誤認する。
+    判定は `recorded` と同じ（不成立は照合済み、成立して座標が有限なら照合済み、
+    座標が読めない成立は数えない）。モードだけを見ない。
     """
-    limit = tolerance * tolerance
-    found: set[tuple[str, int]] = set()
-    for run_id, frame, point in entries:
-        gap = sum((point[axis] - centre[axis]) ** 2 for axis in range(3))
-        if gap <= limit:
-            found.add((run_id, frame))
-    return found
+    run_id = str(record.get("run_id", ""))
+    try:
+        frame = int(record.get("frame"))
+    except (TypeError, ValueError):
+        return
+    total = declared.get(run_id)
+    if declared and run_id not in declared:
+        return
+    if total is not None and not 0 <= frame < total:
+        return
+    if _is_true(record.get("present")) and _finite_point(record) is None:
+        return
+    found.setdefault((_record_key(record), run_id), set()).add(frame)
+
+
+def _contradictory_runs(records: list[dict[str, Any]]) -> dict[str, frozenset[str]]:
+    """記録が**複数の結合モード**に現れる run。所属が決まらない。
+
+    レビュー指摘 [P2]: `pose_1` の一部の記録の `binding_mode_id` だけを
+    `pose_0` に変えた成果物で、その run に依存する共起を検証済みと報告した。
+    **分母からは落とさない**（落とすと分母が検証対象から作り直される）。
+    """
+    modes: dict[str, set[str]] = {}
+    for record in records:
+        mode = record.get("binding_mode_id")
+        run = str(record.get("run_id") or "")
+        if mode is None or not str(mode).strip() or not run:
+            continue
+        modes.setdefault(run, set()).add(str(mode))
+    return {run: frozenset(found) for run, found in modes.items() if len(found) > 1}
+
+
+def _finite_point(record: dict[str, Any]) -> tuple[float, float, float] | None:
+    """記録の座標。**有限でなければ `None`**（NaN を「読めた」にしない）。
+
+    レビュー指摘 [P2]: `float("nan")` は変換に成功するので、`x` を NaN にした
+    対照が「検証済み・23/24」になった。
+    """
+    import math
+
+    try:
+        point = (float(record.get("x")), float(record.get("y")), float(record.get("z")))
+    except (TypeError, ValueError):
+        return None
+    return point if all(math.isfinite(value) for value in point) else None
+
+
+def _atoms_of(value: Any) -> frozenset[str]:
+    """記録の `point_atoms`（`;` 区切りの定義原子名）を集合にする。
+
+    この列を持たない旧記録では空になる。空なら「同じ点か」を判定できないので、
+    呼び出し側は畳む（保守側）。
+    """
+    if value is None:
+        return frozenset()
+    return frozenset(name for name in str(value).split(";") if name)
 
 
 def _cooccurrence_report(
-    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]],
+    cooccurrence: Occupancy,
     chosen: list[dict[str, Any]],
-    records: list[dict[str, Any]] | None = None,
-    binding_mode_id: str = "",
+    frames_per_point: list[set[tuple[str, int]]] | None = None,
 ) -> dict[str, Any]:
     """選んだ点が**どれだけ一緒に出たか**。run 別の共起率と支持 run 数。
 
@@ -104,23 +390,33 @@ def _cooccurrence_report(
     if len(chosen) < 2:
         # 1 点のクエリに共起の概念は無い（全点一致は自明に満たされる）。
         return {"n_points": len(chosen), "n_runs_supporting": 0, "per_run": {}}
-    frames_per_point: list[set[tuple[str, int]]] = []
-    for row in chosen:
-        entries = cooccurrence.get(_row_key(row)) or []
-        centre = (float(row["x"]), float(row["y"]), float(row["z"]))
-        frames_per_point.append(_frames_near(entries, centre, _tolerance_of(row)))
+    # **畳んだ行の記録も数える。** 呼び出し側が計算して渡す（`frames_supporting`）。
+    # 渡されないときは代表の行の記録だけで数える（旧来の経路）。
+    if frames_per_point is None:
+        frames_per_point = [
+            set(
+                cooccurrence.near(
+                    _row_key(row),
+                    (float(row["x"]), float(row["y"]), float(row["z"])),
+                    _tolerance_of(row),
+                )
+            )
+            for row in chosen
+        ]
     together = set.intersection(*frames_per_point) if frames_per_point else set()
     any_point = set().union(*frames_per_point) if frames_per_point else set()
     # **解析したフレーム数は記録から数える。** レビュー指摘: 分母が「少なくとも
     # 1 点が出たフレーム」だったので、両点が同じ 500 フレームにだけ出る例が
     # `fraction=1.0` になり、**どちらも出なかった run は表示から抜けた**。
     # 条件付きの割合と、軌道全体でその配座が出た割合は別の量である。
-    analysed = _analysed_frames_by_run(records, binding_mode_id)
+    # **解析したフレームは `Occupancy` が持っている**（記録から 1 回だけ作る。
+    # 以前はここで記録を数え直していた）。
+    analysed = cooccurrence.analysed
     per_run: dict[str, dict[str, Any]] = {}
     for run_id in sorted(set(analysed) | {name for name, _frame in any_point}):
         observed = {frame for name, frame in any_point if name == run_id}
         both = {frame for name, frame in together if name == run_id}
-        total = len(analysed.get(run_id, set())) or len(observed)
+        total = int(analysed.get(run_id, 0)) or len(observed)
         per_run[run_id] = {
             # 解析したフレーム数（成立していないフレームも含む）。
             "n_frames_analysed": total,
@@ -145,28 +441,6 @@ def _cooccurrence_report(
         "n_frames_analysed": sum(entry["n_frames_analysed"] for entry in per_run.values()),
         "per_run": per_run,
     }
-
-
-def _analysed_frames_by_run(
-    records: list[dict[str, Any]] | None, binding_mode_id: str
-) -> dict[str, set[int]]:
-    """run ごとに**解析したフレーム番号**（成立していないフレームも含む）。
-
-    記録は成立・不成立の両方を書くので、そのポーズの行に出てくるフレーム番号が
-    「解析した範囲」になる。
-    """
-    found: dict[str, set[int]] = {}
-    for record in records or ():
-        if binding_mode_id:
-            mode = record.get("binding_mode_id")
-            if mode is None or str(mode) != binding_mode_id:
-                continue
-        run_id = str(record.get("run_id") or "")
-        try:
-            found.setdefault(run_id, set()).add(int(record.get("frame")))
-        except (TypeError, ValueError):
-            continue
-    return found
 
 
 #: **残基の帰属を直した解析版。** これより古い成果物の記録は、挿入コードの
@@ -214,12 +488,19 @@ def _records_have_modes(records: list[dict[str, Any]]) -> bool:
     **`None` を文字にしてはいけない。** parquet / CSV は欠けた列を `None` で
     埋めるので、`str(None)` = `"None"` が「モードがある」と読まれ、
     照合で全部外れて**点が黙って消える**。
+
+    **全ての記録が持っていることを要求する。** 1 件でも持っていれば「ある」と
+    していたので、新旧の記録が混ざった成果物では、持っていない記録が
+    `cooccurrence_from_records` のポーズ絞り込みで**黙って落ちる**。
+    1 本の解析は全記録に同じ列を書くので、混ざっているのは成果物が壊れている
+    ときだけである。そのときは未検証に倒すのが正しい。
     """
-    for record in records:
-        value = record.get("binding_mode_id")
-        if value is not None and str(value).strip():
-            return True
-    return False
+    if not records:
+        return False
+    return all(
+        (value := record.get("binding_mode_id")) is not None and bool(str(value).strip())
+        for record in records
+    )
 
 
 def _tolerance_of(row: dict[str, Any]) -> float:

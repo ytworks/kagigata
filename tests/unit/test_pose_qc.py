@@ -290,3 +290,74 @@ def test_equivalent_atom_swaps_do_not_inflate_the_second_half_spread() -> None:
     assert ligand_rmsd_second_half(both, heavy=heavy, classes=classes) == pytest.approx(
         moved, abs=1e-6
     ), "交換が移動分に上乗せされている"
+
+
+# --------------------------------------------------------------------------
+# 低分子の化学が復元できないときは止める（レビュー指摘の致命的なバグ）
+# --------------------------------------------------------------------------
+def test_a_small_molecule_pose_without_its_sdf_stops_the_analysis(tmp_path: Path) -> None:
+    """**SDF が無い低分子ポーズは解析を止める。**
+
+    結合次数と形式電荷は部分集合 PDB から復元できない。黙って進むと
+    **化学構造が変わったまま結果が出る**。実測（レビュー指摘）—
+    `CC(=O)[O-]`（電荷 −1）が `CC(O)O`（電荷 0）になり、元の `NegIonizable` と
+    `ZnBinder` が特徴候補から消え、**元の分子に無い `Donor` が生じた**。
+    同じ軌道で ARG22 とのイオン性接触が 1 群から **0 群**になった。
+
+    「電荷と芳香性が失われる」ことは `_ligand_sdf_for` の docstring に以前から
+    書いてあったのに、`None` を返して解析を続けていた。
+    """
+    from kagigata.errors import ErrorCode
+    from kagigata.runner.failure import PipelineError
+    from kagigata.runner.restore import _ligand_sdf_for
+
+    class Ligand:
+        is_protein = False
+
+    class Pose:
+        row_id = "r1"
+        pose_index = 0
+        ligand = Ligand()
+        system_dir = tmp_path
+
+    with pytest.raises(PipelineError) as caught:
+        _ligand_sdf_for(Pose())
+    assert caught.value.code == ErrorCode.RESUME_STATE_MISSING, caught.value.code
+    assert "ligand.sdf" in str(caught.value), str(caught.value)
+
+
+def test_a_protein_ligand_needs_no_sdf(tmp_path: Path) -> None:
+    """PPI のリガンドは SDF を要らない（残基テンプレートから正しく復元される）。
+
+    ここを止めると PPI 経路が動かなくなる。
+    """
+    from kagigata.runner.restore import _ligand_sdf_for
+
+    class Ligand:
+        is_protein = True
+
+    class Pose:
+        row_id = "r1"
+        pose_index = 0
+        ligand = Ligand()
+        system_dir = tmp_path
+
+    assert _ligand_sdf_for(Pose()) is None
+
+
+def test_a_small_molecule_pose_with_its_sdf_is_accepted(tmp_path: Path) -> None:
+    """SDF があればそれを使う（従来どおり）。"""
+    from kagigata.runner.restore import _ligand_sdf_for
+
+    (tmp_path / "ligand.sdf").write_text("placeholder", encoding="utf-8")
+
+    class Ligand:
+        is_protein = False
+
+    class Pose:
+        row_id = "r1"
+        pose_index = 0
+        ligand = Ligand()
+        system_dir = tmp_path
+
+    assert _ligand_sdf_for(Pose()) == tmp_path / "ligand.sdf"

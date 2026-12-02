@@ -277,7 +277,9 @@ def _residue_shape(
         if codes is not None and index < codes.shape[1]:
             column = [str(value) for value in codes[:, index] if str(value) != "NA"]
             if column:
-                record["secondary_structure"] = max(set(column), key=column.count)
+                # **並べてから選ぶ**（同数のとき集合の走査順＝ハッシュ順で
+                # 勝者が変わり、同じ軌道から違う出力が出る。`annotate.py` に実測）。
+                record["secondary_structure"] = max(sorted(set(column)), key=column.count)
         reference = alone_residues.get(index)
         if complex_sasa is not None and reference is not None and alone_sasa[reference] > 0:
             buried = 1.0 - float(complex_sasa[index]) / float(alone_sasa[reference])

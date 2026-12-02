@@ -54,6 +54,9 @@ FROZEN: tuple[str, ...] = (
     # pharmacophore — 仕様の「ファーマコフォアの種類」
     "pharmacophore_type",
     "ligand_feature_id",
+    "point_definition",
+    "point_atoms",
+    "candidate_of",
     "ligand_feature_env_smiles",
     "ligand_atom_names",
     "ligand_chain",
@@ -545,13 +548,17 @@ def test_an_insertion_code_is_the_same_key_from_detection_to_the_query(tmp_path:
         row(2, "Acceptor", "HBAcceptor", "c1", 120, 5.0),
     ]
     written = write_queries_per_mode(tmp_path, {0: rows}, top_k=4, records=records)[0]
-    assert written["n_points"] == 1, (
-        "実際には同時に出ない 2 点を必須条件にしている"
-        "（`R:113A` の観測が `R:113` の鍵に混ざっている）"
+    # **点は 2 つ出す**（有効な点を順位順に出すのが出力要件。
+    # オーナー判断 2026-12-01）。挿入コードを鍵に含める意味は、
+    # **共起の報告が正しくなる**こと — `R:113A` の観測が `R:113` に混ざると、
+    # 同時に出ない組が「共起している」と報告される。
+    assert written["n_points"] == 2, written
+    assert written["cooccurrence"]["n_frames_all_points"] == 0, (
+        f"`R:113A` の観測が `R:113` の鍵に混ざって共起と報告されている: {written['cooccurrence']}"
     )
     with map_path_for(Path(written["path"])).open(encoding="utf-8") as handle:
         table = list(csv.DictReader(handle))
-    assert [entry["protein_resseq"] for entry in table] == ["113"]
+    assert [entry["protein_resseq"] for entry in table] == ["113", "120"]
 
 
 def test_residue_metrics_do_not_move_to_another_residue_on_renumbering() -> None:
@@ -737,8 +744,9 @@ def test_old_records_without_an_icode_column_are_not_verified(tmp_path: Path) ->
     old += [record(f, 113, "HBDonor", "c0", icode=None) for f in range(50, 100)]
     old += [record(f, 120, "HBAcceptor", "c1", icode=None) for f in range(50, 100)]
     written = write_queries_per_mode(tmp_path / "old", {0: rows}, top_k=4, records=old)[0]
-    assert not written["cooccurrence_verified"]
-    assert written["n_points"] == 1, "確かめられない組を 2 必須点で出している"
+    # **確かめられないことを言う。点は削らない**（オーナー判断 2026-12-01）。
+    assert not written["cooccurrence_verified"], written
+    assert written["n_points"] == 2, written
     assert "再解析" in written["cooccurrence_note"] or "reanalyze" in written["cooccurrence_note"]
 
     # 新形式（列がある。値は空でよい）なら共起を確かめられる。
@@ -746,8 +754,12 @@ def test_old_records_without_an_icode_column_are_not_verified(tmp_path: Path) ->
     new += [record(f, 120, "HBAcceptor", "c1", icode="") for f in range(50, 100)]
     (tmp_path / "new").mkdir(parents=True, exist_ok=True)
     written = write_queries_per_mode(tmp_path / "new", {0: rows}, top_k=4, records=new)[0]
-    assert written["cooccurrence_verified"]
-    assert written["n_points"] == 1, "同時に出ない 2 点を必須にしている"
+    assert written["cooccurrence_verified"], written
+    # **確かめられるようになったことの意味は、報告が正しくなること。**
+    # 点は順位順に出し、同時に出ないことは共起の数で言う
+    # （オーナー判断 2026-12-01）。
+    assert written["n_points"] == 2, written
+    assert written["cooccurrence"]["n_frames_all_points"] == 0, written["cooccurrence"]
 
 
 def test_a_small_molecule_ligand_does_not_need_a_pdb_residue() -> None:
@@ -984,7 +996,7 @@ def test_a_query_point_must_exist_in_the_input_pdb(tmp_path: Path) -> None:
 
     構成原子を入力 PDB に照合し、帰属できない点は必須点にも対応表にも出さない。
     """
-    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+    from kagigata.exports.query_points import _atoms_exist_in_input, input_atoms_of
 
     atoms = [
         ("R", 113, " ", "LEU", "CB"),
@@ -1095,7 +1107,7 @@ def test_the_terminal_flag_comes_from_the_input_chain_order(tmp_path: Path) -> N
     """
     import numpy as np
 
-    from kagigata.analysis.annotate import _input_chain_terminals
+    from kagigata.analysis.residue_context import input_chain_terminals
     from kagigata.analysis.residue_metrics import residue_key
     from kagigata.frame.inputframe import InputFrame
 
@@ -1125,11 +1137,11 @@ def test_the_terminal_flag_comes_from_the_input_chain_order(tmp_path: Path) -> N
             )
 
     # 鎖の並びは 501, 502, ..., 506。末端は 501 と 506。
-    plain = _input_chain_terminals(_Run(write([(number, " ") for number in range(501, 507)])))
+    plain = input_chain_terminals(_Run(write([(number, " ") for number in range(501, 507)])))
     assert plain == {residue_key("L", 501), residue_key("L", 506)}
 
     # **内部の残基を -1 に再採番しても、鎖端は変わらない。**
-    renumbered = _input_chain_terminals(
+    renumbered = input_chain_terminals(
         _Run(write([(501, " "), (502, " "), (503, " "), (504, " "), (505, " "), (-1, " ")]))
     )
     assert residue_key("L", 501) in renumbered, "N 末端が移っている"
@@ -1147,7 +1159,7 @@ def test_the_rebuilt_flag_does_not_depend_on_the_replica_order() -> None:
     """
     import numpy as np
 
-    from kagigata.analysis.annotate import _runs_with_trusted_map
+    from kagigata.analysis.residue_context import runs_with_trusted_map
     from kagigata.frame.inputframe import InputFrame
 
     def run(name: str, note: str, ambiguous: int) -> Any:
@@ -1165,10 +1177,10 @@ def test_the_rebuilt_flag_does_not_depend_on_the_replica_order() -> None:
     legacy = run("old", "記録が無いので鍵で引き直した（…2 原子は対応させていない）", 2)
 
     # どちらの順でも、裏づけのある run が選ばれる。
-    assert _runs_with_trusted_map([trusted, legacy]) == [trusted]
-    assert _runs_with_trusted_map([legacy, trusted]) == [trusted]
+    assert runs_with_trusted_map([trusted, legacy]) == [trusted]
+    assert runs_with_trusted_map([legacy, trusted]) == [trusted]
     # 裏づけのある run が無ければ空（印を付けない）。
-    assert _runs_with_trusted_map([legacy]) == []
+    assert runs_with_trusted_map([legacy]) == []
 
 
 def test_both_sides_of_a_query_point_are_checked_against_the_input(tmp_path: Path) -> None:
@@ -1178,7 +1190,7 @@ def test_both_sides_of_a_query_point_are_checked_against_the_input(tmp_path: Pat
     旧成果物から `R:ASN121 → L:ARG521, NE;NH1` が出た。入力の L:521 は GLU で、
     その原子は **L:ARG521A** のもの。残基名と**リガンド側**も照合する。
     """
-    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+    from kagigata.exports.query_points import _atoms_exist_in_input, input_atoms_of
 
     atoms = [
         ("R", 121, " ", "ASN", "ND2"),
@@ -1233,7 +1245,7 @@ def test_the_polymer_terminus_ignores_crystal_water(tmp_path: Path) -> None:
     """
     import numpy as np
 
-    from kagigata.analysis.annotate import _input_chain_terminals
+    from kagigata.analysis.residue_context import input_chain_terminals
     from kagigata.analysis.residue_metrics import residue_key
     from kagigata.frame.inputframe import InputFrame
 
@@ -1267,8 +1279,8 @@ def test_the_polymer_terminus_ignores_crystal_water(tmp_path: Path) -> None:
         return type("R", (), {"input_frame": frame})()
 
     expected = {residue_key("R", 119), residue_key("R", 121)}
-    assert _input_chain_terminals(run_for(plain)) == expected
-    assert _input_chain_terminals(run_for(watered)) == expected, (
+    assert input_chain_terminals(run_for(plain)) == expected
+    assert input_chain_terminals(run_for(watered)) == expected, (
         "結晶水がポリマーの C 末端を上書きしている"
     )
 
@@ -1310,7 +1322,7 @@ def test_an_old_record_without_icodes_does_not_pick_the_same_numbered_neighbour(
     候補を残基名と重原子で絞り、**一意に決まるときだけ**認める。決まらなければ
     検索・対応表とも 0 行にして再解析を案内する。
     """
-    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+    from kagigata.exports.query_points import _atoms_exist_in_input, input_atoms_of
 
     input_pdb = tmp_path / "ppi.pdb"
     input_pdb.write_text(
@@ -1417,7 +1429,7 @@ def test_a_heavy_atom_only_input_still_verifies_a_hydrogen_bond_donor(tmp_path: 
     点を定めるのは**重原子**（`pharm/mapping.py`）で、水素の所属は調製記録と
     結合先で決まる。入力の水素の記載有無で結果を変えてはいけない。
     """
-    from kagigata.exports.kagiana_query import _atoms_exist_in_input, input_atoms_of
+    from kagigata.exports.query_points import _atoms_exist_in_input, input_atoms_of
 
     heavy_only = tmp_path / "heavy.pdb"
     heavy_only.write_text(
@@ -1450,11 +1462,11 @@ def test_a_heavy_atom_only_input_still_verifies_a_hydrogen_bond_donor(tmp_path: 
     assert not _atoms_exist_in_input({**row, "ligand_atom_names": "H;NE"}, table)
 
     # 水素の綴りの判定。**単独の金属イオンは原子名が残基名と同じ**なので外す。
-    from kagigata.exports.kagiana_query import _is_hydrogen_name
+    from kagigata.exports.support import is_hydrogen_name
 
-    assert _is_hydrogen_name("H", "LEU") and _is_hydrogen_name("1HB", "LEU")
-    assert _is_hydrogen_name("HD21", "LEU") and not _is_hydrogen_name("N", "LEU")
-    assert not _is_hydrogen_name("HG", "HG"), "水銀イオンを水素と見なしている"
+    assert is_hydrogen_name("H", "LEU") and is_hydrogen_name("1HB", "LEU")
+    assert is_hydrogen_name("HD21", "LEU") and not is_hydrogen_name("N", "LEU")
+    assert not is_hydrogen_name("HG", "HG"), "水銀イオンを水素と見なしている"
 
 
 def test_the_rebuilt_flag_follows_the_prep_record_of_the_judged_replica(tmp_path: Path) -> None:
@@ -1567,7 +1579,8 @@ def test_the_rebuilt_flag_survives_a_v1_record_read_first(tmp_path: Path) -> Non
 
     import numpy as np
 
-    from kagigata.analysis.annotate import _rebuilt_residues, _runs_with_trusted_map
+    from kagigata.analysis.annotate import _rebuilt_residues
+    from kagigata.analysis.residue_context import runs_with_trusted_map
     from kagigata.analysis.residue_metrics import residue_key
     from kagigata.frame.inputframe import InputFrame
     from kagigata.frame.subset import SUBSET_ATOMS_JSON
@@ -1633,7 +1646,7 @@ def test_the_rebuilt_flag_survives_a_v1_record_read_first(tmp_path: Path) -> Non
     def rebuilt_for(order: list[Any]) -> set[str]:
         """`annotate` が行う束ね方（採用した run の論理和）。"""
         found: set[str] = set()
-        for run in _runs_with_trusted_map(order):
+        for run in runs_with_trusted_map(order):
             found |= _rebuilt_residues(
                 run,
                 chain_of=lambda atom: "R",
@@ -1646,8 +1659,8 @@ def test_the_rebuilt_flag_survives_a_v1_record_read_first(tmp_path: Path) -> Non
         assert found == {residue_key("R", 106, "A")}, f"{label}: {sorted(found)}"
     # **裏づけのある run はどれも捨てない**（捨てると、その run だけが保存して
     # いる残基の補完が消える。16 巡目の指摘）。
-    assert [run.run_id for run in _runs_with_trusted_map([v1, v2])] == ["v1", "v2"]
-    assert [run.run_id for run in _runs_with_trusted_map([v2, v1])] == ["v2", "v1"]
+    assert [run.run_id for run in runs_with_trusted_map([v1, v2])] == ["v1", "v2"]
+    assert [run.run_id for run in runs_with_trusted_map([v2, v1])] == ["v2", "v1"]
     # v1 は 106 / 106A を区別できないので、単独では何も確定しない。
     assert rebuilt_for([v1]) == set()
 
@@ -1675,7 +1688,8 @@ def test_a_replica_that_saved_the_residue_still_proves_the_rebuilt_atom(tmp_path
 
     import numpy as np
 
-    from kagigata.analysis.annotate import _rebuilt_residues, _runs_with_trusted_map
+    from kagigata.analysis.annotate import _rebuilt_residues
+    from kagigata.analysis.residue_context import runs_with_trusted_map
     from kagigata.analysis.residue_metrics import residue_key
     from kagigata.frame.inputframe import InputFrame
     from kagigata.frame.subset import SUBSET_ATOMS_JSON
@@ -1753,7 +1767,7 @@ def test_a_replica_that_saved_the_residue_still_proves_the_rebuilt_atom(tmp_path
     def rebuilt_for(order: list[Any]) -> set[str]:
         """`annotate` が行う束ね方（採用した run の論理和）。"""
         found: set[str] = set()
-        for run in _runs_with_trusted_map(order):
+        for run in runs_with_trusted_map(order):
             found |= _rebuilt_residues(
                 run,
                 chain_of=lambda atom: str(getattr(atom, "chainID", "") or "R"),
@@ -1767,3 +1781,131 @@ def test_a_replica_that_saved_the_residue_still_proves_the_rebuilt_atom(tmp_path
     for order, label in (([v1, v2], "v1→v2"), ([v2, v1], "v2→v1")):
         found = rebuilt_for(order)
         assert found == expected, f"{label}: {sorted(found)}"
+
+
+def test_a_point_missing_from_the_records_is_not_called_verified(tmp_path: Path) -> None:
+    """**退行テスト。選んだ点の記録が無くても「検証済み」にしていた。**
+
+    レビュー指摘 C。判定が「共起の表を作れたか」だけだったので、
+    書き出した点の記録が 1 つも無くても `cooccurrence_verified=true` に
+    なった。実測（3 点のうち 1 点の記録を抜く）—
+
+        cooccurrence_verified: true
+        cooccurrence.n_frames_all_points: 0
+        cooccurrence_note: （空）
+
+    これは「照合して、一度も同時に成立しなかった」場合と**出力が同じ形**で
+    ある。前者は確かめた結果、後者は確かめていない。`select_points` 自身は
+    `verified=False, missing=[…]` と正しく返していたのに、上の層が捨てていた。
+
+    **測れた数は出す。** 表が作れたなら共起の数は出し、記録に無かった点は
+    `missing_points` に名前で出す（オーナーの要求仕様: 結果を空にしない）。
+    """
+    from kagigata.exports.kagiana_query import write_queries_per_mode
+
+    def record(frame: int, resseq: int, interaction: str, feature: str, x: float) -> dict:
+        return {
+            "run_id": "rep0",
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "R",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "LEU",
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": True,
+            "strict": False,
+            "distance_a": 2.9,
+            "angle_deg": 160.0,
+            "protein_atoms": "CB",
+            "ligand_atoms": "N1",
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    def row(rank: int, kind: str, interaction: str, feature: str, resseq: int, x: float) -> dict:
+        return {
+            "pharmacophore_type": kind,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "rank": rank,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": f"R{resseq}-{interaction}-{feature}-s0",
+            "interaction_type": interaction,
+            "protein_chain": "R",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "LEU",
+            "ligand_feature_id": feature,
+            "ligand_atom_names": "N1",
+            "binding_mode_id": "pose_0",
+            "subsite_index": "0",
+        }
+
+    rows = [
+        row(1, "Donor", "HBDonor", "c0", 113, 0.0),
+        row(2, "Acceptor", "HBAcceptor", "c1", 120, 5.0),
+        # 3 点目は**記録に無い**。
+        row(3, "Aromatic", "PiStacking", "c2", 150, 9.0),
+    ]
+    records = [record(f, 113, "HBDonor", "c0", 0.0) for f in range(50)]
+    records += [record(f, 120, "HBAcceptor", "c1", 5.0) for f in range(50)]
+
+    written = write_queries_per_mode(tmp_path, {0: rows}, top_k=4, records=records)[0]
+    assert written["n_points"] == 3, "点を削ってはいけない"
+    assert not written["cooccurrence_verified"], "記録に無い点があるのに検証済みにしている"
+    assert "R150-PiStacking-c2-s0" in written["cooccurrence_note"], written["cooccurrence_note"]
+    # 測れた数は出ている（空にしない）。
+    report = written["cooccurrence"]
+    assert report is not None and report["n_points"] == 3, report
+    assert report["missing_points"] == ["R150-PiStacking-c2-s0"], report
+
+
+def test_the_unverified_note_does_not_claim_a_single_point(tmp_path: Path) -> None:
+    """**退行テスト。文だけが古く、書いていることと違っていた。**
+
+    レビュー指摘 D。共起を確かめられないときの説明が「必須点は 1 点に留める」と
+    言い続けていたが、点は**順位どおりに上位 K 点**出すようになっている
+    （オーナー判断 2026-12-01。共起は点を捨てる根拠ではなく診断）。
+    実測では 4 点書き出しながらこの文が付いていた。
+    """
+    from kagigata.exports.kagiana_query import write_queries_per_mode
+
+    def row(rank: int, kind: str, interaction: str, feature: str, x: float) -> dict:
+        return {
+            "pharmacophore_type": kind,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "rank": rank,
+            "tier": "core",
+            "point_from_fdef": True,
+            "localized": True,
+            "frame_verdict": "GREEN",
+            "interaction_id": f"i{rank}",
+            "interaction_type": interaction,
+            "protein_chain": "R",
+            "protein_resseq": 100 + rank,
+            "protein_icode": "",
+            "protein_resname": "LEU",
+            "ligand_feature_id": feature,
+            "ligand_atom_names": "N1",
+            "binding_mode_id": "pose_0",
+            "subsite_index": "0",
+        }
+
+    rows = [row(index, "Donor", "HBDonor", f"c{index}", float(index)) for index in range(1, 5)]
+    # 記録を渡さない = 共起の表が作れない（未検証）。
+    written = write_queries_per_mode(tmp_path, {0: rows}, top_k=4, records=None)[0]
+    assert not written["cooccurrence_verified"]
+    assert written["n_points"] == 4, "点は順位どおりに出す"
+    note = written["cooccurrence_note"]
+    assert "1 点に" not in note, f"書いていることと違う説明が残っている: {note}"
+    assert "順位どおり" in note, note
+    assert "reanalyze" in note, note

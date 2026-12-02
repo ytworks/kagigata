@@ -28,52 +28,7 @@ import numpy as np
 from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, KagigataError
-
-#: 脂質として扱う残基名。**出力から除く判定と、剛直コアに入れない判定**の両方に使う。
-LIPID_RESNAMES = frozenset(
-    {
-        # **lipid21 / lipid17 が置く 3 文字の名前。** PDB の残基名は 3 文字なので、
-        # `addMembrane(lipidType="POPC")` が作る残基は **`POP`** になる。
-        # 4 文字の名前だけを並べていたら脂質を 1 つも認識できず、
-        # 実測で 108 残基あるのに `n_lipid_residues: 0` になった。
-        "POP",
-        "POE",
-        "POS",
-        "POG",
-        "POA",
-        "DOP",
-        "DPP",
-        "DMP",
-        "DLP",
-        # 4 文字で来る場合（力場や変換経路による）。
-        "POPC",
-        "POPE",
-        "POPS",
-        "POPG",
-        "POPA",
-        "POPI",
-        "DOPC",
-        "DOPE",
-        "DOPS",
-        "DPPC",
-        "DMPC",
-        "DLPC",
-        # コレステロール。
-        "CHL",
-        "CHL1",
-        "CHOL",
-        # 頭部と尾部に分かれる力場のための断片名。
-        "PA",
-        "PC",
-        "PE",
-        "PG",
-        "PS",
-        "OL",
-        "ST",
-        "MY",
-        "PH-",
-    }
-)
+from ..inputs.structure import LIPID_RESNAMES
 
 #: 水・イオンの残基名（脂質ではないが、これも出力の対象にしない）。
 SOLVENT_RESNAMES = frozenset({"HOH", "WAT", "TIP3", "SOL", "NA", "CL", "K", "MG", "ZN", "CA"})

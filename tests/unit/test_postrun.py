@@ -29,6 +29,7 @@ from kagigata.runner.postrun import (
     collect,
     collect_garbage,
     find_rows,
+    read_analysis_version,
     read_rows,
     report,
     rerank,
@@ -1242,7 +1243,13 @@ def test_a_system_prepared_at_another_ph_is_not_reused(tmp_path: Path) -> None:
     meta = {
         "n_atoms": 11535,
         "has_membrane": False,
-        "prep": {"ph": 7.4, "keep_waters": False},
+        "prep": {
+            "ph": 7.4,
+            "keep_waters": False,
+            # **整形の閾値も系の中身を決める。** 鎖を分ける場所と切断端の処置
+            # （中性キャップか荷電末端か）が変わるので、原子数も電荷も違う系になる。
+            "conditioning": {"thresholds": {"chain_break_a": 2.0, "cap_breaks_within_a": 10.0}},
+        },
         "provenance": {
             "forcefields": ["amber14-all.xml", "amber14/tip3p.xml"],
             "ligand_forcefield": "なし",
@@ -1458,7 +1465,7 @@ def test_every_system_setting_is_either_checked_or_excused() -> None:
     （塩濃度・パディング、そのあと脂質力場・HMR）。だから足し忘れを
     機械に捕まえさせる。
 
-    `prep/system.py` と `prep/membrane.py` が読む設定は、
+    `prep/system.py`・`prep/membrane.py`・`prep/conditioning.py` が読む設定は、
     **照合する**か、`NOT_SYSTEM_SETTINGS` に理由付きで載っているか、
     力場の一覧で照合されるか（`COVERED_BY_FORCEFIELDS`）のどれかでなければ
     ならない。新しい設定が系に入るようになったら、このテストが落ちる。
@@ -1476,7 +1483,9 @@ def test_every_system_setting_is_either_checked_or_excused() -> None:
 
     root = _Path(__file__).resolve().parents[2] / "src" / "kagigata" / "prep"
     used: set[str] = set()
-    for name in ("system.py", "membrane.py"):
+    # **`conditioning.py` も入れる。** 入力を整形する段で読む設定（鎖を分ける
+    # 閾値・切断端をキャップにする距離）は、系の原子数と電荷を変える。
+    for name in ("system.py", "membrane.py", "conditioning.py"):
         source = (root / name).read_text(encoding="utf-8")
         used |= {
             f"{block}.{field}"
@@ -1518,7 +1527,13 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
     water = {
         "n_atoms": 5887,
         "has_membrane": False,
-        "prep": {"ph": 7.4, "keep_waters": False},
+        "prep": {
+            "ph": 7.4,
+            "keep_waters": False,
+            # **整形の閾値も系の中身を決める。** 鎖を分ける場所と切断端の処置
+            # （中性キャップか荷電末端か）が変わるので、原子数も電荷も違う系になる。
+            "conditioning": {"thresholds": {"chain_break_a": 2.0, "cap_breaks_within_a": 10.0}},
+        },
         "provenance": {
             "forcefields": ["amber14-all.xml", "amber14/tip3p.xml"],
             "ligand_forcefield": "openff",
@@ -1535,7 +1550,13 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
     membrane = {
         "n_atoms": 90000,
         "has_membrane": True,
-        "prep": {"ph": 7.4, "keep_waters": False},
+        "prep": {
+            "ph": 7.4,
+            "keep_waters": False,
+            # **整形の閾値も系の中身を決める。** 鎖を分ける場所と切断端の処置
+            # （中性キャップか荷電末端か）が変わるので、原子数も電荷も違う系になる。
+            "conditioning": {"thresholds": {"chain_break_a": 2.0, "cap_breaks_within_a": 10.0}},
+        },
         "provenance": {
             "forcefields": [
                 "amber14/protein.ff14SB.xml",
@@ -1634,3 +1655,243 @@ def test_gc_keeps_the_trajectory_when_a_frame_number_is_missing(tmp_path: Path) 
     run_dir, paths = build("ok", [0, 1, 2, 3, 4])
     collect_garbage(run_dir, "results")
     assert not paths["trajectory"].exists()
+
+
+def test_reranking_gives_a_candidate_its_parents_rank_and_score(tmp_path: Path) -> None:
+    """**退行テスト。再順位付けが候補に独立の順位を振っていた。**
+
+    レビュー指摘 [P2]。候補の行（同じ部位の別の座標定義・観測していない族）は
+    初回の順位付けで**主の行の順位とスコアを受け継ぐ**。ところが `kagigata rank`
+    は CSV だけを見るので、候補を自分の `interaction_id` と占有率 0 で採番して
+    いた。実測 — メチルアンモニウムで H 結合だけを観測した CSV は初回出力で
+    Donor と同じ N 上の未観測 `PosN` がともに 1 位・0.948671 なのに、設定を
+    変えずに `kagigata rank` を掛けると **`PosN` だけ 2 位・0.098671** になった。
+
+    親は `candidate_of` 列で引く。**重みを変えたときも親の新しい値に追従する。**
+    """
+    parent = _row(
+        ID="r1",
+        tier="core",
+        rank="1",
+        score="0.9",
+        interaction_id="A4-HBDonor-c1-s0",
+        interaction_type="HBDonor",
+        pharmacophore_type="Donor",
+        point_definition="SingleAtomDonor",
+        protein_chain="A",
+        protein_resseq="4",
+        protein_resname="GLU",
+        ligand_feature_id="c1",
+        occupancy="1.0",
+        occupancy_ci95_lo="0.9",
+        reproducibility="1.0",
+        n_runs_observed="1",
+        frame_verdict="GREEN",
+        md_ns_per_run="100",
+        mean_lifetime_ns="50",
+        geom_quality="0.8",
+        rmsf="0.5",
+        reference_pdb="ref.pdb",
+        x="1.0",
+        y="2.0",
+        z="3.0",
+        point_from_fdef="True",
+    )
+    candidate = _row(
+        ID="r1",
+        tier="marginal",
+        rank="1",
+        score="0.9",
+        interaction_id="A4-Cationic-c1-PosIonizable.PosN-s0",
+        interaction_type="Cationic",
+        pharmacophore_type="PosIonizable",
+        point_definition="PosN",
+        candidate_of="A4-HBDonor-c1",
+        flags="candidate_not_observed",
+        protein_chain="A",
+        protein_resseq="4",
+        protein_resname="GLU",
+        ligand_feature_id="c1",
+        occupancy="0.0",
+        reproducibility="0.0",
+        n_runs_observed="0",
+        frame_verdict="GREEN",
+        md_ns_per_run="100",
+        mean_lifetime_ns="0",
+        geom_quality="0.0",
+        rmsf="0.5",
+        reference_pdb="ref.pdb",
+        x="1.0",
+        y="2.0",
+        z="3.0",
+        point_from_fdef="True",
+    )
+    run_dir = _run_dir(tmp_path, [parent, candidate])
+
+    def reranked(config: Config) -> dict[str, dict[str, Any]]:
+        rerank(run_dir, config)
+        return {
+            str(row["interaction_id"]): row for row in read_rows(find_rows(run_dir)[0].csv_path)
+        }
+
+    rows = reranked(Config())
+    assert len(rows) == 2, "行が消えている"
+    # **行順も変えない。** 候補は親の直後（実測: 末尾にまとめていたので、
+    # `kagigata rank` を掛けるだけで膜 run の候補 52 行が全部末尾に動いた）。
+    order = [str(row["interaction_id"]) for row in read_rows(find_rows(run_dir)[0].csv_path)]
+    assert order == ["A4-HBDonor-c1-s0", "A4-Cationic-c1-PosIonizable.PosN-s0"], order
+    child = rows["A4-Cationic-c1-PosIonizable.PosN-s0"]
+    adult = rows["A4-HBDonor-c1-s0"]
+    assert child["rank"] == adult["rank"] == "1", (child["rank"], adult["rank"])
+    assert child["score"] == adult["score"], (child["score"], adult["score"])
+    # **ティアは候補自身の占有率で決める**（観測 0 を `core` にしてはいけない）。
+    assert adult["tier"] == "core", adult["tier"]
+    assert child["tier"] == "marginal", child["tier"]
+
+    # **重みを変えたら、候補は親の新しいスコアに追従する。**
+    heavy = Config(
+        ranking={  # type: ignore[arg-type]
+            "w_occupancy": 0.1,
+            "w_reproducibility": 0.0,
+            "w_persistence": 0.0,
+            "w_geometry": 0.9,
+            "w_precision": 0.0,
+        }
+    )
+    rows = reranked(heavy)
+    child = rows["A4-Cationic-c1-PosIonizable.PosN-s0"]
+    adult = rows["A4-HBDonor-c1-s0"]
+    assert child["score"] == adult["score"], (child["score"], adult["score"])
+    assert child["rank"] == adult["rank"], (child["rank"], adult["rank"])
+
+
+def _donor_pair(mode: str, occupancy: str, repro: str) -> list[dict[str, Any]]:
+    """1 ポーズぶんの (実測の Donor, 同じ N の未観測 PosN)。親 ID はポーズ共通。"""
+    common: dict[str, Any] = {
+        "ID": "r1",
+        "protein_chain": "A",
+        "protein_resseq": "5",
+        "protein_resname": "GLN",
+        "ligand_feature_id": "c1",
+        "binding_mode_id": mode,
+        "frame_verdict": "GREEN",
+        "md_ns_per_run": "100",
+        "mean_lifetime_ns": "50",
+        "geom_quality": "0.8",
+        "rmsf": "0.5",
+        "reference_pdb": "ref.pdb",
+        "x": "1.0",
+        "y": "2.0",
+        "z": "3.0",
+        "point_from_fdef": "True",
+        "n_runs_observed": "1",
+    }
+    return [
+        _row(
+            tier="core",
+            rank="1",
+            score="0",
+            interaction_id="A5-HBDonor-c1-s0",
+            interaction_type="HBDonor",
+            pharmacophore_type="Donor",
+            point_definition="SingleAtomDonor",
+            occupancy=occupancy,
+            occupancy_ci95_lo=occupancy,
+            reproducibility=repro,
+            **common,
+        ),
+        _row(
+            tier="marginal",
+            rank="1",
+            score="0",
+            interaction_id="A5-Cationic-c1-PosIonizable.PosN.N1-s0",
+            interaction_type="Cationic",
+            pharmacophore_type="PosIonizable",
+            point_definition="PosN",
+            candidate_of="A5-HBDonor-c1",
+            flags="candidate_not_observed",
+            occupancy="0.0",
+            reproducibility="0.0",
+            **common,
+        ),
+    ]
+
+
+def test_a_candidate_takes_its_own_poses_parent(tmp_path: Path) -> None:
+    """**退行テスト。候補が別のポーズのスコアを引き継いでいた。**
+
+    レビュー指摘 [P2]。親の ID（`A5-HBDonor-c1`）はポーズ間で共通なので、
+    鍵にポーズを含めないと取り違える。実測 — 同じ GLN5 への H 結合が pose_0 で
+    2/2・pose_1 で 1/2 フレームの入力で、初回は各ポーズの Donor と未観測 PosN が
+    0.948671 / 0.725 で揃うのに、設定を変えずに `kagigata rank` を掛けると
+    **pose_1 の PosN だけが pose_0 の 0.948671** になった。
+    """
+    rows = _donor_pair("pose_0", "1.0", "1.0") + _donor_pair("pose_1", "0.5", "0.5")
+    run_dir = _run_dir(tmp_path, rows)
+    rerank(run_dir, Config())
+    by_mode: dict[str, dict[str, dict[str, Any]]] = {}
+    for row in read_rows(find_rows(run_dir)[0].csv_path):
+        by_mode.setdefault(str(row["binding_mode_id"]), {})[str(row["pharmacophore_type"])] = row
+
+    for mode, found in by_mode.items():
+        assert found["Donor"]["score"] == found["PosIonizable"]["score"], (
+            f"{mode}: 候補が別のポーズのスコアを引き継いでいる "
+            f"（{found['PosIonizable']['score']} / 親 {found['Donor']['score']}）"
+        )
+    # 2 つのポーズは違うスコアを持つ（取り違えていたら同じ値になる）。
+    assert by_mode["pose_0"]["Donor"]["score"] != by_mode["pose_1"]["Donor"]["score"]
+
+
+def test_an_old_artifact_without_the_parent_column_is_not_renumbered(tmp_path: Path) -> None:
+    """**退行テスト。親の列が無い旧版の候補に独立順位を振り、版だけ上げていた。**
+
+    レビュー指摘 [P2]。解析版 30 の CSV（`candidate_of` 列が空）を最新の
+    `kagigata rank` に渡すと、同じ設定でも **Donor は 1 位・0.948671、同じ N の
+    未観測 PosN は 2 位・0.098671** になり、さらに書き戻しでヘッダが
+    `analysis_version=31` になった（軌道を再解析していないのに新版の解析済みに
+    見える）。
+
+    部位に実測の行が 1 つだけなら親は一意に決まるので、その順位を使う。
+    **どちらにしても解析版は上げない。**
+    """
+    rows = _donor_pair("pose_0", "1.0", "1.0")
+    for row in rows:
+        row["candidate_of"] = ""
+    run_dir = _run_dir(tmp_path, rows)
+    csv_path = find_rows(run_dir)[0].csv_path
+    # 版 30 として書き直す（`_run_dir` は現在の版で書く）。
+    write_csv(csv_path, rows, analysis_version="30")
+    assert read_analysis_version(csv_path) == "30"
+
+    rerank(run_dir, Config())
+    written = {str(row["pharmacophore_type"]): row for row in read_rows(csv_path)}
+    assert written["PosIonizable"]["rank"] == written["Donor"]["rank"] == "1", written
+    assert written["PosIonizable"]["score"] == written["Donor"]["score"], written
+    # **解析版は上げない。** 軌道を触っていない。
+    assert read_analysis_version(csv_path) == "30", "再順位付けで解析版が変わった"
+
+
+def test_an_old_artifact_with_an_ambiguous_parent_is_left_alone(tmp_path: Path) -> None:
+    """親を一意に復元できない旧版の CSV は**書き換えず、理由を言う**。
+
+    レビュー指摘 [P2] の後半。独立順位を振るくらいなら触らないほうがよい
+    （観測していない候補が実測の行として並ぶ）。
+    """
+    rows = _donor_pair("pose_0", "1.0", "1.0")
+    other = dict(rows[0])
+    other["interaction_id"] = "A5-Hydrophobic-c1-s0"
+    other["interaction_type"] = "Hydrophobic"
+    other["pharmacophore_type"] = "Hydrophobe"
+    rows.append(other)
+    for row in rows:
+        row["candidate_of"] = ""
+    run_dir = _run_dir(tmp_path, rows)
+    csv_path = find_rows(run_dir)[0].csv_path
+    write_csv(csv_path, rows, analysis_version="30")
+    before = csv_path.read_text(encoding="utf-8")
+
+    report = rerank(run_dir, Config())
+    assert csv_path.read_text(encoding="utf-8") == before, "触らないはずの CSV を書き換えた"
+    skipped = report["skipped_rows"]
+    assert skipped and skipped[0]["reason"] == "candidate_parent_unknown", skipped
+    assert "reanalyze" in skipped[0]["hint"], skipped

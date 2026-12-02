@@ -802,3 +802,71 @@ def test_an_unchanged_setting_keeps_the_previous_progress(tmp_path: Path) -> Non
 
     assert trajectory.exists(), "中断再開なのに軌道を退避した"
     assert not list(job.job_dir.glob("previous.*")), "退避ディレクトリができている"
+
+
+def test_a_plugin_crash_falls_back_to_stock_openmm(tmp_path: Path) -> None:
+    """**プラグインのカーネルが落ちたら stock OpenMM でやり直す。**
+
+    実測で踏んだ症状: 222,039 原子の膜系で
+    `CudaNonbondedKernels.cu: unspecified launch failure` のあと
+    `terminate called after throwing ... CUDA_ERROR_LAUNCH_FAILED (719)` で
+    **プロセスが abort した**。C++ のデストラクタから投げるので子プロセスの
+    Python では捕まえられず、親が落ち方を見て切り替えるしかない。同じ系が
+    stock では完走するので、ここで諦めると「科学的な結論ではない失敗」が残る。
+
+    やり直しは 1 回だけで、`--backend openmm` を渡すこと（記録と実際に走った
+    構成が一致するように、設定の層で上書きする）。
+    """
+    pool = [gpu("0")]
+    config = Config(resources={"gpu_ids": "0", "allow_busy_gpus": True})  # type: ignore[arg-type]
+    assert config.md.backend == "cupotential", "前提（既定がプラグイン）が崩れている"
+
+    job_dir = tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0"
+    job_dir.mkdir(parents=True)
+    # 子はログに CUDA の失敗を書いて異常終了する（実物の落ち方の写し）。
+    crash = (
+        "import sys;"
+        "sys.stdout.write('[nv-plugin cupo] CUDA error "
+        "CudaNonbondedKernels.cu:699: unspecified launch failure\\n');"
+        "sys.stdout.flush();"
+        "sys.exit(134)"
+    )
+    supervisor_under_test = Supervisor(
+        config,
+        pool,
+        run_dir=tmp_path,
+        executable=[sys.executable, "-c", crash, "--"],
+    )
+    job = MDJob(row_id="row1", pose=0, replica=0, target_ns=1.0, seed=1, job_dir=job_dir)
+    summary = supervisor_under_test.run([job], made_from={})
+
+    assert summary["n_failed"] == 1, summary
+    assert job.job_id in supervisor_under_test._fallback_to_stock, (
+        "プラグインの失敗なのに stock へ切り替えていない"
+    )
+    # GPU は 1 枚なので「別の GPU でやり直す」ではないこと（別の経路で通っていない）。
+    assert job.job_id not in supervisor_under_test._retried
+
+
+def test_a_plugin_crash_does_not_fall_back_when_already_stock(tmp_path: Path) -> None:
+    """**設定が既に stock ならやり直さない。** 同じ構成で繰り返しても同じになる。"""
+    pool = [gpu("0")]
+    config = Config(
+        resources={"gpu_ids": "0", "allow_busy_gpus": True},  # type: ignore[arg-type]
+        md={"backend": "openmm"},  # type: ignore[arg-type]
+    )
+    job_dir = tmp_path / "rows" / "row1" / "md" / "pose_0" / "rep_0"
+    job_dir.mkdir(parents=True)
+    crash = (
+        "import sys;"
+        "sys.stdout.write('CUDA_ERROR_LAUNCH_FAILED\\n');"
+        "sys.stdout.flush();"
+        "sys.exit(134)"
+    )
+    supervisor_under_test = Supervisor(
+        config, pool, run_dir=tmp_path, executable=[sys.executable, "-c", crash, "--"]
+    )
+    job = MDJob(row_id="row1", pose=0, replica=0, target_ns=1.0, seed=1, job_dir=job_dir)
+    summary = supervisor_under_test.run([job], made_from={})
+    assert summary["n_failed"] == 1
+    assert job.job_id not in supervisor_under_test._fallback_to_stock

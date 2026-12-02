@@ -23,6 +23,7 @@ from ..config.schema import Config
 from ..pharm.mapping import DirectionKind, PointRule, mapping_for, residue_group
 from ..pharm.points import orient_towards, ring_normal
 from ..prep.membrane import is_lipid
+from .candidates import candidate_groups, fdef_definitions
 from .fdef_points import (
     FdefCandidates,
     FdefFeature,
@@ -30,6 +31,7 @@ from .fdef_points import (
     _fdef_features_by_atom,
     _fdef_point,
     _point_for,
+    _points_for,
 )
 from .fingerprint import FingerprintResult, Observation
 from .rank import FrameRecord, GroupedObservations
@@ -54,6 +56,10 @@ def _group_observations(
     classes_by_atom = {} if ligand_template is None else _symmetry_classes_by_atom(ligand_template)
     # **fdef フィーチャも 1 回だけ作る**（`PointRule.FEATURE_CENTROID` 用）。
     features_by_atom = {} if ligand_template is None else _fdef_features_by_atom(ligand_template)
+    # (族, 原子集合) → fdef の型名。出力列 `point_definition` に出す。
+    definitions = {} if ligand_template is None else fdef_definitions(ligand_template)
+    # **(群, run, フレーム, フィーチャ) を 1 回だけ集計に積むための印。**
+    points_seen: set[tuple[Any, ...]] = set()
 
     def names_of(indices: Any) -> list[str]:
         """部分集合トポロジの番号 → 原子名。"""
@@ -97,11 +103,19 @@ def _group_observations(
 
     excluded_lipids = 0
     excluded_out_of_range = 0
+    # **落とした数を数える。** 既に数えている 2 つ（範囲外・脂質）と同じ形にする。
+    # 理由が静的な表にあっても、**何件落ちたかは run ごとに違う**ので出す
+    # （オーナーの要求仕様 2026-12-01: 勝手な理由で黙って消さない）。
+    excluded_unmapped: dict[str, int] = {}
+    excluded_without_coordinates = 0
     for observation in fingerprint.observations:
         try:
             mapping = mapping_for(observation.interaction)
         except KeyError:
-            continue  # 採用していない相互作用（理由は mapping.EXCLUDED が持つ）
+            # 採用していない相互作用（理由は mapping.EXCLUDED が持つ）
+            name = str(observation.interaction)
+            excluded_unmapped[name] = excluded_unmapped.get(name, 0) + 1
+            continue
 
         # **リガンド側の残基範囲を出力に効かせる**（`LIGAND_RESID_RANGE`）。
         # 範囲外の残基は MD には要る（断片の立体配座を保つ）が、**設計の制約には
@@ -128,6 +142,8 @@ def _group_observations(
 
         coordinates = restored.get(observation.frame)
         if coordinates is None:
+            # そのフレームの参照座標系への復元が無い。座標を出せないので束ねない。
+            excluded_without_coordinates += 1
             continue
 
         # PPI は残基のどの官能基かまで鍵に入れる（主鎖 N と側鎖 NZ を
@@ -180,30 +196,68 @@ def _group_observations(
         )
         series[observation.frame] = True
 
-        found = _point_for(
+        # **点は「観測ごと」ではなく「(run, フレーム, フィーチャ) ごとに 1 つ」。**
+        #
+        # ProLIF は 1 つのリガンドフィーチャに対して**タンパク質側の原子対ごとに**
+        # 観測を返す。実測（barnase、2 ns × 3 レプリカ）— Trp44 の疎水接触は
+        # 1 フレームに最大 12 件あり、12 件すべてが同じ `LumpedHydrophobe` の
+        # **同じ重心**を指していた。それを 12 回積むと、そのフレームが平均で
+        # 12 倍重くなる。40,800 の (run, フレーム, 群) のうち 5,747 が複数件で、
+        # 群の中心が最大 **0.2662 Å** 動いた（68 群のうち 23 群で 0.001 Å 超）。
+        # **点と、その点を決めた定義原子**を対で持つ（`frames.parquet` に書く）。
+        # 接触原子（`ligand_atoms`）とは別の量で、「同じ点か」の判定はこちらに
+        # 依る（`analysis/groups.py` の `FrameRecord.point_atoms` に実測）。
+        record_points: list[tuple[tuple[float, float, float], str]] = []
+        for point, geometry_family, defining in _points_for(
             mapping.point_rule,
             coordinates,
             observation,
             is_hydrogen,
             features_by_atom,
             mapping.pharmacophore_type,
-        )
-        record_point: tuple[float, float, float] | None = None
-        if found is not None:
-            point, geometry_family = found
-            record_point = (float(point[0]), float(point[1]), float(point[2]))
+        ):
+            record_points.append(
+                (
+                    (float(point[0]), float(point[1]), float(point[2])),
+                    ";".join(sorted(names_of(defining))) if geometry_family else "",
+                )
+            )
             # **点が fdef のフィーチャから出たか。** 出ていなければ検索用の
             # 点にはしない（族が fdef に無い化学に、その族の点を出していた）。
             if geometry_family:
                 group.point_from_fdef = True
+                # **どの定義で点を置いたかを残す。** 族名だけでは座標が決まらない
+                # （`PosN` と `Guanidine` はどちらも `PosIonizable` で 1.2 Å 違う）。
+                group.point_feature_atoms.add((geometry_family, defining))
+                group.point_definition = definitions.get((geometry_family, defining), "")
             # 幾何に使った族を束に残す（出力する族名がこれになる）。
             if geometry_family and geometry_family != mapping.pharmacophore_type:
                 group.geometry_family = geometry_family
+            # 生記録（`frames.parquet`）は原子対ごとに残し、**集計に積むのは
+            # 1 回だけ**。記録を間引くと「どの原子対が何 Å だったか」が消える。
+            mark = (key, inputs.run_id, int(observation.frame), defining)
+            if mark in points_seen:
+                continue
+            points_seen.add(mark)
             group.points.append(point)
             # **点ごとに fdef 由来かを残す。** サブサイトごとに判定するため
             # （レビュー指摘 [P1]: 束のフラグが一致しなかったサブサイトにも
             # 複写されていた）。
             group.point_fdef_flags.append(bool(geometry_family))
+            # **定義原子のラベルも点と同じ順で積む。** これが「同じ点か」を
+            # 決める（`analysis/groups.py` の `point_atom_labels` に実測）。
+            # 点ごとに持つので、サブサイトに分かれた行はその塊の定義原子だけを
+            # 書ける。
+            #
+            # **fdef 由来でない点は空にする**（`point_fdef_flags` と同じ条件）。
+            # その点に「座標を決めた fdef の定義原子」は存在しないので、接触原子を
+            # そこに書いてはいけない。空なら `_point_identity` は従来どおり
+            # `(基, 族)` に落ちる。実測 — 無条件に積んだら、本番の barnase で
+            # `point_atoms` が空だった 11 行に値が入り、クエリの 4 点目が
+            # Acceptor から別の Hydrophobe に入れ替わった。
+            group.point_atom_labels.append(
+                "+".join(sorted(names_of(defining))) if geometry_family else ""
+            )
             # run ごとにも持つ（`sigma_between_run` の分離に要る）。
             group.points_by_run.setdefault(inputs.run_id, []).append(point)
             # どのフレームの点かも持つ（`frames.parquet` に座標を書くため）。
@@ -235,30 +289,39 @@ def _group_observations(
         # **観測を単位に生記録を残す。** `frames.parquet` の素
         # （レビュー指摘 [P1]: 以前は `(run, frame)` の辞書から書いていたので
         # 距離と角度が常に空で、同一フレームの 2 件目以降が消えていた）。
-        group.records.append(
-            FrameRecord(
-                run_id=inputs.run_id,
-                frame=int(observation.frame),
-                distance_a=float(observation.distance),
-                angle_deg=float(observation.angle),
-                strict=bool(observation.strict),
-                point=record_point,
-                protein_atoms=";".join(
-                    sorted(
-                        str(universe.atoms[int(i)].name).strip()
-                        for i in observation.protein_atoms
-                        if 0 <= int(i) < len(universe.atoms)
-                    )
-                ),
-                ligand_atoms=";".join(
-                    sorted(
-                        str(universe.atoms[int(i)].name).strip()
-                        for i in observation.ligand_atoms
-                        if 0 <= int(i) < len(universe.atoms)
-                    )
-                ),
+        #
+        # 点が複数ある観測（二座配位）は**点ごとに 1 行**書く。サブサイトへの
+        # 紐づけは座標の近さで行うので（`exports/cooccurrence.py`）、片方の点を
+        # 落とすとそのサブサイトを支持する記録が 0 件になり、共起が未検証に
+        # 倒れる。点が 1 つも定義できなかった観測も 1 行書く（座標は空）。
+        protein_atom_names = ";".join(
+            sorted(
+                str(universe.atoms[int(i)].name).strip()
+                for i in observation.protein_atoms
+                if 0 <= int(i) < len(universe.atoms)
             )
         )
+        ligand_atom_names = ";".join(
+            sorted(
+                str(universe.atoms[int(i)].name).strip()
+                for i in observation.ligand_atoms
+                if 0 <= int(i) < len(universe.atoms)
+            )
+        )
+        for record_point, defining_names in record_points or [(None, "")]:
+            group.records.append(
+                FrameRecord(
+                    run_id=inputs.run_id,
+                    frame=int(observation.frame),
+                    distance_a=float(observation.distance),
+                    angle_deg=float(observation.angle),
+                    strict=bool(observation.strict),
+                    point=record_point,
+                    protein_atoms=protein_atom_names,
+                    ligand_atoms=ligand_atom_names,
+                    point_atoms=defining_names,
+                )
+            )
 
     if excluded_out_of_range:
         jsonio.progress(
@@ -279,7 +342,38 @@ def _group_observations(
                 "（membrane.exclude_lipid_interactions）"
             ),
         )
-    return list(groups.values())
+    if excluded_unmapped:
+        jsonio.progress(
+            "unmapped_interactions_excluded",
+            n_observations=sum(excluded_unmapped.values()),
+            by_type={name: count for name, count in sorted(excluded_unmapped.items())},
+            note=(
+                "ファーマコフォアの族に対応づけていない相互作用種なので束ねなかった"
+                "（対応表と除外の理由は analysis/mapping.py の EXCLUDED）"
+            ),
+        )
+    if excluded_without_coordinates:
+        jsonio.progress(
+            "observations_without_restored_coordinates",
+            n_observations=excluded_without_coordinates,
+            note=(
+                "そのフレームの参照座標系への復元が無いので束ねなかった。"
+                "多ければ復元の網羅率を疑うこと（provenance の frame_diagnostics）"
+            ),
+        )
+    made = list(groups.values())
+    # **同じ部位の別の候補を行として足す。** 観測しなかった族と、同じ族の別の
+    # 座標定義（`PosN` と `Guanidine`）が一覧から読めなかった
+    # （レビュー指摘 F1・F3。`analysis/candidates.py` に実測）。
+    return made + candidate_groups(
+        made,
+        features_by_atom=features_by_atom,
+        definitions=definitions,
+        restored=restored,
+        run_id=inputs.run_id,
+        n_frames=fingerprint.n_frames,
+        names_of=names_of,
+    )
 
 
 def _symmetry_classes_by_atom(ligand_template: Any) -> dict[int, int]:

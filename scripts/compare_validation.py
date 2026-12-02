@@ -76,6 +76,9 @@ class Criterion:
     #: いたので、**Lys8 NZ → Leu54 O でも一致した**。界面には同じ相手に
     #: 供与する残基が複数あるので、片側では特定できない。
     counterpart_resseq: int | None = None
+    #: 相手側の残基番号の**いずれか**。`counterpart_resseq` と排他。
+    #: 「保存された相手（受容体によって番号が違う）のどちらか」のような期待に使う。
+    counterpart_resseqs: tuple[int, ...] = ()
     counterpart_resname: str | None = None
     #: `interaction_type` のいずれか。空なら種を問わない。
     interactions: tuple[str, ...] = ()
@@ -85,6 +88,10 @@ class Criterion:
     def __post_init__(self) -> None:
         if self.resseq is not None and self.resseqs:
             raise ValueError(f"{self.label}: resseq と resseqs は同時に指定できない")
+        if self.counterpart_resseq is not None and self.counterpart_resseqs:
+            raise ValueError(
+                f"{self.label}: counterpart_resseq と counterpart_resseqs は同時に指定できない"
+            )
         # **条件が空の基準を作らせない。** これが今回の退行そのもので、
         # 「Asp35 または Asp39 との接触」というラベルの基準が残基を 1 つも
         # 検査しておらず、**SER7/ASN8 の HBDonor 1 件で通っていた**
@@ -99,6 +106,7 @@ class Criterion:
                 self.counterpart_atoms,
                 self.counterpart_atoms_any,
                 self.counterpart_resseq is not None,
+                self.counterpart_resseqs,
                 self.counterpart_resname,
             )
         ):
@@ -168,6 +176,10 @@ class Criterion:
             self.counterpart_resseq
         ):
             return False
+        if self.counterpart_resseqs and str(row.get(f"{other}_resseq", "")) not in {
+            str(value) for value in self.counterpart_resseqs
+        }:
+            return False
         if (
             self.counterpart_resname is not None
             and str(row.get(f"{other}_resname", "")).upper() != self.counterpart_resname.upper()
@@ -190,6 +202,10 @@ class Expectation:
     must_not: tuple[Criterion, ...] = ()
     watch: tuple[Criterion, ...] = ()
     #: `frame_verdict` がこの集合に入っていること。空なら問わない。
+    #: **使わない**（2026-12-01 の決着）。`frame_verdict` は座標のずれの大きさを
+    #: 言う測定値で、合否の条件ではない。占有率・寿命・再現性は MD 自身の座標系で
+    #: 測っているので残差とは独立に正しい。値は報告に必ず出す（下の `check`）。
+    #: 既存の呼び出しを壊さないために残してあるが、空のままにすること。
     frame_verdicts: tuple[str, ...] = ()
     #: core が 0 件であること（陰性対照）。
     expect_no_core: bool = False
@@ -327,11 +343,55 @@ EXPECTATIONS: dict[str, Expectation] = {
                 interactions=("Anionic", "HBAcceptor", "HBDonor"),
             ),
         ),
-        frame_verdicts=("GREEN",),
         notes=(
             "**frame_verdict が GREEN で出なければ frame 機構自体が壊れている**（計画 §14）",
             "2 ns のときの fit RMSD は 0.62 / 0.97 / 1.036 Å で閾値 1.0 Å に重なっていた。"
             "100 ns 1 本でどう出るかが閾値の判断材料",
+        ),
+    ),
+    "gpa": Expectation(
+        run_name="gpa",
+        description="グリコフォリン A の膜貫通二量体（1AFO）。膜経路の陽性対照",
+        must=(
+            Criterion(
+                # **両側を名指しする。** この界面は対称な疎水面なので、
+                # 片側だけだと鎖 A の ILE76 が鎖 B のどの残基と組んでも通る。
+                # 既知の二量体界面は ILE76 ↔ ILE76 の自己対称接触である
+                # （`docs/validation.md` の陽性対照 2）。
+                label="ILE76.A ↔ ILE76.B（既知の二量体界面の中心）",
+                resseq=76,
+                resname="ILE",
+                counterpart_resseq=76,
+                counterpart_resname="ILE",
+                interactions=("Hydrophobic",),
+            ),
+        ),
+        watch=(
+            Criterion(
+                label="LEU75 ↔ ILE76（界面の疎水面の隣）",
+                resseqs=(75, 76),
+                resname=None,
+                counterpart_resseqs=(75, 76),
+                interactions=("Hydrophobic",),
+            ),
+            Criterion(
+                label="ILE91 ↔ ILE91（界面の下端）",
+                resseq=91,
+                resname="ILE",
+                counterpart_resseq=91,
+                counterpart_resname="ILE",
+                interactions=("Hydrophobic",),
+            ),
+        ),
+        notes=(
+            "**膜経路の対照である。** 配向（膜法線が z・膜中心 z=0）と脂質力場が"
+            "壊れると、ここの疎水面が最初に崩れる",
+            "既知の界面は ILE76 / LEU75 / ILE91 の疎水面。全て `Hydrophobic` で"
+            "出るのが正しい（ヘリックス間の疎水界面）",
+            "GLU72 ↔ GLU72 の `Hydrophobic` が上位に出るのは**正当**。"
+            "側鎖の CB / CG は脂肪族炭素で、ProLIF は無極性炭素を見る。"
+            "同じ接触が 2 つのサブサイト（`subsite_index` 0 と 1）に分かれて"
+            "2 行出ることもある（点の雲が二峰のとき）",
         ),
     ),
     "negative": Expectation(
@@ -456,8 +516,168 @@ EXPECTATIONS: dict[str, Expectation] = {
                 interactions=("Cationic", "Anionic"),
             ),
         ),
-        frame_verdicts=("GREEN", "AMBER"),
         notes=("剛直な界面なので frame_verdict の閾値の判断材料になる",),
+    ),
+    # ------------------------------------------------------------------
+    # 2026-12-01 に足した 3 系。**期待値は入力の構造から導いた**（文献の
+    # ホットスポットではない）。MD を流す前に界面の重原子接触（< 4.0 Å）と
+    # 極性対（< 3.5 Å）を数えて上位を固定してある（導出は
+    # `docs/validation.md`）。結果を見てから動かさないために先に書く。
+    # ------------------------------------------------------------------
+    "7jqd": Expectation(
+        run_name="7jqd",
+        description="PAC1R ECD - ペプチド拮抗薬 Peptide-43。結晶の界面接触を回復するか",
+        must=(
+            Criterion(
+                # 結晶で最も埋没しているリガンド残基（接触原子対 23）。
+                # **両側を名指しする** — Asp24 の側鎖カルボキシラートと
+                # Arg8 のグアニジニウムの対で、主鎖接触では当たりにしない。
+                label="Peptide-43 Arg8 - PAC1R Asp24 の側鎖イオン性接触",
+                side="ligand",
+                resseq=8,
+                resname="ARG",
+                counterpart_resseq=24,
+                counterpart_resname="ASP",
+                counterpart_atoms_any=("OD1", "OD2"),
+            ),
+            Criterion(
+                # 2 番目に埋没（22）。Phe110 / Tyr109 の芳香箱に入る。
+                label="Peptide-43 Phe7 の疎水・芳香（Phe110 / Tyr109 の箱）",
+                side="ligand",
+                resseq=7,
+                resname="PHE",
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe", "Aromatic"),
+            ),
+        ),
+        watch=(
+            Criterion(
+                label="Peptide-43 Asp12 - PAC1R Ser23 OG の H 結合",
+                side="ligand",
+                resseq=12,
+                resname="ASP",
+                counterpart_resseq=23,
+                counterpart_resname="SER",
+            ),
+            Criterion(
+                label="Peptide-43 Trp35 - PAC1R Phe110 の芳香接触（結晶の接触数 1 位）",
+                side="ligand",
+                resseq=35,
+                resname="TRP",
+                counterpart_resseq=110,
+                counterpart_resname="PHE",
+            ),
+        ),
+        notes=(
+            "鎖 A の A43-A52 は未観測。**その領域の接触は「無い」ではなく「測れない」**",
+            "C 末端アミドキャップ（B39 NH2）は鎖 A から 9.83 Å で接触を作らない",
+        ),
+    ),
+    "glp1r_tirzepatide": Expectation(
+        run_name="glp1r_tirzepatide",
+        description="GLP-1R - チルゼパチド（膜系）。結晶の界面接触を回復するか",
+        must=(
+            Criterion(
+                # 結晶で最も埋没（29）。Arg190（R2.60b）と Tyr148 / Tyr152 の
+                # 極性ネットワークに入る。**両側を名指しする。**
+                label="チルゼパチド Glu3 - GLP-1R Arg190 の側鎖イオン性接触",
+                side="ligand",
+                resseq=3,
+                resname="GLU",
+                atoms_any=("OE1", "OE2"),
+                counterpart_resseq=190,
+                counterpart_resname="ARG",
+            ),
+            Criterion(
+                # 2 番目に埋没（接触原子対 17）。His212 との対は結晶の接触数 1 位
+                # （16 対）。**両側を名指しする** — 疎水・芳香の接触であって、
+                # 主鎖の水素結合で当たりにしない。
+                label="チルゼパチド Trp25 - GLP-1R His212 の疎水・芳香",
+                side="ligand",
+                resseq=25,
+                resname="TRP",
+                counterpart_resseq=212,
+                counterpart_resname="HIS",
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe", "Aromatic"),
+            ),
+        ),
+        watch=(
+            Criterion(
+                label="チルゼパチド Glu3 - GLP-1R Tyr148 OH の H 結合",
+                side="ligand",
+                resseq=3,
+                resname="GLU",
+                counterpart_resseq=148,
+                counterpart_resname="TYR",
+            ),
+            Criterion(
+                label="チルゼパチド Trp25 - GLP-1R His212（結晶の接触数 1 位、16 対）",
+                side="ligand",
+                resseq=25,
+                resname="TRP",
+                counterpart_resseq=212,
+                counterpart_resname="HIS",
+            ),
+            Criterion(
+                label="チルゼパチド Gln19 の極性接触（ECD 側の Val30 / Thr35）",
+                side="ligand",
+                resseq=19,
+                resname="GLN",
+                counterpart_resseqs=(30, 35),
+            ),
+        ),
+        notes=(
+            "**Aib2 / Aib13 は Ala に置換されている**（ff14SB に AIB のテンプレートが"
+            "無い）。その 2 箇所の疎水フィーチャは実物と違い得る",
+            "脂肪酸リンカーはこの構造にモデルされていない",
+            "R128/R136 の切断端はペプチドから 6.9 Å。中性キャップが付くので "
+            "`chain_break_terminus` の印が付く行は人工物を含む",
+            "G タンパク質と Nb35 を外してあるので、活性状態の受容体が単独で走る",
+        ),
+    ),
+    "gipr_tirzepatide": Expectation(
+        run_name="gipr_tirzepatide",
+        description="GIPR - チルゼパチド（膜系）。GLP-1R 系と同じペプチドの対照",
+        must=(
+            Criterion(
+                # GLP-1R の Arg190 / Tyr148 に対応するのが GIPR の
+                # Arg183 / Tyr145。**同じペプチドの同じ残基が両受容体で
+                # 保存された相手を掴む**という対照になる。
+                label="チルゼパチド Glu3 - GIPR Tyr145 OH / Arg183 の極性接触",
+                side="ligand",
+                resseq=3,
+                resname="GLU",
+                atoms_any=("OE1", "OE2"),
+                counterpart_resseqs=(145, 183),
+            ),
+            Criterion(
+                # **結晶で最も埋没したリガンド残基**（接触原子対 22）。側鎖アミドが
+                # ECD 側の主鎖（Gln30 / Thr31 / Ala32）と極性接触を作る。
+                # 7JQD と同じ規則（上位 2 残基を必須）に揃えてある。
+                label="チルゼパチド Gln19 の側鎖極性接触（ECD 側、最も埋没）",
+                side="ligand",
+                resseq=19,
+                resname="GLN",
+                atoms_any=("OE1", "NE2"),
+                counterpart_resseqs=(30, 31, 32),
+            ),
+        ),
+        watch=(
+            Criterion(
+                label="チルゼパチド Phe6 - GIPR Tyr141 の芳香接触",
+                side="ligand",
+                resseq=6,
+                resname="PHE",
+                counterpart_resseq=141,
+                counterpart_resname="TYR",
+            ),
+        ),
+        notes=(
+            "Aib2 / Aib13 は Ala に置換されている",
+            "無関係の低分子 41Y は力場にテンプレートが無いので落ちている"
+            "（ペプチドから 9.6 Å なので界面には効かない）",
+            "**GLP-1R 系と共通する接触が受容体選択性の議論に使える** — "
+            "片方だけに出る接触が選択性の候補",
+        ),
     ),
 }
 
@@ -533,10 +753,16 @@ def check(expectation: Expectation, rows: list[dict[str, str]]) -> tuple[bool, l
 
     basis = {row.get("reproducibility_basis", "(列が無い)") for row in rows}
     verdicts = {row.get("frame_verdict", "") for row in rows}
+    rmsds = {row.get("local_frame_rmsd", "") for row in rows}
+    ci_basis = {row.get("ci_basis", "") for row in rows}
     lines.append(
         f"  行 {len(rows)} 件、core {len(core)} 件、"
         f"reproducibility_basis {sorted(basis)}、frame_verdict {sorted(verdicts)}"
+        f"（残差 {sorted(rmsds)} Å）"
     )
+    # **どの行がどの根拠でティアに入ったかを出す。** 下限で裏打ちされた行と、
+    # 点推定で入った行を読み分ける材料（2026-12-01 の決着）。
+    lines.append(f"  ci_basis {sorted(ci_basis)}")
 
     if expectation.expect_no_core:
         if core:
@@ -583,16 +809,9 @@ def check(expectation: Expectation, rows: list[dict[str, str]]) -> tuple[bool, l
         else:
             lines.append(f"  注目 出ていない: {criterion.label}")
 
-    if expectation.frame_verdicts:
-        bad = verdicts - set(expectation.frame_verdicts)
-        if bad:
-            ok = False
-            lines.append(
-                f"  **失敗** frame_verdict が {sorted(bad)}"
-                f"（{' / '.join(expectation.frame_verdicts)} が期待）"
-            )
-        else:
-            lines.append(f"  OK   frame_verdict {sorted(verdicts)}")
+    # **`frame_verdict` を合否条件にしない**（2026-12-01 の決着）。残差は座標の
+    # ずれの大きさで、占有率・寿命・再現性は MD 自身の座標系で測るので独立。
+    # 値は上の報告行に必ず出している。
 
     # **プロトン化の曖昧さは必ず表示する。** 仮定が結果を支配する項目なので、
     # 失敗にはしないが見逃させない。
@@ -634,18 +853,26 @@ def main() -> int:
     failures: list[str] = []
     missing: list[str] = []
     for run_dir in run_dirs:
-        name = resolve_name(run_dir.name)
-        expectation = EXPECTATIONS.get(name)
-        print(f"\n===== {name}: {expectation.description if expectation else '期待値が未登録'}")
-        if expectation is None:
-            print("  期待値が登録されていない（scripts/compare_validation.py に足すこと）")
-            continue
         csvs = find_csvs(run_dir)
         if not csvs:
+            name = resolve_name(run_dir.name)
             missing.append(name)
-            print("  出力がまだ無い")
+            print(f"\n===== {name}: 出力がまだ無い")
             continue
         for row_id, csv_path in csvs:
+            # **期待値は行の ID で引く。** run ディレクトリの名前は手で付けるので
+            # 当てにならない（`runs/glp1r-v4` は `glp1r_tirzepatide` に当たらず
+            # 「期待値が未登録」になった）。1 つの run に複数行あるときは行ごとに
+            # 違う期待値が要るので、ディレクトリ名は後ろの手段にする。
+            name = resolve_name(row_id)
+            expectation = EXPECTATIONS.get(name)
+            if expectation is None:
+                name = resolve_name(run_dir.name)
+                expectation = EXPECTATIONS.get(name)
+            print(f"\n===== {name}: {expectation.description if expectation else '期待値が未登録'}")
+            if expectation is None:
+                print("  期待値が登録されていない（scripts/compare_validation.py に足すこと）")
+                continue
             rows = read_rows(csv_path)
             ok, lines = check(expectation, rows)
             print(f"  [{row_id}] {csv_path}")

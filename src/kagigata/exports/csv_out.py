@@ -71,6 +71,15 @@ def rows_for(
                     "pharmacophore_type": (
                         item.group.geometry_family or mapping.pharmacophore_type
                     ),
+                    # **座標を出した fdef の型名。** 族名だけでは座標が決まらない
+                    # （`PosN` は N 1 個、`Guanidine` は基全体で 1.2 Å 離れている）。
+                    "point_definition": item.group.point_definition,
+                    # **座標を決めた定義原子。** 「同じ点か」の判定に使う
+                    # （低分子の `ligand_feature_id` は接触原子の対称クラスなので
+                    # 座標を決めたフィーチャを識別できない）。
+                    "point_atoms": _point_atoms(item, subsite),
+                    # **候補の行が属する主の行。** 空なら主の行自身。
+                    "candidate_of": _candidate_of(item),
                     "ligand_feature_id": item.group.ligand_feature_id,
                     "coord_frame": COORD_FRAME,
                     "dir_kind": str(mapping.direction),
@@ -98,8 +107,32 @@ def rows_for(
                 )
             _apply_metrics(row, item.metrics)
             _apply_extra(row, item.group.extra)
+            _mark_candidate(row, item)
             rows.append(row)
     return rows
+
+
+def _mark_candidate(row: dict[str, Any], item: RankedInteraction) -> None:
+    """候補の行に `flags` の印を付ける。
+
+    **ここで付ける。** `analysis/annotate.py` の `flags` に混ぜるだけでは、
+    注釈を通さずに `rank_groups` → `rows_for` と呼ぶ経路（テストと `rank`
+    サブコマンドの一部）で印が落ちる。印が落ちると検索クエリが候補の点を
+    必須条件に採り、**1 つの基を 2 箇所に置く条件**になる（実測: インドールの
+    2 環の接触でクエリが 2 点から 4 点に増えた）。
+
+    - `alternative_point_definition` — 同じ接触の別の座標定義。順位は主の行と同じ。
+    - `candidate_not_observed` — その族の接触を 1 フレームも観測していない。
+    """
+    if item.group.candidate_of is None:
+        return
+    try:
+        observed = float(row.get("occupancy") or 0.0) > 0.0
+    except (TypeError, ValueError):  # pragma: no cover - 占有率は必ず数値で入る
+        observed = False
+    mark = "alternative_point_definition" if observed else "candidate_not_observed"
+    current = str(row.get("flags") or "")
+    row["flags"] = f"{current};{mark}" if current else mark
 
 
 def _subsite_from_fdef(item: RankedInteraction, subsite: Any) -> bool:
@@ -122,12 +155,60 @@ def _subsite_from_fdef(item: RankedInteraction, subsite: Any) -> bool:
 
 
 def _interaction_id(item: RankedInteraction, subsite: int) -> str:
-    """再順位付けしても安定する識別子。"""
+    """再順位付けしても安定する識別子。
+
+    **候補の行は座標の定義と定義原子まで入れる。** 入れないと、同じ相互作用の
+    別の定義が主の行と**同じ ID** になる（実測: グアニジニウムで
+    `A4-Cationic-c1-s0` が 2 行に付いた）。族と型だけでも足りない — 同じ
+    `SingleAtomDonor` が別の原子に 3 つあると 3 行が同じ ID になる。
+    ID は検索対応表と再順位付けの鍵なので、重なると行が取り違えられる。
+
+    原子は**名前**で書く（番号は部分集合トポロジのもので、読み手が入力 PDB に
+    戻せない）。
+    """
     group = item.group
-    return (
+    base = (
         f"{group.protein_chain}{group.protein_resseq}{group.protein_icode}"
-        f"-{group.interaction}-{group.ligand_feature_id}-s{subsite}"
+        f"-{group.interaction}-{group.ligand_feature_id}"
     )
+    if group.candidate_of is not None:
+        atoms = "|".join(sorted(set(group.point_atom_labels))) or "none"
+        base = f"{base}-{group.geometry_family}.{group.point_definition or 'none'}.{atoms}"
+    return f"{base}-s{subsite}"
+
+
+def _point_atoms(item: RankedInteraction, subsite: Any) -> str:
+    """**その行（サブサイト）の**座標を決めた定義原子のラベル。
+
+    `subsite.members` はこの塊に属する点の添字なので、束が点ごとに持つラベルを
+    引ける（`_subsite_from_fdef` と同じ仕組み）。
+
+    **群のラベルを全サブサイトに書いてはいけない。** レビュー指摘 [P1]: 実測 —
+    ヒドロキノンの O1 と O2 が 12/12 フレーム同時に H 結合し、相手残基だけが
+    フレームごとに入れ替わる入力で、サブサイトは O1 側と O2 側に正しく分かれる
+    のに**4 行とも `O1|O2`** になり、クエリが O1 の 1 点に潰れた。
+    """
+    labels = getattr(item.group, "point_atom_labels", None) or []
+    members = getattr(subsite, "members", None)
+    if members is not None:
+        chosen = [labels[int(index)] for index in members if 0 <= int(index) < len(labels)]
+    else:
+        chosen = list(labels)
+    return "|".join(sorted({label for label in chosen if label}))
+
+
+def _candidate_of(item: RankedInteraction) -> str:
+    """候補の行が属する**主の行の識別子**（サブサイトを除いた形）。
+
+    **CSV から親を引けるようにするためにある。** レビュー指摘 [P2]:
+    `kagigata rank` は CSV だけを見て順位を振り直すので、親が分からないと
+    候補に独立の順位が付いた（実測 — 初回は Donor と未観測 PosN がともに
+    1 位・0.948671 なのに、再順位付けで PosN だけ 2 位・0.098671 になった）。
+    """
+    if item.group.candidate_of is None:
+        return ""
+    chain, resseq, icode, feature, interaction = item.group.candidate_of
+    return f"{chain}{resseq}{icode}-{interaction}-{feature}"
 
 
 #: 指標の名前 → 出力列の名前。名前が違うものだけを書く。
@@ -162,12 +243,21 @@ def _apply_extra(row: dict[str, Any], extra: dict[str, Any]) -> None:
             row[name] = value
 
 
-def write_csv(path: str | Path, rows: list[dict[str, Any]]) -> Path:
-    """CSV を書く。先頭に但し書きのコメントを入れる。"""
+def write_csv(
+    path: str | Path, rows: list[dict[str, Any]], *, analysis_version: str | None = None
+) -> Path:
+    """CSV を書く。先頭に但し書きのコメントを入れる。
+
+    `analysis_version` を渡すとヘッダのその値を差し替える。**再順位付けは
+    軌道を触らないので、解析版を上げてはいけない**（レビュー指摘 [P2]: 版 30 の
+    CSV に `kagigata rank` を掛けるとヘッダが 31 になり、再解析していない結果が
+    新版の解析済みとして表示された）。
+    """
     target = Path(path)
+    version = analysis_version or ANALYSIS_VERSION
     with atomic_write(target, newline="") as handle:
         handle.write("# kagigata pharmacophores.csv\n")
-        handle.write(f"# analysis_version={ANALYSIS_VERSION} ranking_version={RANKING_VERSION}\n")
+        handle.write(f"# analysis_version={version} ranking_version={RANKING_VERSION}\n")
         handle.write(f"# coord_frame={COORD_FRAME}\n")
         for line in _wrap(CLAIMS, 92):
             handle.write(f"# {line}\n")

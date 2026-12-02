@@ -110,16 +110,28 @@ def test_superposition_removed_the_rigid_motion(analysed: Any) -> None:
     assert diagnostics["mean_a"] < 0.1
 
 
-def test_no_ci_with_too_few_independent_samples(analysed: Any) -> None:
-    """**40 フレームで 1 回しか切り替わらない列に区間は出せない。**
+def test_a_row_without_an_interval_still_gets_a_tier(analysed: Any) -> None:
+    """**区間が出ない行にもティアが付く**（オーナーの要求仕様 2026-12-01）。
 
-    偽の精度を出すより出せないと言う、という判断がここで効く。結果として
-    ティアは core にならない（core は CI の下限で切るため）。
+    40 フレームで 1 回しか切り替わらない列に、相関を踏まえた区間は出せない
+    （ブートストラップ側は `min_n_eff` をそのまま残してある）。
+    以前はそういう行を `core` から外していたので、**実データで core が
+    一度も出なかった**（手元の 9 run すべてで 0 件）。
+
+    いまは「計算できた指標だけで順位をつける」ので、区間が無ければ点推定で
+    切る。どちらを使ったかは `ci_basis` 列に出る。
+    **ここで見るのは「ティアが付くこと」だけ**で、どの行が core に入るべきかは
+    短い合成フィクスチャでは問わない（それは本番の長さで判定する）。
     """
+    assert analysed.ranked, "行が生成されていない"
     for item in analysed.ranked:
-        if float(item.metrics["n_eff"]) < Config().analysis.min_n_eff_for_ci:
+        assert item.tier in ("core", "supporting", "marginal"), (
+            f"ティアが付いていない: {item.tier!r}"
+        )
+        # 相関を踏まえた区間は出ない（定数列の厳密下限は別経路で出る）。
+        correlated = float(item.metrics["n_eff"]) < Config().analysis.min_n_eff_for_ci
+        if correlated and item.metrics.get("ci_basis") != "zero_failure_exact":
             assert item.metrics["occupancy_ci95_lo"] is None
-            assert item.tier != "core", "CI が出ない行を core にしてはいけない"
 
 
 # --------------------------------------------------------------------------
@@ -789,9 +801,24 @@ def test_a_drifting_run_still_produces_rows_in_importance_order(
     """
     assert rows, "行が 0 件になっている（棄却が残っている）"
     # 重要順（ティア順 → スコア順）に並んでいる。
+    #
+    # **候補の行は除いて見る。** あれは独立な発見ではないので順位を主の行から
+    # 受け継ぎ、その直後に置く（同じ部位の別の座標定義と、観測されていない族。
+    # `analysis/candidates.py`）。印は `flags` に出る。
     order = {"core": 0, "supporting": 1, "marginal": 2}
-    tiers = [order[str(row["tier"])] for row in rows]
+    primaries = [
+        row
+        for row in rows
+        if "alternative_point_definition" not in str(row.get("flags") or "")
+        and "candidate_not_observed" not in str(row.get("flags") or "")
+    ]
+    assert primaries, "主の行が 1 つも無い"
+    tiers = [order[str(row["tier"])] for row in primaries]
     assert tiers == sorted(tiers), "ティア順に並んでいない"
+    # 候補の行は主の行の順位を受け継ぐ（独立な発見として順位を取らない）。
+    assert len(primaries) == len({int(row["rank"]) for row in primaries}), (
+        "主の行の順位が重複している"
+    )
 
     # **測った値が列に出ている。** 読み手がこれを見て自分で重みを付ける。
     first = rows[0]
@@ -801,3 +828,41 @@ def test_a_drifting_run_still_produces_rows_in_importance_order(
 
     # **報告用の閾値を超えたことは印で伝える。**
     assert all("pose_drifted" in str(row["flags"]) for row in rows), first["flags"]
+
+
+def test_the_modal_secondary_structure_does_not_depend_on_the_hash_seed() -> None:
+    """**退行テスト。同じ軌道から違う `secondary_structure` が出ていた。**
+
+    最頻値を `max(set(column), key=column.count)` で取っていたので、**同数のときの
+    勝者が集合の走査順＝文字列のハッシュ順**で決まっていた。ハッシュはプロセス
+    ごとに変わるので、**同じ入力から違う出力が出る**。
+
+    実測 — 本番 GLP-1R（100 ns）を再解析して全列を突き合わせたら、
+    `secondary_structure` が 3 行だけ `C` から `H` に変わった。`PYTHONHASHSEED`
+    を 0〜7 で振ると `C C C C C C H H`。
+
+    判定は**実行した子プロセスの出力だけ**に依存する（時間や速度には依存しない）。
+    """
+    import subprocess
+    import sys
+
+    program = (
+        "from kagigata.analysis.annotate import _residue_shape_of, residue_key\n"
+        "key = residue_key('A', 1, '')\n"
+        # **C と H を同数**にする（同数のときだけハッシュ順が効く）。
+        "runs = {name: {'residue_shape': {key: {'secondary_structure': code}}}\n"
+        "        for name, code in (('a', 'C'), ('b', 'H'))}\n"
+        "print(_residue_shape_of(runs, 'A', 1)['secondary_structure'])\n"
+    )
+    seen = set()
+    for seed in range(8):
+        done = subprocess.run(
+            [sys.executable, "-c", program],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"PYTHONHASHSEED": str(seed), "PATH": "/usr/bin:/bin", "PYTHONPATH": "src"},
+        )
+        assert done.returncode == 0, done.stderr
+        seen.add(done.stdout.strip())
+    assert len(seen) == 1, f"ハッシュ種で出力が変わる: {sorted(seen)}"

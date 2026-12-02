@@ -790,105 +790,6 @@ def test_the_md_result_alone_is_not_completion_evidence(tmp_path: Path) -> None:
     assert _completion_evidence(restored, target_ns, save_ps)
 
 
-def test_a_partner_outside_the_saved_range_is_counted(tmp_path: Path) -> None:
-    """**保存範囲の外からポケットに入る相手を数えること。**
-
-    レビュー指摘 [P1]: 保存範囲は**調製時の距離**で一度決まるので、あとから
-    ポケットに入る残基は解析に存在しない。実測 — 調製時にリガンドから 12 Å
-    離れた Asp の OD1 を次のフレームで 3 Å に置くと、既定 10 Å の保存では
-    **両フレームから欠落**した（15 Å 保存なら両方読めた）。出力からは
-    「接触なし」と「相手を保存しなかった」を区別できない。
-
-    2 つの経路を入れた。(1) `md.keep_all_solute` で全溶質を保存できる。
-    (2) 保存外の溶質がリガンド近傍に入ったフレームを**数えて記録する**。
-    """
-    from openmm import app, unit
-
-    from kagigata.stages.md import _PbcCorrectedXTCReporter, solute_indices, subset_selection
-
-    topology = app.Topology()
-    chain = topology.addChain()
-
-    def add(resname: str, names: tuple[str, ...]) -> list[Any]:
-        residue = topology.addResidue(resname, chain)
-        return [topology.addAtom(name, app.element.carbon, residue) for name in names]
-
-    add("LIG", ("C1", "C2"))
-    add("LEU", ("N", "CA", "CB"))
-    add("ASP", ("N", "CA", "OD1"))
-    add("HOH", ("O",))
-
-    # Å 単位。リガンド原点、LEU 5 Å、ASP 12 Å、水 3 Å。
-    coordinates = np.array(
-        [
-            [0, 0, 0],
-            [1, 0, 0],
-            [5, 0, 0],
-            [6, 0, 0],
-            [7, 0, 0],
-            [12, 0, 0],
-            [13, 0, 0],
-            [14, 0, 0],
-            [3, 0, 0],
-        ],
-        dtype=float,
-    )
-    positions = unit.Quantity(coordinates, unit.angstrom)
-    ligand_indices = np.array([0, 1])
-
-    # (1) 既定では 12 Å の Asp は落ちる。全溶質保存なら入る。
-    narrow = subset_selection(topology, ligand_indices, 10.0, positions)
-    wide = subset_selection(topology, ligand_indices, 15.0, positions)
-    everything = subset_selection(topology, ligand_indices, 10.0, positions, True)
-    assert 5 not in set(narrow.tolist()), "この検査の前提（既定で Asp が落ちる）が崩れている"
-    assert 5 in set(wide.tolist()) and 5 in set(everything.tolist())
-    assert 8 not in set(everything.tolist()), "水を保存している"
-
-    # (2) 保存外の溶質が近づいたフレームを数える。
-    outside = np.setdiff1d(solute_indices(topology), narrow)
-    reporter = _PbcCorrectedXTCReporter(
-        str(tmp_path / "traj.000.xtc"),
-        1,
-        subset=narrow,
-        topology=topology,
-        ligand_indices=ligand_indices,
-        outside_solute=outside,
-        near_cutoff_a=6.0,
-    )
-
-    class _State:
-        def __init__(self, nanometres: np.ndarray) -> None:
-            self._positions = nanometres
-
-        def getPositions(self, asNumpy: bool = False) -> Any:
-            return unit.Quantity(self._positions, unit.nanometer)
-
-        def getPeriodicBoxVectors(self) -> Any:
-            return unit.Quantity(np.diag([20.0, 20.0, 20.0]), unit.nanometer)
-
-        def getTime(self) -> Any:
-            return unit.Quantity(0.0, unit.picosecond)
-
-    class _Simulation:
-        def __init__(self, state: _State) -> None:
-            self.context = type("C", (), {"getState": lambda *_: state})()
-            self.currentStep = 0
-
-    try:
-        far_state = _State(coordinates / 10.0)  # nm
-        reporter.report(_Simulation(far_state), far_state)
-        assert reporter.unsaved_near_frames == 0, "12 Å 離れた相手を近傍と数えている"
-
-        close = coordinates.copy()
-        close[5:8] = np.array([[3, 0, 0], [4, 0, 0], [5, 0, 0]], dtype=float)
-        near_state = _State(close / 10.0)
-        reporter.report(_Simulation(near_state), near_state)
-        assert reporter.unsaved_near_frames == 1, "近づいた相手を数えていない"
-        assert reporter.unsaved_near_max == 3
-    finally:
-        reporter.close()
-
-
 def test_completion_needs_every_planned_frame(tmp_path: Path) -> None:
     """**退行テスト。フレームの個数と最大番号だけで完了にしていた。**
 
@@ -1048,9 +949,10 @@ def test_resuming_an_old_trajectory_checks_the_selection(tmp_path: Path) -> None
     """**退行テスト。対応表の無い旧軌道に別の原子集合を足していた。**
 
     レビュー指摘 [P1]（10 巡目）: 2 フレームで中断した 325 原子の旧軌道から
-    `keep_all_solute=true` で継続すると、先頭 XTC は 2×325 原子・後続は
-    3×642 原子・PDB は 325・対応表は 642 原子になり、ジョブは `done` なのに
-    MDTraj がトポロジ不一致で読めなかった。
+    別の原子集合で継続すると、先頭 XTC は 2×325 原子・後続は 3×642 原子・
+    PDB は 325・対応表は 642 原子になり、ジョブは `done` なのに MDTraj が
+    トポロジ不一致で読めなかった。**保存範囲を距離で切っていた頃の軌道**から
+    継続する経路が実際にこれに当たる。
 
     対応表が無いなら、**部分集合 PDB の原子の並び**で選択の一致を裏づける。
     裏づけられなければ退避して全長を計算し直す。
@@ -1077,9 +979,11 @@ def test_resuming_an_old_trajectory_checks_the_selection(tmp_path: Path) -> None
     )
     positions = unit.Quantity(coordinates, unit.angstrom)
     ligand = np.array([0, 1])
-    narrow = subset_selection(topology, ligand, 10.0, positions)
-    everything = subset_selection(topology, ligand, 10.0, positions, True)
+    everything = subset_selection(topology, ligand)
+    # 旧版が距離で切っていた選択（リガンド＋近傍の残基だけ）。
+    narrow = np.array([0, 1, 2, 3, 4], dtype=int)
     assert len(narrow) < len(everything)
+    _ = positions
 
     # 旧 run が書いた PDB（10 Å 選択）を用意する。
     job = tmp_path / "job"
@@ -1163,3 +1067,73 @@ def test_rounding_does_not_force_a_full_recompute(tmp_path: Path) -> None:
     assert _completion_evidence(build("ok", list(range(planned))), target_ns, save_ps)
     # 1 フレーム欠けていれば拒否（許容幅で緩めない）。
     assert not _completion_evidence(build("gap", [0, 1, 2, 3]), target_ns, save_ps)
+
+
+def test_the_restraint_reference_moves_to_the_minimised_positions() -> None:
+    """平衡化の位置拘束は**最小化後**の座標を参照する。
+
+    最小化前を参照すると、最小化が解いた重なりを拘束が引き戻して
+    `Particle coordinate is NaN` で落ちる。実測（GLP-1R + チルゼパチド、
+    222,039 原子）: PDBFixer が補った側鎖が同一残基内で 0.90 Å まで重なり、
+    最小化で拘束対象が中央 1.22 Å・最大 5.23 Å 動く。最小化前を参照にすると
+    拘束エネルギーが 3.17e+05 kJ/mol になって落ちた（再現済み）。
+
+    ここでは「動いた分だけ参照が追従し、拘束エネルギーがゼロに戻る」ことを
+    合成系で厳密に見る（実 MD では確かめにくい）。
+    """
+    from types import SimpleNamespace
+
+    import openmm
+    from openmm import app, unit
+
+    from kagigata.stages.md import RESTRAINT_FORCE_GROUP, _retarget_restraint
+
+    system = openmm.System()
+    system.addParticle(12.0)
+    system.addParticle(12.0)
+    system.setDefaultPeriodicBoxVectors(
+        openmm.Vec3(5, 0, 0) * unit.nanometer,
+        openmm.Vec3(0, 5, 0) * unit.nanometer,
+        openmm.Vec3(0, 0, 5) * unit.nanometer,
+    )
+    force = openmm.CustomExternalForce("k_restraint*periodicdistance(x, y, z, x0, y0, z0)^2")
+    force.setForceGroup(RESTRAINT_FORCE_GROUP)
+    force.addGlobalParameter("k_restraint", 0.0)
+    for name in ("x0", "y0", "z0"):
+        force.addPerParticleParameter(name)
+    force.addParticle(0, [0.0, 0.0, 0.0])
+    force.addParticle(1, [1.0, 0.0, 0.0])
+    system.addForce(force)
+
+    context = openmm.Context(
+        system,
+        openmm.VerletIntegrator(1e-6 * unit.picoseconds),
+        openmm.Platform.getPlatformByName("Reference"),
+    )
+    # 最小化が 1 原子を 3 Å 動かした状態（参照は元の位置のまま）。
+    context.setPositions([[0.3, 0.0, 0.0], [1.0, 0.0, 0.0]] * unit.nanometer)
+    context.setParameter("k_restraint", 10.0 * 418.4)
+
+    def restraint_energy() -> float:
+        state = context.getState(getEnergy=True, groups={RESTRAINT_FORCE_GROUP})
+        return float(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
+
+    assert restraint_energy() > 100.0, "引き戻す力が掛かっている状態を作れていない"
+
+    # `simulation` は `context` と `topology` を持つ（進捗にどの残基が動いたかを出す）。
+    topology = app.Topology()
+    chain = topology.addChain("A")
+    residue = topology.addResidue("ALA", chain, id="7")
+    for name in ("CA", "CB"):
+        topology.addAtom(name, app.element.carbon, residue)
+    simulation = SimpleNamespace(context=context, topology=topology)
+    moved = _retarget_restraint(simulation, force)
+    assert moved == pytest.approx(3.0, abs=0.01)
+    # どの残基が動いたかも出す（大きさだけでは利用者が何もできない）。
+    from kagigata.stages.md import _atom_label
+
+    assert _atom_label(topology, 0) == "A:ALA7.CA"
+    assert _atom_label(topology, -1) == ""
+    assert restraint_energy() == pytest.approx(0.0, abs=1e-6)
+    # 参照が無いとき（拘束する原子が無い系）は何もしない。
+    assert _retarget_restraint(simulation, None) == 0.0

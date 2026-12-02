@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -100,12 +102,6 @@ def test_a_single_replica_still_has_a_reproducibility_axis() -> None:
             f"reproducibility_blocks={config.analysis.reproducibility_blocks}。"
             "この組み合わせでは全ての相互作用が marginal になる"
         )
-
-
-def test_keep_cutoff_is_wider_than_what_prolif_needs() -> None:
-    """軌道に残す範囲が解析の範囲ちょうどだと、広いカットオフで再解析できない。"""
-    config = Config()
-    assert config.md.keep_cutoff_a > config.analysis.vicinity_cutoff_a
 
 
 def test_count_all_combinations_is_on() -> None:
@@ -242,3 +238,60 @@ def test_defaults_match_the_documentation() -> None:
         cwd=root,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+# --------------------------------------------------------------------------
+# 廃止した設定キーと、記録された設定の読み直し
+# --------------------------------------------------------------------------
+def test_a_recorded_config_with_retired_keys_still_loads(tmp_path: Path) -> None:
+    """**旧 run の `resolved_config.yaml` を読めること。**
+
+    `analyze --reanalyze` は「解析版が変わったときに保存済み軌道へ新方式を
+    適用する」コマンドである。レビュー指摘 — 旧版の既定から出した設定を
+    渡すだけで `md.keep_cutoff_a` / `md.keep_all_solute` を未知の鍵として
+    **exit 2** を返し、**旧データに新方式を当てられなかった**。
+
+    読み飛ばしたことは進捗イベントで言う（黙って無視しない）。
+    """
+    from kagigata.config.load import RETIRED_KEYS, load_recorded_config
+
+    recorded = tmp_path / "resolved_config.yaml"
+    recorded.write_text(
+        "md:\n  keep_cutoff_a: 10.0\n  keep_all_solute: false\n  ns: 100.0\n"
+        "resources:\n  gpu_ids: '6,7'\n",
+        encoding="utf-8",
+    )
+    config = load_recorded_config(str(recorded))
+    assert config.md.ns == 100.0, "生きている設定が落ちている"
+    assert set(RETIRED_KEYS) == {"md.keep_cutoff_a", "md.keep_all_solute"}, RETIRED_KEYS
+
+
+def test_a_user_written_config_with_a_retired_key_is_still_refused(tmp_path: Path) -> None:
+    """**利用者が書いた設定では引き続き拒否する。**
+
+    設定したつもりの値が効かないまま計算が走るのを避けるため。
+    読み飛ばすのは「機械が書いた記録」を読むときだけである。
+    """
+    from kagigata.config.load import load_config
+    from kagigata.errors import UsageError
+
+    path = tmp_path / "mine.yaml"
+    path.write_text("md:\n  keep_cutoff_a: 10.0\n", encoding="utf-8")
+    with pytest.raises(UsageError) as caught:
+        load_config(str(path))
+    assert "keep_cutoff_a" in str(caught.value)
+
+
+def test_an_unknown_key_in_a_recorded_config_is_still_refused(tmp_path: Path) -> None:
+    """廃止した鍵**以外**の未知の鍵は、記録された設定でも拒否する。
+
+    「何でも読み飛ばす」移行にすると、綴り違いが黙って通る。
+    読み飛ばす根拠は `RETIRED_KEYS` に名前が載っていることだけ。
+    """
+    from kagigata.config.load import load_recorded_config
+    from kagigata.errors import UsageError
+
+    path = tmp_path / "typo.yaml"
+    path.write_text("md:\n  keep_cutof_a: 10.0\n", encoding="utf-8")
+    with pytest.raises(UsageError):
+        load_recorded_config(str(path))

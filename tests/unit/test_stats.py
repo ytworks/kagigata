@@ -115,20 +115,38 @@ def test_a_constant_series_needs_physical_time_not_save_frequency() -> None:
     )
 
 
-def test_a_single_short_trajectory_gets_no_interval() -> None:
-    """**物理時間が足りない定数列には区間を出さない。**
+def test_a_short_constant_trajectory_gets_an_honest_low_bound() -> None:
+    """**物理時間が足りない定数列には、低い下限を出す。空にしない。**
 
-    「3 フレーム連続で成立したから信頼できる」と言わせないため。
+    ゼロ失敗の Clopper-Pearson の境界は**自己相関の推定を必要としない**ので、
+    標本が少なくても計算できる。出てくるのは「標本数を正直に反映した低い下限」で、
+    偽の精度ではない。独立観測 1 個なら 0.05、10 個なら 0.741。
+
+    **空にすると主たる出力が消える**（オーナーの要求仕様 2026-12-01）。
+    実測で、以前はこのゲートのせいで手元の 9 run すべてで `occupancy_ci95_lo` が
+    空（553 行）になり、`core` が 0 件だった。「3 フレーム連続で成立したから
+    信頼できる」と言わせないという元の目的は、**下限が 0.05 と低く出ること自体**が
+    果たしている（`tier_core_ci_lo = 0.5` に届かない）。
     """
     from kagigata.stats.bootstrap import occupancy_with_ci_by_run
 
     result = occupancy_with_ci_by_run(
-        {"r0": np.ones(100)},  # 1 ns しかない
+        {"r0": np.ones(100)},  # 1 ns しかない = 独立観測 1 個
         frame_interval_ns=0.01,
         independent_block_ns=10.0,
         min_n_eff=10.0,
     )
-    assert result["ci_lo"] is None, f"1 ns の定数列に区間が出た: {result}"
+    assert result["ci_lo"] == pytest.approx(0.05), f"1 ns の定数列の下限が 0.05 でない: {result}"
+    assert result["ci_basis"] == "zero_failure_exact"
+
+    # 100 ns なら独立観測 10 個で下限 0.741。**同じ式で、標本が増えた分だけ上がる。**
+    longer = occupancy_with_ci_by_run(
+        {"r0": np.ones(10000)},
+        frame_interval_ns=0.01,
+        independent_block_ns=10.0,
+        min_n_eff=10.0,
+    )
+    assert longer["ci_lo"] == pytest.approx(0.7411, abs=1e-4), longer
 
 
 def test_the_run_count_and_block_count_are_reported_separately() -> None:
@@ -524,10 +542,32 @@ def test_subsite_radii_are_ordered() -> None:
     assert site.r68_a <= site.r90_a
 
 
-def test_too_few_points_is_not_split() -> None:
-    """点が少ないと、2 群に分かれて見えても偶然と区別が付かない。"""
-    points = np.vstack([_blob(3, 0.1, (0, 0, 0), 29), _blob(3, 0.1, (4, 0, 0), 30)])
+def test_a_lone_point_is_not_a_subsite() -> None:
+    """**1 点だけの塊はサブサイトにしない。** 外れ値と区別が付かない。
+
+    割合のしきい値（`MIN_FRACTION = 0.2`）は点が少ないと 1 点でも満たせるので、
+    点の数でも見る（`MIN_POINTS_PER_SUBSITE`）。
+    """
+    points = np.vstack([_blob(4, 0.1, (0, 0, 0), 29), _blob(1, 0.1, (4, 0, 0), 30)])
     assert split_point_cloud(points).n_subsites == 1
+
+
+def test_two_small_clusters_are_split() -> None:
+    """**点が少なくても、離れた 2 つの塊は 2 つである。**
+
+    以前は `n < 8` で点群ごと分割の対象外にしていた。ファーマコフォア抽出の
+    レビュー F2 の条件そのまま（中性酢酸の 2 つの酸素に 4 フレームで各 2 回の
+    H 結合）を流すと、2.3 Å 離れた 2 つの塊が 1 つに潰れ、中心が**各酸素から
+    1.1485 Å の中点**になった。そこには一度も原子が無い。
+    """
+    points = np.vstack([_blob(2, 0.01, (0, 0, 0), 29), _blob(2, 0.01, (2.3, 0, 0), 30)])
+    result = split_point_cloud(points)
+    assert result.n_subsites == 2, result.diagnostics
+    centres = np.array([site.centre for site in result.subsites])
+    # どの中心も、実際に観測した点のそばにある（中点ではない）。
+    for centre in centres:
+        nearest = float(np.min(np.linalg.norm(points - centre, axis=1)))
+        assert nearest < 0.1, f"観測点から {nearest:.3f} Å 離れた中心を出している"
 
 
 def test_empty_cloud() -> None:

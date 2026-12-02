@@ -20,9 +20,12 @@ from typing import Any
 import numpy as np
 
 from ..analysis.annotate import annotate, summarise_directions
+from ..analysis.candidates import drop_shadowed_candidates
 from ..analysis.charge_record import _charge_record
+from ..analysis.feature_record import ligand_feature_record as _ligand_feature_record
 from ..analysis.fingerprint import FingerprintResult, run_fingerprint
 from ..analysis.grouping import _group_observations
+from ..analysis.merge import merge_into
 from ..analysis.pose_qc import pose_qc_of
 from ..analysis.rank import GroupedObservations, RankedInteraction, rank_groups
 from ..analysis.residue_metrics import (
@@ -168,6 +171,40 @@ def build_rigid_core(
     )
 
 
+def _partner_chains(templates: Any, inputs: TrajectoryInput, config: Config) -> tuple[str, ...]:
+    """相互作用の相手側に使う鎖。**脂質を出す設定なら脂質の鎖も入れる。**
+
+    レビュー指摘 E: 受容体の鎖は `prepare_protein` のトポロジから決めるが、
+    膜は `build_system` が**そのあとで**足す。だから脂質の鎖は
+    `protein_chains` に入りようがなく、`exclude_lipid_interactions=false` に
+    しても**相手側に一度も入っていなかった** — 軌道には残しているのに、
+    POP の行が 1 つも出ない。設定の説明は「脂質接触を出力する」と書いている。
+
+    水とイオンは軌道に残していないので、ここに出てこない
+    （`frame/subset.py` が常に外す）。
+    """
+    chains = tuple(inputs.protein_chains)
+    if config.membrane.exclude_lipid_interactions:
+        return chains
+    known = set(chains) | set(inputs.ligand_chains)
+    extra = tuple(chain for chain in templates.lipid_chains() if chain not in known)
+    if not extra:
+        return chains
+    from .. import jsonio
+
+    jsonio.progress(
+        "lipid_chains_included",
+        run=inputs.run_id,
+        chains=list(extra),
+        note=(
+            "脂質の鎖を相互作用の相手側に入れた"
+            "（membrane.exclude_lipid_interactions=false）。"
+            "膜は受容体の鎖を決めたあとに組むので、明示的に足さないと相手にならない"
+        ),
+    )
+    return chains + extra
+
+
 def _with_known_chemistry(template: Any, sdf: Path) -> Any:
     """配位子テンプレートの分子を、SDF の**既知の化学**に差し替える。
 
@@ -253,7 +290,8 @@ def analyze_trajectory(
 
     templates = load_templates(inputs.topology)
     ligand_template = templates.group(inputs.ligand_chains)
-    protein_template = templates.group(inputs.protein_chains)
+    partner_chains = _partner_chains(templates, inputs, config)
+    protein_template = templates.group(partner_chains)
     if inputs.ligand_sdf is not None:
         ligand_template = _with_known_chemistry(ligand_template, inputs.ligand_sdf)
 
@@ -330,6 +368,9 @@ def analyze_trajectory(
     )
 
     diagnostics = summarise(fits, config.frame.verdict_green_a, config.frame.verdict_amber_a)
+    # **相手側に使った鎖を記録する。** 脂質接触を出す設定では脂質の鎖が増える
+    # ので、成果物を見ただけで「脂質が相手だったか」が分かるようにする。
+    diagnostics["partner_chains"] = list(partner_chains)
     # **電荷の割り当てを記録に残す。** これが無いと「塩橋が出ない」と
     # 「塩橋が検出できない」を区別できない（`analysis/charges.py` に実測の経緯）。
     # 結合次数が知覚されなかった残基はここに名前で出る。
@@ -361,6 +402,12 @@ def analyze_trajectory(
     # どの原子かは `ligand_atom_names` で分かるが、**その原子が何に付いているか**
     # は設計で別の情報である（芳香環上の窒素と脂肪鎖上の窒素は置き換えが違う）。
     _annotate_feature_environment(groups, ligand_template)
+    # **部位が持つ特徴を、観測した接触と区別して記録する。**
+    # 行は「観測した接触」なので、接触として出なかった特徴の行は出ない
+    # （出したら測っていない制約を主張することになる）。しかし「その部位に
+    # 無い」と「この run で観測されなかった」は別なので、記録に残さないと
+    # 読み手に区別が付かない（`analysis/feature_record.py` に実測の経緯）。
+    diagnostics["ligand_features"] = _ligand_feature_record(groups, universe, ligand_template)
     return groups, diagnostics, fingerprint
 
 
@@ -398,7 +445,7 @@ def analyze(
         anchor_positions=runs[0].anchor_positions,
     )
 
-    merged: dict[tuple[str, int, str, str], GroupedObservations] = {}
+    merged: dict[tuple[Any, ...], GroupedObservations] = {}
     frames_by_run: dict[str, int] = {}
     diagnostics: dict[str, Any] = {}
     versions: dict[str, str] = {}
@@ -433,49 +480,7 @@ def analyze(
         versions = fingerprint.versions
         parameters = fingerprint.parameters
         n_frames += fingerprint.n_frames
-        for group in groups:
-            existing = merged.get(group.key)
-            if existing is None:
-                merged[group.key] = group
-                continue
-            existing.series_by_run.update(group.series_by_run)
-            # **座標とフラグは同じ順序で結合する。**
-            #
-            # レビュー指摘 [P1]: `points` だけを伸ばして `point_fdef_flags` を
-            # 置いていたので、2 本の run を結合すると**座標 200 件・フラグ
-            # 100 件**になった。サブサイトごとの判定は添字でフラグを引くので、
-            # **run の順序だけで検索点が 0 点／1 点に変わった**。
-            existing.points.extend(group.points)
-            existing.point_fdef_flags.extend(group.point_fdef_flags)
-            existing.points_by_run.update(group.points_by_run)
-            existing.frames_by_run.update(group.frames_by_run)
-            existing.directions.extend(group.directions)
-            existing.distances.extend(group.distances)
-            existing.angles.extend(group.angles)
-            existing.strict_frames |= group.strict_frames
-            # **原子名を合流させる。** 合流させていなかったので、2 本目以降の
-            # run でだけ関与した原子が落ちていた（`protein_atoms` 列も同じ）。
-            existing.protein_atom_names |= group.protein_atom_names
-            existing.ligand_atom_names |= group.ligand_atom_names
-            existing.ligand_atom_indices |= group.ligand_atom_indices
-            # **観測単位の生記録も合流させる。** 合流させないと
-            # `frames.parquet` に 1 本目の run しか入らず、`gc --level results`
-            # が「記録に無い run の軌道がある」と言って拒否する
-            # （そして記録自体も「全ての統計を再計算できる」を満たさない）。
-            existing.records.extend(group.records)
-            # 幾何に使った族と、fdef 由来かどうか。**どの run で測っても
-            # 同じ化学なので同じ値になる**が、1 本目が点を作れなかった場合に
-            # 落ちないよう or で束ねる。
-            existing.geometry_family = existing.geometry_family or group.geometry_family
-            existing.point_from_fdef = existing.point_from_fdef or group.point_from_fdef
-            # **未帰属の印は論理和で束ねる。** レビュー指摘 [P1]: 束ねて
-            # いなかったので、同じ 2 本のレプリカでも**処理順を逆にすると
-            # 必須点の化学型が変わった**（新形式を先にすると `R106–LEU506` の
-            # Donor が検索に入り、旧形式を先にすると同じ行に
-            # `identity_unresolved` が付いて Donor が外れ、別の Hydrophobe が
-            # 入った。20 フレームのデータは同一）。どちらの順でも「1 本でも
-            # 未帰属の観測があれば未帰属」に倒す。
-            existing.identity_unresolved = existing.identity_unresolved or group.identity_unresolved
+        merge_into(merged, groups)
 
     # **観測されなかった run を 0 で埋める。** これをしないと、
     # `series_by_run` に「見えた run だけ」が入り:
@@ -485,6 +490,12 @@ def analyze(
     #
     # 実測で、陰性対照の 1 位が占有率 0.870・再現性 1.0 と報告された。実際は
     # 3 本のうち 1 本でしか見えておらず、run 等重みなら約 0.29 である。
+    # **実観測の行と同じものを指す候補を落とす。** 候補は run ごとに作られるので、
+    # ある run で観測されなかった族が別の run では観測されていることがある
+    # （`analysis/candidates.py` に実測）。統合したあとでなければ判定できない。
+    kept = drop_shadowed_candidates(list(merged.values()))
+    merged = {group.key: group for group in kept}
+
     _fill_absent_runs(merged.values(), frames_by_run)
 
     worst = max(
@@ -501,7 +512,18 @@ def analyze(
     )
     # **run の一覧も渡す。** 補完の判定に「対応表に裏づけられた run」を
     # 選ぶため（先頭レプリカの形式で結果が変わってはいけない）。
-    annotate(ranked, shared_core, diagnostics, runs[0], _chain_of, _element_of, runs)
+    # **切断の閾値を渡す。** 人工末端の印を調製と同じ基準で付けるため
+    # （既定値で代用すると、閾値を変えた run で印と実際の分割が食い違う）。
+    annotate(
+        ranked,
+        shared_core,
+        diagnostics,
+        runs[0],
+        _chain_of,
+        _element_of,
+        runs,
+        chain_break_a=config.prep.chain_break_a,
+    )
     return AnalyzeResult(
         ranked=ranked,
         frame_diagnostics=diagnostics,

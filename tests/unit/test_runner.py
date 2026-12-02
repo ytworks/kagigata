@@ -483,7 +483,7 @@ def test_the_disk_estimate_scales_with_the_run_length() -> None:
     )
 
 
-def test_the_disk_estimate_matches_what_runs_actually_wrote() -> None:
+def test_the_disk_estimate_follows_the_input_and_the_measured_byte_rate() -> None:
     """**実測に錨を打つ。** XTC は 1 原子 1 フレームあたり約 3.9 バイト。
 
     実走した 2 系から測った値:
@@ -491,16 +491,52 @@ def test_the_disk_estimate_matches_what_runs_actually_wrote() -> None:
         トリプシン  744 KiB /（200 フレーム × 985 原子） = 3.87 B
         MDM2–p53    967 KiB /（200 フレーム × 1285 原子） = 3.86 B
 
-    既定 1 行（4 ポーズ × 1 レプリカ × 100 ns、10 ps 保存）なら、1,400 原子の
-    部分集合で 4 × 約 54 MB ≈ 0.21 GB。見積りはそれ以上（拒否ゲートなので
-    過小にしない）かつ 2 倍以内（過大だと使えるバッチを断る）であること。
+    **軌道にはタンパク質とリガンドを全部残す**ので、部分集合の原子数は定数では
+    なく入力の重原子数から出す（水素を補って約 2.1 倍）。定数に戻すと、大きな
+    標的で**見積りが過小**になる — ディスクは拒否ゲートの数字なので、過小は
+    「受け付けたバッチが書いている最中にディスクを使い切る」に直結する。
     """
-    plan = build_plan([smallmol()], Config(), "small-molecule", ["GPU-a"])
-    measured_gb = 0.21
-    estimate = plan.disk_gb
-    assert measured_gb <= estimate <= measured_gb * 2, (
-        f"見積り {estimate:.3f} GB が実測由来の {measured_gb} GB から外れている"
+    from kagigata.runner.plan import (
+        ATOMS_PER_INPUT_HEAVY_ATOM,
+        BYTES_PER_ATOM_FRAME,
+        PER_RUN_OVERHEAD_GB,
+        subset_atoms_for,
     )
+
+    def row_for(row_id: str, pdb: str) -> SmallMoleculeRow:
+        return SmallMoleculeRow(
+            row_number=2,
+            row_id=row_id,
+            pdb_path=Path(pdb),
+            smiles="CCO",
+            box=Box(0, 0, 0, 20, 20, 20),
+        )
+
+    root = Path(__file__).resolve().parents[2]
+    row = row_for("small", str(root / "tests" / "data" / "receptor.pdb"))
+    plan = build_plan([row], Config(), "small-molecule", ["GPU-a"])
+    atoms = subset_atoms_for([row])[row.row_id]
+    # フィクスチャはクランビン鎖 A（水と水素を除いた重原子 327）。
+    assert atoms == int(327 * ATOMS_PER_INPUT_HEAVY_ATOM)
+
+    frames = Config().md.ns * 1000.0 / Config().md.save_interval_ps
+    per_run = frames * atoms * BYTES_PER_ATOM_FRAME / 1024**3 + PER_RUN_OVERHEAD_GB
+    assert plan.disk_gb == pytest.approx(len(plan.jobs) * per_run, rel=1e-9)
+
+    # **入力が大きくなれば見積りも増える**（定数に戻っていないこと）。
+    bigger = build_plan(
+        [row_for("big", str(root / "tests" / "data" / "complex_touching.pdb"))],
+        Config(),
+        "small-molecule",
+        ["GPU-a"],
+    )
+    assert bigger.disk_gb > plan.disk_gb
+
+    # **読めない入力でも見積りを止めず、余裕側に倒す**（拒否ゲートの数字なので）。
+    unknown = build_plan(
+        [row_for("gone", "does-not-exist.pdb")], Config(), "small-molecule", ["GPU-a"]
+    )
+    assert unknown.disk_gb > bigger.disk_gb
 
 
 def test_cupotential_is_faster_than_stock_in_the_estimate() -> None:
@@ -959,8 +995,25 @@ def test_an_unchanged_input_still_passes(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # 低分子のポケットアンカー
 # --------------------------------------------------------------------------
+def _unreadable_ligand_sdf(pose: Any) -> None:
+    """読めない `ligand.sdf` を置く。
+
+    **SDF が無いことと、SDF はあるが配座が読めないことは別の失敗である。**
+    前者は配位子の化学そのものが復元できないので `_ligand_sdf_for` が止める
+    （`tests/unit/test_pose_qc.py`）。後者は化学は手元にあり、アンカーの復元だけが
+    失敗するので、アンカーを名指しして止まる。アンカーのエラー経路を固定するには
+    こちらが要る。
+    """
+    from kagigata.stages.prep_smallmol import LIGAND_SDF
+
+    (pose.system_dir / LIGAND_SDF).write_text("これは分子ではない\n", encoding="utf-8")
+
+
 def _small_molecule_pose(tmp_path: Path) -> Any:
-    """低分子のポーズ 1 つ（系のディレクトリに SDF だけがある状態）。"""
+    """低分子のポーズ 1 つ（系のディレクトリは空）。
+
+    アンカーも SDF も置かない。各テストが必要なものだけを置く。
+    """
     from kagigata.specs import LigandSpec, PoseSpec
 
     system_dir = tmp_path / "pose_0" / "system"
@@ -1007,11 +1060,16 @@ def test_a_missing_anchor_is_recovered_from_the_saved_conformer(tmp_path: Path) 
 
 
 def test_an_unrecoverable_anchor_stops_with_the_row_named(tmp_path: Path) -> None:
-    """**復元できないなら止める。** 黙って進むと座標が数 Å ずれる。"""
+    """**復元できないなら止める。** 黙って進むと座標が数 Å ずれる。
+
+    `.npy` も無く、保存した配座も読めない状態。SDF 自体は置く（無い場合は
+    化学が復元できないという**別の**失敗で止まる — `test_pose_qc.py`）。
+    """
     from kagigata.runner.failure import PipelineError
     from kagigata.runner.pipeline import _anchor_for
 
     pose = _small_molecule_pose(tmp_path)
+    _unreadable_ligand_sdf(pose)
     with pytest.raises(PipelineError, match="アンカーが無い") as caught:
         _anchor_for(pose)
     assert "tryp1" in str(caught.value), "行を名指ししていない"
@@ -1111,8 +1169,9 @@ def test_an_invalid_anchor_array_is_rejected(tmp_path: Path, name: str, array: l
 
     pose = _small_molecule_pose(tmp_path / name)
     np.save(pose.frame_dir / ANCHOR_NPY, np.array(array, dtype=float))
+    _unreadable_ligand_sdf(pose)
 
-    # 配座も無いので、名指しのエラーに統一される。
+    # 配座も読めないので、名指しのエラーに統一される。
     with pytest.raises(PipelineError, match="アンカーが無い"):
         _anchor_for(pose)
 

@@ -187,7 +187,9 @@ def _validate_row(
             record, row_number, row_id, structure, overrides, config, report
         )
     else:
-        built = checks_ppi.build_row(record, row_number, row_id, structure, overrides, report)
+        built = checks_ppi.build_row(
+            record, row_number, row_id, structure, overrides, config, report
+        )
 
     return built if (ok and built is not None) else None
 

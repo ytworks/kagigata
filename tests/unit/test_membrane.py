@@ -243,21 +243,37 @@ def test_quality_without_a_thickness_does_not_claim_a_verdict() -> None:
 
 
 # --------------------------------------------------------------------------
-# 5. cuPotential は膜系で落ちる（実測）
+# 5. cuPotential と膜バロスタット
 # --------------------------------------------------------------------------
-def test_membrane_with_cupotential_is_refused() -> None:
-    """**実測で落ちる組み合わせを設定の段で拒否すること。**
+def test_membrane_with_cupotential_is_allowed() -> None:
+    """**膜系でも cuPotential を使う。** 拒否していたのは広すぎた。
 
-    cuPotential 0.3.5 は膜系（35,208 原子、POPC 108 残基）の平衡化の最初の段で
-    `CUDA_ERROR_LAUNCH_FAILED (719)` を出して落ちた（プラグイン自身が
-    「カーネルが死んだ」と報告する）。同じ系が stock OpenMM では完走する。
-
-    35,000 原子の系を組んで GPU を掴んでから落ちるより、設定を読んだ時点で
-    言うほうがよい。
+    落ちていたのはプラグインの半等方バロスタットで、非結合力ではない。
+    隣の cuFEP は `make_membrane_barostat` を基底クラスに 1 つだけ持ち、
+    「always the stock OpenMM class」と書いてある。同じ方式にしたところ、
+    グリコフォリン A の膜系（POPC、2 レプリカ）が cuPotential で完走した
+    （1 レプリカ 25.7 秒、`backend: cupotential` を記録）。
     """
-    with pytest.raises(ValueError, match="cupotential") as caught:
-        Config.model_validate({"membrane": {"enabled": True}, "md": {"backend": "cupotential"}})
-    assert "openmm" in str(caught.value), "対処法（stock に替える）を示していない"
+    config = Config.model_validate(
+        {"membrane": {"enabled": True}, "md": {"backend": "cupotential"}}
+    )
+    assert config.membrane.enabled is True
+    assert config.md.backend == "cupotential"
+
+
+def test_the_membrane_barostat_is_always_the_stock_class() -> None:
+    """膜バロスタットは**プラグインが持っていても stock を使う**。
+
+    ここが落ちると、膜系が平衡化の最初の段で
+    `CUDA_ERROR_LAUNCH_FAILED (719)` に戻る（実測で踏んだ症状）。
+    """
+    import openmm as mm
+    from openmm import unit
+
+    from kagigata.engines.backend import CuPotential
+
+    barostat = CuPotential().make_membrane_barostat(1.0 * unit.bar, 300.0 * unit.kelvin, 25, 7)
+    assert type(barostat) is mm.MonteCarloMembraneBarostat, "プラグインのバロスタットに戻っている"
 
 
 def test_membrane_with_stock_openmm_is_allowed() -> None:
@@ -270,3 +286,131 @@ def test_membrane_with_stock_openmm_is_allowed() -> None:
 def test_cupotential_without_a_membrane_is_still_the_default() -> None:
     """膜を使わないなら既定は cuPotential のまま（約 2.4 倍速い）。"""
     assert Config().md.backend == "cupotential"
+
+
+# --------------------------------------------------------------------------
+# 6. 脂質接触を出す設定が実際に働くこと
+# --------------------------------------------------------------------------
+def test_lipids_are_saved_when_the_setting_asks_for_lipid_contacts() -> None:
+    """**`exclude_lipid_interactions=false` が働くこと。**
+
+    この設定は「脂質接触を出力する」指定である（`config/blocks.py` の説明）。
+    だが軌道に脂質の座標が無ければ出せない。レビュー指摘 — 保存する原子の選択が
+    設定を見ずに脂質を必ず除いていたので、**この設定を立てても POP の座標が
+    保存されず、指定が働けなかった**。
+
+    既定（true）では引き続き脂質を出さない（膜系では脂質が原子数の大半で、
+    実測で**タンパク質の 9.6〜11.0 倍**ある）。
+    """
+    from kagigata.frame.subset import excluded_from_trajectory
+
+    # 既定: 脂質は出さない。水とイオンはどちらでも出さない。
+    assert excluded_from_trajectory("POP") is True
+    assert excluded_from_trajectory("HOH") is True
+
+    # 脂質接触を出す設定: 脂質は出す。水とイオンは変わらない。
+    assert excluded_from_trajectory("POP", keep_lipids=True) is False
+    assert excluded_from_trajectory("POPC", keep_lipids=True) is False
+    assert excluded_from_trajectory("HOH", keep_lipids=True) is True, "水は常に出さない"
+
+
+def test_the_subset_keeps_lipid_atoms_only_when_asked() -> None:
+    """選択そのものが設定に従うこと（残基ではなく原子番号で確かめる）。"""
+    import numpy as np
+    from openmm import app
+
+    from kagigata.frame.subset import subset_selection
+
+    topology = app.Topology()
+    chain = topology.addChain("A")
+    protein = topology.addResidue("ALA", chain)
+    topology.addAtom("CA", app.element.carbon, protein)
+    lipid = topology.addResidue("POP", chain)
+    topology.addAtom("C1", app.element.carbon, lipid)
+    water = topology.addResidue("HOH", chain)
+    topology.addAtom("O", app.element.oxygen, water)
+
+    default = subset_selection(topology, np.array([], dtype=int))
+    assert list(default) == [0], "既定で脂質か水が入っている"
+
+    with_lipids = subset_selection(topology, np.array([], dtype=int), keep_lipids=True)
+    assert list(with_lipids) == [0, 1], "脂質接触を出す設定で脂質が入っていない"
+
+
+def test_the_disk_estimate_accounts_for_saved_lipids() -> None:
+    """**脂質を保存するなら見積りもそれを含めること。**
+
+    見積りは入力 PDB の重原子から出すが、**入力には膜が無い**（調製で作る）。
+    脂質を保存する設定で見積りを据え置くと、ディスクを使い切る側にずれる
+    （計画が最悪の失敗モードに挙げているもの）。倍率は実測:
+    グリコフォリン A 10.95、GLP-1R 9.57、GIPR 9.71 → 余裕側に 12.0。
+    """
+    from kagigata.runner.plan import LIPID_ATOM_MULTIPLIER, subset_atoms_for
+
+    assert LIPID_ATOM_MULTIPLIER >= 10.95, "実測より小さい倍率はディスクを使い切る側"
+
+    class Row:
+        row_id = "r"
+        pdb_path = DATA / "membrane_dimer.pdb"
+
+    rows = [Row()]
+    plain = subset_atoms_for(rows)["r"]
+    with_lipids = subset_atoms_for(rows, keep_lipids=True)["r"]
+    assert with_lipids > plain * 9, f"脂質の分が見積りに乗っていない: {plain} -> {with_lipids}"
+
+
+def test_the_lipid_chain_becomes_an_interaction_partner_when_asked(tmp_path: Path) -> None:
+    """**退行テスト。脂質を保存しても、相手側に一度も入っていなかった。**
+
+    レビュー指摘 E。受容体の鎖は `prepare_protein` のトポロジから決めるが、
+    膜は `build_system` が**そのあとで**足す。だから脂質の鎖は
+    `protein_chains` に入りようがなく、`exclude_lipid_interactions=false` に
+    しても ProLIF の相手側に一度も入らなかった — 軌道には脂質の座標を残して
+    いるのに、**POP の行が 1 つも出ない**。設定の説明は「脂質接触を出力する」
+    と書いている。
+
+    軌道のトポロジには脂質が残っているので、そこから鎖を見つけて足す。
+    """
+    from kagigata.analysis.molecules import load_templates
+    from kagigata.stages.analyze import TrajectoryInput, _partner_chains
+
+    # 受容体 A、リガンド B、脂質 L の 3 鎖。
+    lines = [
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C",
+        "ATOM      2  CB  ALA A   1       1.530   0.000   0.000  1.00  0.00           C",
+        "TER       3      ALA A   1",
+        "ATOM      4  CA  GLY B   1       0.000   5.000   0.000  1.00  0.00           C",
+        "TER       5      GLY B   1",
+        "ATOM      6  C1  POP L   1       0.000   0.000   8.000  1.00  0.00           C",
+        "ATOM      7  C2  POP L   1       1.530   0.000   8.000  1.00  0.00           C",
+        "TER       8      POP L   1",
+        "END",
+    ]
+    topology = tmp_path / "subset.pdb"
+    topology.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    templates = load_templates(topology)
+    assert templates.lipid_chains() == ("L",), templates.resnames_by_chain
+
+    inputs = TrajectoryInput(
+        run_id="rep0",
+        topology=str(topology),
+        trajectory="x.xtc",
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=True,
+    )
+
+    # 既定（脂質接触を出さない）: 相手は受容体の鎖だけ。
+    default = Config()
+    assert default.membrane.exclude_lipid_interactions is True
+    assert _partner_chains(templates, inputs, default) == ("A",)
+
+    # 脂質接触を出す設定: 脂質の鎖も相手になる。
+    asked = Config.model_validate(
+        {"membrane": {"enabled": True, "exclude_lipid_interactions": False}}
+    )
+    chains = _partner_chains(templates, inputs, asked)
+    assert chains == ("A", "L"), chains
+    # リガンドの鎖は相手に入らない（自分自身との接触を数えてはいけない）。
+    assert "B" not in chains

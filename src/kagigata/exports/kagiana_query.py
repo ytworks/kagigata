@@ -22,21 +22,22 @@ from pathlib import Path
 from typing import Any, Final
 
 from ..files import atomic_write
-from ..io.schema import PHARMACOPHORE_TYPES
 from ..io.versions import ANALYSIS_VERSION
 from .cooccurrence import (
     ATTRIBUTION_FIXED_IN,
     DEFAULT_COORD_TOLERANCE_A,
     _cooccurrence_report,
-    _frames_near,
-    _is_true,
     _records_have_modes,
     _records_have_residue_ids,
-    _row_key,
-    _tolerance_of,
     _version_is_recent,
     cooccurrence_from_records,
 )
+
+# **選び方は `query_points.py` が持つ。** ここは書き出しだけ。
+# `input_atoms_of` と `select_points` は呼び出し側（テストを含む）が
+# この名前で引いているので再輸出する（`__all__` に入れる）。
+from .query_points import input_atoms_of, select_points
+from .support import runs_named
 
 #: kagiana の feature-point CSV の列。
 COLUMNS = ("feature_type", "X", "Y", "Z")
@@ -44,276 +45,6 @@ COLUMNS = ("feature_type", "X", "Y", "Z")
 #: kagiana が読めない種。ハロゲンは fdef に族が無いので寄せ先を使う。
 #: 寄せ方は `pharm/mapping.py` が持つ判断と揃える。
 UNSUPPORTED: dict[str, str] = {}
-
-
-def _rank_of(row: dict[str, Any]) -> int:
-    """`rank` を整数にする。読めないものは末尾へ。
-
-    `run` の経路では int、`report` の経路では CSV 由来の文字列で来る。
-    **どちらでも同じ順序になる必要がある** — 文字列のまま並べると辞書順になり、
-    1〜13 位の表で上位 4 点が 1・10・11・12 位になった（レビュー指摘 [P2]）。
-    """
-    value = row.get("rank")
-    try:
-        return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return 10**9
-
-
-def input_atoms_of(
-    reference_pdb: str,
-) -> dict[tuple[str, int, str], tuple[str, set[str]]] | None:
-    """入力 PDB の `(鎖, 符号付き番号, 挿入コード)` → `(残基名, 原子名の集合)`。
-
-    **残基名まで持つ。** レビュー指摘 [P1]: 原子名だけを見ていたので、旧版の
-    成果物から `R:ASN121 → L:ARG521, NE;NH1` が出た（入力の L:521 は GLU で、
-    その原子は L:ARG521A のもの）。残基名が合わなければ帰属は確定していない。
-
-    読めなければ `None`（照合できない、の意味。空の表と区別する）。
-    """
-    if not reference_pdb:
-        return None
-    try:
-        from ..frame.inputframe import atom_identities_of_pdb
-
-        identities = atom_identities_of_pdb(reference_pdb)
-    except (OSError, ValueError):
-        return None
-    found: dict[tuple[str, int, str], tuple[str, set[str]]] = {}
-    for chain, resseq, icode, resname, name in identities:
-        key = (chain, int(resseq), str(icode))
-        entry = found.setdefault(key, (resname.strip().upper(), set()))
-        entry[1].add(name.strip().upper())
-    return found or None
-
-
-def _is_hydrogen_name(name: str, resname: str) -> bool:
-    """その原子名が水素か。PDB の綴り（`H`, `HA`, `1HB`, `HD21`）で判断する。
-
-    **残基名と同じ綴りは水素にしない。** 単独の金属イオンは原子名が残基名と
-    同じなので（`HG` = 水銀、`HO` = ホルミウム）、そこで取り違えない。
-    """
-    stripped = name.strip().upper().lstrip("0123456789")
-    if not stripped.startswith("H"):
-        return False
-    return name.strip().upper() != resname.strip().upper()
-
-
-def _side_exists_in_input(
-    input_atoms: dict[tuple[str, int, str], tuple[str, set[str]]],
-    chain: Any,
-    resseq: Any,
-    icode: Any,
-    resname: Any,
-    atom_names: Any,
-    *,
-    icode_known: bool = True,
-) -> bool:
-    """片側（受容体またはリガンド）の残基と構成原子が入力 PDB に実在するか。
-
-    照合するのは**行が表示している残基 ID そのもの**で、`icode_known` が偽の
-    ときはさらに「同じ鎖・番号の他の挿入コードでは通らない」ことを要求する。
-
-    レビュー指摘 [P1]: 挿入コードを記録しない旧成果物（解析版 18・フレーム
-    形式 v6）の `L:PHE524, H;N` を空欄として引くと、同名・同構成の `L:524` で
-    照合が通った。点から入力 PDB の N までの距離は、表示した **524 で
-    3.6612 Å**、**524A で 0.0024 Å**（実測）。
-
-    **候補の絞り込みを「表示する ID の照合」の代わりにしてはいけない。**
-    同指摘（続き）: 候補が一意に決まれば通す実装にしたので、入力が
-    `L:GLU521` と `L:ARG521A` のとき、一意に照合できたのは 521A なのに
-    対応表には旧行のまま **`ARG521`** と書いた（入力の 521 は GLU）。
-    一意に決まった ID と表示する ID が**一致する**候補だけを認める。
-    旧成果物の帰属を書き換えて「直した」ように見せることはしない — 束ね方も
-    占有率もその誤った帰属の下で計算されているので、案内するのは再解析である。
-    """
-    try:
-        number = int(str(resseq or "0"))
-    except (TypeError, ValueError):
-        return True  # 番号が無い（低分子側など）。この関数の対象ではない。
-    chain_id = str(chain or "").strip() or "A"
-    wanted_resname = str(resname or "").strip().upper()
-    # **水素は入力 PDB に実在することを要求しない。**
-    #
-    # レビュー指摘 [P1]: `ligand_atom_names=H;N` の全原子名を要求していたので、
-    # 重原子のみの入力 PDB では調製で付けた H が照合を落とし、同じ位置・同じ
-    # 順位（全体 3 位・同種 1 位・GREEN）の有効な Donor が検索から消えた。
-    # 点を定めるのは重原子で（`pharm/mapping.py`）、水素の所属は調製記録と
-    # 結合先で決まる。入力の水素の記載有無で結果を変えてはいけない。
-    names = [
-        name.strip().upper()
-        for name in str(atom_names or "").split(";")
-        if name.strip() and not _is_hydrogen_name(name, wanted_resname)
-    ]
-
-    def matches(key: tuple[str, int, str]) -> bool:
-        entry = input_atoms.get(key)
-        if entry is None:
-            return False  # その残基が入力に無い
-        present_resname, present = entry
-        if wanted_resname and wanted_resname != present_resname:
-            return False  # 残基の種類が違う（`L:521` は GLU、点は ARG と言っている）
-        return all(name in present for name in names)
-
-    # **行が表示している残基でまず照合する。** ここを候補検索に置き換えると、
-    # 別の挿入コードの残基で通ったことを、表示した残基の裏づけにしてしまう。
-    shown = (chain_id, number, str(icode or "").strip())
-    if not matches(shown):
-        return False
-    if icode_known:
-        return True
-    # 挿入コードが不明なら、他の挿入コードでも通る時点で「どちらか決まらない」。
-    return not any(
-        key != shown and key[0] == chain_id and key[1] == number and matches(key)
-        for key in input_atoms
-    )
-
-
-def _atoms_exist_in_input(
-    row: dict[str, Any],
-    input_atoms: dict[tuple[str, int, str], tuple[str, set[str]]] | None,
-    *,
-    icode_trusted: bool = True,
-) -> bool:
-    """その行の**両側の構成原子が入力 PDB に実在する**か。
-
-    レビュー指摘 [P1]: 旧成果物（帰属を直す前の版）から作った対応表の行が
-    `R:LEU113, protein_atoms=CB;CE2` のままだった。入力の LEU113 に CB は
-    あるが **CE2 は隣の TYR113A の原子**である。点を 1 つに減らしても、
-    その由来は確定していない。照合できない行は必須点にも対応表にも出さない。
-
-    `icode_trusted` が偽（帰属を直す前の解析版の成果物）なら、挿入コードの
-    値を信用しない。列が無い記録も同じ扱いにする。
-
-    照合そのものができない（入力 PDB が読めない）ときは True に倒す
-    — 「入力が手元に無い」ことを「原子が存在しない」と同じに扱わない。
-    """
-    if not input_atoms:
-        return True
-    if not _side_exists_in_input(
-        input_atoms,
-        row.get("protein_chain"),
-        row.get("protein_resseq"),
-        row.get("protein_icode"),
-        row.get("protein_resname"),
-        row.get("protein_atoms"),
-        icode_known=icode_trusted and "protein_icode" in row,
-    ):
-        return False
-    # **PPI ではリガンド側も照合する**（リガンド側残基が出ている行だけ）。
-    if str(row.get("ligand_resseq") or "").strip():
-        return _side_exists_in_input(
-            input_atoms,
-            row.get("ligand_chain"),
-            row.get("ligand_resseq"),
-            row.get("ligand_icode"),
-            row.get("ligand_resname"),
-            row.get("ligand_atom_names"),
-            icode_known=icode_trusted and "ligand_icode" in row,
-        )
-    return True
-
-
-def select_points(
-    rows: list[dict[str, Any]],
-    top_k: int,
-    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]
-    | None = None,
-    min_cooccurring_frames: int = 1,
-    input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
-    icode_trusted: bool = True,
-) -> list[dict[str, Any]]:
-    """クエリに出す点を選ぶ。
-
-    選び方は順位順で、**同じリガンドフィーチャから複数の点を出さない**。
-    kagiana は全点一致を要求するので、**1 つの基を 2 箇所に置く条件**を出すと
-    どの分子も満たせない（リガンドは 1 つの基を 2 箇所に置けない）。
-
-    座標が信用できない点（）と、単一点として報告できない点
-    （）も外す。
-    """
-    chosen: list[dict[str, Any]] = []
-    seen_features: set[Any] = set()
-    # 既に選んだ点が**すべて同時に**成立していたフレームの集合。
-    shared: set[tuple[str, int]] | None = None
-    # **順位は数値で並べる。** `report --query` は CSV から読み直すので
-    # `rank` が文字列になり、辞書順だと 1, 10, 11, 12 が上位に来る
-    # （実測: 1〜13 位の表を再出力すると上位 4 点が 1・10・11・12 位になった。
-    # レビュー指摘 [P2]）。
-    for row in sorted(rows, key=_rank_of):
-        if row.get("x") in ("", None):
-            continue
-        if str(row.get("pharmacophore_type", "")) not in PHARMACOPHORE_TYPES:
-            continue
-        # **fdef の定義から出せなかった点は出さない。**
-        #
-        # レビュー指摘 [P1]: 出せないときは接触原子の重心に落ちるのに、族名は
-        # 対応表のまま出ていた。実測 — フェノキシドには `BaseFeatures.fdef` の
-        # `NegIonizable` が 0 件。kagiana は同じ fdef で候補分子のフィーチャを
-        # 探すので、**その族が無い化学には原理的に当たらない点**を必須条件に
-        # していた。接触は CSV に残す（実在する観測である）。ここで外すのは
-        # 検索用の点だけ。
-        if not _is_true(row.get("point_from_fdef")):
-            continue
-        # **座標が信用できない点は出さない。**
-        #
-        # `frame_verdict == RED` は参照座標系への重ね合わせが 2 Å 以上ずれて
-        # いるという判定で、そのとき出力列の座標は信用しないと決めてある
-        # （`docs/protocol.md`）。信用しない座標を**必須条件**として出すのは
-        # 筋が通らない。`localized=False` は雲が単一点として報告できない
-        # （多峰）という意味なので、こちらも 1 点では表せない。
-        # **入力 PDB の残基に帰属できない点は出さない。**
-        #
-        # レビュー指摘 [P1]: 旧軌道で復元が「曖昧」として対応を外した原子に
-        # 部分集合トポロジのラベルを付けたまま、第 3 必須点として
-        # `LEU505.L:backbone`（入力に存在しない残基）を出していた。
-        if "identity_unresolved" in str(row.get("flags") or ""):
-            continue
-        # **構成原子が入力 PDB に実在すること。** 旧成果物の誤統合を弾く。
-        if not _atoms_exist_in_input(row, input_atoms, icode_trusted=icode_trusted):
-            continue
-        if str(row.get("frame_verdict", "")).upper() == "RED":
-            continue
-        if str(row.get("localized", "")).strip().lower() in ("false", "0", "no"):
-            continue
-        # **同じリガンドフィーチャから 2 点出さない。**
-        #
-        # レビュー指摘: 同一モード内でも点は共起しなければならない。kagiana は
-        # 全点一致を要求するので、**1 つの基を 2 箇所に置く条件**を出すと、
-        # どの分子も満たせない。以前は (残基, フィーチャ) の組で見ていたので、
-        # 同じフィーチャが別の残基と組んだ 2 点が両方入れた — 時間的に交互に
-        # 起きている接触でも、クエリでは同時に要求される。
-        #
-        # フィーチャ ID が空のときは「同じ基」と断定できないので、
-        # (残基, フィーチャ) の組で見る従来の判定に落ちる。**空を全部同じ基と
-        # 見なして 1 点に潰すほうが危ない**（出せる点を黙って捨てる）。
-        feature = str(row.get("ligand_feature_id") or "")
-        key: Any = feature if feature else (row.get("protein_resseq"), feature)
-        if key in seen_features:
-            continue
-        # **既に選んだ全ての点と同時に成立したフレームがあること。**
-        if cooccurrence is not None:
-            entries = cooccurrence.get(_row_key(row))
-            if entries is None:
-                continue  # 記録に無い点は共起を確かめられないので出さない
-            # **その座標の許容幅の中で**成立していたフレームだけを数える
-            # （別のサブサイトのフレームを混ぜない。レビュー指摘 [P1]）。
-            try:
-                centre = (float(row["x"]), float(row["y"]), float(row["z"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-            tolerance = _tolerance_of(row)
-            frames = _frames_near(entries, centre, tolerance)
-            if not frames:
-                continue  # その座標では一度も成立していない
-            if shared is not None and len(shared & frames) < min_cooccurring_frames:
-                continue
-            shared = frames if shared is None else (shared & frames)
-        seen_features.add(key)
-        chosen.append(row)
-        if len(chosen) >= top_k:
-            break
-    return chosen
 
 
 #: 検索点から**元の接触**へ戻るための対応表の列。
@@ -346,6 +77,12 @@ MAP_COLUMNS: Final[tuple[str, ...]] = (
     # 対応表から区別できるようにする（レビュー指摘 [P1]）。
     "ligand_icode",
     "ligand_resname",
+    # **座標系の信用度を点ごとに出す**（オーナー判断 2026-12-01）。
+    # `frame_verdict` で点を落とすのをやめたので、代わりにここで名指しする。
+    # RED は「参照座標系への重ね合わせが 2 Å 以上ずれている」という意味で、
+    # 点は出るが座標はその分だけ疑わしい。
+    "local_frame_rmsd",
+    "frame_verdict",
 )
 
 #: 対応表の名前の先頭。**検索 CSV と同じ名前で始めない。**
@@ -377,15 +114,24 @@ def write_query(
     | None = None,
     input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
     icode_trusted: bool = True,
+    report: dict[str, Any] | None = None,
 ) -> tuple[Path, int]:
     """クエリ CSV と**対応表**を書く。返すのは (パス, 書いた点の数)。
 
     対応表（`<名前>_map.csv`）は検索点から元の接触へ戻るためのもの。
     4 列の検索 CSV は kagiana の既存形式なので変えない。
+
+    `report` を渡すと `select_points` の内訳（何点が条件を満たし、どの理由で
+    何点落ちたか）が書き戻る。呼び出し側はそれを `points_note` に出す。
     """
     target = Path(path)
     chosen = select_points(
-        rows, top_k, cooccurrence, input_atoms=input_atoms, icode_trusted=icode_trusted
+        rows,
+        top_k,
+        cooccurrence,
+        input_atoms=input_atoms,
+        icode_trusted=icode_trusted,
+        report=report,
     )
     with atomic_write(target, newline="") as handle:
         writer = csv.writer(handle)
@@ -416,9 +162,10 @@ def write_query(
     return target, len(chosen)
 
 
-#: `ATTRIBUTION_FIXED_IN` と `cooccurrence_from_records` は `cooccurrence.py`
-#: からの**再輸出**。`__all__` に入れないと ruff が未使用 import として削り、
-#: ここから引いている呼び出し側（テストを含む）が ImportError になる。
+#: `ATTRIBUTION_FIXED_IN` と `cooccurrence_from_records` は `cooccurrence.py`、
+#: `input_atoms_of` と `select_points` は `query_points.py` からの**再輸出**。
+#: `__all__` に入れないと ruff が未使用 import として削り、ここから引いている
+#: 呼び出し側（テストを含む）が ImportError になる。
 __all__ = [
     "ATTRIBUTION_FIXED_IN",
     "COLUMNS",
@@ -427,10 +174,238 @@ __all__ = [
     "MAP_PREFIX",
     "QUERY_PREFIX",
     "cooccurrence_from_records",
+    "input_atoms_of",
     "map_path_for",
     "select_points",
     "write_query",
 ]
+
+
+def _empty_reason(*, unverifiable_old: bool, recent: bool) -> str:
+    """1 点も出せなかったときの理由と次の操作。
+
+    入力 PDB に無い原子を指す行しか残らなければ、そのまま出すより
+    「再解析が要る」と言う。
+    """
+    if unverifiable_old:
+        return (
+            "帰属を直す前の解析版の成果物で、入力 PDB も読めないので点の由来を"
+            "確定できない。入力 PDB を元の場所に戻すか、"
+            "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
+        )
+    if not recent:
+        # **旧成果物では挿入コードが記録されていない。** 同じ鎖・番号に同名の
+        # 候補が複数あると、どちらに帰属するか確定できない（レビュー指摘 [P1]:
+        # 旧版の `L:PHE524, H;N` は入力の 524 と 524A のどちらとも照合が通る）。
+        return (
+            "帰属を直す前の解析版の成果物なので、挿入コードの違う同名残基"
+            "（例 524 と 524A）のどちらに帰属するかを確定できない。"
+            "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
+        )
+    return (
+        "入力 PDB の残基・原子に帰属できる点が無い。"
+        "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
+    )
+
+
+def _points_note(selection: dict[str, Any], *, top_k: int, empty_reason: str) -> str:
+    """選択の内訳を 1 行にする。
+
+    **残した数だけを出すのをやめる**（オーナーの要求仕様 2026-12-01）。
+    `n_points` は残した数なので、それだけでは「出せる点が他に無かったのか、
+    上限で切ったのか」が区別できない。満たした数・出した数・上限・落とした
+    内訳を並べる。
+    """
+    parts: list[str] = []
+    if empty_reason:
+        parts.append(empty_reason)
+    if selection:
+        parts.append(
+            f"行 {selection.get('n_rows', 0)} のうち形式を満たす点 "
+            f"{selection.get('n_usable', 0)}、出した点 {selection.get('n_written', 0)}"
+            f"（上限 {top_k}）"
+        )
+        rejected = selection.get("rejected") or {}
+        if rejected:
+            detail = "、".join(
+                f"{name} {count}"
+                for name, count in sorted(rejected.items(), key=lambda item: (-item[1], item[0]))
+            )
+            parts.append(f"落とした内訳: {detail}")
+        if selection.get("relaxed"):
+            parts.append(str(selection["relaxed"]))
+    return "。".join(parts)
+
+
+def _verification_of(
+    cooccurrence: Any, selection: dict[str, Any]
+) -> tuple[bool, list[str], dict[str, list[str]]]:
+    """**書き出した点を照合できたか**、記録に無かった点、所属が矛盾した run。
+
+    レビュー指摘: 判定が「共起の表を作れたか」だけだったので、
+    **選んだ点の記録が無くても `cooccurrence_verified=true`** になっていた。
+    実測 — 3 点のうち 1 点の記録を抜くと
+
+        cooccurrence_verified: true
+        cooccurrence.n_frames_all_points: 0
+        cooccurrence_note: （空）
+
+    になり、「照合して、一度も同時に成立しなかった」場合と**出力が同じ形**に
+    なる。前者は「確かめた結果」、後者は「確かめられていない」で、クエリを
+    読む側の判断が変わる。`select_points` 自身は
+    `verified=False, reason="記録に無い点がある", missing=[…]` と正しく
+    返していたので、その判定を使う。
+    """
+    if cooccurrence is None:
+        return False, [], {}
+    support = selection.get("cooccurrence_support") or {}
+    missing = [str(name) for name in (support.get("missing") or ())]
+    conflicts = {
+        str(run): [str(mode) for mode in modes]
+        for run, modes in (support.get("conflicting_runs") or {}).items()
+    }
+    return bool(support.get("verified")), missing, conflicts
+
+
+def _cooccurrence_note(
+    *,
+    verified: bool,
+    has_table: bool,
+    missing: list[str],
+    conflicts: dict[str, list[str]] | None = None,
+) -> str:
+    """共起を確かめられなかったときに、**何が足りないか**を言う。
+
+    以前の文は「必須点は 1 点に留める」と書いていたが、**点は順位どおりに
+    上位 K 点出すようになっている**（オーナー判断 2026-12-01、共起は診断）。
+    文だけが古い状態で残っていた（レビュー指摘）。
+    """
+    if verified:
+        return ""
+    if not has_table:
+        return (
+            "フレーム記録が結合モードか残基の挿入コードを持たない、"
+            "または成果物が帰属を直す前の解析版なので、"
+            "点が同時に成立していたかを確かめられない。"
+            "点は順位どおりに出しているが、kagiana は全点一致を要求するので"
+            "同時に成立しない点が含まれているかもしれない。"
+            "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
+        )
+    parts: list[str] = []
+    if missing:
+        named = "、".join(missing)
+        parts.append(
+            f"書き出した点を支持する接触のうち {len(missing)} 件がフレーム記録に"
+            f"無いので、同時に成立していたかを確かめられない（{named}）"
+        )
+    # **所属の矛盾は「記録に無い」とは別の理由。** レビュー指摘 [P3]: 同じ列に
+    # 入れていたので、12 フレームが揃っている 2 接触を「フレーム記録に無い」と
+    # 説明した。run 名と、その run に付いていた**両方のポーズ名**を言う。
+    #
+    # **「フレームが欠けているのではない」とは書かない**（レビュー指摘 [P3]
+    # 2 巡目）。矛盾と実際の欠損は同じ run に同時に起こり得るので、断定すると
+    # 嘘になる。欠損があれば上の `missing` が別に名指しする。
+    for run, modes in (conflicts or {}).items():
+        parts.append(
+            f"run `{run}` の記録に結合モードが 2 つ以上付いている"
+            f"（{'、'.join(modes)}）ので、どのポーズの記録か決まらない"
+        )
+    if not parts:
+        parts.append("書き出した点の照合ができなかった（名前が取れない接触）")
+    return (
+        "。".join(parts)
+        + "。**「確かめて 0 フレームだった」ではない**ので、共起の数は空にしてある。"
+        "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
+    )
+
+
+#: 共起の報告のうち、**照合できたときだけ意味がある**値。
+#:
+#: `n_frames_any_point` も入る（レビュー指摘 [P3]）。支持接触の記録が欠けると
+#: **その接触が支持したフレームを数えられない**ので、残った値は下限にしかならない。
+#: 実測 — フレーム 0 で Tyr109、フレーム 1 で Phe110 が同じ環を支持する入力で
+#: Phe110 の記録だけを抜くと、共起数は正しく `null` なのに
+#: `n_frames_any_point` は 1 と出た（完全な記録では 2）。
+#:
+#: `n_frames_analysed` は入らない。**記録全体から数える分母**なので、1 つの接触の
+#: 記録が欠けても変わらない（上の例では 2 のまま正しい）。
+_COUNTED_KEYS = (
+    "n_frames_all_points",
+    "n_frames_any_point",
+    "fraction_of_analysed",
+    "fraction_of_frames_with_any_point",
+)
+
+
+def _report_with_missing(
+    report: dict[str, Any], missing: list[str], missing_runs: list[str]
+) -> dict[str, Any]:
+    """共起の報告に、**記録が欠けた (接触, run)** を添え、数えられない値を空にする。
+
+    記録に無い接触は空集合として扱われるので、そのままでは **0 が「照合して
+    一度も同時に成立しなかった」に見える**（レビュー指摘 [P2]: `verified=true`・
+    `n_frames_all_points=0` を同時に返していた）。**数えられないものは空にする** —
+    占有率の CI を出せないときに列を空にするのと同じ扱いである。
+
+    **空にするのは影響した run だけ。** 記録が完全な run の数は測れているので
+    捨てない（オーナーの要求仕様）。どの run が影響したか分からないとき
+    （`occupancy_per_run` を持たない旧成果物）は全 run を空にする。
+    """
+    # **理由が「欠落」でなくても空にする。** 所属の矛盾（`missing_runs` にだけ
+    # 現れる）でも照合できていないので、数は確定値にしてはいけない
+    # （レビュー指摘 [P3]: 矛盾だけのときに数がそのまま出ていた）。
+    if not missing and not missing_runs:
+        return report
+    blanked = {**report, "verified": False}
+    if missing:
+        blanked["missing_points"] = list(missing)
+    for key in _COUNTED_KEYS:
+        if key in blanked:
+            blanked[key] = None
+    # 空文字が混ざっていたら「どの run か分からない」なので全 run を空にする。
+    affected = {run for run in missing_runs if run}
+    blank_all = not affected or any(not run for run in missing_runs)
+    blanked["per_run"] = {
+        run: {
+            name: (None if (blank_all or run in affected) and name in _COUNTED_KEYS else value)
+            for name, value in entry.items()
+        }
+        for run, entry in (report.get("per_run") or {}).items()
+    }
+    blanked["n_runs_supporting"] = None
+    return blanked
+
+
+def _declared_for(
+    mode: str,
+    rows: list[dict[str, Any]],
+    frames_by_mode: dict[str, dict[str, int]] | None,
+    frames_by_run: dict[str, int] | None,
+) -> dict[str, int] | None:
+    """そのポーズの**解析フレーム数の宣言**（run → フレーム数）。
+
+    1. 解析側／新形式の網羅性の記録がポーズごとに宣言していれば、それを使う。
+    2. 無ければ、**そのポーズの行が名指す run**（`occupancy_per_run`）に
+       全 run の宣言を当てる。
+
+    2 が要るのは、旧形式（`runs_by_mode` を持たない）の成果物でも**分母を
+    失わない**ため。レビュー指摘 [P2]: 所属が復元できない run を宣言から
+    落としていたので、後段が残った記録から分母を作り直し、**誤った値を検証済み**
+    と報告した（記録を丸ごと欠損させた対照では `n_frames_analysed` が 0 に
+    なった）。行は記録が欠けても残るので、**所属は行から分かる**。
+    """
+    declared = (frames_by_mode or {}).get(mode)
+    if declared:
+        return dict(declared)
+    if not frames_by_run:
+        return None
+    named: set[str] = set()
+    for row in rows:
+        # **占有率 0 の run も名前は挙がる。** 接触が 0 回だった正常なレプリカを
+        # 分母から落としてはいけない（レビュー指摘 [P1]）。
+        named |= runs_named(row)
+    found = {run: count for run, count in frames_by_run.items() if run in named}
+    return found or None
 
 
 def write_queries_per_mode(
@@ -442,6 +417,8 @@ def write_queries_per_mode(
     #: 成果物の解析版（出力 CSV のヘッダから）。空ならいまの版とみなす。
     #: **帰属を直した版より古い成果物からは検証済みの必須点を作らない。**
     analysis_version: str = "",
+    frames_by_mode: dict[str, dict[str, int]] | None = None,
+    frames_by_run: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """**結合モードごとに** kagiana のクエリを出す。
 
@@ -482,8 +459,21 @@ def write_queries_per_mode(
             # 帰属そのものが誤っている。レビュー指摘 [P1]）。
             and _version_is_recent(analysis_version or str(ANALYSIS_VERSION))
         ):
-            cooccurrence = cooccurrence_from_records(records, f"pose_{pose_index}")
-        verified = cooccurrence is not None
+            cooccurrence = cooccurrence_from_records(
+                records,
+                f"pose_{pose_index}",
+                # **照合の基準は照合対象から作らない**（レビュー指摘 [P2]）。
+                # 解析時は解析側の宣言、再出力時は同梱の
+                # `frames_coverage.json`。無ければ記録から数えるしかない。
+                #
+                # **そのポーズの run だけ**を渡す。全 run を渡すと別ポーズの
+                # run が 0/12 として分母に入る（各 12/12 が 12/24 になった）。
+                frames_by_run=_declared_for(
+                    f"pose_{pose_index}", rows, frames_by_mode, frames_by_run
+                ),
+            )
+        # `verified` は書き出した点を照合したあとに決める（`_verification_of`）。
+        # **表が作れたことと、選んだ点を照合できたことは別である。**
         # **共起を確かめられないなら、複数の必須点を出さない。**
         #
         # レビュー指摘 [P1]: 旧形式（ポーズ列や挿入コード列が無い記録）でも
@@ -500,15 +490,33 @@ def write_queries_per_mode(
         # 誤っているので、照合できないなら候補を確定できない。
         recent = _version_is_recent(analysis_version or str(ANALYSIS_VERSION))
         unverifiable_old = not recent and input_atoms is None
+        # **何点が条件を満たし、何点落ちたかを受け取る。** 残した数だけでは
+        # 「出せる点が他に無かったのか、上限で切ったのか」が区別できない。
+        selection: dict[str, Any] = {}
         path, n_points = write_query(
             directory / name,
             [] if unverifiable_old else rows,
-            top_k=top_k if verified else 1,
+            top_k=top_k,
             cooccurrence=cooccurrence,
             input_atoms=input_atoms,
             # **帰属を直す前の版の挿入コードは信用しない**（レビュー指摘 [P1]）。
             icode_trusted=recent,
+            report=selection,
         )
+        # **選んだ点を照合できたかで判定する**（レビュー指摘）。
+        verified, missing, conflicts = _verification_of(cooccurrence, selection)
+        # **選び直さない。** 公開レポートは**書き出したその点とフレーム集合**を
+        # 使う（`write_query` に渡した `selection` から引く）。
+        #
+        # レビュー指摘 [P2]: ここで `select_points` を呼び直し、共起も全行から
+        # 数え直していたので、選点が除外した行（`identity_unresolved` など）で
+        # 点が支持され、選点の診断が「共起 0 回」なのに公開レポートが同じ 2 点を
+        # 「確認済み・共起 1 回」と報告した。**計算する場所を 1 つにする** —
+        # 選び方を変えたときにレポートと CSV がずれる経路自体を無くす。
+        support = selection.get("cooccurrence_support") or {}
+        chosen_points = list(selection.get("chosen") or [])
+        # `frames_per_point` は `chosen` と同じ順（同じループで積む）。
+        frames_per_point = support.get("frames_per_point")
         written.append(
             {
                 "path": str(path),
@@ -521,69 +529,45 @@ def write_queries_per_mode(
                 # **共起を確かめたかを明示する。** 確かめていないクエリを
                 # 確かめたものと同じに扱えない（レビュー指摘 [P1]）。
                 "cooccurrence_verified": verified,
-                # **0 点の理由を言う。** 入力 PDB に無い原子を指す行しか
-                # 残らなければ、そのまま出すより「再解析が要る」と言う。
-                "points_note": (
-                    ""
-                    if n_points
-                    else (
-                        (
-                            "帰属を直す前の解析版の成果物で、入力 PDB も読めないので"
-                            "点の由来を確定できない。入力 PDB を元の場所に戻すか、"
-                            "`kagigata analyze --output <dir> --reanalyze` で"
-                            "記録を作り直すこと"
-                        )
-                        if unverifiable_old
-                        else (
-                            # **旧成果物では挿入コードが記録されていない。**
-                            # 同じ鎖・番号に同名の候補が複数あると、どちらに
-                            # 帰属するか確定できない（レビュー指摘 [P1]:
-                            # 旧版の `L:PHE524, H;N` は入力の 524 と 524A の
-                            # どちらとも照合が通る）。
-                            "帰属を直す前の解析版の成果物なので、挿入コードの違う"
-                            "同名残基（例 524 と 524A）のどちらに帰属するかを"
-                            "確定できない。"
-                            "`kagigata analyze --output <dir> --reanalyze` で"
-                            "記録を作り直すこと"
-                        )
-                        if not recent
-                        else (
-                            "入力 PDB の残基・原子に帰属できる点が無い。"
-                            "`kagigata analyze --output <dir> --reanalyze` で"
-                            "記録を作り直すこと"
-                        )
-                    )
+                # **残した数だけでなく、落とした数と理由も言う。**
+                # 0 点のときは「再解析が要る」まで言う（`_empty_reason`）。
+                "points_note": _points_note(
+                    selection,
+                    top_k=top_k,
+                    empty_reason=(
+                        ""
+                        if n_points
+                        else _empty_reason(unverifiable_old=unverifiable_old, recent=recent)
+                    ),
                 ),
-                # 未検証のときは**何が足りないか**を言う（黙って 1 点にしない）。
-                "cooccurrence_note": (
-                    ""
-                    if verified
-                    else (
-                        "フレーム記録が結合モードか残基の挿入コードを持たない、"
-                        "または成果物が帰属を直す前の解析版なので、"
-                        "点が同時に成立していたかを確かめられない。必須点は 1 点に"
-                        "留める。複数点のクエリには "
-                        "`kagigata analyze --output <dir> --reanalyze` で記録を"
-                        "作り直すこと"
-                    )
+                # 未検証のときは**何が足りないか**を言う。
+                "cooccurrence_note": _cooccurrence_note(
+                    verified=verified,
+                    has_table=cooccurrence is not None,
+                    missing=missing,
+                    conflicts=conflicts,
                 ),
                 # **どれだけ共起したかも出す。** レビュー指摘: 同時出現が
                 # 1/1,000 でも 500/1,000 でも同じ「2 必須点・確認済み」に
                 # 見えていた。希少な配座と繰り返し出た配座を区別できるように、
                 # 組み合わせの run 別共起率と支持する独立 run 数を併記する。
-                "cooccurrence": _cooccurrence_report(
-                    cooccurrence,
-                    select_points(
-                        rows,
-                        top_k,
+                #
+                # **表が作れたなら、点の 1 つが記録に無くても数は出す。**
+                # 測れた分を捨てない（オーナーの要求仕様）。記録に無かった点は
+                # `missing_points` に名前で出すので、「照合して 0 フレーム」と
+                # 「照合できていない」を機械が区別できる。
+                "cooccurrence": _report_with_missing(
+                    # **解析したフレームは `Occupancy` が持っている**ので、
+                    # 記録とポーズをもう一度渡さない（数え直す経路を無くす）。
+                    _cooccurrence_report(
                         cooccurrence,
-                        input_atoms=input_atoms,
-                        icode_trusted=recent,
+                        chosen_points,
+                        frames_per_point=frames_per_point,
                     ),
-                    records,
-                    f"pose_{pose_index}",
+                    missing,
+                    [str(run) for run in (support.get("missing_runs") or ())],
                 )
-                if verified
+                if cooccurrence is not None
                 else None,
             }
         )

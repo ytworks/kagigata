@@ -152,11 +152,51 @@ def _chosen_feature(
     族名を返さないことで `point_from_fdef` が偽になり**検索用の必須点から
     外れる**。識別子側は観測原子名に落ちるので、こちらも原子順に依らない。
     """
+    found = _chosen_features(observation, features_by_atom, family, match_observed_set)
+    # **1 つに決まるときだけ返す。** 複数に分かれる観測（二座配位）は
+    # `_chosen_features` で扱う。ここで片方を選んではいけない。
+    return found[0] if len(found) == 1 else None
+
+
+def _chosen_features(
+    observation: Observation,
+    features_by_atom: dict[int, dict[str, FdefCandidates]],
+    family: str,
+    match_observed_set: bool = False,
+) -> tuple[tuple[FdefFeature, str], ...]:
+    """観測に対応する fdef フィーチャ**すべて**と、その族。無ければ空。
+
+    `_chosen_feature` との違いは、**1 つの観測が同時に複数のフィーチャを決める
+    ことがある**点を扱うこと。カルボキシラートの二座配位がそれで、ProLIF は
+    2 つの酸素を 1 つの観測で返す。
+
+    ## なぜ「決まらない」で済ませてはいけなかったか（実測）
+
+    同点が 2 件のとき `_chosen_feature` は None を返し、呼び出し側は
+    **接触原子の重心**に落ちていた。中性酢酸（`CC(=O)O`、O–O 間 2.297 Å）で
+    両方の酸素に H 結合を受ける軌道 100 フレームを流すと、出力は
+
+        Acceptor 1 行・占有率 1.0・`localized=true`・サブサイト 0/1
+        中心は**各酸素から 1.1485 Å** = 2 つの酸素の中点
+
+    になった。**そこには一度も原子が無い。** `stats/cluster.py` の冒頭が
+    「多峰の雲を平均するのが本プロダクトで単独で最も危険な失敗」と書いて
+    避けようとしているものを、点を作る段で先に作っていた。
+
+    ## 同点を 2 つに分ける条件
+
+    候補の原子集合が**互いに素**で、かつそれぞれが観測原子を含むとき、観測は
+    **どちらのフィーチャも独立に決めている**ので両方返す。サブサイトの機構が
+    実在の 2 点に分ける（検証済み: 交互接触の酢酸は各酸素の上に 2 行出る）。
+
+    集合が**重なる**ときは今までどおり何も返さない。デカリンの縮環炭素への
+    疎水接触がそれで、6 員環 2 つが接触炭素を共有しており、観測は
+    「この炭素が接触した」しか言っていない。どちらかを選べば、同じだけ
+    支持される点から 2.4 Å 離れた必須条件を主張することになる。
+    """
     wanted = GEOMETRY_FAMILIES.get(family, (family,)) if family else ()
     observed = {int(index) for index in observation.ligand_atoms}
     for name in wanted:
-        # 候補は観測原子すべてから集め、**集め方の順序が結果に出ないように**
-        # `(原子集合, 重み)` で重複を除く。
         pool: dict[FdefFeature, None] = {}
         for index in observation.ligand_atoms:
             for candidate in (features_by_atom.get(int(index)) or {}).get(name, ()):
@@ -172,11 +212,27 @@ def _chosen_feature(
             ]
             top = max(score for score, _ in scored)
             best = [candidate for score, candidate in scored if score == top]
-        if len(best) != 1:
-            # 0 件 = その族に合うフィーチャが無い。2 件以上 = **観測が決めない**。
-            return None
-        return best[0], name
-    return None
+        if len(best) == 1:
+            return ((best[0], name),)
+        if len(best) > 1 and _independently_determined(best, observed):
+            return tuple((candidate, name) for candidate in best)
+        return ()
+    return ()
+
+
+def _independently_determined(candidates: list[FdefFeature], observed: set[int]) -> bool:
+    """同点の候補が、互いに素でそれぞれ観測原子を含むか。
+
+    真なら観測は各フィーチャを独立に決めている（二座配位）。偽なら候補が
+    原子を共有しており、どれがファーマコフォアかを観測は決めていない（縮環）。
+    """
+    seen: set[int] = set()
+    for atoms, _weights in candidates:
+        current = {int(index) for index in atoms}
+        if not current or seen & current or not (current & observed):
+            return False
+        seen |= current
+    return True
 
 
 def _fdef_point(
@@ -212,14 +268,43 @@ def _fdef_point(
     残り（呼び出し側が接触原子の重心に落とす）、族名を返さないことで
     検索用の必須点からは外れる。
     """
-    found = _chosen_feature(observation, features_by_atom, family, match_observed_set)
-    if found is None:
+    found = _fdef_points(coordinates, observation, features_by_atom, family, match_observed_set)
+    if len(found) != 1:
         return None
-    (atoms, weights), chosen_family = found
-    if not atoms or len(atoms) != len(weights):
-        return None
-    points = np.asarray(coordinates, dtype=float)[list(atoms)]
-    return np.asarray(weights, dtype=float) @ points, chosen_family
+    point, chosen_family, _atoms = found[0]
+    return point, chosen_family
+
+
+def _fdef_points(
+    coordinates: np.ndarray,
+    observation: Observation,
+    features_by_atom: dict[int, dict[str, FdefCandidates]],
+    family: str,
+    match_observed_set: bool = False,
+) -> tuple[tuple[np.ndarray, str, tuple[int, ...]], ...]:
+    """fdef のフィーチャから点を出す（複数のことがある）。
+
+    返すのは `(点, 族名, その点を決めた原子集合)` の並び。原子集合を返すのは、
+    **同じフレーム・同じフィーチャの点を 1 回しか数えないため**である
+    （ProLIF は 1 つのフィーチャに対してタンパク質側の原子対ごとに観測を返す。
+    実測 — barnase の Trp44 の疎水接触は 1 フレームに最大 12 件あり、
+    すべて同じ `LumpedHydrophobe` の同じ重心を指していた）。
+    """
+    out: list[tuple[np.ndarray, str, tuple[int, ...]]] = []
+    for (atoms, weights), chosen_family in _chosen_features(
+        observation, features_by_atom, family, match_observed_set
+    ):
+        if not atoms or len(atoms) != len(weights):
+            continue
+        points = np.asarray(coordinates, dtype=float)[list(atoms)]
+        out.append(
+            (
+                np.asarray(weights, dtype=float) @ points,
+                chosen_family,
+                tuple(int(index) for index in atoms),
+            )
+        )
+    return tuple(out)
 
 
 def _family_present(
@@ -301,18 +386,69 @@ def _point_for(
         )
         if found is not None:
             return found
-    definitional = False
+    fallback = _contact_centroid(coordinates, observation, is_hydrogen, rule)
+    return None if fallback is None else (fallback, "")
+
+
+def _contact_centroid(
+    coordinates: np.ndarray,
+    observation: Observation,
+    is_hydrogen: np.ndarray,
+    rule: PointRule,
+) -> np.ndarray | None:
+    """fdef で決まらなかったときの落としどころ: **接触原子の重心**。
+
+    族名は付けない（`point_from_fdef` が偽になり、検索用の必須点から外れる）。
+    接触は実在するので記録は残す。
+    """
     try:
-        return (
-            point_from_atoms(
-                coordinates,
-                observation.ligand_atoms,
-                rule,
-                is_hydrogen=is_hydrogen,
-                feature_indices=observation.ligand_atoms,
-            ),
-            family if definitional else "",
+        return point_from_atoms(
+            coordinates,
+            observation.ligand_atoms,
+            rule,
+            is_hydrogen=is_hydrogen,
+            feature_indices=observation.ligand_atoms,
         )
     except ValueError:
         # 原子が足りないなどで点が作れない。黙って誤った点を作らない。
         return None
+
+
+def _points_for(
+    rule: PointRule,
+    coordinates: np.ndarray,
+    observation: Observation,
+    is_hydrogen: np.ndarray,
+    features_by_atom: dict[int, dict[str, FdefCandidates]] | None = None,
+    family: str = "",
+) -> tuple[tuple[np.ndarray, str, tuple[int, ...]], ...]:
+    """1 フレームぶんの点**すべて**と族名と、その点を決めた原子集合。
+
+    `_point_for` と違い、**1 つの観測が複数の点を決めることを扱う**（カルボ
+    キシラートの二座配位）。束ねる側はこちらを使う。`_point_for` は「1 点に
+    決まるとき」の問いなので、決まらなければ接触原子の重心に落ちる — その
+    重心が**どの原子の上にも無い座標**になるのが F2 の不具合だった
+    （`_chosen_features` に実測）。
+
+    原子集合を返すのは、**同じフレーム・同じフィーチャを 1 回しか数えない**
+    ため（`_fdef_points` に実測）。
+    """
+    if features_by_atom and rule in (
+        PointRule.FEATURE_CENTROID,
+        PointRule.GROUP_CENTROID,
+        PointRule.HEAVY_ATOM,
+        PointRule.RING_CENTROID,
+    ):
+        found = _fdef_points(
+            coordinates,
+            observation,
+            features_by_atom,
+            family,
+            match_observed_set=rule is PointRule.RING_CENTROID,
+        )
+        if found:
+            return found
+    fallback = _contact_centroid(coordinates, observation, is_hydrogen, rule)
+    if fallback is None:
+        return ()
+    return ((fallback, "", tuple(int(index) for index in observation.ligand_atoms)),)

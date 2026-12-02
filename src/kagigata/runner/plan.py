@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final
 
 from ..config.schema import Config
 from ..errors import UsageError
@@ -103,9 +103,16 @@ TIME_SLICED_AGGREGATE_FACTOR = 0.67
 #: 2 系でほぼ一致したので、原子数とフレーム数に比例すると見てよい。
 BYTES_PER_ATOM_FRAME = 3.9
 
-#: 軌道に残す部分集合の原子数の仮定（リガンド＋ポケット 10 Å 以内の残基全体）。
-#: 実走で 985〜1,285 原子だったので、余裕側に取る。
-ASSUMED_SUBSET_ATOMS = 1400
+#: 入力の重原子 1 個あたり、水素を補ったあとの原子数の目安。
+#: タンパク質は重原子とほぼ同数の水素を持つ（クランビン 46 残基で重原子 327 ＋
+#: 水素 325）。**軌道にはタンパク質とリガンドを全部残す**ので、部分集合の原子数は
+#: 入力の重原子数からこの比で見積もる。
+ATOMS_PER_INPUT_HEAVY_ATOM = 2.1
+
+#: 入力から原子数が読めないときの部分集合の原子数（余裕側）。**この数字は
+#: 拒否ゲートに効く**ので、小さく出してはいけない（過小だと、受け付けた
+#: バッチが書いている最中にディスクを使い切る）。
+FALLBACK_SUBSET_ATOMS = 12000
 
 #: 1 run あたりの軌道以外の見積り（GB）。**実測。**
 #:
@@ -266,7 +273,49 @@ def check_no_override_conflict(
         )
 
 
-def disk_gb_for(jobs: list[MDJobPlan], config: Config) -> float:
+#: 脂質も保存するときに軌道が何倍になるか。**実測**（`addMembrane` が置く脂質の
+#: 原子数 ÷ タンパク質とリガンドの原子数）:
+#:
+#:     グリコフォリン A   脂質 14,472 / 溶質 1,322  = 10.95
+#:     GLP-1R            脂質 64,320 / 溶質 6,723  =  9.57
+#:     GIPR              脂質 64,588 / 溶質 6,653  =  9.71
+#:
+#: 余裕側に倒して一番大きい値を採る（この数字は拒否ゲートに効くので、
+#: 小さく出すほうが危ない）。入力 PDB には膜が無く、脂質の数は調製で決まるので
+#: **事前には数えられない**。
+LIPID_ATOM_MULTIPLIER: Final = 12.0
+
+
+def subset_atoms_for(rows: list[Any], *, keep_lipids: bool = False) -> dict[str, int]:
+    """行ごとの部分集合の原子数の見積り。**軌道にはタンパク質とリガンドを全部残す。**
+
+    入力 PDB の重原子（水・脂質を除く）から出す。読めなければ余裕側の既定に倒す
+    （この数字は拒否ゲートに効くので、小さく出すほうが危ない）。
+
+    `keep_lipids=True`（`membrane.exclude_lipid_interactions=false`）のときは
+    **脂質も軌道に入る**ので `LIPID_ATOM_MULTIPLIER` を掛ける。膜は調製で作るので
+    入力からは数えられず、実測の比で倒すしかない。
+    """
+    from ..inputs.structure import read_structure
+
+    factor = ATOMS_PER_INPUT_HEAVY_ATOM * (LIPID_ATOM_MULTIPLIER if keep_lipids else 1.0)
+    found: dict[str, int] = {}
+    for row in rows:
+        try:
+            info = read_structure(row.pdb_path)
+        except Exception:
+            # 読めない入力は検証が別に拒否する。ここでは見積りを止めない。
+            found[row.row_id] = FALLBACK_SUBSET_ATOMS
+            continue
+        # `ChainInfo.n_atoms` は水と水素を除いた数（`inputs/structure.py`）。
+        heavy = sum(chain.n_atoms for chain in info.chains)
+        found[row.row_id] = max(1, int(heavy * factor))
+    return found
+
+
+def disk_gb_for(
+    jobs: list[MDJobPlan], config: Config, subset_atoms: dict[str, int] | None = None
+) -> float:
     """計画のディスク所要（GB）。**`ns` と保存間隔に比例させる。**
 
     以前は 1 run あたり 0.025 GB の**定数**で、20 ns・2,000 フレームを前提にしていた。
@@ -282,7 +331,8 @@ def disk_gb_for(jobs: list[MDJobPlan], config: Config) -> float:
     total = 0.0
     for job in jobs:
         frames = job.ns * frames_per_ns
-        trajectory_gb = frames * ASSUMED_SUBSET_ATOMS * BYTES_PER_ATOM_FRAME / 1024**3
+        atoms = (subset_atoms or {}).get(job.row_id, FALLBACK_SUBSET_ATOMS)
+        trajectory_gb = frames * atoms * BYTES_PER_ATOM_FRAME / 1024**3
         total += trajectory_gb + PER_RUN_OVERHEAD_GB
     return total
 
@@ -343,7 +393,16 @@ def build_plan(
         jobs=jobs,
         gpu_uuids=uuids,
         slots=slots,
-        disk_gb=disk_gb_for(jobs, config),
+        disk_gb=disk_gb_for(
+            jobs,
+            config,
+            subset_atoms_for(
+                rows,
+                # 脂質接触を出す設定なら脂質も軌道に入る（実測で約 11 倍）。
+                keep_lipids=config.membrane.enabled
+                and not config.membrane.exclude_lipid_interactions,
+            ),
+        ),
         hours=hours,
         waves=waves,
         backend=config.md.backend,
@@ -388,11 +447,13 @@ def _advice(plan: RunPlan, config: Config, mode: Mode) -> list[str]:
 
 
 __all__ = [
-    "ASSUMED_SUBSET_ATOMS",
+    "ATOMS_PER_INPUT_HEAVY_ATOM",
     "BYTES_PER_ATOM_FRAME",
     "CUPOTENTIAL_SPEEDUP",
     "DEFAULT_SYSTEM_ATOMS",
     "EQUILIBRATION_NS",
+    "FALLBACK_SUBSET_ATOMS",
+    "LIPID_ATOM_MULTIPLIER",
     "MEASURED_NS_PER_DAY",
     "MPS_AGGREGATE_FACTOR",
     "PER_RUN_OVERHEAD_GB",
@@ -402,4 +463,5 @@ __all__ = [
     "build_plan",
     "disk_gb_for",
     "ns_per_day_for",
+    "subset_atoms_for",
 ]
