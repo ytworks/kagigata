@@ -243,17 +243,21 @@ def _belongs_to(
     入って共起 18/18 が 12/18 になった）。距離はそのあと、**その座標自身の
     半径**との検査に使う。
 
-    定義原子で決まらないとき（同じ定義が複数の座標にある、旧記録で定義が
-    取れない）は、最も近い座標に割り当てる。
+    定義原子に一致する座標が**複数**あるときは、**その候補の中で**距離を比べる。
+    レビュー指摘 [P1]: 候補が複数だと全点から最近傍を選んでいたので、**定義の
+    違う点**に入った（実測: 1,2,3-トリアジンで左右の点を担う原子が `N1|N3`、
+    中央が常に `N2`。0.90 Å 移動後に片端の窒素の記録が中央の点から 0.45 Å に
+    なり、そちらへ割り当てて共起 18/18 が 12/18 になった）。
+
+    定義原子がどの座標にも一致しないとき（旧記録で定義が取れないなど）だけ、
+    全点から最も近い座標に割り当てる。
     """
     if atoms:
         owners = [
             index for index, place in enumerate(places) if atoms in _definitions_of_place(place)
         ]
-        if len(owners) == 1:
-            index = owners[0]
-            gap = sum((entry.point[axis] - places[index].centre[axis]) ** 2 for axis in range(3))
-            return [index] if gap <= radius[index] * radius[index] else []
+        if owners:
+            return _nearest(entry.point, places, radius, candidates=owners)
     return _nearest(entry.point, places, radius)
 
 
@@ -279,12 +283,23 @@ def _nearest(
     point: tuple[float, float, float],
     places: list[Place],
     radius: dict[int, float],
+    candidates: list[int] | None = None,
 ) -> list[int]:
-    """その記録を割り当てる座標の添字（等距離なら複数）。半径の外なら空。"""
-    gaps = [sum((point[axis] - place.centre[axis]) ** 2 for axis in range(3)) for place in places]
-    least = min(gaps)
+    """その記録を割り当てる座標の添字（等距離なら複数）。半径の外なら空。
+
+    `candidates` を渡すと**その中だけ**で比べる。定義原子が一致する点が複数
+    あるとき、定義の違う点を候補に入れてはいけない（レビュー指摘 [P1]）。
+    """
+    among = candidates if candidates is not None else list(range(len(places)))
+    if not among:
+        return []
+    gaps = {
+        index: sum((point[axis] - places[index].centre[axis]) ** 2 for axis in range(3))
+        for index in among
+    }
+    least = min(gaps.values())
     return [
         index
-        for index, gap in enumerate(gaps)
-        if gap == least and gap <= radius[index] * radius[index]
+        for index in among
+        if gaps[index] == least and gaps[index] <= radius[index] * radius[index]
     ]

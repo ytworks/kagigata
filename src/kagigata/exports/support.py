@@ -155,8 +155,9 @@ def same_place(left: Place, right: Place, *, by_definition: bool | None) -> bool
 def frames_supporting(
     place: Place,
     occupancy: Occupancy,
-) -> tuple[set[tuple[str, int]], list[tuple[str, str]]]:
-    """その点が成立していた (run, フレーム) と、**記録が欠けた (接触, run)**。
+) -> tuple[set[tuple[str, int]], list[tuple[str, str]], dict[str, frozenset[str]]]:
+    """その点が成立していた (run, フレーム)、**記録が欠けた (接触, run)**、
+    **所属が矛盾する run → ポーズ名**。
 
     フレームは `places_of` が作った割り当てをそのまま使う（同一性と同じもの。
     2 か所で別々に数えていたのが欠陥の根だった。レビュー指摘 [P1]）。
@@ -178,11 +179,15 @@ def frames_supporting(
     **解析したフレームを覆っているか**で見る。
     """
     missing: list[tuple[str, str]] = []
+    conflicts: dict[str, frozenset[str]] = {}
     definitions = definitions_of(place.rows[0])
     for other in place.rows:
         name = str(other.get("interaction_id") or "")
         key = _row_key(other)
         observed = runs_observed(other)
+        # **所属が矛盾する run は別の理由。** 記録は揃っているので「欠落」では
+        # ない（レビュー指摘 [P3]）。
+        conflicts.update(occupancy.conflicts(observed))
         if observed:
             # **その点の定義原子を渡す。** 座標が読めなかった観測は、同じ接触の
             # 別の定義のものなら**この点の照合には関係しない**（レビュー指摘 [P2]:
@@ -194,7 +199,7 @@ def frames_supporting(
         elif occupancy.entries(key) is None:
             # 記録がまるごと無く、run の単位でも判定できない（旧成果物）。
             missing.append((name, ""))
-    return place.frames, missing
+    return place.frames, missing, conflicts
 
 
 def cooccurrence_support(
@@ -217,24 +222,29 @@ def cooccurrence_support(
 
     shared: set[tuple[str, int]] | None = None
     missing: list[tuple[str, str]] = []
+    conflicts: dict[str, frozenset[str]] = {}
     per_point: list[set[tuple[str, int]]] = []
     for place in chosen:
         # **畳んだ適格な行の記録も数える**（`frames_supporting` に実測）。
-        frames, absent = frames_supporting(place, occupancy)
+        frames, absent, clashing = frames_supporting(place, occupancy)
         per_point.append(frames)
         missing.extend(absent)
+        conflicts.update(clashing)
         shared = frames if shared is None else (shared & frames)
 
-    if missing:
+    if missing or conflicts:
         # **1 件でも欠けたら確定値にしない。** 共起数は出さない（`None`）。
         return {
             "verified": False,
-            "reason": "記録に無い接触がある",
+            "reason": "記録に無い接触がある" if missing else "run の所属が矛盾している",
             # 名前は「接触@run」。run が分からないときは接触の名前だけ。
             "missing": [f"{name}@{run}" if run else name for name, run in missing],
+            # **所属が矛盾した run は別に出す。** 記録は揃っているので、
+            # 「フレーム記録に無い」と説明してはいけない（レビュー指摘 [P3]）。
+            "conflicting_runs": {run: sorted(modes) for run, modes in sorted(conflicts.items())},
             # 空にすべき run。空文字（run が分からない）が混ざっていたら
             # 呼び出し側が全 run を空にする。
-            "missing_runs": sorted({run for _name, run in missing}),
+            "missing_runs": sorted({run for _name, run in missing} | set(conflicts)),
             "n_frames_all_points": None,
             "frames_per_point": per_point,
         }

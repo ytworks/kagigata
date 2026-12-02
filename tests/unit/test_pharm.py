@@ -4043,6 +4043,113 @@ def test_an_old_coverage_record_keeps_each_run_with_its_own_pose() -> None:
     assert _declared_for("pose_0", blocks, None, flat) == {"p0/rep_0": 12}
 
 
+def test_a_record_is_matched_among_the_points_that_share_its_definition() -> None:
+    """**退行テスト。定義が一致する候補が複数あると、定義の違う点に入れていた。**
+
+    レビュー指摘 [P1]。実測（1,2,3-トリアジン。3 個の窒素すべてが別々の供与体と
+    全 18 フレームで同時に H 結合。リガンドが交互に 180° 反転するので左右の点を
+    担う原子は `N1|N3`、中央は常に `N2`。後半 6 フレームは 0.90 Å 平行移動し、
+    各点を担う窒素は対応する中心から許容半径 1.50 Å の中）— 片端の窒素の記録に
+    一致する候補は左右の 2 点なのに、**全点から最近傍**を選んだので、移動後に
+    0.45 Å まで近づいた**中央の点**へ割り当てた。共起 18/18 が 12/18 になった。
+
+    候補が複数なら**その候補の中で**距離と半径を比べる。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    # 左 0.0、中央 1.40、右 2.80。移動は +0.90（中央は左から 0.45 の位置へ）。
+    left, middle, right, shift = 0.0, 1.40, 2.80, 0.90
+    ends = "N1|N3"
+    rows = [
+        _acceptor_row(1, 9, left, ends, feature="LIG1.B:L"),
+        _acceptor_row(2, 10, middle, "N2", feature="LIG1.B:M"),
+        _acceptor_row(3, 11, right, ends, feature="LIG1.B:R"),
+    ]
+    for row in rows:
+        row["r68"] = 1.50
+    records: list[dict[str, Any]] = []
+    for frame in range(18):
+        move = shift if frame >= 12 else 0.0
+        # 反転するので、左右を担う窒素は N1 と N3 が入れ替わる。
+        here = "N1" if frame % 2 == 0 else "N3"
+        there = "N3" if frame % 2 == 0 else "N1"
+        records += [
+            _frame_record(frame, 9, left + move, atoms=here, feature="LIG1.B:L"),
+            _frame_record(frame, 10, middle + move, atoms="N2", feature="LIG1.B:M"),
+            _frame_record(frame, 11, right + move, atoms=there, feature="LIG1.B:R"),
+        ]
+    report: dict[str, Any] = {}
+    chosen = select_points(
+        rows,
+        4,
+        cooccurrence_from_records(_complete(records, 18), "pose_0", frames_by_run={"rep0": 18}),
+        report=report,
+    )
+    assert [round(float(row["x"]), 2) for row in chosen] == [left, middle, right], chosen
+    support = report["cooccurrence_support"]
+    assert support["verified"] is True, support
+    # **3 点が 18 フレームすべてで同時成立。**
+    assert support["n_frames_all_points"] == 18, support
+
+
+def test_a_contradictory_pose_name_is_explained_as_such() -> None:
+    """**退行テスト。所属の矛盾を「フレーム記録に無い」と説明していた。**
+
+    レビュー指摘 [P3]。実測（形式 8 の 2 ポーズ各 12 フレームの成果物で、
+    `pose_1` の A9・A10 の記録をすべて残したまま、A9 のフレーム 0 の 1 行だけを
+    同じ run 名で `pose_0` にも複製した）— 共起を未検証・`null` にするのは正しい
+    が、`cooccurrence_note` は A9 と A10 の「**2 件がフレーム記録に無い**」と
+    説明した。両接触とも 12 フレームそろっていて、原因は同じ run に 2 種類の
+    `binding_mode_id` が付いていることである。
+
+    矛盾した run 名と**両方のポーズ名**を伝え、実際の欠落と区別する。
+    """
+    import tempfile
+    from pathlib import Path
+
+    from kagigata.exports.kagiana_query import write_queries_per_mode
+
+    far = 5.53
+    per_run = {"p1/rep_0": 1.0}
+    rows = [
+        _acceptor_row(1, 9, 0.0, "O1", per_run=per_run, feature="LIG1.B:O1"),
+        _acceptor_row(2, 10, far, "O2", per_run=per_run, feature="LIG1.B:O2"),
+    ]
+    records: list[dict[str, Any]] = []
+    for resseq, place, atoms, feature in (
+        (9, 0.0, "O1", "LIG1.B:O1"),
+        (10, far, "O2", "LIG1.B:O2"),
+    ):
+        records += [
+            _frame_record(frame, resseq, place, run_id="p1/rep_0", atoms=atoms, feature=feature)
+            for frame in range(12)
+        ]
+    for record in records:
+        record["binding_mode_id"] = "pose_1"
+    # **A9 のフレーム 0 を、同じ run 名で `pose_0` にも複製する。**
+    duplicate = dict(records[0])
+    duplicate["binding_mode_id"] = "pose_0"
+    records.append(duplicate)
+
+    with tempfile.TemporaryDirectory() as directory:
+        written = write_queries_per_mode(
+            Path(directory),
+            {1: rows},
+            top_k=4,
+            records=records,
+            frames_by_run={"p1/rep_0": 12},
+        )
+    entry = written[0]
+    assert entry["cooccurrence_verified"] is False, entry
+    note = str(entry["cooccurrence_note"])
+    # **「フレーム記録に無い」とは言わない。**
+    assert "フレーム記録に無い" not in note, note
+    # run 名と両方のポーズ名を言う。
+    assert "p1/rep_0" in note and "pose_0" in note and "pose_1" in note, note
+    assert entry["cooccurrence"]["n_frames_all_points"] is None, entry["cooccurrence"]
+
+
 def test_a_moved_ligand_keeps_each_record_with_its_own_atom() -> None:
     """**退行テスト。動いたリガンドの記録が別の原子の点に入っていた。**
 

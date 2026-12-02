@@ -238,9 +238,9 @@ def _points_note(selection: dict[str, Any], *, top_k: int, empty_reason: str) ->
 
 
 def _verification_of(
-    cooccurrence: dict[Any, Any] | None, selection: dict[str, Any]
-) -> tuple[bool, list[str]]:
-    """**書き出した点を照合できたか**と、記録に無かった点の名前。
+    cooccurrence: Any, selection: dict[str, Any]
+) -> tuple[bool, list[str], dict[str, list[str]]]:
+    """**書き出した点を照合できたか**、記録に無かった点、所属が矛盾した run。
 
     レビュー指摘: 判定が「共起の表を作れたか」だけだったので、
     **選んだ点の記録が無くても `cooccurrence_verified=true`** になっていた。
@@ -257,13 +257,23 @@ def _verification_of(
     返していたので、その判定を使う。
     """
     if cooccurrence is None:
-        return False, []
+        return False, [], {}
     support = selection.get("cooccurrence_support") or {}
     missing = [str(name) for name in (support.get("missing") or ())]
-    return bool(support.get("verified")), missing
+    conflicts = {
+        str(run): [str(mode) for mode in modes]
+        for run, modes in (support.get("conflicting_runs") or {}).items()
+    }
+    return bool(support.get("verified")), missing, conflicts
 
 
-def _cooccurrence_note(*, verified: bool, has_table: bool, missing: list[str]) -> str:
+def _cooccurrence_note(
+    *,
+    verified: bool,
+    has_table: bool,
+    missing: list[str],
+    conflicts: dict[str, list[str]] | None = None,
+) -> str:
     """共起を確かめられなかったときに、**何が足りないか**を言う。
 
     以前の文は「必須点は 1 点に留める」と書いていたが、**点は順位どおりに
@@ -281,11 +291,27 @@ def _cooccurrence_note(*, verified: bool, has_table: bool, missing: list[str]) -
             "同時に成立しない点が含まれているかもしれない。"
             "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
         )
-    named = "、".join(missing) if missing else "（名前が取れない接触）"
+    parts: list[str] = []
+    if missing:
+        named = "、".join(missing)
+        parts.append(
+            f"書き出した点を支持する接触のうち {len(missing)} 件がフレーム記録に"
+            f"無いので、同時に成立していたかを確かめられない（{named}）"
+        )
+    # **所属の矛盾は「記録に無い」とは別の理由。** レビュー指摘 [P3]: 同じ列に
+    # 入れていたので、12 フレームが揃っている 2 接触を「フレーム記録に無い」と
+    # 説明した。run 名と、その run に付いていた**両方のポーズ名**を言う。
+    for run, modes in (conflicts or {}).items():
+        parts.append(
+            f"run `{run}` の記録に結合モードが 2 つ以上付いている"
+            f"（{'、'.join(modes)}）ので、どのポーズの記録か決まらない。"
+            "**フレームが欠けているのではない**"
+        )
+    if not parts:
+        parts.append("書き出した点の照合ができなかった（名前が取れない接触）")
     return (
-        f"書き出した点を支持する接触のうち {len(missing)} 件がフレーム記録に"
-        f"無いので、同時に成立していたかを確かめられない（{named}）。"
-        "**「確かめて 0 フレームだった」ではない**ので、共起の数は空にしてある。"
+        "。".join(parts)
+        + "。**「確かめて 0 フレームだった」ではない**ので、共起の数は空にしてある。"
         "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
     )
 
@@ -322,9 +348,14 @@ def _report_with_missing(
     捨てない（オーナーの要求仕様）。どの run が影響したか分からないとき
     （`occupancy_per_run` を持たない旧成果物）は全 run を空にする。
     """
-    if not missing:
+    # **理由が「欠落」でなくても空にする。** 所属の矛盾（`missing_runs` にだけ
+    # 現れる）でも照合できていないので、数は確定値にしてはいけない
+    # （レビュー指摘 [P3]: 矛盾だけのときに数がそのまま出ていた）。
+    if not missing and not missing_runs:
         return report
-    blanked = {**report, "missing_points": list(missing), "verified": False}
+    blanked = {**report, "verified": False}
+    if missing:
+        blanked["missing_points"] = list(missing)
     for key in _COUNTED_KEYS:
         if key in blanked:
             blanked[key] = None
@@ -470,7 +501,7 @@ def write_queries_per_mode(
             report=selection,
         )
         # **選んだ点を照合できたかで判定する**（レビュー指摘）。
-        verified, missing = _verification_of(cooccurrence, selection)
+        verified, missing, conflicts = _verification_of(cooccurrence, selection)
         # **選び直さない。** 公開レポートは**書き出したその点とフレーム集合**を
         # 使う（`write_query` に渡した `selection` から引く）。
         #
@@ -508,7 +539,10 @@ def write_queries_per_mode(
                 ),
                 # 未検証のときは**何が足りないか**を言う。
                 "cooccurrence_note": _cooccurrence_note(
-                    verified=verified, has_table=cooccurrence is not None, missing=missing
+                    verified=verified,
+                    has_table=cooccurrence is not None,
+                    missing=missing,
+                    conflicts=conflicts,
                 ),
                 # **どれだけ共起したかも出す。** レビュー指摘: 同時出現が
                 # 1/1,000 でも 500/1,000 でも同じ「2 必須点・確認済み」に
