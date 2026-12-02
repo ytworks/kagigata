@@ -13,11 +13,12 @@ from __future__ import annotations
 from typing import Any
 
 from ..io.schema import PHARMACOPHORE_TYPES
-from .attribution import Place, places_of
+from .attribution import Place, attribute, places_of
 from .cooccurrence import _is_true
 from .support import (
     cooccurrence_support,
     frames_supporting,
+    is_hydrogen_name,
     same_definition,
     same_place,
 )
@@ -73,18 +74,6 @@ def input_atoms_of(
     return found or None
 
 
-def _is_hydrogen_name(name: str, resname: str) -> bool:
-    """その原子名が水素か。PDB の綴り（`H`, `HA`, `1HB`, `HD21`）で判断する。
-
-    **残基名と同じ綴りは水素にしない。** 単独の金属イオンは原子名が残基名と
-    同じなので（`HG` = 水銀、`HO` = ホルミウム）、そこで取り違えない。
-    """
-    stripped = name.strip().upper().lstrip("0123456789")
-    if not stripped.startswith("H"):
-        return False
-    return name.strip().upper() != resname.strip().upper()
-
-
 def _side_exists_in_input(
     input_atoms: dict[tuple[str, int, str], tuple[str, set[str]]],
     chain: Any,
@@ -129,7 +118,7 @@ def _side_exists_in_input(
     names = [
         name.strip().upper()
         for name in str(atom_names or "").split(";")
-        if name.strip() and not _is_hydrogen_name(name, wanted_resname)
+        if name.strip() and not is_hydrogen_name(name, wanted_resname)
     ]
 
     def matches(key: tuple[str, int, str]) -> bool:
@@ -322,7 +311,10 @@ def select_points(
         # 依らなくなる（同じ座標の 2 本目の接触が、別座標との共通フレームを
         # 持っていても見落とされていた）。
         kept_here: list[Place] = []
-        for place in places_of(rows_of_key, cooccurrence):
+        places = places_of(rows_of_key)
+        # 段 1: 暫定の割り当てで同一性を決める。
+        attribute(places, cooccurrence)
+        for place in places:
             for kept in kept_here:
                 if same_place(
                     kept, place, by_definition=same_definition(kept.rows[0], place.rows[0])
@@ -332,6 +324,10 @@ def select_points(
                     break
             else:
                 kept_here.append(place)
+        # 段 2: **採用した座標に対して割り当てをやり直す。** 畳んだ行の記録も、
+        # 1 件ずつ採用した中心と半径で判定される（レビュー指摘 [P1]: 平均位置で
+        # 丸ごと採否していたので、共起が過大にも過小にも出た）。
+        attribute(kept_here, cooccurrence)
         merged.extend(kept_here)
 
     # 順位順に戻す（鍵ごとに回したので並びが崩れている）。

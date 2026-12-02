@@ -50,43 +50,28 @@ class Place:
         return max(_tolerance_of(self.rows[0]), 0.0)
 
     def absorb(self, other: Place) -> None:
-        """同じフィーチャと判定した座標を畳む。
+        """同じフィーチャと判定した座標を畳む。**行だけを引き継ぐ。**
 
-        **行は必ず引き継ぐ**（支持接触として記録の欠落を見るため）。
-        **フレームは、相手の座標が自分の許容半径の中にあるときだけ**引き継ぐ。
+        フレームは引き継がない。**畳んだあとに割り当てをやり直す**
+        （`attribute`）ので、記録は 1 件ずつ採用座標との距離で判定される。
 
-        レビュー指摘 [P2]: 畳んだ接触の記録を無条件に足していたので、**別の場所で
-        成立したフレーム**を書き出した座標の支持に数えた（リガンドが 7.5 Å
-        平行移動した入力で、実際には 0/12 の組を 4/12 と報告した）。逆に、
-        ゆらぎで割れただけの近い座標の記録は数えないと取りこぼす（代表の
-        選び方で共起数が変わる）。境目は**この座標の広がり**である。
+        レビュー指摘 [P1]: 相手の座標（＝その行の点の**平均位置**）が自分の
+        半径内かで、そのフレームを**丸ごと**採用していた。実測（ハイドロキノン
+        18 フレーム）— O2 の H 結合はフレーム 14・15 だけで、その両方で O1 の
+        実座標は採用した O1 の中心から 1.75 Å（半径 1.50 の外）なので共起は
+        0/18 なのに、後半の接触の**平均**が 1.30 Å で半径内だったため 2/18 と
+        報告した。逆向きも再現する（平均 1.80 Å、フレーム 14・15 の実座標
+        1.20 Å で、本当は 2/18 なのに 0/18）。**平均ではなく各フレームの実座標**
+        で照合する。
         """
         self.rows.extend(other.rows)
-        gap = sum((other.centre[axis] - self.centre[axis]) ** 2 for axis in range(3))
-        if gap > self.radius * self.radius:
-            return
-        for at, atoms in other.by_frame.items():
-            self.by_frame[at] = self.by_frame.get(at, frozenset()) | atoms
 
 
-def places_of(
-    rows: list[dict[str, Any]],
-    occupancy: Occupancy | None,
-) -> list[Place]:
-    """同じ鍵の行たちを**座標ごと**にまとめ、記録を近い座標へ割り当てる。
+def places_of(rows: list[dict[str, Any]]) -> list[Place]:
+    """同じ鍵の行たちを**座標ごと**にまとめる（記録はまだ見ない）。
 
     `rows` は 1 つの点同一性キー（族 + リガンド側の残基）に属する適格な行で、
-    順位順に並んでいること。
-
-    ## 割り当ては「その鍵の全ての座標の中で最も近いもの」
-
-    半径だけで決めると、近接した別々のフィーチャの記録が**両方の点に入る**
-    （実測: 1.318 Å 離れたピリダジンの N1 と N2 で、交互結合なのに共起 12/12）。
-    どの座標を支持した記録かは、**その鍵が持つ座標の中で最も近いもの**で決まる。
-    等距離のときは両方に数える（どちらとも言えないので捨てない）。
-
-    半径は「その座標の広がり」なので、**最も近い座標の半径の外なら誰にも
-    割り当てない**（別のサブサイトのフレームを混ぜない）。
+    順位順に並んでいること。同じ座標の行は 1 つの `Place` に入る。
     """
     places: list[Place] = []
     for row in rows:
@@ -99,10 +84,31 @@ def places_of(
                 break
         else:
             places.append(Place(centre=centre, rows=[row]))
-    if occupancy is None or not places:
-        return places
+    return places
 
-    radius = {index: max(_tolerance_of(place.rows[0]), 0.0) for index, place in enumerate(places)}
+
+def attribute(places: list[Place], occupancy: Occupancy | None) -> None:
+    """記録を**1 件ずつ**、最も近い座標へ割り当てる（`by_frame` を作り直す）。
+
+    ## 割り当ては「渡された座標の中で最も近いもの」
+
+    半径だけで決めると、近接した別々のフィーチャの記録が**両方の点に入る**
+    （実測: 1.318 Å 離れたピリダジンの N1 と N2 で、交互結合なのに共起 12/12）。
+    等距離のときは両方に数える（どちらとも言えないので捨てない）。
+
+    半径は「その座標の広がり」なので、**最も近い座標の半径の外なら誰にも
+    割り当てない**（別の場所で成立したフレームを支持に数えない。実測: リガンドが
+    7.5 Å 平行移動した後の記録を数えて 0/12 を 4/12 と報告した）。
+
+    **同一性を決めたあとにもう一度呼ぶ。** 畳んだ座標の行の記録も、採用した
+    中心と半径に対して 1 件ずつ判定されるようになる（レビュー指摘 [P1]:
+    平均位置で丸ごと採否していたので過大にも過小にも出た）。
+    """
+    for place in places:
+        place.by_frame.clear()
+    if occupancy is None or not places:
+        return
+    radius = {index: place.radius for index, place in enumerate(places)}
     seen: set[tuple[str, ...]] = set()
     for place in places:
         for row in place.rows:
@@ -111,12 +117,10 @@ def places_of(
                 continue
             seen.add(key)
             for entry in occupancy.entries(key) or ():
-                best = _nearest(entry.point, places, radius)
-                for index in best:
+                for index in _nearest(entry.point, places, radius):
                     target = places[index]
                     at = (entry.run_id, entry.frame)
                     target.by_frame[at] = target.by_frame.get(at, frozenset()) | entry.atoms
-    return places
 
 
 def _nearest(

@@ -68,6 +68,18 @@ def runs_observed(row: dict[str, Any]) -> set[str]:
     return found
 
 
+def is_hydrogen_name(name: str, resname: str) -> bool:
+    """その原子名が水素か。PDB の綴り（`H`, `HA`, `1HB`, `HD21`）で判断する。
+
+    **残基名と同じ綴りは水素にしない。** 単独の金属イオンは原子名が残基名と
+    同じなので（`HG` = 水銀、`HO` = ホルミウム）、そこで取り違えない。
+    """
+    stripped = name.strip().upper().lstrip("0123456789")
+    if not stripped.startswith("H"):
+        return False
+    return name.strip().upper() != resname.strip().upper()
+
+
 def definitions_of(row: dict[str, Any]) -> set[frozenset[str]]:
     """その行の `point_atoms` が挙げる**フィーチャ定義**の集合。
 
@@ -116,8 +128,17 @@ def _single_atom_of(row: dict[str, Any]) -> set[frozenset[str]]:
     """
     if str(row.get("point_definition") or "") not in _SINGLE_ATOM_DEFINITIONS:
         return set()
-    atoms = {name for name in str(row.get("ligand_atom_names") or "").split(";") if name.strip()}
-    return {frozenset(atoms)} if len(atoms) == 1 else set()
+    resname = str(row.get("ligand_resname") or "")
+    # **重原子だけを見る。** ProLIF の H 結合ドナーの接触原子は**水素を含む**
+    # （レビュー指摘 [P2]: 版 33 の `ligand_atom_names` が `H8;O1` だったので
+    # 「原子が 1 個」を満たさず、毎フレーム観測された O2 の点が消えた）。
+    # 座標を決めるのは供与重原子である（版 12 で同じ判断をしている）。
+    heavy = {
+        name.strip()
+        for name in str(row.get("ligand_atom_names") or "").split(";")
+        if name.strip() and not is_hydrogen_name(name, resname)
+    }
+    return {frozenset(heavy)} if len(heavy) == 1 else set()
 
 
 def same_definition(left: dict[str, Any], right: dict[str, Any]) -> bool | None:
@@ -260,6 +281,7 @@ __all__ = [
     "cooccurrence_support",
     "definitions_of",
     "frames_supporting",
+    "is_hydrogen_name",
     "places_of",
     "runs_observed",
     "same_definition",

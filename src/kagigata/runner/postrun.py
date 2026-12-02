@@ -97,6 +97,9 @@ def report(
                 # 記録から数え直すと、記録が欠けたときに分母も縮んで欠落が
                 # 見えない（`rep1` の 1 フレームを抜くと 23/23 になった）。
                 frames_by_mode=_declared_frames_of(row_output.exports_dir),
+                # **旧形式の宣言も渡す。** ポーズの対応が無くても、各ポーズの
+                # 行が名指す run に当てれば分母を失わない（レビュー指摘 [P2]）。
+                frames_by_run=_declared_runs_of(row_output.exports_dir),
             )
             entry["query"] = {
                 "path": written_queries[0]["path"] if written_queries else "",
@@ -159,37 +162,39 @@ def _declared_frames_of(exports_dir: Path) -> dict[str, dict[str, int]] | None:
     runs = counts(coverage.get("runs"))
     if not runs:
         return None
-    # **旧記録（形式 8 以前）はポーズの対応を持たない。** 推測で全ポーズに
-    # 全 run を割り当てていたので、**別ポーズのフレームが分母に入った**
-    # （各 12/12 が 12/24。レビュー指摘 [P2]）。
-    # `frames.parquet` の (binding_mode_id, run_id) の組から**所属を復元**する。
-    # 復元できない run は宣言から落とす（その run を使う点は未検証になる。
-    # 「所属を確定できないときは未検証」）。
-    return _by_mode(_mode_of_run(exports_dir), runs)
+    # **旧記録（形式 8 以前）はポーズの対応を持たない。** ここでは `None` を
+    # 返し、ポーズごとの割り当ては `_declared_runs_of` の全 run 宣言と
+    # **各ポーズの行**から書き出し側が決める（`_declared_for`）。
+    #
+    # レビュー指摘 [P2] 2 巡: 最初は推測で全ポーズに全 run を割り当てたので
+    # 別ポーズのフレームが分母に入り（各 12/12 が 12/24）、次に記録から所属を
+    # 復元して確定できない run を**落としたら**、後段が残った記録から分母を
+    # 作り直して誤った値を検証済みと報告した。**行は記録が欠けても残る**ので、
+    # 所属は行から取るのが正しい。
+    del runs
+    return None
 
 
-def _mode_of_run(exports_dir: Path) -> dict[str, str]:
-    """`frames.parquet` から run の所属ポーズを復元する。
+def _declared_runs_of(exports_dir: Path) -> dict[str, int] | None:
+    """`frames_coverage.json` が宣言する run ごとの解析フレーム数（全ポーズ分）。
 
-    1 つの run が複数のポーズに現れたら所属を確定できないので落とす。
+    ポーズの対応は持たないので、書き出し側が**各ポーズの行**と突き合わせる。
     """
-    found: dict[str, set[str]] = {}
-    for record in _frame_records_of(exports_dir) or ():
-        mode = str(record.get("binding_mode_id") or "")
-        run = str(record.get("run_id") or "")
-        if mode and run:
-            found.setdefault(run, set()).add(mode)
-    return {run: next(iter(modes)) for run, modes in found.items() if len(modes) == 1}
+    from ..io.frames import COVERAGE_NAME, read_coverage
 
-
-def _by_mode(mode_of_run: dict[str, str], runs: dict[str, int]) -> dict[str, dict[str, int]] | None:
-    """run ごとの宣言を**所属ポーズごと**に振り分ける。"""
-    found: dict[str, dict[str, int]] = {}
-    for run, count in runs.items():
-        mode = mode_of_run.get(run)
-        if mode is None:
+    path = exports_dir / COVERAGE_NAME
+    if not path.exists():
+        return None
+    try:
+        coverage = read_coverage(path)
+    except (OSError, ValueError):
+        return None
+    found: dict[str, int] = {}
+    for name, count in (coverage.get("runs") or {}).items():
+        try:
+            found[str(name)] = int(count)
+        except (TypeError, ValueError):
             continue
-        found.setdefault(mode, {})[run] = count
     return found or None
 
 

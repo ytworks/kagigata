@@ -216,6 +216,11 @@ def cooccurrence_from_records(
             frame = int(record.get("frame"))
         except (TypeError, ValueError):
             continue
+        # **宣言はそのポーズの run を定める。** 宣言にある run だけを見る
+        # （レビュー指摘 [P2]: 1 本の run に矛盾したポーズ名が付いた成果物で、
+        # 別ポーズの run の記録が混ざって `pose_0` が 13/13 になった）。
+        if declared and run_id not in declared:
+            continue
         # **宣言の範囲外のフレームは数えない**（レビュー指摘 [P2]: 範囲外の
         # 番号が欠けた番号の代わりになっていた。観測数にも入っていた）。
         total = declared.get(run_id)

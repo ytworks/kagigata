@@ -1462,11 +1462,11 @@ def test_a_heavy_atom_only_input_still_verifies_a_hydrogen_bond_donor(tmp_path: 
     assert not _atoms_exist_in_input({**row, "ligand_atom_names": "H;NE"}, table)
 
     # 水素の綴りの判定。**単独の金属イオンは原子名が残基名と同じ**なので外す。
-    from kagigata.exports.query_points import _is_hydrogen_name
+    from kagigata.exports.support import is_hydrogen_name
 
-    assert _is_hydrogen_name("H", "LEU") and _is_hydrogen_name("1HB", "LEU")
-    assert _is_hydrogen_name("HD21", "LEU") and not _is_hydrogen_name("N", "LEU")
-    assert not _is_hydrogen_name("HG", "HG"), "水銀イオンを水素と見なしている"
+    assert is_hydrogen_name("H", "LEU") and is_hydrogen_name("1HB", "LEU")
+    assert is_hydrogen_name("HD21", "LEU") and not is_hydrogen_name("N", "LEU")
+    assert not is_hydrogen_name("HG", "HG"), "水銀イオンを水素と見なしている"
 
 
 def test_the_rebuilt_flag_follows_the_prep_record_of_the_judged_replica(tmp_path: Path) -> None:

@@ -37,6 +37,7 @@ from .cooccurrence import (
 # `input_atoms_of` と `select_points` は呼び出し側（テストを含む）が
 # この名前で引いているので再輸出する（`__all__` に入れる）。
 from .query_points import input_atoms_of, select_points
+from .support import runs_observed
 
 #: kagiana の feature-point CSV の列。
 COLUMNS = ("feature_type", "X", "Y", "Z")
@@ -341,6 +342,36 @@ def _report_with_missing(
     return blanked
 
 
+def _declared_for(
+    mode: str,
+    rows: list[dict[str, Any]],
+    frames_by_mode: dict[str, dict[str, int]] | None,
+    frames_by_run: dict[str, int] | None,
+) -> dict[str, int] | None:
+    """そのポーズの**解析フレーム数の宣言**（run → フレーム数）。
+
+    1. 解析側／新形式の網羅性の記録がポーズごとに宣言していれば、それを使う。
+    2. 無ければ、**そのポーズの行が名指す run**（`occupancy_per_run`）に
+       全 run の宣言を当てる。
+
+    2 が要るのは、旧形式（`runs_by_mode` を持たない）の成果物でも**分母を
+    失わない**ため。レビュー指摘 [P2]: 所属が復元できない run を宣言から
+    落としていたので、後段が残った記録から分母を作り直し、**誤った値を検証済み**
+    と報告した（記録を丸ごと欠損させた対照では `n_frames_analysed` が 0 に
+    なった）。行は記録が欠けても残るので、**所属は行から分かる**。
+    """
+    declared = (frames_by_mode or {}).get(mode)
+    if declared:
+        return dict(declared)
+    if not frames_by_run:
+        return None
+    named: set[str] = set()
+    for row in rows:
+        named |= runs_observed(row)
+    found = {run: count for run, count in frames_by_run.items() if run in named}
+    return found or None
+
+
 def write_queries_per_mode(
     exports_dir: Any,
     rows_by_pose: dict[int, list[dict[str, Any]]],
@@ -351,6 +382,7 @@ def write_queries_per_mode(
     #: **帰属を直した版より古い成果物からは検証済みの必須点を作らない。**
     analysis_version: str = "",
     frames_by_mode: dict[str, dict[str, int]] | None = None,
+    frames_by_run: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """**結合モードごとに** kagiana のクエリを出す。
 
@@ -400,7 +432,9 @@ def write_queries_per_mode(
                 #
                 # **そのポーズの run だけ**を渡す。全 run を渡すと別ポーズの
                 # run が 0/12 として分母に入る（各 12/12 が 12/24 になった）。
-                frames_by_run=(frames_by_mode or {}).get(f"pose_{pose_index}"),
+                frames_by_run=_declared_for(
+                    f"pose_{pose_index}", rows, frames_by_mode, frames_by_run
+                ),
             )
         # `verified` は書き出した点を照合したあとに決める（`_verification_of`）。
         # **表が作れたことと、選んだ点を照合できたことは別である。**
