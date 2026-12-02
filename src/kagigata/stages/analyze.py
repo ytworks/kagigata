@@ -25,6 +25,7 @@ from ..analysis.charge_record import _charge_record
 from ..analysis.feature_record import ligand_feature_record as _ligand_feature_record
 from ..analysis.fingerprint import FingerprintResult, run_fingerprint
 from ..analysis.grouping import _group_observations
+from ..analysis.merge import merge_into
 from ..analysis.pose_qc import pose_qc_of
 from ..analysis.rank import GroupedObservations, RankedInteraction, rank_groups
 from ..analysis.residue_metrics import (
@@ -479,49 +480,7 @@ def analyze(
         versions = fingerprint.versions
         parameters = fingerprint.parameters
         n_frames += fingerprint.n_frames
-        for group in groups:
-            existing = merged.get(group.key)
-            if existing is None:
-                merged[group.key] = group
-                continue
-            existing.series_by_run.update(group.series_by_run)
-            # **座標とフラグは同じ順序で結合する。**
-            #
-            # レビュー指摘 [P1]: `points` だけを伸ばして `point_fdef_flags` を
-            # 置いていたので、2 本の run を結合すると**座標 200 件・フラグ
-            # 100 件**になった。サブサイトごとの判定は添字でフラグを引くので、
-            # **run の順序だけで検索点が 0 点／1 点に変わった**。
-            existing.points.extend(group.points)
-            existing.point_fdef_flags.extend(group.point_fdef_flags)
-            existing.points_by_run.update(group.points_by_run)
-            existing.frames_by_run.update(group.frames_by_run)
-            existing.directions.extend(group.directions)
-            existing.distances.extend(group.distances)
-            existing.angles.extend(group.angles)
-            existing.strict_frames |= group.strict_frames
-            # **原子名を合流させる。** 合流させていなかったので、2 本目以降の
-            # run でだけ関与した原子が落ちていた（`protein_atoms` 列も同じ）。
-            existing.protein_atom_names |= group.protein_atom_names
-            existing.ligand_atom_names |= group.ligand_atom_names
-            existing.ligand_atom_indices |= group.ligand_atom_indices
-            # **観測単位の生記録も合流させる。** 合流させないと
-            # `frames.parquet` に 1 本目の run しか入らず、`gc --level results`
-            # が「記録に無い run の軌道がある」と言って拒否する
-            # （そして記録自体も「全ての統計を再計算できる」を満たさない）。
-            existing.records.extend(group.records)
-            # 幾何に使った族と、fdef 由来かどうか。**どの run で測っても
-            # 同じ化学なので同じ値になる**が、1 本目が点を作れなかった場合に
-            # 落ちないよう or で束ねる。
-            existing.geometry_family = existing.geometry_family or group.geometry_family
-            existing.point_from_fdef = existing.point_from_fdef or group.point_from_fdef
-            # **未帰属の印は論理和で束ねる。** レビュー指摘 [P1]: 束ねて
-            # いなかったので、同じ 2 本のレプリカでも**処理順を逆にすると
-            # 必須点の化学型が変わった**（新形式を先にすると `R106–LEU506` の
-            # Donor が検索に入り、旧形式を先にすると同じ行に
-            # `identity_unresolved` が付いて Donor が外れ、別の Hydrophobe が
-            # 入った。20 フレームのデータは同一）。どちらの順でも「1 本でも
-            # 未帰属の観測があれば未帰属」に倒す。
-            existing.identity_unresolved = existing.identity_unresolved or group.identity_unresolved
+        merge_into(merged, groups)
 
     # **観測されなかった run を 0 で埋める。** これをしないと、
     # `series_by_run` に「見えた run だけ」が入り:

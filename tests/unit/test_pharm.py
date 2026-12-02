@@ -3089,3 +3089,230 @@ def test_candidates_on_different_atoms_survive_the_run_merge() -> None:
     )
     primary.point_feature_atoms = {("Donor", (0,))}
     assert primary.key[-1] == "", primary.key
+
+
+def test_replicas_that_hydrogen_bond_on_different_atoms_agree_in_both_orders() -> None:
+    """**退行テスト。2 本目でだけ観測した原子が「未観測」として残っていた。**
+
+    レビュー指摘 [P2]。run をまたぐ統合で `point_feature_atoms` を合流させて
+    いなかったので、**先頭レプリカの集合のまま**になった。あとで
+    `drop_shadowed_candidates` がこの集合で「実観測と同じものを指す候補か」を
+    判定するので、2 本目でだけ観測した原子の候補が未観測として残った。
+
+    実測（グアニジニウム＋GLU4。レプリカ A は N2 が 2/2、B は N3 が 2/2
+    フレーム H 結合）— 統合後の実測 Donor 行には N2 と N3 の両方が載るのに、
+    **A→B では N3 に、B→A では N2 に `candidate_not_observed`・占有率 0%**
+    が付いた。真に未観測なのは N0 だけである。
+
+    **両方の順序で同じ出力になること**を固定する（レビューの要求）。
+    """
+    import numpy as np
+
+    from kagigata.analysis.candidates import drop_shadowed_candidates
+    from kagigata.analysis.fingerprint import FingerprintResult, Observation
+    from kagigata.analysis.grouping import _group_observations
+    from kagigata.analysis.merge import merge_into
+    from kagigata.analysis.rank import rank_groups
+    from kagigata.config import Config
+    from kagigata.exports.csv_out import rows_for
+    from kagigata.stages.analyze import TrajectoryInput
+
+    harness = _single_ligand_harness("[NH2+]=C(N)N")
+    molecule, coordinates, universe, template = harness
+    nitrogens = sorted(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "N")
+    assert len(nitrogens) == 3
+    quiet, first, second = nitrogens
+
+    def replica(run_id: str, donor_atom: int) -> list:
+        observations = [
+            Observation(
+                frame=frame,
+                interaction=interaction,
+                protein_chain="A",
+                protein_resseq=4,
+                protein_resname="GLU",
+                ligand_atoms=(atom,),
+                protein_atoms=(0,),
+                ligand_chain="B",
+                ligand_resseq=1,
+                ligand_resname="LIG",
+                distance=3.0,
+                angle=165.0,
+            )
+            for interaction, atom in (("HBDonor", donor_atom), ("Cationic", quiet))
+            for frame in range(2)
+        ]
+        return _group_observations(
+            FingerprintResult(observations=observations, n_frames=2),
+            dict.fromkeys(range(2), coordinates),
+            universe,
+            TrajectoryInput(
+                run_id=run_id,
+                topology="x.pdb",
+                trajectory="x.xtc",
+                ligand_chains=("B",),
+                protein_chains=("A",),
+                ligand_is_protein=False,
+            ),
+            Config(),
+            coordinates,
+            template,
+        )
+
+    def tail(order: tuple[tuple[str, int], ...]) -> list[dict]:
+        """**本番と同じ統合**（`analysis/merge.py`）を通して行を作る。"""
+        merged: dict = {}
+        for run_id, atom in order:
+            merge_into(merged, replica(run_id, atom))
+        groups = drop_shadowed_candidates(list(merged.values()))
+        for group in groups:
+            for run_id, _atom in order:
+                if run_id not in group.series_by_run:
+                    group.series_by_run[run_id] = np.zeros(2, dtype=bool)
+        ranked = rank_groups(
+            groups, Config(), frame_interval_ns=0.01, md_ns_per_run=0.04, frame_verdict="GREEN"
+        )
+        return rows_for(
+            ranked,
+            source_mode="smallmol",
+            reference_pdb="ref.pdb",
+            n_poses=1,
+            n_replicas=2,
+            row_id="L1",
+        )
+
+    forward = tail((("rep0", first), ("rep1", second)))
+    backward = tail((("rep1", second), ("rep0", first)))
+
+    def summary(rows: list[dict]) -> set[tuple[str, str, float, int, bool]]:
+        found = set()
+        for row in rows:
+            centre = np.array([float(row[axis]) for axis in "xyz"])
+            nearest = min(
+                nitrogens, key=lambda index: float(np.linalg.norm(centre - coordinates[index]))
+            )
+            found.add(
+                (
+                    str(row["interaction_type"]),
+                    str(row["point_definition"]),
+                    round(float(row["occupancy"]), 4),
+                    int(nearest),
+                    "candidate_not_observed" in str(row["flags"] or ""),
+                )
+            )
+        return found
+
+    assert summary(forward) == summary(backward), (
+        f"レプリカの順序で出力が変わる\n前: {sorted(summary(forward))}\n後: {sorted(summary(backward))}"
+    )
+    donors = {
+        atom: (occupancy, unobserved)
+        for interaction, definition, occupancy, atom, unobserved in summary(forward)
+        if interaction == "HBDonor" and definition == "SingleAtomDonor"
+    }
+    # **観測した 2 つの N は未観測の印を持たない。**
+    for atom in (first, second):
+        assert atom in donors, f"N{atom} の Donor が無い: {sorted(donors)}"
+        assert not donors[atom][1], f"N{atom} に candidate_not_observed が付いている"
+        assert donors[atom][0] > 0.0, f"N{atom} の占有率が 0"
+    # **真に未観測なのは残りの 1 つだけ。**
+    assert quiet in donors and donors[quiet] == (0.0, True), donors
+
+
+def test_the_run_merge_does_not_forget_a_field() -> None:
+    """**合流し忘れたフィールドは「レプリカの順序で出力が変わる」形で現れる。**
+
+    実測で 2 回踏んだ（`point_fdef_flags` を置いて座標 200 件・フラグ 100 件に
+    なった件、`point_feature_atoms` を置いて 2 本目の観測原子が未観測として
+    残った件）。どちらも「新しいフィールドを足して合流を忘れた」ことが原因
+    なので、**フィールドを数え上げて検査する**。
+
+    鍵に入っているフィールド（相手の残基・種・部位・候補の印）は、束ねる相手が
+    同じ値を持つので合流は要らない。それ以外は全部、2 本目の寄与が残ること。
+    """
+    import dataclasses
+
+    import numpy as np
+
+    from kagigata.analysis.groups import FrameRecord, GroupedObservations
+    from kagigata.analysis.merge import merge_into
+
+    #: 鍵そのもの（`GroupedObservations.key`）。束ねる相手と必ず同じ値になる。
+    keyed = {
+        "protein_chain",
+        "protein_resseq",
+        "protein_resname",
+        "protein_icode",
+        "interaction",
+        "ligand_feature_id",
+        "candidate_of",
+        # 候補では鍵の一部（`candidate_tag`）、主の行では「最初に出せた値」。
+        "point_definition",
+        "point_atom_names",
+    }
+
+    def blank() -> GroupedObservations:
+        return GroupedObservations(
+            protein_chain="A",
+            protein_resseq=1,
+            protein_resname="GLU",
+            interaction="HBDonor",
+            ligand_feature_id="c1",
+        )
+
+    #: フィールドごとの「2 本目だけが持つ値」。型で決める。
+    def contribution(name: str, current: Any) -> Any:
+        if isinstance(current, dict):
+            return {"rep1": np.zeros(2, dtype=bool) if name == "series_by_run" else [1]}
+        if isinstance(current, set):
+            if name == "strict_frames":
+                return {("rep1", 0)}
+            if name == "point_feature_atoms":
+                return {("Donor", (7,))}
+            if name == "ligand_atom_indices":
+                return {7}
+            return {"ONLY_IN_B"}
+        if isinstance(current, list):
+            if name == "records":
+                return [
+                    FrameRecord(
+                        run_id="rep1",
+                        frame=0,
+                        distance_a=3.0,
+                        angle_deg=160.0,
+                        strict=False,
+                        point=None,
+                    )
+                ]
+            if name == "point_fdef_flags":
+                return [True]
+            if name in ("points", "directions"):
+                return [np.array([1.0, 2.0, 3.0])]
+            return [1.0]
+        if isinstance(current, bool):
+            return True
+        if isinstance(current, str):
+            return "ONLY_IN_B"
+        raise AssertionError(f"新しい型のフィールド {name}: 検査の仕方を決めること")
+
+    checked = 0
+    for field in dataclasses.fields(GroupedObservations):
+        if field.name in keyed:
+            continue
+        first, second = blank(), blank()
+        value = contribution(field.name, getattr(second, field.name))
+        setattr(second, field.name, value)
+        merged: dict = {}
+        merge_into(merged, [first])
+        merge_into(merged, [second])
+        after = getattr(next(iter(merged.values())), field.name)
+        if isinstance(value, dict):
+            assert set(value) <= set(after), f"{field.name} を合流していない"
+        elif isinstance(value, set):
+            assert value <= set(after), f"{field.name} を合流していない"
+        elif isinstance(value, list):
+            assert len(after) == len(value), f"{field.name} を合流していない"
+        else:
+            assert after == value, f"{field.name} を合流していない（{after!r}）"
+        checked += 1
+    assert checked >= 15, f"検査したフィールドが少なすぎる: {checked}"
