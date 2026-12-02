@@ -81,6 +81,9 @@ COVERAGE_NAME = "frames_coverage.json"
 #: `gc` が「古い形式で原子対・幾何の列が足りない記録」や「セグメントの一覧を
 #: 持たない網羅性の記録」を受け取らないようにするための番号（レビュー指摘 [P1]）。
 #:
+#: 9 — 網羅性の記録に `runs_by_mode`（ポーズごとの run とフレーム数）を足した。
+#: 共起の照合はポーズごとなのに宣言がポーズを持たず、**別ポーズの run が
+#: 分母に入っていた**（各 12/12 が 12/24 になった）。
 #: 8 — フレーム記録に `point_atoms`（その点の座標を決めた fdef フィーチャの
 #: 定義原子）を足した。接触原子しか無かったので、「同じ点か」の判定が
 #: 両方向に誤っていた（同じ環への別面の接触を 2 点、二座観測の 2 座標を 1 点）。
@@ -93,7 +96,7 @@ COVERAGE_NAME = "frames_coverage.json"
 #: 4 — フレーム記録に `binding_mode_id` を足した（共起の照合をポーズに絞る）。
 #: 3 — 網羅性の記録に `segments`（解析したセグメントの名前と大きさ）を足した。
 #: 2 — フレーム記録に原子対と幾何の列を足した。
-FRAMES_FORMAT = 8
+FRAMES_FORMAT = 9
 
 #: この列が無い記録は使えない。**再解析に必須の列だけ**を挙げる。
 #: 統計を再計算するには (run, frame) と成立・幾何・関与原子が要る。
@@ -159,6 +162,7 @@ def write_coverage(
     path: str | Path,
     frames_by_run: dict[str, int],
     segments_by_run: dict[str, list[dict[str, Any]]] | None = None,
+    runs_by_mode: dict[str, dict[str, int]] | None = None,
 ) -> Path:
     """**何を解析したか**を書く。`gc` がこれと記録を突き合わせる。
 
@@ -183,6 +187,17 @@ def write_coverage(
             "format": FRAMES_FORMAT,
             "columns": list(FRAME_COLUMNS),
             "runs": {str(name): int(count) for name, count in frames_by_run.items()},
+            # **ポーズごとの run とフレーム数。**
+            #
+            # レビュー指摘 [P2]: 共起の照合は結合モードごとに行うのに、解析
+            # フレーム数の宣言はポーズを持っていなかった。実測（`pose_0` と
+            # `pose_1` に各 1 レプリカ・12 フレーム）— 各ポーズのレポートに
+            # **別ポーズの run が 0/12 として載り**、分母が 24 になった。
+            # `runs` は `gc` が使う全 run の一覧なので変えず、ここに対応を足す。
+            "runs_by_mode": {
+                str(mode): {str(name): int(count) for name, count in runs.items()}
+                for mode, runs in (runs_by_mode or {}).items()
+            },
             # run ごとに解析したセグメント（名前と大きさ）。
             "segments": {str(name): list(items) for name, items in (segments_by_run or {}).items()},
         },

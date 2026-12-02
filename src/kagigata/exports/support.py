@@ -79,19 +79,51 @@ def centre_of(row: dict[str, Any]) -> tuple[float, float, float] | None:
         return None
 
 
+def definitions_of(row: dict[str, Any]) -> set[frozenset[str]]:
+    """その行の `point_atoms` が挙げる**フィーチャ定義**の集合。
+
+    `|` は「この座標を担い得た定義の選択肢」、`+` は**1 つの定義**の構成原子。
+    レビュー指摘 [P2]: 両方を潰して 1 つの原子集合にしていたので、**融合環が
+    1 点に潰れた** — インドールの 5 員環と 6 員環は 2 原子を共有するので、
+    原子の和集合で見ると素にならない。定義ごとの集合として持つ。
+    """
+    label = str(row.get("point_atoms") or "")
+    found: set[frozenset[str]] = set()
+    for definition in label.split("|"):
+        atoms = frozenset(name for name in definition.split("+") if name.strip())
+        if atoms:
+            found.add(atoms)
+    return found
+
+
+def same_definition(left: dict[str, Any], right: dict[str, Any]) -> bool | None:
+    """2 行が**同じフィーチャ定義**を挙げているか。判定できなければ `None`。
+
+    記録からフレームごとの定義原子が取れないとき（旧形式の記録、記録そのものが
+    無い経路）の判断材料である。レビュー指摘 [P2]: 「両行に同一のフィーチャ定義が
+    無ければ、融合部の原子を共有していても別の環」。
+    """
+    one, two = definitions_of(left), definitions_of(right)
+    if not one or not two:
+        return None
+    return bool(one & two)
+
+
 def atoms_at(
     point: dict[str, Any],
     supporting: list[dict[str, Any]],
     occupancy: Occupancy,
+    rival: tuple[float, float, float] | None = None,
 ) -> dict[tuple[str, int], frozenset[str]]:
-    """**その点の座標**が成立していた (run, フレーム) → そこで使われた原子。
+    """**その点の座標**が成立していた (run, フレーム) → そこで使われた定義原子。
 
     中心と許容半径は `point`、記録は `supporting` の各接触の鍵から引く。
 
-    「同じ点か」はこれで決める（レビュー指摘 [P1]: 同じフレームに 2 つの接触が
-    あっても**別の原子を使ったとは限らない**。ヒドロキノンの片側の酸素に A9 と
-    A10 が同時に H 結合し、A11 が反対側の酸素に結合した入力で、フレームの
-    重なりだけを見て「別の点」と判定し、同じ座標を 2 回出した）。
+    `rival` を渡すと、**その座標の方が近い記録は数えない**。レビュー指摘 [P1]:
+    支持フレームの許容幅（`r68` が空なら既定 1.5 Å）をそのまま使っていたので、
+    1.318 Å 離れたピリダジンの N1 と N2 の記録が**両方とも両方の点に入り**、
+    定義原子が同じ集合になって 1 点に潰れた。どちらの座標を支持した記録かは、
+    近い方で決まる（等距離なら両方）。
     """
     middle = centre_of(point)
     if middle is None:
@@ -99,9 +131,22 @@ def atoms_at(
     tolerance = _tolerance_of(point)
     found: dict[tuple[str, int], set[str]] = {}
     for other in supporting or [point]:
-        for at, atoms in occupancy.near(_row_key(other), middle, tolerance).items():
+        for at, atoms, place in occupancy.near_with_points(_row_key(other), middle, tolerance):
+            if rival is not None and _closer_to(place, rival, middle):
+                continue
             found.setdefault(at, set()).update(atoms)
     return {at: frozenset(atoms) for at, atoms in found.items()}
+
+
+def _closer_to(
+    place: tuple[float, float, float],
+    rival: tuple[float, float, float],
+    middle: tuple[float, float, float],
+) -> bool:
+    """その記録が `middle` よりも `rival` に**近い**か（等距離は偽＝両方に数える）。"""
+    to_rival = sum((place[axis] - rival[axis]) ** 2 for axis in range(3))
+    to_middle = sum((place[axis] - middle[axis]) ** 2 for axis in range(3))
+    return to_rival < to_middle
 
 
 def carried_by_different_atoms(
@@ -186,7 +231,14 @@ def frames_supporting(
         found |= set(occupancy.near(key, middle, tolerance))
         observed = runs_observed(other)
         if observed:
-            missing.extend((name, run) for run in occupancy.runs_with_gaps(key, observed))
+            # **その点の定義原子を渡す。** 座標が読めなかった観測は、同じ接触の
+            # 別の定義のものなら**この点の照合には関係しない**（レビュー指摘 [P2]:
+            # 酢酸の二座観測で O2 の座標を空にすると O1 の点まで未検証になる／
+            # 逆に O1 の座標が読めるので O2 の点が検証済みになる、の両方を避ける）。
+            missing.extend(
+                (name, run)
+                for run in occupancy.runs_with_gaps(key, observed, definitions_of(point))
+            )
         elif occupancy.entries(key) is None:
             # 記録がまるごと無く、run の単位でも判定できない（旧成果物）。
             missing.append((name, ""))

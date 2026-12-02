@@ -14,43 +14,64 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..io.schema import PHARMACOPHORE_TYPES
-from .cooccurrence import Occupancy, _is_true, _tolerance_of
+from .cooccurrence import Occupancy, _is_true
 from .support import (
     atoms_at,
-    carried_by_different_atoms,
     centre_of,
     cooccurrence_support,
     frames_supporting,
+    same_definition,
 )
 
 
 @dataclass
 class _Cluster:
-    """**1 つの座標**と、それを支持する適格な接触たち。
+    """**1 つの検索点**と、それを支持する適格な接触たち。
 
-    クエリは座標の集合なので、同一性の単位は行ではなく座標である。
-    同じ鍵・許容半径の中にある行は同じ座標を指しているので 1 つに束ねる
-    （レビュー指摘 [P1]: 同じ酸素への 2 つの接触を別の点として 2 回出した）。
+    まとまるのは「**同じ fdef フィーチャが担った**」行である。1 つのフィーチャは
+    同時に 2 箇所に居られないので、同じフィーチャの行は（座標が違っても）1 点に
+    なる。逆に別のフィーチャなら（座標が近くても）別の点として出す。
 
-    `rows` は順位順に入るので `rows[0]` が代表。畳んだ別座標の行も、支持接触
-    として同じ `rows` に入る（共起はそれ全部の記録で数える）。
+    **距離では決めない**（レビュー指摘 [P1]）。支持フレームの許容幅
+    （`r68` が空なら既定 1.5 Å）を同一性に使っていたので、1.318 Å 離れた
+    ピリダジンの N1 と N2 — 別々の単原子フィーチャで各占有率 100% — が
+    定義原子を比べる前に統合され、クエリが 1 点になった。
+
+    `rows` は順位順に入るので `rows[0]` が代表。畳んだ行も支持接触として
+    同じ `rows` に入る（共起はそれ全部の記録で数える）。
     """
 
     key: Any
     rows: list[dict[str, Any]] = field(default_factory=list)
 
-    def holds(self, centre: tuple[float, float, float] | None) -> bool:
-        """その座標がこの塊の代表と同じ点か（許容半径の中にあるか）。"""
-        middle = centre_of(self.rows[0])
-        if middle is None or centre is None:
-            return middle is None and centre is None
-        tolerance = max(_tolerance_of(self.rows[0]), 1e-9)
-        gap = sum((centre[axis] - middle[axis]) ** 2 for axis in range(3))
-        return gap <= tolerance * tolerance
+    def atoms(
+        self, occupancy: Occupancy, rival: tuple[float, float, float] | None = None
+    ) -> dict[tuple[str, int], frozenset[str]]:
+        """この点の座標を担った (run, フレーム) → 定義原子。"""
+        return atoms_at(self.rows[0], self.rows, occupancy, rival=rival)
 
-    def atoms(self, occupancy: Occupancy) -> dict[tuple[str, int], frozenset[str]]:
-        """この座標が成立した (run, フレーム) → そこで使われた原子。"""
-        return atoms_at(self.rows[0], self.rows, occupancy)
+
+def _is_same_feature(cluster: _Cluster, row: dict[str, Any], occupancy: Occupancy | None) -> bool:
+    """`row` の座標を担ったのが、`cluster` の点と**同じフィーチャ**か。
+
+    1. **一緒に観測できたなら観測が決める。** 同じ (run, フレーム) で両方の座標が
+       支持されていて、担った定義原子が同じなら同じフィーチャ、違えば別。
+       記録はどちらの座標に近いかで振り分ける（`atoms_at` の `rival`）。
+    2. **観測で決まらないなら CSV の定義で決める。** 両行が同じフィーチャ定義を
+       挙げていれば同じ、一つも共有しなければ別（融合環は原子を共有するが
+       別の定義なので、ここで 2 点になる）。
+    3. どちらでも決まらなければ同じとみなす（＝畳む。保守側）。
+    """
+    if occupancy is not None:
+        here = centre_of(cluster.rows[0])
+        there = centre_of(row)
+        left = cluster.atoms(occupancy, rival=there)
+        right = atoms_at(row, [row], occupancy, rival=here)
+        for at in sorted(set(left) & set(right)):
+            if left[at] and right[at]:
+                return left[at] == right[at]
+    settled = same_definition(cluster.rows[0], row)
+    return True if settled is None else settled
 
 
 def _rank_of(row: dict[str, Any]) -> int:
@@ -323,97 +344,42 @@ def select_points(
             continue
         candidates.append(row)
 
-    # **同一性の単位は「座標」であって行ではない。** クエリは座標の集合なので、
-    # 同じ座標を指す別の接触は 1 点である（レビュー指摘 [P1]: 同じ酸素に A9 と
-    # A10 が同時に H 結合する入力で、フレームの重なりだけを見て「別の点」と
-    # 判定し、**同じ座標 (2.691, 0.511, -0.460) を 2 回**出した）。
+    # **同一性の単位は「どのフィーチャが担ったか」。** 行でも座標でもない。
     #
-    # 段 1 — 適格な行を (鍵, 座標) でまとめる。許容半径の中なら同じ座標。
-    # 順位順に走るので、各塊の代表は**その塊で最上位の行**になる。
+    # レビュー指摘 [P1] 4 巡: 鍵（接触相手ごとの履歴）→ 座標（距離）と変えてきたが、
+    # どちらも代用物だった。1 つのフィーチャは同時に 2 箇所に居られないので、
+    # **同じフィーチャが担った行は 1 点、別のフィーチャなら別の点**である。
+    # 距離は「どの記録がこの座標を支持したか」にだけ使う（同一性には使わない）。
+    #
+    # **1 段で回す。** 2 段（座標でまとめてから別座標を畳む）にしていたので、
+    # 同じ行が両段で数えられ、除外内訳の合計が入力行数を超えた
+    # （レビュー指摘 [P3]）。理由は**入力行ごとに 1 回だけ**数える。
     clusters: list[_Cluster] = []
     for row in candidates:
         key = _point_identity(row)
-        centre = centre_of(row)
         for cluster in clusters:
-            if cluster.key == key and cluster.holds(centre):
+            if cluster.key == key and _is_same_feature(cluster, row, cooccurrence):
                 cluster.rows.append(row)
-                # **内訳に出す。** レビュー指摘 [P3]: 同じ座標にまとめた行が
-                # `points_note` から抜けていた（15 行のうち適格 3・出力 2 点で、
-                # 内訳は「一度も観測されていない候補 12」だけだった）。
-                # 支持接触として残すが、数えないと読む側が勘定を合わせられない。
-                rejected["同じ座標に統合（支持接触として数える）"] = (
-                    rejected.get("同じ座標に統合（支持接触として数える）", 0) + 1
+                rejected["同じフィーチャ（定義原子が一致）の 2 行目（支持接触として数える）"] = (
+                    rejected.get(
+                        "同じフィーチャ（定義原子が一致）の 2 行目（支持接触として数える）", 0
+                    )
+                    + 1
                 )
                 break
         else:
             clusters.append(_Cluster(key=key, rows=[row]))
 
-    # 段 2 — 同じ鍵の**別の座標**が 1 点か 2 点かを決める。
-    #
-    # 問いは「リガンドは両方の座標を**同時に**満たせるか」で、満たせるのは
-    # **同じフレームで別の原子がそれぞれを支持した**ときだけである（1 つの原子は
-    # 同時に 2 箇所に居られない）。これが元の「1 つの基を 2 箇所に置く条件は
-    # 作れない」でもある。
-    #
-    # 判定には**その塊の全ての適格な接触**の記録を使う（レビュー指摘 [P1]:
-    # 代表 1 行の記録だけで判定していたので、同じ座標を後半フレームで支持する
-    # 2 本目の接触を見落とし、反対側の座標を重複扱いして 1 点にした）。
-    kept: list[_Cluster] = []
-    for cluster in clusters:
-        same = None
-        if cooccurrence is not None:
-            for point in kept:
-                if point.key != cluster.key:
-                    continue
-                if not carried_by_different_atoms(
-                    point.atoms(cooccurrence), cluster.atoms(cooccurrence)
-                ):
-                    same = point
-                    break
-        else:
-            # **記録が無いときは履歴ラベルに退避する。** `point_atoms` はその行の
-            # 定義原子の**総体**なので、2 つの座標のラベルが互いに素なら別の
-            # フィーチャである（ヒドロキノンの `O1` と `O2`、Trp の 5 員環と
-            # 6 員環）。重なる・等しい・空のときは同じ原子かもしれないので畳む
-            # （同じ基が 2 箇所に出たときの `N1` と `N1`）。
-            #
-            # **ラベルを鍵には入れない**（レビュー指摘 [P1] 3 巡目）。鍵に入れると
-            # 接触相手ごとの履歴の違い（`O1` と `O1|O2`）で**同じ座標**が別点に
-            # 割れる。同じ座標は段 1 で既にまとまっているので、ここでラベルを
-            # 見るのは「別の座標同士」だけである。
-            same = next(
-                (
-                    point
-                    for point in kept
-                    if point.key == cluster.key
-                    and not _labels_are_disjoint(point.rows[0], cluster.rows[0])
-                ),
-                None,
-            )
-        if same is not None:
-            reason = (
-                "同じ (族, 座標を決めた定義原子) の別座標（同じ原子が担うので 1 点）"
-                if cluster.rows[0].get("point_atoms")
-                else "同じ (リガンドの基, 族) の 2 行目（`point_atoms` が無いので基で判定）"
-            )
-            rejected[reason] = rejected.get(reason, 0) + len(cluster.rows)
-            # **畳んだ行も「その点を支持する接触」として覚える。** 代表の記録だけ
-            # 見ると代表の選び方で共起数が変わる（`cooccurrence_support`）。
-            same.rows.extend(cluster.rows)
-            continue
-        kept.append(cluster)
-
-    # 段 3 — 上位 K 点。**走査は打ち切らない**（レビュー指摘 [P2]: `break` すると
-    # 以降の行が支持接触として集まらず、同じ点を支持する行を 2 位から 5 位へ
-    # 動かすだけでクエリ CSV はバイト単位で同一なのに共起が 1/2 から 0/2 に
-    # 変わった）。段 1・2 で全行を見てから切るので、上限は収集に影響しない。
+    # 上位 K 点。**走査は打ち切らない**（レビュー指摘 [P2]: `break` すると以降の
+    # 行が支持接触として集まらず、同じ点を支持する行を 2 位から 5 位へ動かすだけで
+    # クエリ CSV はバイト単位で同一なのに共起が 1/2 から 0/2 に変わった）。
     chosen: list[dict[str, Any]] = []
     folded: dict[int, list[dict[str, Any]]] = {}
-    for cluster in kept:
+    for cluster in clusters:
         if len(chosen) >= top_k:
-            rejected[f"上限 {top_k} 点に達した後の点"] = rejected.get(
-                f"上限 {top_k} 点に達した後の点", 0
-            ) + len(cluster.rows)
+            rejected[f"上限 {top_k} 点に達した後の点"] = (
+                rejected.get(f"上限 {top_k} 点に達した後の点", 0) + 1
+            )
             continue
         representative = cluster.rows[0]
         chosen.append(representative)
@@ -450,27 +416,6 @@ def select_points(
             }
         )
     return chosen
-
-
-def _labels_are_disjoint(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    """2 行の `point_atoms` が**互いに素**か（記録が無いときの退避）。
-
-    `point_atoms` は `|` で区切られた定義の並びで、各定義は `+` で繋いだ原子名。
-    原子の集合が重ならなければ、座標を決めたのは別のフィーチャである。
-    どちらかが空なら判定できないので偽（＝畳む。保守側）。
-    """
-
-    def atoms(row: dict[str, Any]) -> set[str]:
-        label = str(row.get("point_atoms") or "")
-        return {
-            name
-            for definition in label.split("|")
-            for name in definition.split("+")
-            if name.strip()
-        }
-
-    one, two = atoms(left), atoms(right)
-    return bool(one) and bool(two) and one.isdisjoint(two)
 
 
 def _point_identity(row: dict[str, Any]) -> tuple[Any, ...]:

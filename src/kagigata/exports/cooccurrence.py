@@ -79,6 +79,17 @@ class Occupancy:
     #: 再出力時は同梱の `frames_coverage.json` を渡す。渡されないときだけ
     #: 記録から数える（その場合 run まるごとの欠落しか見えない）。
     analysed: dict[str, int] = field(default_factory=dict)
+    #: (鍵, run) → **座標が読めなかった成立観測**（フレーム, その観測の定義原子）。
+    #:
+    #: レビュー指摘 [P2]: 「照合できたか」を鍵と run の単位で見ていたので、
+    #: **同じ接触・同じフレームの別の観測**が代わりに照合済みにした。実測
+    #: （酢酸の二座観測。同じ鍵・同じフレームに O1 と O2 の別々の座標行がある）—
+    #: フレーム 11 の O2 行だけを座標 `null` にすると、O1 の座標が読めるので
+    #: キー全体が照合済みになり「検証済み・11/12」と報告した。
+    #: 観測の単位で持ち、**その点の定義原子に当たるものだけ**を欠測にする。
+    unresolved: dict[tuple[tuple[str, ...], str], frozenset[tuple[int, frozenset[str]]]] = field(
+        default_factory=dict
+    )
     #: 基準が独立した記録から来たか。来ていなければ欠落の検出は弱い。
     coverage_declared: bool = False
 
@@ -99,15 +110,37 @@ class Occupancy:
         （レビュー指摘 [P2]: リガンドが 7.5 Å 動いた後のフレームを数えて
         0/12 を 4/12 と報告した）。
         """
-        limit = tolerance * tolerance
         found: dict[tuple[str, int], set[str]] = {}
+        for at, atoms, _place in self.near_with_points(key, centre, tolerance):
+            found.setdefault(at, set()).update(atoms)
+        return {at: frozenset(atoms) for at, atoms in found.items()}
+
+    def near_with_points(
+        self,
+        key: tuple[str, ...],
+        centre: tuple[float, float, float],
+        tolerance: float,
+    ) -> list[tuple[tuple[str, int], frozenset[str], tuple[float, float, float]]]:
+        """`near` と同じだが、**記録そのものの座標も返す**。
+
+        呼び出し側が「この記録はどちらの点を支持したのか」を近さで決められる
+        ようにする（レビュー指摘 [P1]: 許容幅の中の記録を全部足していたので、
+        1.318 Å 離れた 2 つの点の定義原子が同じ集合になった）。
+        """
+        limit = tolerance * tolerance
+        found: list[tuple[tuple[str, int], frozenset[str], tuple[float, float, float]]] = []
         for entry in self.occupied.get(key) or ():
             gap = sum((entry.point[axis] - centre[axis]) ** 2 for axis in range(3))
             if gap <= limit:
-                found.setdefault((entry.run_id, entry.frame), set()).update(entry.atoms)
-        return {at: frozenset(atoms) for at, atoms in found.items()}
+                found.append(((entry.run_id, entry.frame), entry.atoms, entry.point))
+        return found
 
-    def runs_with_gaps(self, key: tuple[str, ...], runs: set[str]) -> list[str]:
+    def runs_with_gaps(
+        self,
+        key: tuple[str, ...],
+        runs: set[str],
+        definitions: set[frozenset[str]] | None = None,
+    ) -> list[str]:
         """`runs` のうち、その接触の記録が**解析したフレームを覆っていない** run。
 
         レビュー指摘 [P2]: run 内に 1 件でも記録が残っていれば「在る」として
@@ -124,7 +157,20 @@ class Occupancy:
                 # その run を解析したという記録が無い。
                 gaps.append(run)
                 continue
-            if len(self.recorded.get((key, run), frozenset())) < total:
+            # **番号で照合する。** 個数だけ比べていたので、範囲外の番号が
+            # 欠けた番号の代わりになった（レビュー指摘 [P2]: 宣言 0〜11 の
+            # `rep1` でフレーム 5 の記録を番号 12 に変えると、12 種類あるので
+            # 検査を通り「検証済み・23/24」になった）。
+            if not set(range(total)) <= self.recorded.get((key, run), frozenset()):
+                gaps.append(run)
+                continue
+            # **座標が読めなかった観測**がその点の定義原子に当たるなら、
+            # そのフレームは照合できていない。
+            blurred = self.unresolved.get((key, run)) or frozenset()
+            if any(
+                frame < total and (not atoms or definitions is None or atoms in definitions)
+                for frame, atoms in blurred
+            ):
                 gaps.append(run)
         return gaps
 
@@ -153,7 +199,9 @@ def cooccurrence_from_records(
     """
     occupied: dict[tuple[str, ...], list[Occupied]] = {}
     recorded: dict[tuple[tuple[str, ...], str], set[int]] = {}
+    unresolved: dict[tuple[tuple[str, ...], str], set[tuple[int, frozenset[str]]]] = {}
     seen_frames: dict[str, set[int]] = {}
+    declared = {str(name): int(count) for name, count in (frames_by_run or {}).items() if count}
     for record in records:
         if binding_mode_id:
             # **`None` を文字にしない。** parquet / CSV は欠けた列を `None` で
@@ -168,34 +216,50 @@ def cooccurrence_from_records(
             frame = int(record.get("frame"))
         except (TypeError, ValueError):
             continue
+        # **宣言の範囲外のフレームは数えない**（レビュー指摘 [P2]: 範囲外の
+        # 番号が欠けた番号の代わりになっていた。観測数にも入っていた）。
+        total = declared.get(run_id)
+        if total is not None and not 0 <= frame < total:
+            continue
         seen_frames.setdefault(run_id, set()).add(frame)
+        atoms = _atoms_of(record.get("point_atoms"))
         if not _is_true(record.get("present")):
             # **成立しなかったことは「分かっている」。** 照合済みの不成立。
             recorded.setdefault((key, run_id), set()).add(frame)
             continue
-        try:
-            point = (
-                float(record.get("x")),
-                float(record.get("y")),
-                float(record.get("z")),
-            )
-        except (TypeError, ValueError):
-            # **成立したが座標が無い。** そのフレームで採用座標を支持したかは
-            # 判定できないので `recorded` に入れない（レビュー指摘 [P2]）。
+        point = _finite_point(record)
+        if point is None:
+            # **成立したが座標が無い（または有限でない）。** そのフレームで
+            # 採用座標を支持したかは判定できない（レビュー指摘 [P2]）。
+            # 同じ鍵・同じフレームの別の観測に照合させないため、観測の単位で残す。
+            unresolved.setdefault((key, run_id), set()).add((frame, atoms))
             continue
         # 成立して座標も読めた = そのフレームのことは分かっている。
         recorded.setdefault((key, run_id), set()).add(frame)
-        occupied.setdefault(key, []).append(
-            Occupied(run_id, frame, point, _atoms_of(record.get("point_atoms")))
-        )
-    declared = {str(name): int(count) for name, count in (frames_by_run or {}).items() if count}
+        occupied.setdefault(key, []).append(Occupied(run_id, frame, point, atoms))
     return Occupancy(
         occupied=occupied,
         recorded={at: frozenset(frames) for at, frames in recorded.items()},
+        unresolved={at: frozenset(items) for at, items in unresolved.items()},
         # **基準は独立した記録から。** 無いときだけ記録から数える。
         analysed=declared or {run: len(frames) for run, frames in seen_frames.items()},
         coverage_declared=bool(declared),
     )
+
+
+def _finite_point(record: dict[str, Any]) -> tuple[float, float, float] | None:
+    """記録の座標。**有限でなければ `None`**（NaN を「読めた」にしない）。
+
+    レビュー指摘 [P2]: `float("nan")` は変換に成功するので、`x` を NaN にした
+    対照が「検証済み・23/24」になった。
+    """
+    import math
+
+    try:
+        point = (float(record.get("x")), float(record.get("y")), float(record.get("z")))
+    except (TypeError, ValueError):
+        return None
+    return point if all(math.isfinite(value) for value in point) else None
 
 
 def _atoms_of(value: Any) -> frozenset[str]:

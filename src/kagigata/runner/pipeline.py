@@ -306,6 +306,9 @@ def analyse_and_export(
     # run ごとに解析したフレーム数と、解析したセグメントの一覧。
     # どちらも `frames_coverage.json` に書き、`gc` が突き合わせる。
     coverage: dict[str, int] = {}
+    # **ポーズごとの run とフレーム数。** 共起の照合はポーズごとなので、
+    # 分母もポーズごとでなければならない（レビュー指摘 [P2]）。
+    coverage_by_mode: dict[str, dict[str, int]] = {}
     segments: dict[str, list[dict[str, Any]]] = {}
     n_ranked = 0
     n_runs_analyzed = 0
@@ -334,6 +337,7 @@ def analyse_and_export(
             frame_rows([item.group for item in analysis.ranked], f"pose_{pose_index}")
         )
         coverage.update(analysis.frames_by_run)
+        coverage_by_mode[f"pose_{pose_index}"] = dict(analysis.frames_by_run)
         # **解析したセグメントを記録する。** あとからセグメントが増えた run の
         # 軌道を `gc` が消さないため（レビュー指摘 [P1]）。
         for run in runs:
@@ -356,7 +360,7 @@ def analyse_and_export(
     # 突き合わせてから軌道を消す（レビュー指摘 [P1]: 記録に run ID があるか
     # だけを見ていたので、40 フレームの軌道にフレーム 0 だけの記録でも
     # 消せた）。**解析した全ての run が入る**（棄却は無い）。
-    write_coverage(exports / COVERAGE_NAME, coverage, segments)
+    write_coverage(exports / COVERAGE_NAME, coverage, segments, runs_by_mode=coverage_by_mode)
 
     # **kagiana のクエリは結合モードごとに出す。** 1 つにまとめると、
     # ポーズごとに 1 から振り直した順位が混ざり、**実際には共存しなかった点が
@@ -372,7 +376,8 @@ def analyse_and_export(
         # **解析した run ごとのフレーム数は解析側が宣言する。** 記録から
         # 数え直すと、記録が欠けたときに分母も一緒に縮んで欠落が見えない
         # （レビュー指摘 [P2]: `rep1` の 1 フレームを抜くと 23/23 になった）。
-        frames_by_run=coverage,
+        # **ポーズごとに渡す。** 全 run を渡すと別ポーズの run が分母に入る。
+        frames_by_mode=coverage_by_mode,
     )
     query_path = queries[0]["path"] if queries else ""
     n_points = sum(int(entry["n_points"]) for entry in queries)

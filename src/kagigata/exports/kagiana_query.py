@@ -350,7 +350,7 @@ def write_queries_per_mode(
     #: 成果物の解析版（出力 CSV のヘッダから）。空ならいまの版とみなす。
     #: **帰属を直した版より古い成果物からは検証済みの必須点を作らない。**
     analysis_version: str = "",
-    frames_by_run: dict[str, int] | None = None,
+    frames_by_mode: dict[str, dict[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """**結合モードごとに** kagiana のクエリを出す。
 
@@ -397,7 +397,10 @@ def write_queries_per_mode(
                 # **照合の基準は照合対象から作らない**（レビュー指摘 [P2]）。
                 # 解析時は解析側の宣言、再出力時は同梱の
                 # `frames_coverage.json`。無ければ記録から数えるしかない。
-                frames_by_run=frames_by_run,
+                #
+                # **そのポーズの run だけ**を渡す。全 run を渡すと別ポーズの
+                # run が 0/12 として分母に入る（各 12/12 が 12/24 になった）。
+                frames_by_run=(frames_by_mode or {}).get(f"pose_{pose_index}"),
             )
         # `verified` は書き出した点を照合したあとに決める（`_verification_of`）。
         # **表が作れたことと、選んだ点を照合できたことは別である。**

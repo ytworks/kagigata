@@ -96,7 +96,7 @@ def report(
                 # **照合の基準は同梱の網羅性の記録から取る**（レビュー指摘 [P2]）。
                 # 記録から数え直すと、記録が欠けたときに分母も縮んで欠落が
                 # 見えない（`rep1` の 1 フレームを抜くと 23/23 になった）。
-                frames_by_run=_declared_frames_of(row_output.exports_dir),
+                frames_by_mode=_declared_frames_of(row_output.exports_dir),
             )
             entry["query"] = {
                 "path": written_queries[0]["path"] if written_queries else "",
@@ -123,11 +123,15 @@ class _FrameSha:
     input_pdb_sha256: str
 
 
-def _declared_frames_of(exports_dir: Path) -> dict[str, int] | None:
-    """`frames_coverage.json` が宣言する run ごとの解析フレーム数。
+def _declared_frames_of(exports_dir: Path) -> dict[str, dict[str, int]] | None:
+    """`frames_coverage.json` が宣言する**ポーズごと**の解析フレーム数。
 
     **照合対象（`frames.parquet`）とは独立した記録**である。無ければ `None`
     （そのときは記録から数えるしかなく、run まるごとの欠落しか見えない）。
+
+    `runs_by_mode` を持たない旧記録では、`runs`（全 run）を**単一ポーズの
+    宣言として**扱う。ポーズが 1 つなら同じものだからで、複数ポーズの旧成果物
+    では分母が広くなる（その場合は再解析すれば正しくなる）。
     """
     from ..io.frames import COVERAGE_NAME, read_coverage
 
@@ -138,16 +142,32 @@ def _declared_frames_of(exports_dir: Path) -> dict[str, int] | None:
         coverage = read_coverage(path)
     except (OSError, ValueError):
         return None
-    runs = coverage.get("runs")
-    if not isinstance(runs, dict):
+
+    def counts(raw: Any) -> dict[str, int]:
+        found: dict[str, int] = {}
+        for name, count in (raw or {}).items():
+            try:
+                found[str(name)] = int(count)
+            except (TypeError, ValueError):
+                continue
+        return found
+
+    by_mode = coverage.get("runs_by_mode")
+    if isinstance(by_mode, dict) and by_mode:
+        found = {str(mode): counts(runs) for mode, runs in by_mode.items()}
+        return {mode: runs for mode, runs in found.items() if runs} or None
+    runs = counts(coverage.get("runs"))
+    if not runs:
         return None
-    found: dict[str, int] = {}
-    for name, count in runs.items():
-        try:
-            found[str(name)] = int(count)
-        except (TypeError, ValueError):
-            continue
-    return found or None
+    # 旧記録: ポーズの対応が無いので、記録に出てくるポーズ全部に同じ宣言を当てる。
+    return dict.fromkeys(_modes_of(exports_dir) or ("pose_0",), runs)
+
+
+def _modes_of(exports_dir: Path) -> tuple[str, ...]:
+    """その成果物に出てくる結合モードの名前（旧記録の宣言を割り当てるため）。"""
+    records = _frame_records_of(exports_dir) or ()
+    found = {str(record.get("binding_mode_id") or "") for record in records}
+    return tuple(sorted(name for name in found if name))
 
 
 def _frame_records_of(exports_dir: Path) -> list[dict[str, Any]] | None:
