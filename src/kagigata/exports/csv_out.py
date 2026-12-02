@@ -77,7 +77,7 @@ def rows_for(
                     # **座標を決めた定義原子。** 「同じ点か」の判定に使う
                     # （低分子の `ligand_feature_id` は接触原子の対称クラスなので
                     # 座標を決めたフィーチャを識別できない）。
-                    "point_atoms": _point_atoms(item.group),
+                    "point_atoms": _point_atoms(item, subsite),
                     # **候補の行が属する主の行。** 空なら主の行自身。
                     "candidate_of": _candidate_of(item),
                     "ligand_feature_id": item.group.ligand_feature_id,
@@ -172,14 +172,29 @@ def _interaction_id(item: RankedInteraction, subsite: int) -> str:
         f"-{group.interaction}-{group.ligand_feature_id}"
     )
     if group.candidate_of is not None:
-        atoms = _point_atoms(group) or "none"
+        atoms = "|".join(sorted(set(group.point_atom_labels))) or "none"
         base = f"{base}-{group.geometry_family}.{group.point_definition or 'none'}.{atoms}"
     return f"{base}-s{subsite}"
 
 
-def _point_atoms(group: Any) -> str:
-    """座標を決めた定義原子のラベル。複数の定義から出た群は `|` で並べる。"""
-    return "|".join(sorted(group.point_atom_labels))
+def _point_atoms(item: RankedInteraction, subsite: Any) -> str:
+    """**その行（サブサイト）の**座標を決めた定義原子のラベル。
+
+    `subsite.members` はこの塊に属する点の添字なので、束が点ごとに持つラベルを
+    引ける（`_subsite_from_fdef` と同じ仕組み）。
+
+    **群のラベルを全サブサイトに書いてはいけない。** レビュー指摘 [P1]: 実測 —
+    ヒドロキノンの O1 と O2 が 12/12 フレーム同時に H 結合し、相手残基だけが
+    フレームごとに入れ替わる入力で、サブサイトは O1 側と O2 側に正しく分かれる
+    のに**4 行とも `O1|O2`** になり、クエリが O1 の 1 点に潰れた。
+    """
+    labels = getattr(item.group, "point_atom_labels", None) or []
+    members = getattr(subsite, "members", None)
+    if members is not None:
+        chosen = [labels[int(index)] for index in members if 0 <= int(index) < len(labels)]
+    else:
+        chosen = list(labels)
+    return "|".join(sorted({label for label in chosen if label}))
 
 
 def _candidate_of(item: RankedInteraction) -> str:

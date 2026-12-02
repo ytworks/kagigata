@@ -67,7 +67,9 @@ def merge_into(
         # **A→B では N4 に、B→A では N3 に `candidate_not_observed`・
         # 占有率 0%** が付いた。真に未観測なのは N1 だけである。
         existing.point_feature_atoms |= group.point_feature_atoms
-        existing.point_atom_labels |= group.point_atom_labels
+        # **`points` と同じ順を保つ**（添字で引くので、伸ばし方を間違えると
+        # サブサイトのラベルがずれる。`point_fdef_flags` と同じ理由）。
+        existing.point_atom_labels.extend(group.point_atom_labels)
         # **注釈は欠けているものだけ埋める。** 1 本目で作れなかった注釈
         # （`ligand_feature_env_smiles`）が 2 本目にあるなら拾う。
         # 同じ化学なので値は一致する。

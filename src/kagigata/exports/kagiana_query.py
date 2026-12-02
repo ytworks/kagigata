@@ -36,7 +36,7 @@ from .cooccurrence import (
 # **選び方は `query_points.py` が持つ。** ここは書き出しだけ。
 # `input_atoms_of` と `select_points` は呼び出し側（テストを含む）が
 # この名前で引いているので再輸出する（`__all__` に入れる）。
-from .query_points import frames_supporting, input_atoms_of, select_points
+from .query_points import input_atoms_of, select_points
 
 #: kagiana の feature-point CSV の列。
 COLUMNS = ("feature_type", "X", "Y", "Z")
@@ -280,24 +280,43 @@ def _cooccurrence_note(*, verified: bool, has_table: bool, missing: list[str]) -
             "同時に成立しない点が含まれているかもしれない。"
             "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
         )
-    named = "、".join(missing) if missing else "（名前が取れない点）"
+    named = "、".join(missing) if missing else "（名前が取れない接触）"
     return (
-        f"書き出した点のうち {len(missing)} 点がフレーム記録に無いので、"
-        f"同時に成立していたかを確かめられない（{named}）。"
-        "**「確かめて 0 フレームだった」ではない。**"
+        f"書き出した点を支持する接触のうち {len(missing)} 件がフレーム記録に"
+        f"無いので、同時に成立していたかを確かめられない（{named}）。"
+        "**「確かめて 0 フレームだった」ではない**ので、共起の数は空にしてある。"
         "`kagigata analyze --output <dir> --reanalyze` で記録を作り直すこと"
     )
 
 
-def _report_with_missing(report: dict[str, Any], missing: list[str]) -> dict[str, Any]:
-    """共起の報告に、**記録に無かった点の名前**を添える。
+#: 共起の報告のうち、**照合できたときだけ意味がある**値。
+_COUNTED_KEYS = (
+    "n_frames_all_points",
+    "fraction_of_analysed",
+    "fraction_of_frames_with_any_point",
+)
 
-    `n_frames_all_points` は記録に無い点を空集合として扱うので、そのままでは
-    「照合して一度も同時に成立しなかった」と見分けが付かない。
+
+def _report_with_missing(report: dict[str, Any], missing: list[str]) -> dict[str, Any]:
+    """共起の報告に、**記録に無かった接触の名前**を添え、数を空にする。
+
+    記録に無い接触は空集合として扱われるので、そのままでは **0 が「照合して
+    一度も同時に成立しなかった」に見える**（レビュー指摘 [P2]: `verified=true`・
+    `n_frames_all_points=0` を同時に返していた）。**数えられないものは空にする** —
+    占有率の CI を出せないときに列を空にするのと同じ扱いである。
     """
     if not missing:
         return report
-    return {**report, "missing_points": list(missing), "verified": False}
+    blanked = {**report, "missing_points": list(missing), "verified": False}
+    for key in _COUNTED_KEYS:
+        if key in blanked:
+            blanked[key] = None
+    blanked["per_run"] = {
+        run: {name: (None if name in _COUNTED_KEYS else value) for name, value in entry.items()}
+        for run, entry in (report.get("per_run") or {}).items()
+    }
+    blanked["n_runs_supporting"] = None
+    return blanked
 
 
 def write_queries_per_mode(
@@ -383,13 +402,18 @@ def write_queries_per_mode(
         )
         # **選んだ点を照合できたかで判定する**（レビュー指摘）。
         verified, missing = _verification_of(cooccurrence, selection)
-        # **選び直さない。** 共起の報告も同じ点集合で作る（2 回選ぶと、選び方を
-        # 変えたときに報告とクエリがずれる）。
-        chosen_points = (
-            select_points(rows, top_k, cooccurrence, input_atoms=input_atoms, icode_trusted=recent)
-            if cooccurrence is not None
-            else []
-        )
+        # **選び直さない。** 公開レポートは**書き出したその点とフレーム集合**を
+        # 使う（`write_query` に渡した `selection` から引く）。
+        #
+        # レビュー指摘 [P2]: ここで `select_points` を呼び直し、共起も全行から
+        # 数え直していたので、選点が除外した行（`identity_unresolved` など）で
+        # 点が支持され、選点の診断が「共起 0 回」なのに公開レポートが同じ 2 点を
+        # 「確認済み・共起 1 回」と報告した。**計算する場所を 1 つにする** —
+        # 選び方を変えたときにレポートと CSV がずれる経路自体を無くす。
+        support = selection.get("cooccurrence_support") or {}
+        chosen_points = list(selection.get("chosen") or [])
+        # `frames_per_point` は `chosen` と同じ順（同じループで積む）。
+        frames_per_point = support.get("frames_per_point")
         written.append(
             {
                 "path": str(path),
@@ -432,10 +456,7 @@ def write_queries_per_mode(
                         chosen_points,
                         records,
                         f"pose_{pose_index}",
-                        frames_per_point=[
-                            frames_supporting(point, rows, cooccurrence)[0]
-                            for point in chosen_points
-                        ],
+                        frames_per_point=frames_per_point,
                     ),
                     missing,
                 )

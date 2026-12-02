@@ -222,11 +222,6 @@ def _group_observations(
                 # （`PosN` と `Guanidine` はどちらも `PosIonizable` で 1.2 Å 違う）。
                 group.point_feature_atoms.add((geometry_family, defining))
                 group.point_definition = definitions.get((geometry_family, defining), "")
-                # **定義原子のラベル。** これが「同じ点か」を決める
-                # （`analysis/groups.py` の `point_atom_labels` に実測）。
-                label = "+".join(sorted(names_of(defining)))
-                if label:
-                    group.point_atom_labels.add(label)
             # 幾何に使った族を束に残す（出力する族名がこれになる）。
             if geometry_family and geometry_family != mapping.pharmacophore_type:
                 group.geometry_family = geometry_family
@@ -241,6 +236,20 @@ def _group_observations(
             # （レビュー指摘 [P1]: 束のフラグが一致しなかったサブサイトにも
             # 複写されていた）。
             group.point_fdef_flags.append(bool(geometry_family))
+            # **定義原子のラベルも点と同じ順で積む。** これが「同じ点か」を
+            # 決める（`analysis/groups.py` の `point_atom_labels` に実測）。
+            # 点ごとに持つので、サブサイトに分かれた行はその塊の定義原子だけを
+            # 書ける。
+            #
+            # **fdef 由来でない点は空にする**（`point_fdef_flags` と同じ条件）。
+            # その点に「座標を決めた fdef の定義原子」は存在しないので、接触原子を
+            # そこに書いてはいけない。空なら `_point_identity` は従来どおり
+            # `(基, 族)` に落ちる。実測 — 無条件に積んだら、本番の barnase で
+            # `point_atoms` が空だった 11 行に値が入り、クエリの 4 点目が
+            # Acceptor から別の Hydrophobe に入れ替わった。
+            group.point_atom_labels.append(
+                "+".join(sorted(names_of(defining))) if geometry_family else ""
+            )
             # run ごとにも持つ（`sigma_between_run` の分離に要る）。
             group.points_by_run.setdefault(inputs.run_id, []).append(point)
             # どのフレームの点かも持つ（`frames.parquet` に座標を書くため）。

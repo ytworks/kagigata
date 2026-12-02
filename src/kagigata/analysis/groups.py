@@ -148,8 +148,8 @@ class GroupedObservations:
     #: 点を出した fdef フィーチャの**型名**（`PosN` / `Guanidine` / `RH6_6` …）。
     #: 出力列 `point_definition`。族名だけでは座標が決まらないので列に出す。
     point_definition: str = ""
-    #: 点を出した fdef フィーチャの**定義原子**（原子名を `+` で繋いだラベル）。
-    #: 複数の定義から点が出た群は複数持つ。出力列 `point_atoms`。
+    #: `points` と**同じ順**で、その点を出した fdef フィーチャの定義原子
+    #: （原子名を `+` で繋いだラベル）。出力列 `point_atoms`。
     #:
     #: **これが「同じ点か」を決める。** レビュー指摘: 低分子の
     #: `ligand_feature_id` は**接触原子の対称クラス**なので、座標を決めた RDKit
@@ -157,7 +157,12 @@ class GroupedObservations:
     #: 接触すると ID は `c2` / `c4` に分かれるが**同じ環重心**、ヒドロキノンの
     #: 2 つの OH（5.49 Å 離れて同時に成立）は**どちらも `c0`**。定義原子で見れば
     #: 前者は 1 点・後者は 2 点になる。
-    point_atom_labels: set[str] = field(default_factory=set)
+    #:
+    #: **群ではなく点の単位で持つ。** レビュー指摘 [P1]: 群に 1 つの集合として
+    #: 持たせ、それを全サブサイトの行に書いていたので、ヒドロキノンの O1 と O2 が
+    #: サブサイトに分かれても**4 行とも `O1|O2`** になり、クエリが 1 点に潰れた。
+    #: `point_fdef_flags` と同じく添字で引く（`subsite.members`）。
+    point_atom_labels: list[str] = field(default_factory=list)
     #: 候補の行なら、どの主の行に属するか（相手・部位・種）。
     #:
     #: **順位を主の行から受け継ぐ印。** 同じ部位の別の座標定義や、観測されて

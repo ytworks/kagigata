@@ -292,7 +292,10 @@ def select_points(
         candidates.append(row)
 
     chosen: list[dict[str, Any]] = []
-    seen_points: set[Any] = set()
+    seen_points: dict[Any, dict[str, Any]] = {}
+    # **その点を支持する「適格な」行**（代表自身を含む）。選点と公開レポートで
+    # 同じものを使うために、ここで 1 回だけ作る（レビュー指摘 [P2]）。
+    folded: dict[int, list[dict[str, Any]]] = {}
     for row in candidates:
         # **同じ点を 2 回出さない。** 鍵は「リガンドの官能基」ではなく
         # **(官能基, 族, 構成原子, 座標)** にする。
@@ -315,9 +318,13 @@ def select_points(
                 else "同じ (リガンドの基, 族) の 2 行目（`point_atoms` が無いので基で判定）"
             )
             rejected[reason] = rejected.get(reason, 0) + 1
+            # **畳んだ行も「その点を支持する接触」として覚える。** 代表の記録だけ
+            # 見ると代表の選び方で共起数が変わる（`_cooccurrence_support`）。
+            folded.setdefault(id(seen_points[key]), []).append(row)
             continue
-        seen_points.add(key)
+        seen_points[key] = row
         chosen.append(row)
+        folded.setdefault(id(row), []).append(row)
         if len(chosen) >= top_k:
             break
 
@@ -333,7 +340,7 @@ def select_points(
     # 反する。共起は**書き出した点集合に対する診断**として報告する（下の
     # `support`）。何フレームで同時に成立したかは消費側の判断材料であって、
     # こちらが点を捨てる根拠ではない。
-    support = _cooccurrence_support(chosen, cooccurrence, min_cooccurring_frames, rows=candidates)
+    support = _cooccurrence_support(chosen, cooccurrence, min_cooccurring_frames, folded=folded)
 
     if report is not None:
         report.update(
@@ -343,6 +350,11 @@ def select_points(
                 "n_usable": len(candidates),
                 "n_written": len(chosen),
                 "rejected": dict(rejected),
+                # **選んだ行そのもの。** 呼び出し側が選び直さないために出す
+                # （レビュー指摘 [P2]: 公開レポートが選点をやり直していた）。
+                # `cooccurrence_support["frames_per_point"]` は**この順と同じ**
+                # （同じループで積む）ので、添字で対応する。
+                "chosen": list(chosen),
                 "cooccurrence_support": support,
             }
         )
@@ -396,6 +408,17 @@ def _point_identity(row: dict[str, Any]) -> tuple[Any, ...]:
     （サブサイトで割れた同じ基）ときは同じ鍵になり 1 点に畳まれる — これが元の
     「1 つの基を 2 箇所に置く条件は作れない」である。
 
+    ## 原子名だけでは足りない — **リガンド側の残基まで入れる**
+
+    レビュー指摘 [P1]: ペプチド／タンパク質のリガンドでは、**別の残基の同名原子**
+    が同じラベルになる。実測（同梱 7JQD の鎖 B、結晶座標を固定した 2 フレーム）—
+    Phe7 と Phe24 はどちらも環原子名が `CD1+CD2+CE1+CE2+CG+CZ` で、環中心は
+    **9.13 Å 離れている**のに同じ鍵になり、上限 4 に空きがあるのに Phe24（2 位）が
+    消えた。リガンド側の鎖・残基番号・挿入コードを鍵に入れる。
+
+    低分子ではリガンドが 1 残基なので、残基の部分は定数になり**原子名だけで
+    決まる**（ヒドロキノンの O1 と O2 は別の点、トルエンの環は 1 点）。
+
     `point_atoms` が空のとき（fdef 由来でない点、列を持たない旧成果物）は
     判断できないので、**従来の (基, 族) に落ちる**（空を全部同じ点と見なして
     潰すほうが危ない）。
@@ -403,7 +426,13 @@ def _point_identity(row: dict[str, Any]) -> tuple[Any, ...]:
     family = str(row.get("pharmacophore_type") or "")
     atoms = str(row.get("point_atoms") or "")
     if atoms:
-        return (family, atoms)
+        return (
+            family,
+            str(row.get("ligand_chain") or ""),
+            str(row.get("ligand_resseq") or ""),
+            str(row.get("ligand_icode") or ""),
+            atoms,
+        )
     feature = str(row.get("ligand_feature_id") or "")
     group: Any = feature if feature else (feature, row.get("protein_resseq"))
     return (group, family)
@@ -411,46 +440,59 @@ def _point_identity(row: dict[str, Any]) -> tuple[Any, ...]:
 
 def frames_supporting(
     row: dict[str, Any],
-    rows: list[dict[str, Any]],
+    supporting: list[dict[str, Any]],
     cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]],
-) -> tuple[set[tuple[str, int]], bool]:
-    """その点が**どの (run, フレーム) で成立していたか**と、記録があったか。
+) -> tuple[set[tuple[str, int]], list[str]]:
+    """その点が成立していた (run, フレーム) と、**記録が無かった支持行の名前**。
 
-    **畳んだ行の記録も数える。** レビュー指摘 [P2]: 1 点にまとめた接触のうち
-    代表の行の記録だけを見ていたので、**代表の選び方で共起数が変わった**。
-    実測 — 同じ Phe7 の環重心をフレーム 0 では Tyr109、フレーム 1 では Phe110
-    との接触で検出し、別の Donor もフレーム 1 で検出した入力で、Tyr109 を代表に
-    すると `n_frames_all_points=0`、Phe110 を代表にすると 1 になった
-    （2 つのクエリ CSV はバイト単位で同一）。
+    `supporting` は**選点が適格と判断した行だけ**（代表自身を含む）。
+    `select_points` が畳むときに作る（`folded`）。
+
+    ## なぜ和集合にするか（実測）
+
+    レビュー指摘 [P2]: 1 点にまとめた接触のうち代表の行の記録だけを見ていたので、
+    **代表の選び方で共起数が変わった**。同じ Phe7 の環重心をフレーム 0 では
+    Tyr109、フレーム 1 では Phe110 との接触で検出し、別の Donor もフレーム 1 で
+    検出した入力で、Tyr109 代表なら `n_frames_all_points=0`、Phe110 代表なら 1。
+
+    ## なぜ「適格な行」だけを見るか（実測）
+
+    レビュー指摘 [P2]: 全行から再集計していたので、**選点が除外した行**で点が
+    支持された。Phe110 の行を `identity_unresolved`（原子の帰属が決まらない）に
+    すると、選点の診断は正しく除外して共起 0 回なのに、公開レポートは同じ 2 点を
+    「確認済み・共起 1 回」と報告した。
+
+    ## なぜ 1 件でも記録が欠けたら未検証か（実測）
+
+    レビュー指摘 [P2]: 1 行でも記録が見つかれば「確認済み」にしていた。
+    Tyr109 / Phe110 が各 1 フレームで同じ環中心を支持し、Phe110 のフレーム記録
+    だけを抜くと、**`n_frames_all_points=0` と `cooccurrence_verified=true`** を
+    同時に返した。支持行ごとに記録の有無を見て、欠けた接触を名指しする。
 
     数えるのは**その座標の許容範囲にある**フレームだけ（別の場所で成立した
-    同じ基の接触を混ぜない）。畳んだ行の記録を和集合にしてから、別の点との
-    共通フレームを取る。
+    同じ基の接触を混ぜない）。
     """
-    identity = _point_identity(row)
     try:
         centre = (float(row["x"]), float(row["y"]), float(row["z"]))
     except (KeyError, TypeError, ValueError):
-        return set(), False
+        return set(), [str(row.get("interaction_id") or "")]
     tolerance = _tolerance_of(row)
     found: set[tuple[str, int]] = set()
-    known = False
-    for other in rows:
-        if _point_identity(other) != identity:
-            continue
+    missing: list[str] = []
+    for other in supporting or [row]:
         entries = cooccurrence.get(_row_key(other))
         if entries is None:
+            missing.append(str(other.get("interaction_id") or ""))
             continue
-        known = True
         found |= _frames_near(entries, centre, tolerance)
-    return found, known
+    return found, missing
 
 
 def _cooccurrence_support(
     chosen: list[dict[str, Any]],
     cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]] | None,
     min_cooccurring_frames: int,
-    rows: list[dict[str, Any]] | None = None,
+    folded: dict[int, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """書き出した点集合が**何フレームで同時に成立していたか**。
 
@@ -466,25 +508,30 @@ def _cooccurrence_support(
 
     shared: set[tuple[str, int]] | None = None
     missing: list[str] = []
+    per_point: list[set[tuple[str, int]]] = []
     for row in chosen:
-        # **畳んだ行の記録も数える**（`frames_supporting` に実測）。
-        frames, known = frames_supporting(row, rows if rows is not None else chosen, cooccurrence)
-        if not known:
-            missing.append(str(row.get("interaction_id") or ""))
-            continue
+        # **畳んだ適格な行の記録も数える**（`frames_supporting` に実測）。
+        frames, absent = frames_supporting(row, (folded or {}).get(id(row)) or [row], cooccurrence)
+        per_point.append(frames)
+        missing.extend(absent)
         shared = frames if shared is None else (shared & frames)
 
     if missing:
+        # **1 件でも欠けたら確定値にしない。** 共起数は出さない（`None`）。
         return {
             "verified": False,
-            "reason": "記録に無い点がある",
+            "reason": "記録に無い接触がある",
             "missing": missing,
             "n_frames_all_points": None,
+            "frames_per_point": per_point,
         }
     count = len(shared or set())
     return {
         "verified": True,
         "n_frames_all_points": count,
+        # **公開レポートはこれを使う。** 再集計すると選点の判断（適格な行だけ、
+        # 記録の欠落）と食い違う（レビュー指摘 [P2]）。
+        "frames_per_point": per_point,
         # 全点が同時に成立したフレームがこの数に届かないなら、kagiana では
         # ヒットが出にくい（点を捨てずに、そう言う）。
         "meets_minimum": count >= min_cooccurring_frames,

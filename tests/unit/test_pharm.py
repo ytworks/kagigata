@@ -1374,7 +1374,7 @@ def test_a_point_absent_from_the_records_is_reported_as_unverified() -> None:
     # 行き先。消費側は `verified` を見て判断できる。
     support = report["cooccurrence_support"]
     assert support["verified"] is False, support
-    assert support["reason"] == "記録に無い点がある", support
+    assert support["reason"] == "記録に無い接触がある", support
     assert support["n_frames_all_points"] is None, support
 
     # 共起の表を渡さない（記録を書く前の run）なら、確かめていないと言う。
@@ -3470,12 +3470,19 @@ def test_the_same_ring_centre_is_one_point_even_with_different_feature_ids() -> 
     del np
 
 
-def test_two_hydroxyls_that_bind_at_once_stay_two_points() -> None:
+@pytest.mark.parametrize("swap", [False, True], ids=["相手が固定", "相手が交替"])
+def test_two_hydroxyls_that_bind_at_once_stay_two_points(swap: bool) -> None:
     """**退行テスト。同時に成立する 2 つの OH を 1 点に畳んでいた。**
 
-    レビュー指摘 [P1]。ヒドロキノンの 2 つの OH は **5.49 Å 離れて 12/12
-    フレーム同時に**別の相手と H 結合するのに、対称クラスが同じ（`c0`）なので
-    `ligand_feature_id` で畳むと 1 点になった。**定義原子が違うので 2 点**。
+    レビュー指摘 [P1] 2 巡。ヒドロキノンの 2 つの OH は **5.49 Å 離れて 12/12
+    フレーム同時に**別の相手と H 結合するのに:
+
+    1. 対称クラスが同じ（`c0`）なので `ligand_feature_id` で畳むと 1 点になった。
+    2. 定義原子を**群に 1 つの集合**として持たせ、それを全サブサイトの行に
+       書いていたので、**接触相手が入れ替わる**と 4 行とも `O1|O2` になり、
+       やはり 1 点に潰れた。
+
+    定義原子を**点ごと**に持てば、相手が固定でも交替でも出力は同じ 2 点になる。
     """
     import numpy as np
     from rdkit import Chem
@@ -3483,10 +3490,11 @@ def test_two_hydroxyls_that_bind_at_once_stay_two_points() -> None:
     molecule = Chem.AddHs(Chem.MolFromSmiles("Oc1ccc(O)cc1"))
     oxygens = sorted(atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "O")
     assert len(oxygens) == 2
-    harness, rows, chosen = _query_for(
-        "Oc1ccc(O)cc1",
-        [("HBAcceptor", 10, (oxygens[0],)), ("HBAcceptor", 20, (oxygens[1],))],
-    )
+    pairs = [("HBAcceptor", 10, (oxygens[0],)), ("HBAcceptor", 20, (oxygens[1],))]
+    if swap:
+        # 同じ 2 つの O が、相手残基を入れ替えながら同時に成立する。
+        pairs += [("HBAcceptor", 20, (oxygens[0],)), ("HBAcceptor", 10, (oxygens[1],))]
+    harness, rows, chosen = _query_for("Oc1ccc(O)cc1", pairs)
     coordinates = harness[1]
     gap = float(np.linalg.norm(coordinates[oxygens[0]] - coordinates[oxygens[1]]))
     assert gap > 5.0, f"2 つの O が近すぎて検査にならない: {gap}"
@@ -3496,11 +3504,14 @@ def test_two_hydroxyls_that_bind_at_once_stay_two_points() -> None:
         for row in rows
         if row["pharmacophore_type"] == "Acceptor" and float(row["occupancy"]) > 0
     ]
-    assert len(acceptors) == 2, acceptors
+    assert len(acceptors) == (4 if swap else 2), acceptors
     assert len({str(row["ligand_feature_id"]) for row in acceptors}) == 1, (
         "対称クラスは同じはず（この検査の前提）"
     )
-    assert len({str(row["point_atoms"]) for row in acceptors}) == 2, "定義原子が分かれていない"
+    # **行ごとに 1 つの定義原子**（`O1|O2` のような混ざり方をしない）。
+    labels = {str(row["point_atoms"]) for row in acceptors}
+    assert len(labels) == 2, f"定義原子が分かれていない: {labels}"
+    assert all("|" not in label for label in labels), f"群のラベルを書いている: {labels}"
     # **2 点とも出る。**
     assert len(chosen) == 2, [c["interaction_id"] for c in chosen]
     for oxygen in oxygens:
@@ -3511,6 +3522,49 @@ def test_two_hydroxyls_that_bind_at_once_stay_two_points() -> None:
             for c in chosen
         )
         assert nearest < 0.01, f"O{oxygen} の上に点が無い（{nearest:.3f} Å）"
+
+
+def test_a_point_that_is_not_from_the_fdef_has_no_defining_atoms() -> None:
+    """**退行テスト。fdef 由来でない点に定義原子のラベルを付けていた。**
+
+    `point_atoms` は「**その座標を決めた fdef フィーチャの**定義原子」である。
+    fdef に当たらなかった点にはそれが存在しないので、接触原子をそこに書いては
+    いけない — 空でなくなると `_point_identity` が従来の `(基, 族)` への退避を
+    やめるので、**同じ点かの判定が変わる**。
+
+    実測（ラベルを点ごとに持たせるとき、`point_fdef_flags` と同じ条件を落として
+    無条件に積んだ）— 本番 100 ns の 7JQD で `MET28.B` の SD への疎水接触など
+    5 行の `point_atoms` が空から `SD` になり、barnase では 11 行に値が入って
+    **クエリの 4 点目が Acceptor から別の Hydrophobe に入れ替わった**。
+
+    チオエーテルの S は RDKit の `BaseFeatures` に疎水フィーチャが無いので
+    （メチオニンの SD と同じ形）、ここで同じ状態を作れる。
+    """
+    from rdkit import Chem
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CSC"))
+    sulphur = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "S"]
+    carbons = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "C"]
+    assert len(sulphur) == 1 and len(carbons) == 2
+    _harness, rows, chosen = _query_for(
+        "CSC",
+        [("Hydrophobic", 10, (carbons[0],)), ("Hydrophobic", 20, (sulphur[0],))],
+    )
+
+    live = {str(row["ligand_feature_id"]): row for row in rows if float(row["occupancy"]) > 0}
+    assert len(live) == 2, sorted(live)
+    backed = [row for row in live.values() if str(row["point_from_fdef"]) == "True"]
+    bare = [row for row in live.values() if str(row["point_from_fdef"]) != "True"]
+    assert len(backed) == 1 and len(bare) == 1, [
+        (r["ligand_feature_id"], r["point_from_fdef"]) for r in live.values()
+    ]
+    # **fdef に当たった炭素にはラベルが付く。**
+    assert str(backed[0]["point_atoms"]), backed[0]
+    # **当たらなかった S は空のまま。**
+    assert str(bare[0]["point_atoms"]) == "", f"接触原子を書いている: {bare[0]['point_atoms']!r}"
+    # 検索点になるのは fdef 由来の 1 点だけ（従来どおり）。
+    assert len(chosen) == 1, [c["interaction_id"] for c in chosen]
+    assert str(chosen[0]["point_from_fdef"]) == "True"
 
 
 def test_a_folded_points_cooccurrence_counts_every_supporting_contact() -> None:
@@ -3643,3 +3697,236 @@ def test_the_folding_reason_names_what_was_compared() -> None:
     assert "定義原子" in reasons[0], reasons
     # **座標が同じとは書かない**（7.5 Å 離れている）。
     assert "座標が同じ" not in reasons[0], reasons
+
+
+def test_two_rings_on_different_residues_stay_two_points() -> None:
+    """**退行テスト。別残基の同名原子が同じ鍵になり、片方が消えていた。**
+
+    レビュー指摘 [P1]。ペプチド／タンパク質のリガンドでは**別の残基の同名原子**
+    が同じ定義原子ラベルになる。実測（7JQD の鎖 B）— Phe7 と Phe24 はどちらも
+    環原子名が `CD1+CD2+CE1+CE2+CG+CZ` で、環中心は **9.13 Å 離れている**のに
+    同じ鍵になり、上限 4 に空きがあるのに Phe24（2 位）が消えた。
+
+    リガンド側の鎖・残基番号・挿入コードを鍵に入れる。
+    """
+    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.analysis.fingerprint import FingerprintResult, Observation
+    from kagigata.analysis.grouping import _group_observations
+    from kagigata.analysis.rank import rank_groups
+    from kagigata.config import Config
+    from kagigata.exports.csv_out import rows_for
+    from kagigata.exports.kagiana_query import select_points
+    from kagigata.stages.analyze import TrajectoryInput
+
+    # 1 本の鎖で「残基 7 と残基 24 のフェニル」を模す（原子名は同じ）。
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1CCCCCCCCc1ccccc1"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=7) == 0
+    coordinates = molecule.GetConformer().GetPositions()
+    rings = molecule.GetRingInfo().AtomRings()
+    assert len(rings) == 2
+    names: dict[int, str] = {}
+    for ring in rings:
+        for position, atom in enumerate(sorted(ring)):
+            names[atom] = ("CG", "CD1", "CD2", "CE1", "CE2", "CZ")[position]
+    centres = [coordinates[list(ring)].mean(axis=0) for ring in rings]
+    assert float(np.linalg.norm(centres[0] - centres[1])) > 5.0
+
+    class _Atom:
+        def __init__(self, index: int, symbol: str) -> None:
+            self.name = names.get(index, f"{symbol}{index}")
+            self.element = type("E", (), {"symbol": symbol})()
+            self.segid = "B"
+            self.resid = 7 if index in rings[0] else 24
+
+    universe = type(
+        "U",
+        (),
+        {"atoms": [_Atom(i, a.GetSymbol()) for i, a in enumerate(molecule.GetAtoms())]},
+    )()
+
+    class _Template:
+        pass
+
+    template = _Template()
+    template.molecule = molecule
+    template.parent_indices = np.arange(molecule.GetNumAtoms())
+
+    def observe(frame: int, resseq: int, atom: int, ligand_resseq: int) -> Observation:
+        return Observation(
+            frame=frame,
+            interaction="Hydrophobic",
+            protein_chain="A",
+            protein_resseq=resseq,
+            protein_resname="PHE",
+            ligand_atoms=(atom,),
+            protein_atoms=(0,),
+            ligand_chain="B",
+            ligand_resseq=ligand_resseq,
+            ligand_resname="PHE",
+            distance=3.8,
+            angle=float("nan"),
+        )
+
+    observations = [observe(f, 109, sorted(rings[0])[0], 7) for f in range(2)]
+    observations += [observe(f, 110, sorted(rings[1])[0], 24) for f in range(2)]
+    groups = _group_observations(
+        FingerprintResult(observations=observations, n_frames=2),
+        dict.fromkeys(range(2), coordinates),
+        universe,
+        TrajectoryInput(
+            run_id="rep0",
+            topology="x.pdb",
+            trajectory="x.xtc",
+            ligand_chains=("B",),
+            protein_chains=("A",),
+            ligand_is_protein=True,
+        ),
+        Config(),
+        coordinates,
+        template,
+    )
+    ranked = rank_groups(
+        groups, Config(), frame_interval_ns=0.01, md_ns_per_run=0.02, frame_verdict="GREEN"
+    )
+    rows = rows_for(
+        ranked, source_mode="ppi", reference_pdb="ref.pdb", n_poses=1, n_replicas=1, row_id="L1"
+    )
+    observed = [
+        row
+        for row in rows
+        if row["pharmacophore_type"] == "LumpedHydrophobe" and float(row["occupancy"]) > 0
+    ]
+    assert len(observed) == 2, observed
+    # **原子名のラベルは同じ**（この検査の前提）。
+    assert len({str(row["point_atoms"]) for row in observed}) == 1, observed
+    # **残基が違うので 2 点出る。**
+    chosen = select_points(rows, 4)
+    assert len(chosen) == 2, chosen
+    assert {str(c["ligand_resseq"]) for c in chosen} == {"7", "24"}, chosen
+
+
+def test_the_published_cooccurrence_matches_the_selection() -> None:
+    """**退行テスト。公開レポートが選点の判断と食い違っていた。**
+
+    レビュー指摘 [P2] 2 件。どちらも「共起を 2 箇所で別の入力から計算していた」
+    ことが原因で、計算する場所を 1 つにした。
+
+    1. **選点が除外した行で点が支持された。** Phe110 の行を
+       `identity_unresolved` にすると、選点は正しく除外して共起 0 回なのに、
+       公開レポートは全行から再集計して「確認済み・共起 1 回」と報告した。
+    2. **1 行でも記録が見つかれば確認済みにしていた。** Phe110 のフレーム記録
+       だけを抜くと、`n_frames_all_points=0` と `cooccurrence_verified=true` を
+       同時に返した。
+    """
+    import tempfile
+    from pathlib import Path
+
+    from kagigata.exports.kagiana_query import write_queries_per_mode
+    from kagigata.io.schema import COLUMN_NAMES
+
+    ring = "CD1+CD2+CE1+CE2+CG+CZ"
+
+    def row(rank: int, kind: str, resseq: int, x: float, atoms: str, flags: str = "") -> dict:
+        made = dict.fromkeys(COLUMN_NAMES, "")
+        made.update(
+            {
+                "ID": "L1",
+                "rank": rank,
+                "tier": "core",
+                "score": "0.9",
+                "interaction_id": f"i{rank}",
+                "pharmacophore_type": kind,
+                "point_from_fdef": "True",
+                "localized": "True",
+                "x": x,
+                "y": 0.0,
+                "z": 0.0,
+                "r68": 0.5,
+                "protein_chain": "A",
+                "protein_resseq": resseq,
+                "protein_resname": "PHE",
+                "protein_atoms": "CG",
+                "ligand_feature_id": "PHE7.B:ring" if kind != "Donor" else "ARG8.B:NE+NH1+NH2",
+                "ligand_chain": "B",
+                "ligand_resseq": 7 if kind != "Donor" else 8,
+                "ligand_resname": "PHE" if kind != "Donor" else "ARG",
+                "ligand_atom_names": "CG",
+                "point_atoms": atoms,
+                "interaction_type": "Hydrophobic" if kind != "Donor" else "HBDonor",
+                "binding_mode_id": "pose_0",
+                "subsite_index": "0",
+                "occupancy": "0.5",
+                "flags": flags,
+                "reference_pdb": "ref.pdb",
+                "frame_verdict": "GREEN",
+            }
+        )
+        return made
+
+    def record(frame: int, resseq: int, interaction: str, feature: str, x: float) -> dict[str, Any]:
+        return {
+            "run_id": "rep0",
+            "frame": frame,
+            "binding_mode_id": "pose_0",
+            "protein_chain": "A",
+            "protein_resseq": resseq,
+            "protein_icode": "",
+            "protein_resname": "PHE",
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": True,
+            "strict": False,
+            "distance_a": 3.5,
+            "angle_deg": 160.0,
+            "protein_atoms": "CG",
+            "ligand_atoms": "CG",
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    def publish(rows: list[dict], records: list[dict]) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            return write_queries_per_mode(Path(tmp), {0: rows}, top_k=4, records=records)[0]
+
+    full_records = [
+        record(0, 109, "Hydrophobic", "PHE7.B:ring", 0.0),
+        record(1, 110, "Hydrophobic", "PHE7.B:ring", 0.0),
+        record(1, 60, "HBDonor", "ARG8.B:NE+NH1+NH2", 5.0),
+    ]
+    rows = [
+        row(1, "LumpedHydrophobe", 109, 0.0, ring),
+        row(2, "LumpedHydrophobe", 110, 0.0, ring),
+        row(3, "Donor", 60, 5.0, "NH2"),
+    ]
+
+    # 対照: 記録が揃っていれば共起 1 回・確認済み。
+    written = publish(rows, full_records)
+    assert written["cooccurrence_verified"] is True, written
+    assert written["cooccurrence"]["n_frames_all_points"] == 1, written["cooccurrence"]
+
+    # 1. 選点が除外した行（`identity_unresolved`）で支持してはいけない。
+    unresolved = [
+        rows[0],
+        row(2, "LumpedHydrophobe", 110, 0.0, ring, flags="identity_unresolved"),
+        rows[2],
+    ]
+    written = publish(unresolved, full_records)
+    assert "原子の帰属が決まらない" in written["points_note"], written["points_note"]
+    assert written["cooccurrence"]["n_frames_all_points"] == 0, (
+        f"選点が外した行で共起を数えている: {written['cooccurrence']}"
+    )
+
+    # 2. 支持する接触の記録が 1 件でも欠けたら未検証。数も空にする。
+    missing_records = [
+        r for r in full_records if not (r["frame"] == 1 and r["protein_resseq"] == 110)
+    ]
+    written = publish(rows, missing_records)
+    assert written["cooccurrence_verified"] is False, written
+    report = written["cooccurrence"]
+    assert report["missing_points"] == ["i2"], report
+    assert report["n_frames_all_points"] is None, f"確かめていないのに数を出している: {report}"
+    assert "接触" in written["cooccurrence_note"], written["cooccurrence_note"]
