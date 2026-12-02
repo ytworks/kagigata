@@ -17,11 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .cooccurrence import (
-    Occupancy,
-    _row_key,
-    _tolerance_of,
-)
+from .attribution import Place, centre_of, places_of
+from .cooccurrence import Occupancy, _row_key
 
 #: 占有率の軸が時間ブロックのときの区切り（`<run_id>:block<N>`）。
 #: 1 レプリカでは再現性を時間ブロックで代用するので（`analysis/rank.py` の
@@ -71,14 +68,6 @@ def runs_observed(row: dict[str, Any]) -> set[str]:
     return found
 
 
-def centre_of(row: dict[str, Any]) -> tuple[float, float, float] | None:
-    """その行の座標。読めないときは `None`。"""
-    try:
-        return (float(row["x"]), float(row["y"]), float(row["z"]))
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
 def definitions_of(row: dict[str, Any]) -> set[frozenset[str]]:
     """その行の `point_atoms` が挙げる**フィーチャ定義**の集合。
 
@@ -86,6 +75,9 @@ def definitions_of(row: dict[str, Any]) -> set[frozenset[str]]:
     レビュー指摘 [P2]: 両方を潰して 1 つの原子集合にしていたので、**融合環が
     1 点に潰れた** — インドールの 5 員環と 6 員環は 2 原子を共有するので、
     原子の和集合で見ると素にならない。定義ごとの集合として持つ。
+
+    `point_atoms` 列を持たない旧成果物では、**単原子フィーチャに限って**
+    接触原子名（`ligand_atom_names`）から定義を復元する（`_single_atom_of`）。
     """
     label = str(row.get("point_atoms") or "")
     found: set[frozenset[str]] = set()
@@ -93,7 +85,39 @@ def definitions_of(row: dict[str, Any]) -> set[frozenset[str]]:
         atoms = frozenset(name for name in definition.split("+") if name.strip())
         if atoms:
             found.add(atoms)
-    return found
+    return found or _single_atom_of(row)
+
+
+#: 構成原子が**1 個**の fdef 定義。RDKit の `BaseFeatures.fdef` から取る。
+_SINGLE_ATOM_DEFINITIONS = {
+    "SingleAtomAcceptor",
+    "SingleAtomDonor",
+    "PosN",
+    "HalogenAcceptor",
+    "ThreeWayAttach",
+    "Nitro2",
+    "ChainTwoWayAttach",
+}
+
+
+def _single_atom_of(row: dict[str, Any]) -> set[frozenset[str]]:
+    """`point_atoms` が無い旧成果物から定義を復元する（**単原子の定義だけ**）。
+
+    レビュー指摘 [P2]: 解析版 33 の成果物には `point_atoms` 列が無いので
+    「判定できない」として畳み、**毎フレーム観測された O2 の点が消えた**
+    （元のクエリは O1・O2 の 2 点・共起 12/12）。旧 CSV には
+    `point_definition = SingleAtomAcceptor` と `ligand_atom_names = O1 / O2` が
+    残っている。
+
+    **単原子の定義なら、座標を決めた原子は接触原子そのもの**である（これは
+    推測ではなく定義の性質）。だから接触原子が 1 個に決まっている行に限り、
+    それを定義として使える。複数原子の定義（環など）では接触原子は部分集合に
+    なり得るので復元しない。
+    """
+    if str(row.get("point_definition") or "") not in _SINGLE_ATOM_DEFINITIONS:
+        return set()
+    atoms = {name for name in str(row.get("ligand_atom_names") or "").split(";") if name.strip()}
+    return {frozenset(atoms)} if len(atoms) == 1 else set()
 
 
 def same_definition(left: dict[str, Any], right: dict[str, Any]) -> bool | None:
@@ -109,106 +133,42 @@ def same_definition(left: dict[str, Any], right: dict[str, Any]) -> bool | None:
     return bool(one & two)
 
 
-def atoms_at(
-    point: dict[str, Any],
-    supporting: list[dict[str, Any]],
-    occupancy: Occupancy,
-    rival: tuple[float, float, float] | None = None,
-) -> dict[tuple[str, int], frozenset[str]]:
-    """**その点の座標**が成立していた (run, フレーム) → そこで使われた定義原子。
+def same_place(left: Place, right: Place, *, by_definition: bool | None) -> bool:
+    """2 つの座標が**同じフィーチャに担われた**か（＝1 点か）。
 
-    中心と許容半径は `point`、記録は `supporting` の各接触の鍵から引く。
+    `by_definition` は CSV の定義で見たときの答え（`None` は判定不能）。
 
-    `rival` を渡すと、**その座標の方が近い記録は数えない**。レビュー指摘 [P1]:
-    支持フレームの許容幅（`r68` が空なら既定 1.5 Å）をそのまま使っていたので、
-    1.318 Å 離れたピリダジンの N1 と N2 の記録が**両方とも両方の点に入り**、
-    定義原子が同じ集合になって 1 点に潰れた。どちらの座標を支持した記録かは、
-    近い方で決まる（等距離なら両方）。
+    判定の順は 1 つだけ: **一緒に観測できたなら観測が決め、できないなら CSV の
+    定義が決める**。観測が使えるのは「同じ (run, フレーム) に両方の座標が
+    成立していた」ときで、そこで担った定義原子が同じなら 1 点、違えば 2 点。
+
+    **完全な割り当てを渡すこと**（レビュー指摘 [P1]: 逐次に 2 行ずつ比べて
+    畳んでいたので、共通フレームを持つ 3 本目の接触を後から読んでも**その統合は
+    見直されなかった** — 反転するヒドロキノンで左右が 1 点に潰れ、共起 2/12 が
+    報告されなかった）。`places_of` は鍵の全行から 1 回で作る。
     """
-    middle = centre_of(point)
-    if middle is None:
-        return {}
-    tolerance = _tolerance_of(point)
-    found: dict[tuple[str, int], set[str]] = {}
-    for other in supporting or [point]:
-        for at, atoms, place in occupancy.near_with_points(_row_key(other), middle, tolerance):
-            if rival is not None and _closer_to(place, rival, middle):
-                continue
-            found.setdefault(at, set()).update(atoms)
-    return {at: frozenset(atoms) for at, atoms in found.items()}
-
-
-def _closer_to(
-    place: tuple[float, float, float],
-    rival: tuple[float, float, float],
-    middle: tuple[float, float, float],
-) -> bool:
-    """その記録が `middle` よりも `rival` に**近い**か（等距離は偽＝両方に数える）。"""
-    to_rival = sum((place[axis] - rival[axis]) ** 2 for axis in range(3))
-    to_middle = sum((place[axis] - middle[axis]) ** 2 for axis in range(3))
-    return to_rival < to_middle
-
-
-def carried_by_different_atoms(
-    left: dict[tuple[str, int], frozenset[str]],
-    right: dict[tuple[str, int], frozenset[str]],
-) -> bool:
-    """2 つの座標を**別の原子が**担ったか（＝別の点として出してよいか）。
-
-    1 つの原子は同時に 2 箇所に居られないので、**同じ原子が担った 2 座標は
-    1 つの点**である（元の「1 つの基を 2 箇所に置く条件は作れない」）。
-
-    判定は 2 段。**一緒に観測できたならその観測が決め、できないなら原子が決める**:
-
-    1. **両方が成立したフレームがあるなら、そこで定義原子が違うか。** 同じ座標に
-       同じフィーチャが見えているだけ（トルエンの同じ環への C2 と C4 の接触。
-       `point_atoms` はどちらも同じ 6 原子）なら一致するので 1 点になる。
-       反転するヒドロキノンのように毎フレーム別々の酸素が担っていれば 2 点。
-    2. **一度も一緒に成立していないなら、担った原子の集合が違うか。**
-       レビュー指摘 [P2]: リガンドが 7.5 Å 平行移動した入力では、採用した
-       2 座標は一度も同時に成立しない（0/12）が、担ったのは別々の酸素なので
-       **2 点として書き、共起 0/12 と報告する**のが正しい。同じ原子が時系列で
-       2 箇所を行き来しただけなら集合が一致するので 1 点になる。
-
-    **「互いに素か」ではなく「違うか」で見る。** 融合環は原子を共有するが
-    別のフィーチャである — インドールの 5 員環と 6 員環は 2 原子を共有するので、
-    素かどうかで見ると 1 点に潰れる（別々の Phe に同時接触した実測で、2 つの
-    環中心が 1 点になった）。問いは「**同じフィーチャが両方を担ったか**」であり、
-    定義原子集合がそのフィーチャの同一性そのものである。
-
-    原子名が記録に無いときは判定できないので偽（＝畳む。保守側）。
-    """
-    shared = set(left) & set(right)
-    if shared:
-        return any(left[at] and right[at] and left[at] != right[at] for at in sorted(shared))
-    one: set[str] = set().union(*left.values()) if left else set()
-    two: set[str] = set().union(*right.values()) if right else set()
-    return bool(one) and bool(two) and one != two
+    for at in sorted(left.frames & right.frames):
+        here, there = left.by_frame.get(at), right.by_frame.get(at)
+        if here and there:
+            return here == there
+    return True if by_definition is None else by_definition
 
 
 def frames_supporting(
-    point: dict[str, Any],
-    supporting: list[dict[str, Any]],
+    place: Place,
     occupancy: Occupancy,
 ) -> tuple[set[tuple[str, int]], list[tuple[str, str]]]:
     """その点が成立していた (run, フレーム) と、**記録が欠けた (接触, run)**。
 
-    `supporting` は**選点が適格と判断した行だけ**（代表自身を含む）。
-    `select_points` が作る（`folded`）。
+    フレームは `places_of` が作った割り当てをそのまま使う（同一性と同じもの。
+    2 か所で別々に数えていたのが欠陥の根だった。レビュー指摘 [P1]）。
 
-    ## なぜ和集合にするか（実測）
+    ## なぜ畳んだ行の記録も数えるか（実測）
 
     レビュー指摘 [P2]: 1 点にまとめた接触のうち代表の行の記録だけを見ていたので、
     **代表の選び方で共起数が変わった**。同じ Phe7 の環重心をフレーム 0 では
-    Tyr109、フレーム 1 では Phe110 との接触で検出し、別の Donor もフレーム 1 で
-    検出した入力で、Tyr109 代表なら `n_frames_all_points=0`、Phe110 代表なら 1。
-
-    ## なぜ「適格な行」だけを見るか（実測）
-
-    レビュー指摘 [P2]: 全行から再集計していたので、**選点が除外した行**で点が
-    支持された。Phe110 の行を `identity_unresolved`（原子の帰属が決まらない）に
-    すると、選点の診断は正しく除外して共起 0 回なのに、公開レポートは同じ 2 点を
-    「確認済み・共起 1 回」と報告した。
+    Tyr109、フレーム 1 では Phe110 との接触で検出した入力で、Tyr109 代表なら
+    `n_frames_all_points=0`、Phe110 代表なら 1 になった。
 
     ## なぜ run 内の**覆い**で記録の欠落を見るか（実測）
 
@@ -219,16 +179,11 @@ def frames_supporting(
     なった。`present=False` の行も含めて「記録があるフレーム」を数え、
     **解析したフレームを覆っているか**で見る。
     """
-    middle = centre_of(point)
-    if middle is None:
-        return set(), [(str(point.get("interaction_id") or ""), "")]
-    tolerance = _tolerance_of(point)
-    found: set[tuple[str, int]] = set()
     missing: list[tuple[str, str]] = []
-    for other in supporting or [point]:
+    definitions = definitions_of(place.rows[0])
+    for other in place.rows:
         name = str(other.get("interaction_id") or "")
         key = _row_key(other)
-        found |= set(occupancy.near(key, middle, tolerance))
         observed = runs_observed(other)
         if observed:
             # **その点の定義原子を渡す。** 座標が読めなかった観測は、同じ接触の
@@ -236,20 +191,18 @@ def frames_supporting(
             # 酢酸の二座観測で O2 の座標を空にすると O1 の点まで未検証になる／
             # 逆に O1 の座標が読めるので O2 の点が検証済みになる、の両方を避ける）。
             missing.extend(
-                (name, run)
-                for run in occupancy.runs_with_gaps(key, observed, definitions_of(point))
+                (name, run) for run in occupancy.runs_with_gaps(key, observed, definitions)
             )
         elif occupancy.entries(key) is None:
             # 記録がまるごと無く、run の単位でも判定できない（旧成果物）。
             missing.append((name, ""))
-    return found, missing
+    return place.frames, missing
 
 
 def cooccurrence_support(
-    chosen: list[dict[str, Any]],
+    chosen: list[Place],
     occupancy: Occupancy | None,
     min_cooccurring_frames: int,
-    folded: dict[int, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """書き出した点集合が**何フレームで同時に成立していたか**。
 
@@ -267,9 +220,9 @@ def cooccurrence_support(
     shared: set[tuple[str, int]] | None = None
     missing: list[tuple[str, str]] = []
     per_point: list[set[tuple[str, int]]] = []
-    for row in chosen:
+    for place in chosen:
         # **畳んだ適格な行の記録も数える**（`frames_supporting` に実測）。
-        frames, absent = frames_supporting(row, (folded or {}).get(id(row)) or [row], occupancy)
+        frames, absent = frames_supporting(place, occupancy)
         per_point.append(frames)
         missing.extend(absent)
         shared = frames if shared is None else (shared & frames)
@@ -302,10 +255,13 @@ def cooccurrence_support(
 
 
 __all__ = [
-    "atoms_at",
-    "carried_by_different_atoms",
+    "Place",
     "centre_of",
     "cooccurrence_support",
+    "definitions_of",
     "frames_supporting",
+    "places_of",
     "runs_observed",
+    "same_definition",
+    "same_place",
 ]

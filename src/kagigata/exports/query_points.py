@@ -10,68 +10,26 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import Any
 
 from ..io.schema import PHARMACOPHORE_TYPES
-from .cooccurrence import Occupancy, _is_true
+from .attribution import Place, places_of
+from .cooccurrence import _is_true
 from .support import (
-    atoms_at,
-    centre_of,
     cooccurrence_support,
     frames_supporting,
     same_definition,
+    same_place,
 )
 
-
-@dataclass
-class _Cluster:
-    """**1 つの検索点**と、それを支持する適格な接触たち。
-
-    まとまるのは「**同じ fdef フィーチャが担った**」行である。1 つのフィーチャは
-    同時に 2 箇所に居られないので、同じフィーチャの行は（座標が違っても）1 点に
-    なる。逆に別のフィーチャなら（座標が近くても）別の点として出す。
-
-    **距離では決めない**（レビュー指摘 [P1]）。支持フレームの許容幅
-    （`r68` が空なら既定 1.5 Å）を同一性に使っていたので、1.318 Å 離れた
-    ピリダジンの N1 と N2 — 別々の単原子フィーチャで各占有率 100% — が
-    定義原子を比べる前に統合され、クエリが 1 点になった。
-
-    `rows` は順位順に入るので `rows[0]` が代表。畳んだ行も支持接触として
-    同じ `rows` に入る（共起はそれ全部の記録で数える）。
-    """
-
-    key: Any
-    rows: list[dict[str, Any]] = field(default_factory=list)
-
-    def atoms(
-        self, occupancy: Occupancy, rival: tuple[float, float, float] | None = None
-    ) -> dict[tuple[str, int], frozenset[str]]:
-        """この点の座標を担った (run, フレーム) → 定義原子。"""
-        return atoms_at(self.rows[0], self.rows, occupancy, rival=rival)
+#: 同じフィーチャに畳んだ行の棄却理由。**何を比べたか**を書く
+#: （レビュー指摘 [P3]: 判定が `(族, 定義原子)` なのに「座標が同じ」と出していた）。
+_FOLDED = "同じフィーチャ（定義原子が一致）の 2 行目（支持接触として数える）"
 
 
-def _is_same_feature(cluster: _Cluster, row: dict[str, Any], occupancy: Occupancy | None) -> bool:
-    """`row` の座標を担ったのが、`cluster` の点と**同じフィーチャ**か。
-
-    1. **一緒に観測できたなら観測が決める。** 同じ (run, フレーム) で両方の座標が
-       支持されていて、担った定義原子が同じなら同じフィーチャ、違えば別。
-       記録はどちらの座標に近いかで振り分ける（`atoms_at` の `rival`）。
-    2. **観測で決まらないなら CSV の定義で決める。** 両行が同じフィーチャ定義を
-       挙げていれば同じ、一つも共有しなければ別（融合環は原子を共有するが
-       別の定義なので、ここで 2 点になる）。
-    3. どちらでも決まらなければ同じとみなす（＝畳む。保守側）。
-    """
-    if occupancy is not None:
-        here = centre_of(cluster.rows[0])
-        there = centre_of(row)
-        left = cluster.atoms(occupancy, rival=there)
-        right = atoms_at(row, [row], occupancy, rival=here)
-        for at in sorted(set(left) & set(right)):
-            if left[at] and right[at]:
-                return left[at] == right[at]
-    settled = same_definition(cluster.rows[0], row)
-    return True if settled is None else settled
+def _capped_reason(top_k: int) -> str:
+    """上限で落とした点の理由。"""
+    return f"上限 {top_k} 点に達した後の点"
 
 
 def _rank_of(row: dict[str, Any]) -> int:
@@ -345,45 +303,56 @@ def select_points(
         candidates.append(row)
 
     # **同一性の単位は「どのフィーチャが担ったか」。** 行でも座標でもない。
+    # 1 つのフィーチャは同時に 2 箇所に居られないので、**同じフィーチャが担った
+    # 行は 1 点、別のフィーチャなら別の点**である。
     #
-    # レビュー指摘 [P1] 4 巡: 鍵（接触相手ごとの履歴）→ 座標（距離）と変えてきたが、
-    # どちらも代用物だった。1 つのフィーチャは同時に 2 箇所に居られないので、
-    # **同じフィーチャが担った行は 1 点、別のフィーチャなら別の点**である。
-    # 距離は「どの記録がこの座標を支持したか」にだけ使う（同一性には使わない）。
-    #
-    # **1 段で回す。** 2 段（座標でまとめてから別座標を畳む）にしていたので、
-    # 同じ行が両段で数えられ、除外内訳の合計が入力行数を超えた
-    # （レビュー指摘 [P3]）。理由は**入力行ごとに 1 回だけ**数える。
-    clusters: list[_Cluster] = []
+    # **鍵ごとに一括で決める。** レビュー指摘 [P1] 5 巡: 行を 1 本ずつ既存の点と
+    # 比べて畳んでいたので、**部分的な証拠で確定し、あとから見直さなかった** —
+    # 反転するヒドロキノンで A9（左・前半）と A11（右・後半）は共通フレームが
+    # 無いので履歴ラベルで畳まれ、共通フレームを持つ A10（左・フレーム 8/10）を
+    # 後から読んでもその統合は覆らず、左右が 1 点になった（正しくは 2 点・
+    # 共起 2/12）。鍵の全行から**割り当てを 1 回作って**から判定する。
+    by_key: dict[Any, list[dict[str, Any]]] = {}
     for row in candidates:
-        key = _point_identity(row)
-        for cluster in clusters:
-            if cluster.key == key and _is_same_feature(cluster, row, cooccurrence):
-                cluster.rows.append(row)
-                rejected["同じフィーチャ（定義原子が一致）の 2 行目（支持接触として数える）"] = (
-                    rejected.get(
-                        "同じフィーチャ（定義原子が一致）の 2 行目（支持接触として数える）", 0
-                    )
-                    + 1
-                )
-                break
-        else:
-            clusters.append(_Cluster(key=key, rows=[row]))
+        by_key.setdefault(_point_identity(row), []).append(row)
+
+    merged: list[Place] = []
+    for rows_of_key in by_key.values():
+        # **割り当ては鍵の全行から 1 回で作る。** これで判定が部分的な証拠に
+        # 依らなくなる（同じ座標の 2 本目の接触が、別座標との共通フレームを
+        # 持っていても見落とされていた）。
+        kept_here: list[Place] = []
+        for place in places_of(rows_of_key, cooccurrence):
+            for kept in kept_here:
+                if same_place(
+                    kept, place, by_definition=same_definition(kept.rows[0], place.rows[0])
+                ):
+                    # **畳んだ行も支持接触として残す**（共起はそれ全部で数える）。
+                    kept.absorb(place)
+                    break
+            else:
+                kept_here.append(place)
+        merged.extend(kept_here)
+
+    # 順位順に戻す（鍵ごとに回したので並びが崩れている）。
+    merged.sort(key=lambda place: _rank_of(place.rows[0]))
 
     # 上位 K 点。**走査は打ち切らない**（レビュー指摘 [P2]: `break` すると以降の
     # 行が支持接触として集まらず、同じ点を支持する行を 2 位から 5 位へ動かすだけで
     # クエリ CSV はバイト単位で同一なのに共起が 1/2 から 0/2 に変わった）。
-    chosen: list[dict[str, Any]] = []
-    folded: dict[int, list[dict[str, Any]]] = {}
-    for cluster in clusters:
-        if len(chosen) >= top_k:
-            rejected[f"上限 {top_k} 点に達した後の点"] = (
-                rejected.get(f"上限 {top_k} 点に達した後の点", 0) + 1
-            )
+    chosen_places: list[Place] = []
+    for place in merged:
+        if len(chosen_places) >= top_k:
+            _CAPPED = _capped_reason(top_k)
+            rejected[_CAPPED] = rejected.get(_CAPPED, 0) + len(place.rows)
             continue
-        representative = cluster.rows[0]
-        chosen.append(representative)
-        folded[id(representative)] = list(cluster.rows)
+        chosen_places.append(place)
+        # **1 点につき出るのは代表 1 行。** 残りは支持接触で、内訳に出す
+        # （レビュー指摘 [P3]: 同じ座標にまとめた行が内訳から抜けていた／
+        # 2 段で同じ行を二重に数えていた。**各行 1 回だけ**数える）。
+        if len(place.rows) > 1:
+            rejected[_FOLDED] = rejected.get(_FOLDED, 0) + len(place.rows) - 1
+    chosen = [place.rows[0] for place in chosen_places]
 
     # **共起は点の採否に使わない**（オーナー判断 2026-12-01、レビュー指摘）。
     #
@@ -397,7 +366,7 @@ def select_points(
     # 反する。共起は**書き出した点集合に対する診断**として報告する（下の
     # `support`）。何フレームで同時に成立したかは消費側の判断材料であって、
     # こちらが点を捨てる根拠ではない。
-    support = cooccurrence_support(chosen, cooccurrence, min_cooccurring_frames, folded=folded)
+    support = cooccurrence_support(chosen_places, cooccurrence, min_cooccurring_frames)
 
     if report is not None:
         report.update(

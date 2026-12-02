@@ -3709,6 +3709,208 @@ def test_two_coordinates_are_two_points_only_if_another_atom_supported_them(
         assert {round(float(c["x"]), 2) for c in chosen} == {0.0, far}
 
 
+def test_a_later_contact_at_the_same_coordinate_is_used_before_folding() -> None:
+    """**退行テスト。部分的な証拠で畳み、あとから見直していなかった。**
+
+    レビュー指摘 [P1]。実測（12 フレームでリガンドを交互に 180° 反転。ProLIF は
+    左側で A9 との H 結合をフレーム 0〜7、右側で A11 との H 結合を 8〜11、
+    **再び左側で A10 との H 結合をフレーム 8 と 10** に検出。したがって 8 と 10 で
+    左右の別々の酸素が同時に結合している）— A9 と A11 を比べた時点では共通
+    フレームが無く、両行の `point_atoms=O1|O2` を根拠に統合し、**あとから A10 を
+    読んでもその統合は見直されなかった**。一覧には 3 接触すべてが残るのに、
+    上限 4 のクエリは左 1 点だけになった（正しくは左右 2 点・共起 2/12）。
+
+    **鍵の全行から割り当てを 1 回作ってから**判定する。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    left, right = 0.0, 5.53
+    label = "O1|O2"
+    rows = [
+        _acceptor_row(1, 9, left, label),
+        _acceptor_row(2, 11, right, label),
+        _acceptor_row(3, 10, left, label),
+    ]
+    records = [
+        _frame_record(frame, 9, left, atoms="O1" if frame % 2 == 0 else "O2") for frame in range(8)
+    ]
+    records += [
+        _frame_record(frame, 11, right, atoms="O2" if frame % 2 == 0 else "O1")
+        for frame in range(8, 12)
+    ]
+    # **後から読む接触**。フレーム 8 と 10 で左側を支持する。
+    records += [_frame_record(frame, 10, left, atoms="O1") for frame in (8, 10)]
+    report: dict[str, Any] = {}
+    chosen = select_points(
+        rows,
+        4,
+        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 12}),
+        report=report,
+    )
+    assert [round(float(row["x"]), 3) for row in chosen] == [left, right], chosen
+    support = report["cooccurrence_support"]
+    assert support["verified"] is True, support
+    # 左右が同時に成立したのはフレーム 8 と 10。
+    assert support["n_frames_all_points"] == 2, support
+
+
+def test_alternating_contacts_on_nearby_atoms_do_not_cooccur() -> None:
+    """**退行テスト。一度も同時に結合していない 2 点を共起 12/12 と報告した。**
+
+    レビュー指摘 [P1]。同一性の判定だけ「近い方の座標」に直し、**共起の集計は
+    半径だけで足し続けていた**。実測（1.318 Å 離れたピリダジンの N1・N2 に
+    同じ残基 A9 の供与体を交互に向ける。偶数フレームは N1 だけ、奇数は N2 だけ。
+    各 6 回で同時成立は 0/12。`r68=0` なので集計半径は既定 1.5 Å）—
+    一覧とクエリは正しく 2 点なのに、`cooccurrence_verified=true`・
+    `n_frames_all_points=12` と報告した（相手側の記録が両方の点に入った）。
+
+    記録は**定義原子と座標で対応する点に割り当てる**。割り当ては同一性と共起で
+    同じものを使う。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    gap = 1.318
+    rows = [
+        _acceptor_row(1, 9, 0.0, "N1"),
+        _acceptor_row(2, 9, gap, "N2"),
+    ]
+    rows[1]["interaction_id"] = "i2"
+    for row in rows:
+        row["r68"] = 0.0
+        row["r90"] = 0.0
+    # **交互**: 偶数フレームは N1 の座標、奇数は N2 の座標。
+    records = [
+        _frame_record(
+            frame, 9, 0.0 if frame % 2 == 0 else gap, atoms="N1" if frame % 2 == 0 else "N2"
+        )
+        for frame in range(12)
+    ]
+    report: dict[str, Any] = {}
+    chosen = select_points(
+        rows,
+        4,
+        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 12}),
+        report=report,
+    )
+    assert [round(float(row["x"]), 3) for row in chosen] == [0.0, gap], chosen
+    support = report["cooccurrence_support"]
+    assert support["verified"] is True, support
+    # **一度も同時に成立していない。**
+    assert support["n_frames_all_points"] == 0, support
+
+    # 対照: 別々の供与体が同時に結合するなら 12/12。
+    both = [_frame_record(frame, 9, 0.0, atoms="N1", feature="LIG1.B:N1") for frame in range(12)]
+    both += [_frame_record(frame, 10, gap, atoms="N2", feature="LIG1.B:N2") for frame in range(12)]
+    pair = [
+        _acceptor_row(1, 9, 0.0, "N1", feature="LIG1.B:N1"),
+        _acceptor_row(2, 10, gap, "N2", feature="LIG1.B:N2"),
+    ]
+    for row in pair:
+        row["r68"] = 0.0
+        row["r90"] = 0.0
+    paired: dict[str, Any] = {}
+    select_points(
+        pair,
+        4,
+        cooccurrence_from_records(both, "pose_0", frames_by_run={"rep0": 12}),
+        report=paired,
+    )
+    assert paired["cooccurrence_support"]["n_frames_all_points"] == 12, paired
+
+
+def test_an_old_single_atom_definition_is_recovered_from_the_contact_atom() -> None:
+    """**退行テスト。解析版 33 の成果物から O2 の点が消えていた。**
+
+    レビュー指摘 [P2]。版 33 の CSV には `point_atoms` 列が無いので
+    `same_definition` が `None` を返し、2 行を同じ点に畳んでいた。実測（全 12
+    フレームで A9 は O1、A10 は O2 に H 結合。旧 CSV の 2 行は
+    `point_definition=SingleAtomAcceptor`、`ligand_atom_names` は O1 と O2、
+    中心間 5.53 Å。元のクエリは 2 点）— `report --query` が O1 の 1 点だけに
+    なった。
+
+    **単原子の定義なら、座標を決めた原子は接触原子そのもの**なので、
+    接触原子が 1 個に決まっている行では定義を復元できる。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    far = 5.53
+    rows = [
+        _acceptor_row(1, 9, 0.0, "", feature="LIG1.B:O1"),
+        _acceptor_row(2, 10, far, "", feature="LIG1.B:O2"),
+    ]
+    # **版 33 の形**: `point_atoms` は空、定義名と接触原子名が入っている。
+    for row, atom in zip(rows, ("O1", "O2"), strict=True):
+        row["point_definition"] = "SingleAtomAcceptor"
+        row["ligand_atom_names"] = atom
+    chosen = select_points(rows, 4)
+    assert [round(float(row["x"]), 3) for row in chosen] == [0.0, far], chosen
+
+    # 対照: 複数原子の定義（環）では復元しない（接触原子は部分集合になり得る）。
+    rings = [
+        _acceptor_row(1, 9, 0.0, "", kind="LumpedHydrophobe", interaction="Hydrophobic"),
+        _acceptor_row(2, 10, far, "", kind="LumpedHydrophobe", interaction="Hydrophobic"),
+    ]
+    for row, atoms in zip(rings, ("CD1;CD2;CG", "CE1;CE2;CZ"), strict=True):
+        row["point_definition"] = "RH6_6"
+        row["ligand_atom_names"] = atoms
+    assert len(select_points(rings, 4)) == 1, "環の定義を接触原子から復元してはいけない"
+
+
+def test_an_old_coverage_record_keeps_each_run_with_its_own_pose() -> None:
+    """**退行テスト。形式 8 の成果物で別ポーズのフレームが分母に入っていた。**
+
+    レビュー指摘 [P2]。旧 `frames_coverage.json`（`runs_by_mode` を持たない）の
+    全 run を**全ポーズに割り当てていた**。実測（2 ポーズ各 12 フレーム。各ポーズ
+    では 2 点が全 12 フレームで成立）— 再出力は両ポーズとも共起 12/24 となり、
+    各 `per_run` に別ポーズの run が「共起 0・解析 12」として入った。
+
+    形式 8 の `frames.parquet` にある (binding_mode_id, run_id) の組から
+    **所属を復元する**。確定できない run は宣言から落とす（未検証になる）。
+    """
+    import json
+    import tempfile
+    from pathlib import Path
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME
+    from kagigata.runner.postrun import _declared_frames_of
+
+    rows = [
+        {"binding_mode_id": mode, "run_id": run, "frame": frame}
+        for mode, run in (("pose_0", "p0/rep_0"), ("pose_1", "p1/rep_0"))
+        for frame in range(12)
+    ]
+    # 所属が決まらない run（2 つのポーズに出てくる）。
+    rows += [
+        {"binding_mode_id": mode, "run_id": "both/rep_0", "frame": 0}
+        for mode in ("pose_0", "pose_1")
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        exports = Path(directory)
+        pq.write_table(pa.Table.from_pylist(rows), exports / FRAMES_NAME)
+        # **形式 8 の網羅性の記録**: `runs_by_mode` を持たない。
+        (exports / COVERAGE_NAME).write_text(
+            json.dumps(
+                {
+                    "format": 8,
+                    "runs": {"p0/rep_0": 12, "p1/rep_0": 12, "both/rep_0": 12},
+                    "segments": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        declared = _declared_frames_of(exports)
+    # **各ポーズに自身の run だけ。** 所属が決まらない run は落ちる。
+    assert declared == {
+        "pose_0": {"p0/rep_0": 12},
+        "pose_1": {"p1/rep_0": 12},
+    }, declared
+
+
 def test_two_nearby_but_separate_features_stay_two_points() -> None:
     """**退行テスト。近接した別々のフィーチャを「同じ座標」として畳んでいた。**
 

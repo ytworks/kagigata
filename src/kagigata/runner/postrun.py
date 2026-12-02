@@ -159,15 +159,38 @@ def _declared_frames_of(exports_dir: Path) -> dict[str, dict[str, int]] | None:
     runs = counts(coverage.get("runs"))
     if not runs:
         return None
-    # 旧記録: ポーズの対応が無いので、記録に出てくるポーズ全部に同じ宣言を当てる。
-    return dict.fromkeys(_modes_of(exports_dir) or ("pose_0",), runs)
+    # **旧記録（形式 8 以前）はポーズの対応を持たない。** 推測で全ポーズに
+    # 全 run を割り当てていたので、**別ポーズのフレームが分母に入った**
+    # （各 12/12 が 12/24。レビュー指摘 [P2]）。
+    # `frames.parquet` の (binding_mode_id, run_id) の組から**所属を復元**する。
+    # 復元できない run は宣言から落とす（その run を使う点は未検証になる。
+    # 「所属を確定できないときは未検証」）。
+    return _by_mode(_mode_of_run(exports_dir), runs)
 
 
-def _modes_of(exports_dir: Path) -> tuple[str, ...]:
-    """その成果物に出てくる結合モードの名前（旧記録の宣言を割り当てるため）。"""
-    records = _frame_records_of(exports_dir) or ()
-    found = {str(record.get("binding_mode_id") or "") for record in records}
-    return tuple(sorted(name for name in found if name))
+def _mode_of_run(exports_dir: Path) -> dict[str, str]:
+    """`frames.parquet` から run の所属ポーズを復元する。
+
+    1 つの run が複数のポーズに現れたら所属を確定できないので落とす。
+    """
+    found: dict[str, set[str]] = {}
+    for record in _frame_records_of(exports_dir) or ():
+        mode = str(record.get("binding_mode_id") or "")
+        run = str(record.get("run_id") or "")
+        if mode and run:
+            found.setdefault(run, set()).add(mode)
+    return {run: next(iter(modes)) for run, modes in found.items() if len(modes) == 1}
+
+
+def _by_mode(mode_of_run: dict[str, str], runs: dict[str, int]) -> dict[str, dict[str, int]] | None:
+    """run ごとの宣言を**所属ポーズごと**に振り分ける。"""
+    found: dict[str, dict[str, int]] = {}
+    for run, count in runs.items():
+        mode = mode_of_run.get(run)
+        if mode is None:
+            continue
+        found.setdefault(mode, {})[run] = count
+    return found or None
 
 
 def _frame_records_of(exports_dir: Path) -> list[dict[str, Any]] | None:
