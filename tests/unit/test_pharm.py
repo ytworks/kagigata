@@ -3613,6 +3613,51 @@ def _acceptor_row(
     return row
 
 
+def _complete(records: list[dict[str, Any]], n_frames: int) -> list[dict[str, Any]]:
+    """合成記録を**実際の `frames.parquet` と同じ形**にする。
+
+    `io/frames.frame_rows` は、観測のあった行のほかに**解析した全フレーム**に
+    `present=False` の行を書く。それが無いフィクスチャは、記録の欠落の検査
+    （run 内で解析フレームを覆っているか）から見ると「欠けている」ので、
+    **製品が正しくても落ちる／壊れていても通る**どちらにも転ぶ。
+
+    実測でそれを踏んだ: 0.90 Å 動いたピリダジンの入力を書き出し経路に通すと、
+    成立しないフレームの行が無いために未検証になった（実際の成果物では
+    検証済み・18/18）。フィクスチャは記録の形を真似る。
+    """
+    seen = {
+        (str(record.get("ligand_feature_id")), str(record.get("run_id")), int(record["frame"]))
+        for record in records
+    }
+    contacts = {
+        (
+            str(record.get("ligand_feature_id")),
+            str(record.get("run_id")),
+            int(record.get("protein_resseq")),
+            str(record.get("interaction_type")),
+        )
+        for record in records
+    }
+    filled = list(records)
+    for feature, run, resseq, interaction in sorted(contacts):
+        for frame in range(n_frames):
+            if (feature, run, frame) in seen:
+                continue
+            filled.append(
+                _frame_record(
+                    frame,
+                    resseq,
+                    99.0,
+                    run_id=run,
+                    interaction=interaction,
+                    feature=feature,
+                    atoms="",
+                    present=False,
+                )
+            )
+    return filled
+
+
 def _frame_record(
     frame: int,
     resseq: int,
@@ -3745,7 +3790,7 @@ def test_a_later_contact_at_the_same_coordinate_is_used_before_folding() -> None
     chosen = select_points(
         rows,
         4,
-        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 12}),
+        cooccurrence_from_records(_complete(records, 12), "pose_0", frames_by_run={"rep0": 12}),
         report=report,
     )
     assert [round(float(row["x"]), 3) for row in chosen] == [left, right], chosen
@@ -3791,7 +3836,7 @@ def test_alternating_contacts_on_nearby_atoms_do_not_cooccur() -> None:
     chosen = select_points(
         rows,
         4,
-        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 12}),
+        cooccurrence_from_records(_complete(records, 12), "pose_0", frames_by_run={"rep0": 12}),
         report=report,
     )
     assert [round(float(row["x"]), 3) for row in chosen] == [0.0, gap], chosen
@@ -3919,7 +3964,7 @@ def test_the_frames_of_a_folded_contact_are_matched_one_by_one(
     chosen = select_points(
         rows,
         4,
-        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 18}),
+        cooccurrence_from_records(_complete(records, 18), "pose_0", frames_by_run={"rep0": 18}),
         report=report,
     )
     assert [round(float(row["x"]), 3) for row in chosen] == [0.0, far], chosen
@@ -4042,7 +4087,7 @@ def test_a_moved_ligand_keeps_each_record_with_its_own_atom() -> None:
     chosen = select_points(
         rows,
         4,
-        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 18}),
+        cooccurrence_from_records(_complete(records, 18), "pose_0", frames_by_run={"rep0": 18}),
         report=report,
     )
     assert [round(float(row["x"]), 3) for row in chosen] == [0.0, gap], chosen
@@ -4067,14 +4112,54 @@ def test_a_replica_without_contacts_stays_in_the_denominator() -> None:
     「このポーズの run はどれか」と「この接触を観測した run はどれか」は
     **別の問い**である。
     """
-    from kagigata.exports.kagiana_query import _declared_for
+    import tempfile
+    from pathlib import Path
 
+    from kagigata.exports.kagiana_query import _declared_for, write_queries_per_mode
+
+    far = 5.53
+    per_run = {"rep0": 1.0, "rep1": 0.0}
     rows = [
-        _acceptor_row(1, 9, 0.0, "O1", per_run={"rep0": 1.0, "rep1": 0.0}),
-        _acceptor_row(2, 10, 5.53, "O2", per_run={"rep0": 1.0, "rep1": 0.0}),
+        _acceptor_row(1, 9, 0.0, "O1", per_run=per_run, feature="LIG1.B:O1"),
+        _acceptor_row(2, 10, far, "O2", per_run=per_run, feature="LIG1.B:O2"),
     ]
     declared = _declared_for("pose_0", rows, None, {"rep0": 12, "rep1": 12})
     assert declared == {"rep0": 12, "rep1": 12}, declared
+
+    # **書き出し経路の数字まで見る。** レビューが測るのはこちらである。
+    records: list[dict[str, Any]] = []
+    for resseq, place, atoms, feature in (
+        (9, 0.0, "O1", "LIG1.B:O1"),
+        (10, far, "O2", "LIG1.B:O2"),
+    ):
+        records += [
+            _frame_record(frame, resseq, place, run_id="rep0", atoms=atoms, feature=feature)
+            for frame in range(12)
+        ]
+        # `rep1` は相手を離したので全フレーム不成立（記録は残る）。
+        records += [
+            _frame_record(
+                frame, resseq, place, run_id="rep1", atoms=atoms, feature=feature, present=False
+            )
+            for frame in range(12)
+        ]
+    with tempfile.TemporaryDirectory() as directory:
+        written = write_queries_per_mode(
+            Path(directory),
+            {0: rows},
+            top_k=4,
+            records=records,
+            # 形式 8 の平らな宣言（ポーズの対応を持たない）。
+            frames_by_run={"rep0": 12, "rep1": 12},
+        )
+    published = written[0]["cooccurrence"]
+    assert written[0]["cooccurrence_verified"] is True, written[0]
+    # **各 run が 12/12 と 0/12、ポーズ全体が 12/24。**
+    assert published["n_frames_analysed"] == 24, published
+    assert published["n_frames_all_points"] == 12, published
+    assert published["per_run"]["rep0"]["n_frames_all_points"] == 12, published
+    assert published["per_run"]["rep1"]["n_frames_analysed"] == 12, published
+    assert published["per_run"]["rep1"]["n_frames_all_points"] == 0, published
 
 
 def test_an_old_record_recovers_the_donor_atom_frame_by_frame() -> None:
@@ -4117,7 +4202,7 @@ def test_an_old_record_recovers_the_donor_atom_frame_by_frame() -> None:
     chosen = select_points(
         rows,
         4,
-        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 12}),
+        cooccurrence_from_records(_complete(records, 12), "pose_0", frames_by_run={"rep0": 12}),
         report=report,
     )
     assert [round(float(row["x"]), 3) for row in chosen] == [0.0, far], chosen
@@ -4284,7 +4369,7 @@ def test_two_nearby_but_separate_features_stay_two_points() -> None:
     chosen = select_points(
         rows,
         4,
-        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 12}),
+        cooccurrence_from_records(_complete(records, 12), "pose_0", frames_by_run={"rep0": 12}),
         report=report,
     )
     assert [round(float(row["x"]), 3) for row in chosen] == [0.0, gap], chosen
@@ -4420,6 +4505,8 @@ def test_a_frame_number_outside_the_declaration_is_not_a_substitute() -> None:
     宣言に対して **0〜N−1 の各番号が揃うこと**を照合し、範囲外の番号は
     観測数にも入れない。
     """
+    # **ここでは `_complete` を使わない。** 記録を意図的に欠かせた／番号を
+    # 書き換えた入力なので、埋めると欠落そのものが消える。
     from kagigata.exports.cooccurrence import cooccurrence_from_records
     from kagigata.exports.kagiana_query import select_points
 
@@ -4489,7 +4576,9 @@ def test_one_observation_without_coordinates_does_not_hide_behind_another() -> N
 
     for blank in ("null", "nan"):
         report: dict[str, Any] = {}
-        table = cooccurrence_from_records(records_for(blank), "pose_0", frames_by_run={"rep0": 12})
+        table = cooccurrence_from_records(
+            _complete(records_for(blank), 12), "pose_0", frames_by_run={"rep0": 12}
+        )
         select_points(rows, 4, table, report=report)
         support = report["cooccurrence_support"]
         assert support["verified"] is False, (blank, support)
@@ -4498,7 +4587,9 @@ def test_one_observation_without_coordinates_does_not_hide_behind_another() -> N
 
     # 対照: 完全な記録なら 12/12。
     clean: dict[str, Any] = {}
-    table = cooccurrence_from_records(records_for(None), "pose_0", frames_by_run={"rep0": 12})
+    table = cooccurrence_from_records(
+        _complete(records_for(None), 12), "pose_0", frames_by_run={"rep0": 12}
+    )
     select_points(rows, 4, table, report=clean)
     assert clean["cooccurrence_support"]["n_frames_all_points"] == 12, clean
 
@@ -4536,7 +4627,7 @@ def test_each_excluded_row_is_counted_once() -> None:
     chosen = select_points(
         rows,
         4,
-        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 12}),
+        cooccurrence_from_records(_complete(records, 12), "pose_0", frames_by_run={"rep0": 12}),
         report=report,
     )
     assert len(chosen) == 1, chosen
@@ -4652,6 +4743,8 @@ def test_the_analysed_frames_come_from_a_record_independent_of_the_one_checked()
 
     解析時は解析側の宣言、再出力時は同梱の `frames_coverage.json` を渡す。
     """
+    # **ここでは `_complete` を使わない。** 記録を意図的に欠かせた／番号を
+    # 書き換えた入力なので、埋めると欠落そのものが消える。
     from kagigata.exports.cooccurrence import cooccurrence_from_records
     from kagigata.exports.kagiana_query import select_points
 
@@ -4726,7 +4819,9 @@ def test_an_observation_without_coordinates_leaves_that_replica_unverified() -> 
         if record["protein_resseq"] == 10 and record["run_id"] == "rep1" and record["frame"] == 11:
             record["x"] = record["y"] = record["z"] = None
     report: dict[str, Any] = {}
-    table = cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 12, "rep1": 12})
+    table = cooccurrence_from_records(
+        _complete(records, 12), "pose_0", frames_by_run={"rep0": 12, "rep1": 12}
+    )
     select_points(rows, 4, table, report=report)
     support = report["cooccurrence_support"]
     assert support["verified"] is False, support
@@ -4737,7 +4832,9 @@ def test_an_observation_without_coordinates_leaves_that_replica_unverified() -> 
         if record["protein_resseq"] == 10 and record["run_id"] == "rep1" and record["frame"] == 11:
             record["present"] = False
     clean: dict[str, Any] = {}
-    table = cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 12, "rep1": 12})
+    table = cooccurrence_from_records(
+        _complete(records, 12), "pose_0", frames_by_run={"rep0": 12, "rep1": 12}
+    )
     select_points(rows, 4, table, report=clean)
     assert clean["cooccurrence_support"]["verified"] is True, clean
 
