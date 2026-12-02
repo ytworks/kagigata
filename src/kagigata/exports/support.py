@@ -1,12 +1,16 @@
-"""検索点を**何が支持しているか**。フレーム集合と、記録の欠落の検出。
+"""検索点を**何が支持しているか**。フレーム集合・実原子・記録の欠落。
 
 `query_points.py` から切り出してある（1 モジュール 600 行の上限）。
-あちらは「どの行を点にするか」、こちらは「その点がどの (run, フレーム) で
-成立していたか」と「それを確かめられたか」を決める。
+あちらは「どの座標を点にするか」、こちらは「その座標がどの (run, フレーム) で
+どの原子によって成立していたか」と「それを確かめられたか」を決める。
 
 **分けてあるのは、2 つを同じループでやったせいで欠陥が出たため**（レビュー
 指摘 [P2]）。上位 K 点に達した時点で `break` していたので、点の追加と**支持
 接触の収集が同時に打ち切られ**、同じクエリ CSV に対して共起数が変わった。
+
+**中心は「採用した点」、記録は「その接触」。** この 2 つを混ぜると、別の場所で
+成立したフレームを点の支持として数える（レビュー指摘 [P2]: リガンドが 7.5 Å
+動いた後のフレームを数えて、実際には 0/12 の組を 4/12 と報告した）。
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from .cooccurrence import (
-    _frames_near,
+    Occupancy,
     _row_key,
     _tolerance_of,
 )
@@ -67,29 +71,62 @@ def runs_observed(row: dict[str, Any]) -> set[str]:
     return found
 
 
-def frames_of(
-    row: dict[str, Any],
-    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]],
-) -> set[tuple[str, int]]:
-    """**その行の座標**が成立していた (run, フレーム)。
-
-    許容範囲の外の記録は数えない（同じ接触が別の場所で成立したフレームを
-    混ぜない）。`frames_supporting` と「同時に成り立ったか」の判定が共有する。
-    """
+def centre_of(row: dict[str, Any]) -> tuple[float, float, float] | None:
+    """その行の座標。読めないときは `None`。"""
     try:
-        centre = (float(row["x"]), float(row["y"]), float(row["z"]))
+        return (float(row["x"]), float(row["y"]), float(row["z"]))
     except (KeyError, TypeError, ValueError):
-        return set()
-    entries = cooccurrence.get(_row_key(row))
-    if not entries:
-        return set()
-    return _frames_near(entries, centre, _tolerance_of(row))
+        return None
+
+
+def atoms_at(
+    point: dict[str, Any],
+    supporting: list[dict[str, Any]],
+    occupancy: Occupancy,
+) -> dict[tuple[str, int], frozenset[str]]:
+    """**その点の座標**が成立していた (run, フレーム) → そこで使われた原子。
+
+    中心と許容半径は `point`、記録は `supporting` の各接触の鍵から引く。
+
+    「同じ点か」はこれで決める（レビュー指摘 [P1]: 同じフレームに 2 つの接触が
+    あっても**別の原子を使ったとは限らない**。ヒドロキノンの片側の酸素に A9 と
+    A10 が同時に H 結合し、A11 が反対側の酸素に結合した入力で、フレームの
+    重なりだけを見て「別の点」と判定し、同じ座標を 2 回出した）。
+    """
+    middle = centre_of(point)
+    if middle is None:
+        return {}
+    tolerance = _tolerance_of(point)
+    found: dict[tuple[str, int], set[str]] = {}
+    for other in supporting or [point]:
+        for at, atoms in occupancy.near(_row_key(other), middle, tolerance).items():
+            found.setdefault(at, set()).update(atoms)
+    return {at: frozenset(atoms) for at, atoms in found.items()}
+
+
+def carried_by_different_atoms(
+    left: dict[tuple[str, int], frozenset[str]],
+    right: dict[tuple[str, int], frozenset[str]],
+) -> bool:
+    """2 つの座標が**同じフレームで別の原子に**支持されていたか。
+
+    リガンドが両方の座標を同時に満たせるのはこのときだけである
+    （1 つの原子は同時に 2 箇所に居られない）。原子名が記録に無いときは
+    判定できないので偽（＝同じ点として畳む。保守側）。
+    """
+    for at, atoms in left.items():
+        other = right.get(at)
+        if not atoms or not other:
+            continue
+        if atoms.isdisjoint(other):
+            return True
+    return False
 
 
 def frames_supporting(
-    row: dict[str, Any],
+    point: dict[str, Any],
     supporting: list[dict[str, Any]],
-    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]],
+    occupancy: Occupancy,
 ) -> tuple[set[tuple[str, int]], list[tuple[str, str]]]:
     """その点が成立していた (run, フレーム) と、**記録が欠けた (接触, run)**。
 
@@ -110,32 +147,29 @@ def frames_supporting(
     すると、選点の診断は正しく除外して共起 0 回なのに、公開レポートは同じ 2 点を
     「確認済み・共起 1 回」と報告した。
 
-    ## なぜ run の単位で記録を見るか（実測）
+    ## なぜ run 内の**覆い**で記録の欠落を見るか（実測）
 
-    レビュー指摘 [P2]: 鍵に記録が 1 件でもあれば「在る」と見なしていた。
-    2 レプリカ各 12 フレームでヒドロキノンの O1・O2 が両方とも全フレームで
-    H 結合し、CSV の両行に `occupancy_per_run` が `rep0=1.0, rep1=1.0` と出る
-    入力で、**片方の接触の `rep1` の記録だけ**を抜くと、`rep0` に同じ接触の
-    記録があるので検査を通り、`cooccurrence_verified=true`・全体 12/24・
-    `rep1` 0/12 と報告した。占有率が正の run に記録が無ければ、その接触と
-    run を名指しする。
-
-    **「その座標の近くに無い」ではなく「その run に 1 件も無い」で見る。**
-    群が複数のサブサイトに割れていて、ある run ではもう一方のサブサイトに
-    点があるだけ、という場合は記録は完全である。鍵にその run の記録が
-    まるごと無いときだけ、欠落である。
+    レビュー指摘 [P2] 2 巡。(1) 鍵に記録が 1 件でもあれば「在る」としていたので、
+    2 レプリカ各 12 フレームで片方の接触の `rep1` の記録を**丸ごと**抜いても
+    `cooccurrence_verified=true`・全体 12/24 と報告した。(2) run の単位にしても
+    まだ足りず、`rep1` の**フレーム 11 の 1 行だけ**を抜くと検証済み・23/24 に
+    なった。`present=False` の行も含めて「記録があるフレーム」を数え、
+    **解析したフレームを覆っているか**で見る。
     """
+    middle = centre_of(point)
+    if middle is None:
+        return set(), [(str(point.get("interaction_id") or ""), "")]
+    tolerance = _tolerance_of(point)
     found: set[tuple[str, int]] = set()
     missing: list[tuple[str, str]] = []
-    for other in supporting or [row]:
+    for other in supporting or [point]:
         name = str(other.get("interaction_id") or "")
-        entries = cooccurrence.get(_row_key(other))
-        found |= frames_of(other, cooccurrence)
-        recorded = {str(run) for run, _frame, _point in (entries or ())}
-        absent = sorted(runs_observed(other) - recorded)
-        if absent:
-            missing.extend((name, run) for run in absent)
-        elif not entries:
+        key = _row_key(other)
+        found |= set(occupancy.near(key, middle, tolerance))
+        observed = runs_observed(other)
+        if observed:
+            missing.extend((name, run) for run in occupancy.runs_with_gaps(key, observed))
+        elif occupancy.entries(key) is None:
             # 記録がまるごと無く、run の単位でも判定できない（旧成果物）。
             missing.append((name, ""))
     return found, missing
@@ -143,7 +177,7 @@ def frames_supporting(
 
 def cooccurrence_support(
     chosen: list[dict[str, Any]],
-    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]] | None,
+    occupancy: Occupancy | None,
     min_cooccurring_frames: int,
     folded: dict[int, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
@@ -153,12 +187,11 @@ def cooccurrence_support(
     要求するので、同時に成立しない点を含むクエリはヒットが出にくい。それは
     消費側が知るべきことなので、数で渡す。
 
-    記録が無い（`cooccurrence is None`）、または支持接触の記録が欠けているときは
-    `verified=False` にして、確かめていないことを言う。**欠けた run の名前も
-    返す**ので、呼び出し側はその run の数だけを空にできる（完全な run の
-    測れた値は捨てない）。
+    記録が無い、または支持接触の記録が欠けているときは `verified=False` にして、
+    確かめていないことを言う。**欠けた run の名前も返す**ので、呼び出し側は
+    その run の数だけを空にできる（完全な run の測れた値は捨てない）。
     """
-    if cooccurrence is None or not chosen:
+    if occupancy is None or not chosen:
         return {"verified": False, "reason": "共起の記録が無い", "n_frames_all_points": None}
 
     shared: set[tuple[str, int]] | None = None
@@ -166,7 +199,7 @@ def cooccurrence_support(
     per_point: list[set[tuple[str, int]]] = []
     for row in chosen:
         # **畳んだ適格な行の記録も数える**（`frames_supporting` に実測）。
-        frames, absent = frames_supporting(row, (folded or {}).get(id(row)) or [row], cooccurrence)
+        frames, absent = frames_supporting(row, (folded or {}).get(id(row)) or [row], occupancy)
         per_point.append(frames)
         missing.extend(absent)
         shared = frames if shared is None else (shared & frames)
@@ -198,4 +231,11 @@ def cooccurrence_support(
     }
 
 
-__all__ = ["cooccurrence_support", "frames_of", "frames_supporting", "runs_observed"]
+__all__ = [
+    "atoms_at",
+    "carried_by_different_atoms",
+    "centre_of",
+    "cooccurrence_support",
+    "frames_supporting",
+    "runs_observed",
+]

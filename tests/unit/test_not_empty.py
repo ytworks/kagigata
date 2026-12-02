@@ -127,7 +127,9 @@ def test_the_query_is_not_empty_when_cooccurrence_cannot_be_checked() -> None:
     """
     rows = [_point(1, "c0"), _point(2, "c1")]
     report: dict[str, Any] = {}
-    chosen = select_points(rows, top_k=4, cooccurrence={}, report=report)
+    from kagigata.exports.cooccurrence import Occupancy
+
+    chosen = select_points(rows, top_k=4, cooccurrence=Occupancy(), report=report)
     assert len(chosen) == 2, f"共起が確かめられないと点が減った: {chosen}"
     assert report["cooccurrence_support"]["verified"] is False, report
 
@@ -205,16 +207,36 @@ def test_a_short_constant_series_gets_a_low_bound_not_an_empty_one() -> None:
 # --------------------------------------------------------------------------
 # 上位 K 点が順位どおりに出ること（レビューの受け入れ条件）
 # --------------------------------------------------------------------------
-def _cooccurrence_for(rows: list[dict[str, Any]], frames: dict[int, int]) -> dict[Any, list[Any]]:
-    """`rank -> フレーム` の指定から共起の記録を作る。座標は点そのもの。"""
-    from kagigata.exports.cooccurrence import _row_key
+def _cooccurrence_for(rows: list[dict[str, Any]], frames: dict[int, int]) -> Any:
+    """`rank -> フレーム` の指定から共起の記録を作る。座標は点そのもの。
 
-    return {
-        _row_key(row): [
-            ("r0", frames[int(row["rank"])], (float(row["x"]), float(row["y"]), float(row["z"])))
-        ]
-        for row in rows
-    }
+    **原子名は行の `ligand_atom_names` を使う**（記録と同じ形）。同じ原子なら
+    同じ点に畳まれ、違う原子なら別の点になり得る — 判定が実原子に依るので、
+    フィクスチャもそこを持つ。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+
+    return cooccurrence_from_records(
+        [
+            {
+                "run_id": "r0",
+                "frame": frames[int(row["rank"])],
+                "binding_mode_id": "pose_0",
+                "protein_chain": row.get("protein_chain", "A"),
+                "protein_resseq": row.get("protein_resseq"),
+                "protein_icode": row.get("protein_icode", ""),
+                "interaction_type": row.get("interaction_type", ""),
+                "ligand_feature_id": row.get("ligand_feature_id", ""),
+                "present": True,
+                "ligand_atoms": row.get("ligand_atom_names", ""),
+                "x": float(row["x"]),
+                "y": float(row["y"]),
+                "z": float(row["z"]),
+            }
+            for row in rows
+        ],
+        "pose_0",
+    )
 
 
 def test_the_top_k_points_come_out_in_rank_order() -> None:

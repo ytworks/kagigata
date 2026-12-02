@@ -473,11 +473,11 @@ def write_queries_per_mode(
                 # `missing_points` に名前で出すので、「照合して 0 フレーム」と
                 # 「照合できていない」を機械が区別できる。
                 "cooccurrence": _report_with_missing(
+                    # **解析したフレームは `Occupancy` が持っている**ので、
+                    # 記録とポーズをもう一度渡さない（数え直す経路を無くす）。
                     _cooccurrence_report(
                         cooccurrence,
                         chosen_points,
-                        records,
-                        f"pose_{pose_index}",
                         frames_per_point=frames_per_point,
                     ),
                     missing,

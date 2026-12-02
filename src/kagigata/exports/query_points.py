@@ -10,11 +10,47 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..io.schema import PHARMACOPHORE_TYPES
-from .cooccurrence import _is_true
-from .support import cooccurrence_support, frames_of, frames_supporting
+from .cooccurrence import Occupancy, _is_true, _tolerance_of
+from .support import (
+    atoms_at,
+    carried_by_different_atoms,
+    centre_of,
+    cooccurrence_support,
+    frames_supporting,
+)
+
+
+@dataclass
+class _Cluster:
+    """**1 つの座標**と、それを支持する適格な接触たち。
+
+    クエリは座標の集合なので、同一性の単位は行ではなく座標である。
+    同じ鍵・許容半径の中にある行は同じ座標を指しているので 1 つに束ねる
+    （レビュー指摘 [P1]: 同じ酸素への 2 つの接触を別の点として 2 回出した）。
+
+    `rows` は順位順に入るので `rows[0]` が代表。畳んだ別座標の行も、支持接触
+    として同じ `rows` に入る（共起はそれ全部の記録で数える）。
+    """
+
+    key: Any
+    rows: list[dict[str, Any]] = field(default_factory=list)
+
+    def holds(self, centre: tuple[float, float, float] | None) -> bool:
+        """その座標がこの塊の代表と同じ点か（許容半径の中にあるか）。"""
+        middle = centre_of(self.rows[0])
+        if middle is None or centre is None:
+            return middle is None and centre is None
+        tolerance = max(_tolerance_of(self.rows[0]), 1e-9)
+        gap = sum((centre[axis] - middle[axis]) ** 2 for axis in range(3))
+        return gap <= tolerance * tolerance
+
+    def atoms(self, occupancy: Occupancy) -> dict[tuple[str, int], frozenset[str]]:
+        """この座標が成立した (run, フレーム) → そこで使われた原子。"""
+        return atoms_at(self.rows[0], self.rows, occupancy)
 
 
 def _rank_of(row: dict[str, Any]) -> int:
@@ -287,96 +323,77 @@ def select_points(
             continue
         candidates.append(row)
 
-    chosen: list[dict[str, Any]] = []
-    # 鍵ごとに**選んだ点**（同じ鍵で複数あり得る。下の「同時に成り立つか」）。
-    seen_points: dict[Any, list[dict[str, Any]]] = {}
-    # **その点を支持する「適格な」行**（代表自身を含む）。選点と公開レポートで
-    # 同じものを使うために、ここで 1 回だけ作る（レビュー指摘 [P2]）。
-    folded: dict[int, list[dict[str, Any]]] = {}
-    frames_cache: dict[int, set[tuple[str, int]]] = {}
-
-    def _frames(row: dict[str, Any]) -> set[tuple[str, int]]:
-        if cooccurrence is None:
-            return set()
-        if id(row) not in frames_cache:
-            frames_cache[id(row)] = frames_of(row, cooccurrence)
-        return frames_cache[id(row)]
-
-    def _definitions(row: dict[str, Any]) -> int:
-        """その座標を担い得た**定義の数**（`point_atoms` の `|` 区切り）。
-
-        1 なら、その座標を出したのは**ただ 1 つの原子（の組）**である。
-        """
-        label = str(row.get("point_atoms") or "")
-        return len({part for part in label.split("|") if part})
-
-    def _same_point_as(row: dict[str, Any], key: Any) -> dict[str, Any] | None:
-        """同じ鍵で**既に選んだ点**のうち、`row` と同じ点であるもの。
-
-        問いは「リガンドは**両方の座標を同時に**満たせるか」である。満たせるのは
-        **別の原子がそれぞれを支持した**ときだけで、両方の条件が要る:
-
-        1. **定義が 2 つ以上あること。** `point_atoms` が `O1|O2` なら「この座標を
-           O1 または O2 が担った」という履歴なので、別の原子が居られる。
-           **1 つしか無ければ同じ原子**なので、記録が何を言っていても 1 点に畳む
-           （1 つの原子は同時に 2 箇所に居られない。これが元の「1 つの基を
-           2 箇所に置く条件は作れない」）。
-        2. **同じ (run, フレーム) に両方成立していたこと。** 時系列で行き来して
-           いるだけなら、どのフレームでも片方しか無いので同時には満たせない。
-
-        レビュー指摘 [P1]: `O1|O2` を**座標の同一性**として使っていた。実測
-        （ヒドロキノンに対する 2 つの供与体を固定し、リガンドを 180° 反転させて
-        O1 と O2 の位置を交替させた 12 フレーム）— ProLIF は 5.53 Å 離れた
-        **両位置**に毎フレーム別々の酸素の H 結合を検出し、一覧にも占有率 100% の
-        行が 2 本出るのに、どちらも `O1|O2` なので同一と判定し、上限 4 に空きが
-        あるのにクエリが 1 点になった。
-
-        記録が無いときは 2 を判定できないので、従来どおり畳む（保守側）。
-        """
-        for point in seen_points.get(key) or ():
-            if _definitions(row) < 2 or not (_frames(point) & _frames(row)):
-                return point
-        return None
-
+    # **同一性の単位は「座標」であって行ではない。** クエリは座標の集合なので、
+    # 同じ座標を指す別の接触は 1 点である（レビュー指摘 [P1]: 同じ酸素に A9 と
+    # A10 が同時に H 結合する入力で、フレームの重なりだけを見て「別の点」と
+    # 判定し、**同じ座標 (2.691, 0.511, -0.460) を 2 回**出した）。
+    #
+    # 段 1 — 適格な行を (鍵, 座標) でまとめる。許容半径の中なら同じ座標。
+    # 順位順に走るので、各塊の代表は**その塊で最上位の行**になる。
+    clusters: list[_Cluster] = []
     for row in candidates:
-        # **同じ点を 2 回出さない。** 鍵は「リガンドの官能基」ではなく
-        # **(官能基, 族, 構成原子, 座標)** にする。
-        #
-        # レビュー指摘: 鍵が `ligand_feature_id` だけだったので、PPI では
-        # **同じ残基の主鎖 N（Donor）と O（Acceptor）が潰れた** — どちらも
-        # `ALA2.L:backbone` になる。実測 — Ala-Ala-Ala の主鎖 5 点（1=Ala2 N、
-        # 2=Ala2 O、3=Ala1 N、4=Ala1 O、5=Ala3 N）を同じフレームに置いても、
-        # 出力は **1, 3, 5 の 3 点**だった。化学も位置も違う点が消えていた。
-        #
-        # 元の意図は「1 つの基を 2 箇所に置く条件を出さない」ことなので、
-        # **位置と族と構成原子が違えば別の点**として扱う。
-        # **理由は実際に照合した条件を書く。** レビュー指摘 [P3]: 判定は
-        # (族, 定義原子) なのに「族・構成原子・座標が同じ」と出していたので、
-        # 座標が 7.5 Å 離れた 2 行を畳んだときに説明が嘘になった。
         key = _point_identity(row)
-        if (same := _same_point_as(row, key)) is not None:
+        centre = centre_of(row)
+        for cluster in clusters:
+            if cluster.key == key and cluster.holds(centre):
+                cluster.rows.append(row)
+                break
+        else:
+            clusters.append(_Cluster(key=key, rows=[row]))
+
+    # 段 2 — 同じ鍵の**別の座標**が 1 点か 2 点かを決める。
+    #
+    # 問いは「リガンドは両方の座標を**同時に**満たせるか」で、満たせるのは
+    # **同じフレームで別の原子がそれぞれを支持した**ときだけである（1 つの原子は
+    # 同時に 2 箇所に居られない）。これが元の「1 つの基を 2 箇所に置く条件は
+    # 作れない」でもある。
+    #
+    # 判定には**その塊の全ての適格な接触**の記録を使う（レビュー指摘 [P1]:
+    # 代表 1 行の記録だけで判定していたので、同じ座標を後半フレームで支持する
+    # 2 本目の接触を見落とし、反対側の座標を重複扱いして 1 点にした）。
+    kept: list[_Cluster] = []
+    for cluster in clusters:
+        same = None
+        if cooccurrence is not None:
+            for point in kept:
+                if point.key != cluster.key:
+                    continue
+                if not carried_by_different_atoms(
+                    point.atoms(cooccurrence), cluster.atoms(cooccurrence)
+                ):
+                    same = point
+                    break
+        else:
+            # 記録が無いと原子を照合できないので、同じ鍵は 1 点に畳む（保守側）。
+            same = next((point for point in kept if point.key == cluster.key), None)
+        if same is not None:
             reason = (
-                "同じ (族, 座標を決めた定義原子) の 2 行目（代表の 1 点だけ出す）"
-                if row.get("point_atoms")
+                "同じ (族, 座標を決めた定義原子) の別座標（同じ原子が担うので 1 点）"
+                if cluster.rows[0].get("point_atoms")
                 else "同じ (リガンドの基, 族) の 2 行目（`point_atoms` が無いので基で判定）"
             )
-            rejected[reason] = rejected.get(reason, 0) + 1
+            rejected[reason] = rejected.get(reason, 0) + len(cluster.rows)
             # **畳んだ行も「その点を支持する接触」として覚える。** 代表の記録だけ
             # 見ると代表の選び方で共起数が変わる（`cooccurrence_support`）。
-            folded.setdefault(id(same), []).append(row)
+            same.rows.extend(cluster.rows)
             continue
-        # **上限に達しても走り切る。** `break` すると、ここから下にある
-        # 「既に選んだ点を支持する接触」も一緒に打ち切られる（レビュー指摘 [P2]:
-        # 同じ点を支持する行を 2 位から 5 位へ動かすだけで、クエリ CSV は
-        # バイト単位で同一なのに共起が 1/2 から 0/2 に変わった）。
+        kept.append(cluster)
+
+    # 段 3 — 上位 K 点。**走査は打ち切らない**（レビュー指摘 [P2]: `break` すると
+    # 以降の行が支持接触として集まらず、同じ点を支持する行を 2 位から 5 位へ
+    # 動かすだけでクエリ CSV はバイト単位で同一なのに共起が 1/2 から 0/2 に
+    # 変わった）。段 1・2 で全行を見てから切るので、上限は収集に影響しない。
+    chosen: list[dict[str, Any]] = []
+    folded: dict[int, list[dict[str, Any]]] = {}
+    for cluster in kept:
         if len(chosen) >= top_k:
-            rejected[f"上限 {top_k} 点に達した後の点"] = (
-                rejected.get(f"上限 {top_k} 点に達した後の点", 0) + 1
-            )
+            rejected[f"上限 {top_k} 点に達した後の点"] = rejected.get(
+                f"上限 {top_k} 点に達した後の点", 0
+            ) + len(cluster.rows)
             continue
-        seen_points.setdefault(key, []).append(row)
-        chosen.append(row)
-        folded.setdefault(id(row), []).append(row)
+        representative = cluster.rows[0]
+        chosen.append(representative)
+        folded[id(representative)] = list(cluster.rows)
 
     # **共起は点の採否に使わない**（オーナー判断 2026-12-01、レビュー指摘）。
     #

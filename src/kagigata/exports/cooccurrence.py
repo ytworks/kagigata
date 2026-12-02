@@ -10,7 +10,8 @@ kagiana のクエリは**全点一致**を要求するので、同時に成立�
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple
 
 
 def _is_true(value: Any) -> bool:
@@ -24,14 +25,97 @@ def _is_true(value: Any) -> bool:
 DEFAULT_COORD_TOLERANCE_A = 1.5
 
 
+class Occupied(NamedTuple):
+    """記録 1 行＝「その接触が、この run のこのフレームで、ここに、この原子で」。
+
+    **原子名まで持つ。** レビュー指摘 [P1]: 同じフレームに 2 つの接触があっても
+    **別の原子を使ったとは限らない**（ヒドロキノンの片側の酸素に A9 と A10 が
+    同時に H 結合する）。「同じ点か」は実原子で決まるので、ここで捨ててはいけない。
+    """
+
+    run_id: str
+    frame: int
+    point: tuple[float, float, float]
+    atoms: frozenset[str]
+
+
+@dataclass(frozen=True)
+class Occupancy:
+    """記録の**失わない**投影。共起と同一性の判定はすべてこれを通す。
+
+    以前は `dict[鍵, [(run, frame, 座標)]]` だけを作っていた。そこで捨てた
+    2 つを、あとから代用物で推測していたのが欠陥の根だった（レビュー指摘 4 件）:
+
+    - **実原子**（`atoms`）— 捨てたので「定義が 2 つ以上あるか」と「フレームが
+      重なるか」で推測した。同じ酸素に 2 つの接触がある例で誤った。
+    - **成立しなかったフレーム**（`recorded`）— `present=False` の行を落として
+      いたので、「記録が 1 件でもあるか」でしか欠落を見られなかった。
+      run 内の 1 フレームだけ記録を抜いても「検証済み」になった。
+    """
+
+    #: 鍵 → 成立した記録（`present=True`）。
+    occupied: dict[tuple[str, ...], list[Occupied]] = field(default_factory=dict)
+    #: (鍵, run) → **記録がある**フレーム（成立の有無を問わない）。欠落の検出に使う。
+    recorded: dict[tuple[tuple[str, ...], str], frozenset[int]] = field(default_factory=dict)
+    #: run → そのポーズで**解析したフレーム**（記録に出てくるフレーム番号）。
+    analysed: dict[str, frozenset[int]] = field(default_factory=dict)
+
+    def entries(self, key: tuple[str, ...]) -> list[Occupied] | None:
+        """その接触の成立記録。無ければ `None`（「記録が無い」と「0 件」は別）。"""
+        return self.occupied.get(key)
+
+    def near(
+        self,
+        key: tuple[str, ...],
+        centre: tuple[float, float, float],
+        tolerance: float,
+    ) -> dict[tuple[str, int], frozenset[str]]:
+        """**その中心の許容幅の中で**成立した (run, frame) → 使われた原子。
+
+        中心は**採用した点**のもの、記録は**その接触**のものを渡す。
+        2 つを混ぜると、別の場所で成立したフレームを点の支持として数える
+        （レビュー指摘 [P2]: リガンドが 7.5 Å 動いた後のフレームを数えて
+        0/12 を 4/12 と報告した）。
+        """
+        limit = tolerance * tolerance
+        found: dict[tuple[str, int], set[str]] = {}
+        for entry in self.occupied.get(key) or ():
+            gap = sum((entry.point[axis] - centre[axis]) ** 2 for axis in range(3))
+            if gap <= limit:
+                found.setdefault((entry.run_id, entry.frame), set()).update(entry.atoms)
+        return {at: frozenset(atoms) for at, atoms in found.items()}
+
+    def runs_with_gaps(self, key: tuple[str, ...], runs: set[str]) -> list[str]:
+        """`runs` のうち、その接触の記録が**解析したフレームを覆っていない** run。
+
+        レビュー指摘 [P2]: run 内に 1 件でも記録が残っていれば「在る」として
+        いたので、同じ接触の 1 フレームだけ抜いても検証済みになった
+        （2 レプリカ × 12 フレームで `rep1` のフレーム 11 だけを抜くと
+        `cooccurrence_verified=true`・全体 23/24・`rep1` 11/12 と出た）。
+        成立の有無を問わない `recorded` と比べるので、**接触していない
+        フレームを「欠落」と誤認しない**。
+        """
+        gaps: list[str] = []
+        for run in sorted(runs):
+            analysed = self.analysed.get(run)
+            if not analysed:
+                # その run の記録がまるごと無い。
+                gaps.append(run)
+                continue
+            if not analysed <= self.recorded.get((key, run), frozenset()):
+                gaps.append(run)
+        return gaps
+
+
 def cooccurrence_from_records(
     records: list[dict[str, Any]],
     binding_mode_id: str = "",
-) -> dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]:
-    """記録から「どの点がどの (run, frame) で、どこに成立したか」を作る。
+) -> Occupancy:
+    """記録から `Occupancy` を作る。**間引かない。**
 
-    鍵は出力 CSV と同じ (残基番号, 相互作用種, リガンドフィーチャ)。値は
-    `(run_id, frame, 座標)` の列で、**座標まで持つのが要点**である。
+    鍵は出力 CSV と同じ (鎖, 残基番号, 挿入コード, 相互作用種, リガンド
+    フィーチャ)。成立した行は座標と原子名ごと `occupied` に、**成立の有無を
+    問わず**記録のあるフレームは `recorded` と `analysed` に入る。
 
     レビュー指摘 [P1]: 鍵だけで照合していたので、**同じフィーチャの 2 つの
     サブサイトが同じフレーム集合を共有**していた。実測の反例 — Donor が前半
@@ -43,10 +127,10 @@ def cooccurrence_from_records(
     ポーズ間で照合表が流用され、`pose_1` で共起する 2 点があると `pose_0`
     にも 2 点が出る（同じ指摘の前半）。
     """
-    occupied: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]] = {}
+    occupied: dict[tuple[str, ...], list[Occupied]] = {}
+    recorded: dict[tuple[tuple[str, ...], str], set[int]] = {}
+    analysed: dict[str, set[int]] = {}
     for record in records:
-        if not _is_true(record.get("present")):
-            continue
         if binding_mode_id:
             # **`None` を文字にしない。** parquet / CSV は欠けた列を `None` で
             # 埋めるので、`str(None)` = `"None"` が比較に乗ると全部外れ、
@@ -55,8 +139,17 @@ def cooccurrence_from_records(
             if mode is None or str(mode) != binding_mode_id:
                 continue
         key = _record_key(record)
+        run_id = str(record.get("run_id", ""))
         try:
             frame = int(record.get("frame"))
+        except (TypeError, ValueError):
+            continue
+        # **成立の有無を問わず**「記録がある」ことを残す（欠落の検出に使う）。
+        recorded.setdefault((key, run_id), set()).add(frame)
+        analysed.setdefault(run_id, set()).add(frame)
+        if not _is_true(record.get("present")):
+            continue
+        try:
             point = (
                 float(record.get("x")),
                 float(record.get("y")),
@@ -64,35 +157,26 @@ def cooccurrence_from_records(
             )
         except (TypeError, ValueError):
             continue
-        occupied.setdefault(key, []).append((str(record.get("run_id", "")), frame, point))
-    return occupied
+        occupied.setdefault(key, []).append(
+            Occupied(run_id, frame, point, _atoms_of(record.get("ligand_atoms")))
+        )
+    return Occupancy(
+        occupied=occupied,
+        recorded={at: frozenset(frames) for at, frames in recorded.items()},
+        analysed={run: frozenset(frames) for run, frames in analysed.items()},
+    )
 
 
-def _frames_near(
-    entries: list[tuple[str, int, tuple[float, float, float]]],
-    centre: tuple[float, float, float],
-    tolerance: float,
-) -> set[tuple[str, int]]:
-    """その座標の**許容幅の中で**成立していた (run, frame)。
-
-    出力行の座標はサブサイトの中心なので、その近くで成立した観測だけを
-    「この点が存在したフレーム」と数える。別のサブサイトのフレームを
-    混ぜると、同時に存在しない点の組を共起と誤認する。
-    """
-    limit = tolerance * tolerance
-    found: set[tuple[str, int]] = set()
-    for run_id, frame, point in entries:
-        gap = sum((point[axis] - centre[axis]) ** 2 for axis in range(3))
-        if gap <= limit:
-            found.add((run_id, frame))
-    return found
+def _atoms_of(value: Any) -> frozenset[str]:
+    """記録の `ligand_atoms`（`;` 区切りの原子名）を集合にする。"""
+    if value is None:
+        return frozenset()
+    return frozenset(name for name in str(value).split(";") if name)
 
 
 def _cooccurrence_report(
-    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]],
+    cooccurrence: Occupancy,
     chosen: list[dict[str, Any]],
-    records: list[dict[str, Any]] | None = None,
-    binding_mode_id: str = "",
     frames_per_point: list[set[tuple[str, int]]] | None = None,
 ) -> dict[str, Any]:
     """選んだ点が**どれだけ一緒に出たか**。run 別の共起率と支持 run 数。
@@ -108,18 +192,25 @@ def _cooccurrence_report(
     # **畳んだ行の記録も数える。** 呼び出し側が計算して渡す（`frames_supporting`）。
     # 渡されないときは代表の行の記録だけで数える（旧来の経路）。
     if frames_per_point is None:
-        frames_per_point = []
-        for row in chosen:
-            entries = cooccurrence.get(_row_key(row)) or []
-            centre = (float(row["x"]), float(row["y"]), float(row["z"]))
-            frames_per_point.append(_frames_near(entries, centre, _tolerance_of(row)))
+        frames_per_point = [
+            set(
+                cooccurrence.near(
+                    _row_key(row),
+                    (float(row["x"]), float(row["y"]), float(row["z"])),
+                    _tolerance_of(row),
+                )
+            )
+            for row in chosen
+        ]
     together = set.intersection(*frames_per_point) if frames_per_point else set()
     any_point = set().union(*frames_per_point) if frames_per_point else set()
     # **解析したフレーム数は記録から数える。** レビュー指摘: 分母が「少なくとも
     # 1 点が出たフレーム」だったので、両点が同じ 500 フレームにだけ出る例が
     # `fraction=1.0` になり、**どちらも出なかった run は表示から抜けた**。
     # 条件付きの割合と、軌道全体でその配座が出た割合は別の量である。
-    analysed = _analysed_frames_by_run(records, binding_mode_id)
+    # **解析したフレームは `Occupancy` が持っている**（記録から 1 回だけ作る。
+    # 以前はここで記録を数え直していた）。
+    analysed = cooccurrence.analysed
     per_run: dict[str, dict[str, Any]] = {}
     for run_id in sorted(set(analysed) | {name for name, _frame in any_point}):
         observed = {frame for name, frame in any_point if name == run_id}
@@ -149,28 +240,6 @@ def _cooccurrence_report(
         "n_frames_analysed": sum(entry["n_frames_analysed"] for entry in per_run.values()),
         "per_run": per_run,
     }
-
-
-def _analysed_frames_by_run(
-    records: list[dict[str, Any]] | None, binding_mode_id: str
-) -> dict[str, set[int]]:
-    """run ごとに**解析したフレーム番号**（成立していないフレームも含む）。
-
-    記録は成立・不成立の両方を書くので、そのポーズの行に出てくるフレーム番号が
-    「解析した範囲」になる。
-    """
-    found: dict[str, set[int]] = {}
-    for record in records or ():
-        if binding_mode_id:
-            mode = record.get("binding_mode_id")
-            if mode is None or str(mode) != binding_mode_id:
-                continue
-        run_id = str(record.get("run_id") or "")
-        try:
-            found.setdefault(run_id, set()).add(int(record.get("frame")))
-        except (TypeError, ValueError):
-            continue
-    return found
 
 
 #: **残基の帰属を直した解析版。** これより古い成果物の記録は、挿入コードの

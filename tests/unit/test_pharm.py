@@ -1365,7 +1365,9 @@ def test_a_point_absent_from_the_records_is_reported_as_unverified() -> None:
 
     rows = [row(1, "c0"), row(2, "c1")]
     report: dict[str, object] = {}
-    chosen = select_points(rows, top_k=4, cooccurrence={}, report=report)
+    from kagigata.exports.cooccurrence import Occupancy
+
+    chosen = select_points(rows, top_k=4, cooccurrence=Occupancy(), report=report)
 
     # **点は出す**（有効な点を順位順に出すのが出力要件）。
     assert [item["ligand_feature_id"] for item in chosen] == ["c0", "c1"], chosen
@@ -3619,8 +3621,15 @@ def _frame_record(
     run_id: str = "rep0",
     interaction: str = "HBAcceptor",
     feature: str = "LIG1.B:OH",
+    atoms: str = "O",
+    present: bool = True,
 ) -> dict[str, Any]:
-    """合成のフレーム記録（`frames.parquet` の 1 行）。"""
+    """合成のフレーム記録（`frames.parquet` の 1 行）。
+
+    `atoms` は**実際に接触したリガンド原子**。「同じ点か」はこれで決まるので
+    （同じ原子は同時に 2 箇所に居られない）、フィクスチャもここを持つ。
+    `present=False` の行は「解析したが成立しなかった」で、記録の欠落の検出に使う。
+    """
     return {
         "run_id": run_id,
         "frame": frame,
@@ -3631,12 +3640,12 @@ def _frame_record(
         "protein_resname": "SER",
         "interaction_type": interaction,
         "ligand_feature_id": feature,
-        "present": True,
+        "present": present,
         "strict": False,
         "distance_a": 3.0,
         "angle_deg": 160.0,
         "protein_atoms": "OG",
-        "ligand_atoms": "O",
+        "ligand_atoms": atoms,
         "x": x,
         "y": 0.0,
         "z": 0.0,
@@ -3644,48 +3653,229 @@ def _frame_record(
 
 
 @pytest.mark.parametrize(
-    ("label", "frames_a", "frames_b", "expected"),
+    ("atoms_a", "atoms_b", "frames_a", "frames_b", "expected"),
     [
-        # 定義が 2 つあり、**毎フレーム両方の座標**に別の酸素が居た（反転）。
-        ("O1|O2", range(12), range(12), 2),
-        # 定義が 2 つあるが、**同時に成立したフレームが無い**（行き来）。
-        ("O1|O2", range(0, 6), range(6, 12), 1),
-        # 定義が 1 つ = 同じ原子。記録が何を言っていても 1 点。
-        ("O1", range(12), range(12), 1),
+        # **別の酸素**が毎フレーム両方の座標に居た（反転）。両方を同時に満たせる。
+        ("O1", "O2", range(12), range(12), 2),
+        # 別の酸素だが、**同時に成立したフレームが無い**（行き来）。
+        ("O1", "O2", range(0, 6), range(6, 12), 1),
+        # **同じ酸素**が 2 箇所に記録されている。1 つの原子は同時に 2 箇所に
+        # 居られないので、記録が何を言っていても 1 点。
+        ("O1", "O1", range(12), range(12), 1),
     ],
-    ids=["交替して同時", "同時でない", "定義が1つ"],
+    ids=["別の原子で同時", "同時でない", "同じ原子"],
 )
 def test_two_coordinates_are_two_points_only_if_another_atom_supported_them(
-    label: str, frames_a: Any, frames_b: Any, expected: int
+    atoms_a: str, atoms_b: str, frames_a: Any, frames_b: Any, expected: int
 ) -> None:
     """**退行テスト。別々の 2 座標をクエリで 1 点にまとめていた。**
 
-    レビュー指摘 [P1]。`O1|O2` は「この座標を O1 **または** O2 が担った」という
-    履歴であって、座標の同一性ではない。実測（ヒドロキノンに対する 2 つの供与体を
-    固定し、リガンドを 180° 反転させて O1 と O2 の位置を交替させた 12 フレーム）—
-    ProLIF は **5.53 Å 離れた両位置**に毎フレーム別々の酸素の H 結合を検出し、
-    一覧にも占有率 100% の行が 2 本出るのに、`point_atoms` がどちらも `O1|O2` な
-    ので同一と判定し、上限 4 に空きがあるのにクエリが 1 点になった。
+    レビュー指摘 [P1] 2 巡。`O1|O2` は「この座標を O1 **または** O2 が担った」
+    という履歴であって、座標の同一性ではない。実測（ヒドロキノンに対する 2 つの
+    供与体を固定し、リガンドを 180° 反転させて O1 と O2 の位置を交替させた
+    12 フレーム）— ProLIF は **5.53 Å 離れた両位置**に毎フレーム別々の酸素の
+    H 結合を検出し、一覧にも占有率 100% の行が 2 本出るのに、`point_atoms` が
+    どちらも `O1|O2` なので同一と判定し、上限 4 に空きがあるのにクエリが
+    1 点になった。
 
-    リガンドが両方を同時に満たせるのは、**別の原子がそれぞれを支持した**ときだけ。
-    条件は 2 つ（定義が 2 つ以上あること、同じフレームに両方成立していたこと）で、
-    対照 2 つがそれぞれを外す。
+    **履歴の定義数とフレームの重なりでは決まらない**（2 巡目の指摘）。同じ
+    フレームに 2 つの接触があっても、**別の原子を使ったとは限らない**。
+    記録は実原子を持っているので、それで判定する。
     """
     from kagigata.exports.cooccurrence import cooccurrence_from_records
     from kagigata.exports.kagiana_query import select_points
 
     far = 5.53
+    label = "O1|O2"
     rows = [
         _acceptor_row(1, 9, 0.0, label),
         _acceptor_row(2, 10, far, label),
     ]
-    records = [_frame_record(frame, 9, 0.0) for frame in frames_a]
-    records += [_frame_record(frame, 10, far) for frame in frames_b]
+    records = [_frame_record(frame, 9, 0.0, atoms=atoms_a) for frame in frames_a]
+    records += [_frame_record(frame, 10, far, atoms=atoms_b) for frame in frames_b]
     table = cooccurrence_from_records(records, "pose_0")
     chosen = select_points(rows, 4, table)
     assert len(chosen) == expected, [(c["interaction_id"], c["x"]) for c in chosen]
     if expected == 2:
         assert {round(float(c["x"]), 2) for c in chosen} == {0.0, far}
+
+
+def test_two_contacts_on_the_same_oxygen_are_one_query_point() -> None:
+    """**退行テスト。同じ座標を 2 回クエリに出していた。**
+
+    レビュー指摘 [P1]。同じフレームに 2 つの接触があっても、**別の原子を使った
+    とは限らない**。実測（ヒドロキノンを 180° 反転させ、片側の酸素には A9 と A10
+    から同時に H 結合、反対側の酸素には A11 から H 結合。12 フレームすべてで
+    ProLIF は A9 と A10 が同一酸素（偶数は O1、奇数は O2）、A11 がもう一方を
+    使ったと記録）— 一覧には正しく 3 接触あるのに、クエリは
+    `Acceptor,2.691,0.511,-0.460` を 2 回と反対側を 1 回で**3 点**になった。
+    実在する座標は 2 個である。
+
+    クエリは**座標の集合**なので、同一性の単位は行ではなく座標である。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    near, far = 0.0, 5.53
+    label = "O1|O2"
+    rows = [
+        # 片側の座標に 2 つの接触（A9 と A10）。
+        _acceptor_row(1, 9, near, label, feature="LIG1.B:OH"),
+        _acceptor_row(2, 10, near, label, feature="LIG1.B:OH"),
+        # 反対側の座標に 1 つ（A11）。
+        _acceptor_row(3, 11, far, label, feature="LIG1.B:OH"),
+    ]
+    records = []
+    for frame in range(12):
+        # 偶数フレームは O1 が片側、奇数は O2 が片側（反転）。反対側は常に他方。
+        this_side = "O1" if frame % 2 == 0 else "O2"
+        other_side = "O2" if frame % 2 == 0 else "O1"
+        records += [
+            _frame_record(frame, 9, near, atoms=this_side),
+            _frame_record(frame, 10, near, atoms=this_side),
+            _frame_record(frame, 11, far, atoms=other_side),
+        ]
+    report: dict[str, Any] = {}
+    chosen = select_points(rows, 4, cooccurrence_from_records(records, "pose_0"), report=report)
+    places = [round(float(row["x"]), 3) for row in chosen]
+    assert places == [near, far], places
+    # 一覧の 3 接触は残る（落とすのは検索点の重複だけ）。
+    assert report["n_usable"] == 3, report
+    # 片側の 2 つ目は**支持接触**として数える（捨てない）。
+    support = report["cooccurrence_support"]
+    assert support["verified"] is True, support
+    assert support["n_frames_all_points"] == 12, support
+
+
+def test_identity_uses_every_eligible_contact_that_supports_the_coordinate() -> None:
+    """**退行テスト。代表 1 行の記録だけで同一性を判定していた。**
+
+    レビュー指摘 [P1]。実測（反転するヒドロキノン。左側の座標を A9 が前半
+    8 フレーム、**同じ座標を A10 が後半 4 フレーム**支持し、右側を A11 が後半
+    4 フレームだけ支持。後半の 4 フレームでは A10 と A11 が別々の酸素に H 結合し、
+    両座標は 5.53 Å 離れている）— 一覧の 3 接触は正しいのに、`_frames(point)` が
+    代表 A9 の 8 フレームだけを返したので A10 の 4 フレームを使わず、A11 まで
+    重複扱いして**クエリが左側 1 点**になった。
+
+    代表座標を支持する**適格な全接触**のフレームと実原子を集めてから判定する。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    left, right = 0.0, 5.53
+    label = "O1|O2"
+    rows = [
+        _acceptor_row(1, 9, left, label, feature="LIG1.B:OH"),
+        _acceptor_row(2, 10, left, label, feature="LIG1.B:OH"),
+        _acceptor_row(3, 11, right, label, feature="LIG1.B:OH"),
+    ]
+    records = [_frame_record(frame, 9, left, atoms="O1") for frame in range(8)]
+    records += [_frame_record(frame, 10, left, atoms="O1") for frame in range(8, 12)]
+    records += [_frame_record(frame, 11, right, atoms="O2") for frame in range(8, 12)]
+    # 解析したのは 12 フレーム（成立しなかったフレームも記録にある）。
+    records += [
+        _frame_record(frame, resseq, 99.0, atoms="", present=False)
+        for resseq in (9, 10, 11)
+        for frame in range(12)
+    ]
+    report: dict[str, Any] = {}
+    chosen = select_points(rows, 4, cooccurrence_from_records(records, "pose_0"), report=report)
+    places = [round(float(row["x"]), 3) for row in chosen]
+    assert places == [left, right], places
+    support = report["cooccurrence_support"]
+    assert support["verified"] is True, support
+    # 両座標が同時に成立したのは後半の 4 フレーム。
+    assert support["n_frames_all_points"] == 4, support
+
+
+def test_a_contact_at_another_place_does_not_support_the_written_coordinate() -> None:
+    """**退行テスト。同じ原子の別位置での接触を、書いた座標の支持に数えていた。**
+
+    レビュー指摘 [P2]。実測（ヒドロキノンを後半 4 フレームだけ 7.5 Å 移動）—
+    採用された O1 の座標（z=−0.460）への接触は前半 8 フレームだけ、採用された
+    O2 の座標（z=7.724）への接触は後半 4 フレームだけで、**両座標が同時に
+    成立したフレームは 0/12**。にもかかわらず完全な記録で「検証済み・4/12」に
+    なった（後半の O1 は z=7.040 にあり、そこでの接触を O1 の点の支持として
+    数えていた）。
+
+    記録は**統合元の接触の鍵**で引き、距離は**採用した代表点の中心と許容半径**に
+    対して判定する。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    # O1 の採用座標は −0.460（前半 8 フレーム）。後半は 7.5 Å 動いて 7.040 に
+    # 行くので、**同じ接触の 2 つ目のサブサイト**としてもう 1 行出る。
+    # O2 の採用座標は 7.724（後半 4 フレームだけ）。
+    o1_here, o1_moved, o2_there = -0.460, 7.040, 7.724
+    one, two = "LIG1.B:O1", "LIG1.B:O2"
+    rows = [
+        _acceptor_row(1, 9, o1_here, "O1", feature=one),
+        _acceptor_row(2, 10, o2_there, "O2", feature=two),
+        # 畳まれる行（同じ接触・同じ原子の別位置）。これが支持集合に入る。
+        _acceptor_row(3, 9, o1_moved, "O1", feature=one),
+    ]
+    records = [_frame_record(frame, 9, o1_here, atoms="O1", feature=one) for frame in range(8)]
+    # 後半は 7.5 Å 動いた位置で成立する（採用した座標の許容幅の外）。
+    records += [
+        _frame_record(frame, 9, o1_moved, atoms="O1", feature=one) for frame in range(8, 12)
+    ]
+    records += [
+        _frame_record(frame, 10, o2_there, atoms="O2", feature=two) for frame in range(8, 12)
+    ]
+    records += [
+        _frame_record(frame, resseq, 99.0, atoms="", present=False, feature=feature)
+        for resseq, feature in ((9, one), (10, two))
+        for frame in range(12)
+    ]
+    report: dict[str, Any] = {}
+    select_points(rows, 4, cooccurrence_from_records(records, "pose_0"), report=report)
+    support = report["cooccurrence_support"]
+    assert support["verified"] is True, support
+    # **書いた 2 座標が同時に成立したフレームは無い。**
+    assert support["n_frames_all_points"] == 0, support
+
+
+def test_a_partial_gap_inside_one_replica_is_detected() -> None:
+    """**退行テスト。run 内の 1 フレームの欠落を検出できなかった。**
+
+    レビュー指摘 [P2] 2 巡目。1 巡目で run の単位にしたが、**run 内に 1 件でも
+    記録が残っていれば通る**ままだった。実測（2 レプリカ × 12 フレームで O1・O2 の
+    H 結合を全フレーム検出。CSV の A10 行は `occupancy_per_run` が両方 1.0 で、
+    完全な記録の共起は 24/24）— `frames.parquet` から A10 の `rep1`・フレーム 11 の
+    **1 行だけ**を除くと、A9 の記録から解析フレーム数は 24 のままなのに
+    `cooccurrence_verified=true`・全体 23/24・`rep1` 11/12 と出た。
+
+    記録には成立しなかったフレームの `present=False` 行もあるので、**成立した行に
+    絞る前に** run 内の記録が解析対象フレームを覆うかを見る。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    near, far = 0.0, 5.53
+    both = {"rep0": 1.0, "rep1": 1.0}
+    rows = [
+        _acceptor_row(1, 9, near, "O1", per_run=both, feature="LIG1.B:O1"),
+        _acceptor_row(2, 10, far, "O2", per_run=both, feature="LIG1.B:O2"),
+    ]
+    records = [
+        _frame_record(frame, 9, near, run_id=run, atoms="O1", feature="LIG1.B:O1")
+        for run in ("rep0", "rep1")
+        for frame in range(12)
+    ]
+    records += [
+        _frame_record(frame, 10, far, run_id=run, atoms="O2", feature="LIG1.B:O2")
+        for run in ("rep0", "rep1")
+        # **rep1 のフレーム 11 の 1 行だけ**を抜く。
+        for frame in range(12)
+        if not (run == "rep1" and frame == 11)
+    ]
+    report: dict[str, Any] = {}
+    select_points(rows, 4, cooccurrence_from_records(records, "pose_0"), report=report)
+    support = report["cooccurrence_support"]
+    assert support["verified"] is False, support
+    assert support["missing"] == ["i2@rep1"], support
+    assert support["missing_runs"] == ["rep1"], support
 
 
 def test_support_is_still_collected_after_the_top_k_cut() -> None:
