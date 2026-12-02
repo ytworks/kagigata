@@ -105,6 +105,17 @@ class Occupancy:
     #: どちらのポーズのものとも言えないので、**分母には残したまま未検証に
     #: 落とす**（落とすと分母が検証対象から作り直され、もっと悪い）。
     contradictory: dict[str, frozenset[str]] = field(default_factory=dict)
+    #: (鍵, run) → **結合モードを問わず**記録があるフレーム。
+    #:
+    #: 所属が矛盾する run の網羅性を見るために要る。モードで絞ると「どちらの
+    #: ポーズの記録か決まらない」ものを落としてしまうので、矛盾した run では
+    #: **全モードを合わせた**記録と宣言を照合する（レビュー指摘 [P3]: 矛盾した
+    #: run の網羅性検査を飛ばしていたのに、診断文が「フレームが欠けているので
+    #: はない」と**断定**していた。実際にフレーム 11 が欠けている入力でも
+    #: そう出た）。
+    recorded_any_mode: dict[tuple[tuple[str, ...], str], frozenset[int]] = field(
+        default_factory=dict
+    )
     #: 基準が独立した記録から来たか。来ていなければ欠落の検出は弱い。
     coverage_declared: bool = False
 
@@ -167,12 +178,17 @@ class Occupancy:
         """
         gaps: list[str] = []
         for run in sorted(runs):
-            if run in self.contradictory:
-                # **所属が矛盾する run は別の理由**（`conflicts`）で報告する。
-                # ここで通常の欠落と同じ列に入れると、公開レポートの説明文が
-                # 「フレーム記録に無い」と嘘を言う（レビュー指摘 [P3]）。
-                continue
             total = int(self.analysed.get(run, 0))
+            if run in self.contradictory:
+                # **所属の矛盾そのものは別の理由**（`conflicts`）で報告する。
+                # ただし網羅性は見る — 飛ばすと「欠けていない」と断定できない
+                # のに診断文がそう言ってしまう（レビュー指摘 [P3]）。
+                # モードで絞らない記録と宣言を照合する。
+                if total > 0 and not set(range(total)) <= self.recorded_any_mode.get(
+                    (key, run), frozenset()
+                ):
+                    gaps.append(run)
+                continue
             if total <= 0:
                 # その run を解析したという記録が無い。
                 gaps.append(run)
@@ -228,6 +244,7 @@ def cooccurrence_from_records(
     """
     occupied: dict[tuple[str, ...], list[Occupied]] = {}
     recorded: dict[tuple[tuple[str, ...], str], set[int]] = {}
+    recorded_any_mode: dict[tuple[tuple[str, ...], str], set[int]] = {}
     unresolved: dict[tuple[tuple[str, ...], str], set[tuple[int, frozenset[str]]]] = {}
     seen_frames: dict[str, set[int]] = {}
     declared = {str(name): int(count) for name, count in (frames_by_run or {}).items() if count}
@@ -235,6 +252,8 @@ def cooccurrence_from_records(
     # モードに現れたら、どちらのものとも言えない（レビュー指摘 [P2]）。
     contradictory = _contradictory_runs(records) if binding_mode_id else {}
     for record in records:
+        # **モードを問わない記録**も作る（矛盾した run の網羅性に使う）。
+        _remember_any_mode(record, declared, recorded_any_mode)
         if binding_mode_id:
             # **`None` を文字にしない。** parquet / CSV は欠けた列を `None` で
             # 埋めるので、`str(None)` = `"None"` が比較に乗ると全部外れ、
@@ -281,10 +300,36 @@ def cooccurrence_from_records(
         recorded={at: frozenset(frames) for at, frames in recorded.items()},
         unresolved={at: frozenset(items) for at, items in unresolved.items()},
         contradictory=contradictory,
+        recorded_any_mode={at: frozenset(frames) for at, frames in recorded_any_mode.items()},
         # **基準は独立した記録から。** 無いときだけ記録から数える。
         analysed=declared or {run: len(frames) for run, frames in seen_frames.items()},
         coverage_declared=bool(declared),
     )
+
+
+def _remember_any_mode(
+    record: dict[str, Any],
+    declared: dict[str, int],
+    found: dict[tuple[tuple[str, ...], str], set[int]],
+) -> None:
+    """**結合モードを問わず**「何が起きたか分かるフレーム」を覚える。
+
+    判定は `recorded` と同じ（不成立は照合済み、成立して座標が有限なら照合済み、
+    座標が読めない成立は数えない）。モードだけを見ない。
+    """
+    run_id = str(record.get("run_id", ""))
+    try:
+        frame = int(record.get("frame"))
+    except (TypeError, ValueError):
+        return
+    total = declared.get(run_id)
+    if declared and run_id not in declared:
+        return
+    if total is not None and not 0 <= frame < total:
+        return
+    if _is_true(record.get("present")) and _finite_point(record) is None:
+        return
+    found.setdefault((_record_key(record), run_id), set()).add(frame)
 
 
 def _contradictory_runs(records: list[dict[str, Any]]) -> dict[str, frozenset[str]]:

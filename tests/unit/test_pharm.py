@@ -4093,6 +4093,68 @@ def test_a_record_is_matched_among_the_points_that_share_its_definition() -> Non
     assert support["n_frames_all_points"] == 18, support
 
 
+def test_a_conflict_and_a_real_gap_on_one_run_are_both_reported() -> None:
+    """**退行テスト。診断文が実際の欠損を否定していた。**
+
+    レビュー指摘 [P3] 2 巡目。実測（形式 8 の各 12 フレームの成果物で、
+    `L1/pose_1/rep_0` のフレーム 0 の A9 の行を `pose_0` にも複製し、**同じ run の
+    フレーム 11 の全行を削除**した。宣言は 12 のまま。Parquet を両ポーズ合わせて
+    読んでも、この run にある番号は 0〜10 だけ）— ポーズ名の矛盾に続けて
+    「**フレームが欠けているのではない**」と表示した。
+
+    `runs_with_gaps` が矛盾した run の網羅性検査を飛ばしていたので、欠損の
+    有無を断定できないのに断定していた。**全ポーズを合わせた記録**と宣言を
+    照合すれば区別できる。
+    """
+    import tempfile
+    from pathlib import Path
+
+    from kagigata.exports.kagiana_query import write_queries_per_mode
+
+    far = 5.53
+    run = "L1/pose_1/rep_0"
+    rows = [
+        _acceptor_row(1, 9, 0.0, "O1", per_run={run: 1.0}, feature="LIG1.B:O1"),
+        _acceptor_row(2, 10, far, "O2", per_run={run: 1.0}, feature="LIG1.B:O2"),
+    ]
+    records: list[dict[str, Any]] = []
+    for resseq, place, atoms, feature in (
+        (9, 0.0, "O1", "LIG1.B:O1"),
+        (10, far, "O2", "LIG1.B:O2"),
+    ):
+        records += [
+            _frame_record(frame, resseq, place, run_id=run, atoms=atoms, feature=feature)
+            # **フレーム 11 を削除する。**
+            for frame in range(11)
+        ]
+    for record in records:
+        record["binding_mode_id"] = "pose_1"
+    # **A9 のフレーム 0 を、同じ run 名で `pose_0` にも複製する。**
+    duplicate = dict(records[0])
+    duplicate["binding_mode_id"] = "pose_0"
+    records.append(duplicate)
+
+    with tempfile.TemporaryDirectory() as directory:
+        written = write_queries_per_mode(
+            Path(directory), {1: rows}, top_k=4, records=records, frames_by_run={run: 12}
+        )
+    entry = written[0]
+    note = str(entry["cooccurrence_note"])
+    assert entry["cooccurrence_verified"] is False, entry
+    # **断定しない。**
+    assert "欠けているのではない" not in note, note
+    # 矛盾は run 名と両ポーズ名で、欠損は接触名で言う。
+    assert run in note and "pose_0" in note and "pose_1" in note, note
+    assert "フレーム記録に無い" in note, note
+    assert sorted(entry["cooccurrence"].get("missing_points") or []) == [
+        f"i1@{run}",
+        f"i2@{run}",
+    ], entry["cooccurrence"]
+    assert entry["cooccurrence"]["n_frames_all_points"] is None, entry["cooccurrence"]
+    # 解析数の宣言は保つ。
+    assert entry["cooccurrence"]["per_run"][run]["n_frames_analysed"] == 12, entry["cooccurrence"]
+
+
 def test_a_contradictory_pose_name_is_explained_as_such() -> None:
     """**退行テスト。所属の矛盾を「フレーム記録に無い」と説明していた。**
 
