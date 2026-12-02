@@ -37,7 +37,7 @@ from .cooccurrence import (
 # `input_atoms_of` と `select_points` は呼び出し側（テストを含む）が
 # この名前で引いているので再輸出する（`__all__` に入れる）。
 from .query_points import input_atoms_of, select_points
-from .support import runs_observed
+from .support import runs_named
 
 #: kagiana の feature-point CSV の列。
 COLUMNS = ("feature_type", "X", "Y", "Z")
@@ -367,7 +367,9 @@ def _declared_for(
         return None
     named: set[str] = set()
     for row in rows:
-        named |= runs_observed(row)
+        # **占有率 0 の run も名前は挙がる。** 接触が 0 回だった正常なレプリカを
+        # 分母から落としてはいけない（レビュー指摘 [P1]）。
+        named |= runs_named(row)
     found = {run: count for run, count in frames_by_run.items() if run in named}
     return found or None
 

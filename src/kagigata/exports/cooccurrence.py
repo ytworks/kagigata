@@ -43,7 +43,15 @@ class Occupied(NamedTuple):
     run_id: str
     frame: int
     point: tuple[float, float, float]
+    #: その座標を決めた fdef フィーチャの定義原子（記録の `point_atoms`）。
+    #: この列を持たない旧記録では空。
     atoms: frozenset[str]
+    #: ProLIF が返した接触原子（記録の `ligand_atoms`）。**定義原子とは別の量**で、
+    #: `atoms` が空な旧記録から**単原子の定義を復元する**ためだけに使う
+    #: （レビュー指摘 [P2]: 版 33 の Parquet にはフレームごとの原子名と座標が
+    #: 残っているのに読んでいなかったので、反転するリガンドの Donor が 1 点に
+    #: 潰れた）。
+    contact_atoms: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -256,7 +264,9 @@ def cooccurrence_from_records(
             continue
         # 成立して座標も読めた = そのフレームのことは分かっている。
         recorded.setdefault((key, run_id), set()).add(frame)
-        occupied.setdefault(key, []).append(Occupied(run_id, frame, point, atoms))
+        occupied.setdefault(key, []).append(
+            Occupied(run_id, frame, point, atoms, _atoms_of(record.get("ligand_atoms")))
+        )
     return Occupancy(
         occupied=occupied,
         recorded={at: frozenset(frames) for at, frames in recorded.items()},

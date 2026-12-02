@@ -16,7 +16,112 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .cooccurrence import Occupancy, _row_key, _tolerance_of
+from .cooccurrence import Occupancy, Occupied, _row_key, _tolerance_of
+
+#: 水素とその同位体の綴りの頭文字（重水素 `D`、三重水素 `T`）。
+#:
+#: レビュー指摘 [P2]: `H` 始まりだけを水素としていたので、**重水素化した
+#: リガンド**（原子名 `D8` / `D11`）で供与重原子が決まらず、版 33 の成果物から
+#: Donor の片方が消えた。
+_HYDROGEN_HEADS = ("H", "D", "T")
+
+
+def is_hydrogen_name(name: str, resname: str) -> bool:
+    """その原子名が水素（同位体を含む）か。PDB の綴りで判断する。
+
+    `H`, `HA`, `1HB`, `HD21` のほか、**重水素 `D8` と三重水素 `T1`** も水素と
+    する（同位体標識したリガンドで使われる）。
+
+    **残基名と同じ綴りは水素にしない。** 単独の金属イオンは原子名が残基名と
+    同じなので（`HG` = 水銀、`HO` = ホルミウム、`DY` = ジスプロシウム、
+    `TB` = テルビウム）、そこで取り違えない。
+    """
+    stripped = name.strip().upper().lstrip("0123456789")
+    if not stripped.startswith(_HYDROGEN_HEADS):
+        return False
+    return name.strip().upper() != resname.strip().upper()
+
+
+#: 構成原子が**1 個**の fdef 定義。RDKit の `BaseFeatures.fdef` から取る。
+_SINGLE_ATOM_DEFINITIONS = {
+    "SingleAtomAcceptor",
+    "SingleAtomDonor",
+    "PosN",
+    "HalogenAcceptor",
+    "ThreeWayAttach",
+    "Nitro2",
+    "ChainTwoWayAttach",
+}
+
+
+def _single_atom_of(row: dict[str, Any]) -> set[frozenset[str]]:
+    """`point_atoms` が無い旧成果物から定義を復元する（**単原子の定義だけ**）。
+
+    レビュー指摘 [P2]: 解析版 33 の成果物には `point_atoms` 列が無いので
+    「判定できない」として畳み、**毎フレーム観測された O2 の点が消えた**
+    （元のクエリは O1・O2 の 2 点・共起 12/12）。旧 CSV には
+    `point_definition = SingleAtomAcceptor` と `ligand_atom_names = O1 / O2` が
+    残っている。
+
+    **単原子の定義なら、座標を決めた原子は接触原子そのもの**である（これは
+    推測ではなく定義の性質）。だから接触原子が 1 個に決まっている行に限り、
+    それを定義として使える。複数原子の定義（環など）では接触原子は部分集合に
+    なり得るので復元しない。
+    """
+    if str(row.get("point_definition") or "") not in _SINGLE_ATOM_DEFINITIONS:
+        return set()
+    resname = str(row.get("ligand_resname") or "")
+    # **重原子だけを見る。** ProLIF の H 結合ドナーの接触原子は**水素を含む**
+    # （レビュー指摘 [P2]: 版 33 の `ligand_atom_names` が `H8;O1` だったので
+    # 「原子が 1 個」を満たさず、毎フレーム観測された O2 の点が消えた）。
+    # 座標を決めるのは供与重原子である（版 12 で同じ判断をしている）。
+    heavy = {
+        name.strip()
+        for name in str(row.get("ligand_atom_names") or "").split(";")
+        if name.strip() and not is_hydrogen_name(name, resname)
+    }
+    return {frozenset(heavy)} if len(heavy) == 1 else set()
+
+
+def heavy_atoms(names: Any, resname: str) -> set[str]:
+    """原子名の並びから**重原子だけ**を取る（水素とその同位体を除く）。"""
+    found: set[str] = set()
+    for name in names or ():
+        label = str(name).strip()
+        if label and not is_hydrogen_name(label, resname):
+            found.add(label)
+    return found
+
+
+def single_atom_definition(row: dict[str, Any], names: Any) -> frozenset[str] | None:
+    """`names` から**単原子の定義**を復元する。できなければ `None`。
+
+    `point_atoms` を持たない旧成果物のための経路である。**単原子フィーチャなら
+    座標を決めた原子は接触原子そのもの**なので（これは推測ではなく定義の性質）、
+    接触原子の重原子が 1 個に決まっている行では定義として使える。
+
+    環など複数原子の定義では接触原子は部分集合になり得るので復元しない。
+    数えるのは重原子だけで、ProLIF の H 結合ドナーの接触原子は水素（同位体を
+    含む）を伴う（実測: 版 33 の `H8;O1` / `D8;O1`）。
+    """
+    if str(row.get("point_definition") or "") not in _SINGLE_ATOM_DEFINITIONS:
+        return None
+    heavy = heavy_atoms(names, str(row.get("ligand_resname") or ""))
+    return frozenset(heavy) if len(heavy) == 1 else None
+
+
+def defining_atoms(entry: Occupied, row: dict[str, Any]) -> frozenset[str]:
+    """その記録が**その座標を決めた**定義原子。
+
+    新しい記録は `point_atoms` を持つ。持たない旧記録では、**単原子の定義に
+    限って**そのフレームの接触原子から復元する（レビュー指摘 [P2]: 版 33 の
+    Parquet にはフレームごとの原子名と座標が残っているのに読んでいなかったので、
+    反転するリガンドの Donor が 1 点に潰れた）。
+    """
+    if entry.atoms:
+        return entry.atoms
+    recovered = single_atom_definition(row, entry.contact_atoms)
+    return recovered if recovered else frozenset()
 
 
 def centre_of(row: dict[str, Any]) -> tuple[float, float, float] | None:
@@ -117,10 +222,57 @@ def attribute(places: list[Place], occupancy: Occupancy | None) -> None:
                 continue
             seen.add(key)
             for entry in occupancy.entries(key) or ():
-                for index in _nearest(entry.point, places, radius):
+                atoms = defining_atoms(entry, row)
+                for index in _belongs_to(entry, atoms, places, radius):
                     target = places[index]
                     at = (entry.run_id, entry.frame)
-                    target.by_frame[at] = target.by_frame.get(at, frozenset()) | entry.atoms
+                    target.by_frame[at] = target.by_frame.get(at, frozenset()) | atoms
+
+
+def _belongs_to(
+    entry: Occupied,
+    atoms: frozenset[str],
+    places: list[Place],
+    radius: dict[int, float],
+) -> list[int]:
+    """その記録を割り当てる座標の添字。
+
+    **定義原子が一意に決まるなら、それで対応を決める** — 距離だけで決めると、
+    リガンドが動いたときに**別の原子の点**に入る（レビュー指摘 [P1]: 実測で
+    後半 6 フレームの N1 が N2 の中心から 0.418 Å になり、N1 の接触が N2 に
+    入って共起 18/18 が 12/18 になった）。距離はそのあと、**その座標自身の
+    半径**との検査に使う。
+
+    定義原子で決まらないとき（同じ定義が複数の座標にある、旧記録で定義が
+    取れない）は、最も近い座標に割り当てる。
+    """
+    if atoms:
+        owners = [
+            index for index, place in enumerate(places) if atoms in _definitions_of_place(place)
+        ]
+        if len(owners) == 1:
+            index = owners[0]
+            gap = sum((entry.point[axis] - places[index].centre[axis]) ** 2 for axis in range(3))
+            return [index] if gap <= radius[index] * radius[index] else []
+    return _nearest(entry.point, places, radius)
+
+
+def _definitions_of_place(place: Place) -> set[frozenset[str]]:
+    """その座標の行が挙げるフィーチャ定義（`point_atoms`、無ければ復元）。"""
+    found: set[frozenset[str]] = set()
+    for row in place.rows:
+        label = str(row.get("point_atoms") or "")
+        for definition in label.split("|"):
+            atoms = frozenset(name for name in definition.split("+") if name.strip())
+            if atoms:
+                found.add(atoms)
+        if not label:
+            recovered = single_atom_definition(
+                row, str(row.get("ligand_atom_names") or "").split(";")
+            )
+            if recovered:
+                found.add(recovered)
+    return found
 
 
 def _nearest(

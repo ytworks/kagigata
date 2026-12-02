@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .attribution import Place, centre_of, places_of
+from .attribution import Place, centre_of, is_hydrogen_name, places_of, single_atom_definition
 from .cooccurrence import Occupancy, _row_key
 
 #: 占有率の軸が時間ブロックのときの区切り（`<run_id>:block<N>`）。
@@ -25,6 +25,21 @@ from .cooccurrence import Occupancy, _row_key
 #: `replicate_axis`）、`occupancy_per_run` の鍵は実 run ではなくこの形になる。
 #: 記録側の `run_id` はブロックを持たないので、照合の前に畳む。
 _BLOCK_MARK = ":block"
+
+
+def runs_named(row: dict[str, Any]) -> set[str]:
+    """その行の `occupancy_per_run` が**名前を挙げている** run（値を問わない）。
+
+    「この行はどの run の結果か」への答えである。**「この接触を観測した run」
+    （`runs_observed`）とは別の問い**で、混ぜてはいけない。
+
+    レビュー指摘 [P1]: ポーズへの所属判定に `runs_observed` を使っていたので、
+    **接触が 0 回だった正常なレプリカが分母から落ちた**（実測: `rep0` で 12 回
+    同時結合・`rep1` で 0 回の成果物を再出力すると、`per_run` から `rep1` が
+    消えて「検証済み・12/12」になった。正しくは各 12/12 と 0/12、ポーズ全体で
+    12/24）。
+    """
+    return _axis_runs(row, positive_only=False)
 
 
 def runs_observed(row: dict[str, Any]) -> set[str]:
@@ -35,6 +50,15 @@ def runs_observed(row: dict[str, Any]) -> set[str]:
 
     値は `run` の経路では dict、`report` の経路では CSV 由来の文字列で来る。
     列が無い旧成果物では空集合を返す（run の単位では判定しない、という事実）。
+    """
+    return _axis_runs(row, positive_only=True)
+
+
+def _axis_runs(row: dict[str, Any], *, positive_only: bool) -> set[str]:
+    """`occupancy_per_run` の run 名。`positive_only` なら占有率が正のものだけ。
+
+    1 レプリカでは軸が時間ブロック（`<run>:block<N>`）になるので実 run に畳む
+    （記録側の `run_id` はブロックを持たない）。
     """
     raw: Any = row.get("occupancy_per_run")
     if isinstance(raw, str):
@@ -57,27 +81,16 @@ def runs_observed(row: dict[str, Any]) -> set[str]:
         return set()
     found: set[str] = set()
     for name, value in raw.items():
-        try:
-            positive = float(value) > 0.0
-        except (TypeError, ValueError):
-            continue
-        if not positive:
-            continue
+        if positive_only:
+            try:
+                positive = float(value) > 0.0
+            except (TypeError, ValueError):
+                continue
+            if not positive:
+                continue
         label = str(name)
         found.add(label.split(_BLOCK_MARK, 1)[0] if _BLOCK_MARK in label else label)
     return found
-
-
-def is_hydrogen_name(name: str, resname: str) -> bool:
-    """その原子名が水素か。PDB の綴り（`H`, `HA`, `1HB`, `HD21`）で判断する。
-
-    **残基名と同じ綴りは水素にしない。** 単独の金属イオンは原子名が残基名と
-    同じなので（`HG` = 水銀、`HO` = ホルミウム）、そこで取り違えない。
-    """
-    stripped = name.strip().upper().lstrip("0123456789")
-    if not stripped.startswith("H"):
-        return False
-    return name.strip().upper() != resname.strip().upper()
 
 
 def definitions_of(row: dict[str, Any]) -> set[frozenset[str]]:
@@ -97,48 +110,12 @@ def definitions_of(row: dict[str, Any]) -> set[frozenset[str]]:
         atoms = frozenset(name for name in definition.split("+") if name.strip())
         if atoms:
             found.add(atoms)
-    return found or _single_atom_of(row)
-
-
-#: 構成原子が**1 個**の fdef 定義。RDKit の `BaseFeatures.fdef` から取る。
-_SINGLE_ATOM_DEFINITIONS = {
-    "SingleAtomAcceptor",
-    "SingleAtomDonor",
-    "PosN",
-    "HalogenAcceptor",
-    "ThreeWayAttach",
-    "Nitro2",
-    "ChainTwoWayAttach",
-}
-
-
-def _single_atom_of(row: dict[str, Any]) -> set[frozenset[str]]:
-    """`point_atoms` が無い旧成果物から定義を復元する（**単原子の定義だけ**）。
-
-    レビュー指摘 [P2]: 解析版 33 の成果物には `point_atoms` 列が無いので
-    「判定できない」として畳み、**毎フレーム観測された O2 の点が消えた**
-    （元のクエリは O1・O2 の 2 点・共起 12/12）。旧 CSV には
-    `point_definition = SingleAtomAcceptor` と `ligand_atom_names = O1 / O2` が
-    残っている。
-
-    **単原子の定義なら、座標を決めた原子は接触原子そのもの**である（これは
-    推測ではなく定義の性質）。だから接触原子が 1 個に決まっている行に限り、
-    それを定義として使える。複数原子の定義（環など）では接触原子は部分集合に
-    なり得るので復元しない。
-    """
-    if str(row.get("point_definition") or "") not in _SINGLE_ATOM_DEFINITIONS:
-        return set()
-    resname = str(row.get("ligand_resname") or "")
-    # **重原子だけを見る。** ProLIF の H 結合ドナーの接触原子は**水素を含む**
-    # （レビュー指摘 [P2]: 版 33 の `ligand_atom_names` が `H8;O1` だったので
-    # 「原子が 1 個」を満たさず、毎フレーム観測された O2 の点が消えた）。
-    # 座標を決めるのは供与重原子である（版 12 で同じ判断をしている）。
-    heavy = {
-        name.strip()
-        for name in str(row.get("ligand_atom_names") or "").split(";")
-        if name.strip() and not is_hydrogen_name(name, resname)
-    }
-    return {frozenset(heavy)} if len(heavy) == 1 else set()
+    if found:
+        return found
+    # 旧成果物: `point_atoms` が無いので、**単原子の定義に限って**接触原子名から
+    # 復元する（`attribution.single_atom_definition` に理由）。
+    recovered = single_atom_definition(row, str(row.get("ligand_atom_names") or "").split(";"))
+    return {recovered} if recovered else set()
 
 
 def same_definition(left: dict[str, Any], right: dict[str, Any]) -> bool | None:
@@ -283,6 +260,7 @@ __all__ = [
     "frames_supporting",
     "is_hydrogen_name",
     "places_of",
+    "runs_named",
     "runs_observed",
     "same_definition",
     "same_place",

@@ -3998,6 +3998,158 @@ def test_an_old_coverage_record_keeps_each_run_with_its_own_pose() -> None:
     assert _declared_for("pose_0", blocks, None, flat) == {"p0/rep_0": 12}
 
 
+def test_a_moved_ligand_keeps_each_record_with_its_own_atom() -> None:
+    """**退行テスト。動いたリガンドの記録が別の原子の点に入っていた。**
+
+    レビュー指摘 [P1]。再割り当てを**距離だけ**で決めていた。実測（18 フレーム
+    すべてで N1 と N2 がそれぞれ別の供与体と同時に結合。フレーム 0〜11 の供与体は
+    A9・A10、12〜17 は A11・A12。後半 6 フレームはリガンドを N1 から N2 の向きに
+    0.90 Å 移した。後半も各原子は自分のクエリ中心から 0.90 Å で、許容半径
+    1.50 Å の中）— 統合後の再割り当てで後半の N1 が **N2 側の中心から 0.418 Å**
+    になり、距離だけを見たので N1 の接触が N2 に入った。共起は 18/18 のはずが
+    12/18 になった。
+
+    **定義原子が一意なら、それで対応を決める。** 距離はそのあと、その座標自身の
+    半径との検査に使う。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    gap = 1.318
+    shift = 0.90
+    rows = [
+        _acceptor_row(1, 9, 0.0, "N1", feature="LIG1.B:N1"),
+        _acceptor_row(2, 10, gap, "N2", feature="LIG1.B:N2"),
+        # 後半の接触（別の供与体）。同じ定義原子を担う 2 本目。
+        _acceptor_row(3, 11, shift, "N1", feature="LIG1.B:N1b"),
+        _acceptor_row(4, 12, gap + shift, "N2", feature="LIG1.B:N2b"),
+    ]
+    for row in rows:
+        row["r68"] = 1.50
+    records = [_frame_record(frame, 9, 0.0, atoms="N1", feature="LIG1.B:N1") for frame in range(12)]
+    records += [
+        _frame_record(frame, 10, gap, atoms="N2", feature="LIG1.B:N2") for frame in range(12)
+    ]
+    # 後半はリガンドが 0.90 Å 動いた位置で成立する。
+    records += [
+        _frame_record(frame, 11, shift, atoms="N1", feature="LIG1.B:N1b") for frame in range(12, 18)
+    ]
+    records += [
+        _frame_record(frame, 12, gap + shift, atoms="N2", feature="LIG1.B:N2b")
+        for frame in range(12, 18)
+    ]
+    report: dict[str, Any] = {}
+    chosen = select_points(
+        rows,
+        4,
+        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 18}),
+        report=report,
+    )
+    assert [round(float(row["x"]), 3) for row in chosen] == [0.0, gap], chosen
+    support = report["cooccurrence_support"]
+    assert support["verified"] is True, support
+    # **18 フレームすべてで両点が同時成立。**
+    assert support["n_frames_all_points"] == 18, support
+
+
+def test_a_replica_without_contacts_stays_in_the_denominator() -> None:
+    """**退行テスト。接触が 0 回だったレプリカを分母から落としていた。**
+
+    レビュー指摘 [P1]。ポーズへの所属判定に「**この接触を観測した run**」
+    （占有率が正）を使っていたので、正常なレプリカが除かれた。実測（同一ポーズの
+    2 レプリカ各 12 フレーム。`rep0` で 2 点が 12 回同時結合、相手を離した
+    `rep1` では 0 回。CSV は `occupancy_per_run={'rep0':1.0,'rep1':0.0}`、
+    形式 8 の coverage は両方に 12 を宣言、Parquet にも `rep1` の両接触の
+    フレーム 0〜11 が `present=false` で残っている）— `per_run` から `rep1` が
+    落ちて「検証済み・12/12」になった。正しくは各 12/12 と 0/12、
+    ポーズ全体で 12/24。
+
+    「このポーズの run はどれか」と「この接触を観測した run はどれか」は
+    **別の問い**である。
+    """
+    from kagigata.exports.kagiana_query import _declared_for
+
+    rows = [
+        _acceptor_row(1, 9, 0.0, "O1", per_run={"rep0": 1.0, "rep1": 0.0}),
+        _acceptor_row(2, 10, 5.53, "O2", per_run={"rep0": 1.0, "rep1": 0.0}),
+    ]
+    declared = _declared_for("pose_0", rows, None, {"rep0": 12, "rep1": 12})
+    assert declared == {"rep0": 12, "rep1": 12}, declared
+
+
+def test_an_old_record_recovers_the_donor_atom_frame_by_frame() -> None:
+    """**退行テスト。旧記録のフレームごとの原子名を読んでいなかった。**
+
+    レビュー指摘 [P2]。実測（ハイドロキノンを交互に 180° 反転させる 12 フレーム。
+    左右は 5.53 Å 離れ、全フレームで両側がそれぞれ A9・A10 に H 結合。版 33 の
+    旧 CSV では両行の接触原子履歴が **`H11;H8;O1;O2`** だが、旧 Parquet には
+    フレーム 0 が左 `H8;O1`・右 `H11;O2`、フレーム 1 が左 `H11;O2`・右 `H8;O1` と
+    保存されている）— CSV の履歴だけでは重原子が 2 個あって定義が決まらず、
+    クエリが 1 点になった。
+
+    **フレームごとの記録から単原子ドナーの重原子が一意に決まる**なら、それで
+    判定できる。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    far = 5.53
+    rows = [
+        _acceptor_row(1, 9, 0.0, "", kind="Donor", interaction="HBDonor"),
+        _acceptor_row(2, 10, far, "", kind="Donor", interaction="HBDonor"),
+    ]
+    for row in rows:
+        row["point_definition"] = "SingleAtomDonor"
+        # **CSV の履歴では決まらない**（両方の酸素が入っている）。
+        row["ligand_atom_names"] = "H11;H8;O1;O2"
+        row["r68"] = 1.5
+    records = []
+    for frame in range(12):
+        here = "H8;O1" if frame % 2 == 0 else "H11;O2"
+        there = "H11;O2" if frame % 2 == 0 else "H8;O1"
+        records += [
+            _frame_record(frame, 9, 0.0, atoms="", contact=here, interaction="HBDonor"),
+            _frame_record(frame, 10, far, atoms="", contact=there, interaction="HBDonor"),
+        ]
+    for record in records:
+        del record["point_atoms"]  # 旧形式（列が無い）
+    report: dict[str, Any] = {}
+    chosen = select_points(
+        rows,
+        4,
+        cooccurrence_from_records(records, "pose_0", frames_by_run={"rep0": 12}),
+        report=report,
+    )
+    assert [round(float(row["x"]), 3) for row in chosen] == [0.0, far], chosen
+    assert report["cooccurrence_support"]["n_frames_all_points"] == 12, report
+
+
+def test_a_deuterated_ligand_recovers_its_donor_heavy_atom() -> None:
+    """**退行テスト。重水素表記で供与重原子が決まらなかった。**
+
+    レビュー指摘 [P2]。`H` 始まりの名前だけを水素としていたので、重水素化した
+    リガンド（原子名 `D8` / `D11`）では `D8` が重原子候補に残った。実測（版 33 の
+    CSV の `SingleAtomDonor` 2 行は `D8;O1` と `D11;O2`、元のクエリは 2 点・
+    共起 12/12）— 再出力が O1 の 1 点になった。
+    """
+    from kagigata.exports.kagiana_query import select_points
+    from kagigata.exports.support import is_hydrogen_name
+
+    assert is_hydrogen_name("D8", "LIG") and is_hydrogen_name("T1", "LIG")
+    # 単独の金属イオンは残基名と同じ綴りなので水素にしない。
+    assert not is_hydrogen_name("DY", "DY")
+    far = 5.53
+    rows = [
+        _acceptor_row(1, 9, 0.0, "", kind="Donor", interaction="HBDonor"),
+        _acceptor_row(2, 10, far, "", kind="Donor", interaction="HBDonor"),
+    ]
+    for row, atoms in zip(rows, ("D8;O1", "D11;O2"), strict=True):
+        row["point_definition"] = "SingleAtomDonor"
+        row["ligand_atom_names"] = atoms
+    chosen = select_points(rows, 4)
+    assert [round(float(row["x"]), 3) for row in chosen] == [0.0, far], chosen
+
+
 def test_a_run_with_a_contradictory_pose_is_unverified_but_keeps_the_denominator() -> None:
     """**退行テスト。所属が矛盾する run に依存する共起を検証済みと報告していた。**
 
