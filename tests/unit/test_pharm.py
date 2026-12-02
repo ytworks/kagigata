@@ -3316,3 +3316,89 @@ def test_the_run_merge_does_not_forget_a_field() -> None:
             assert after == value, f"{field.name} を合流していない（{after!r}）"
         checked += 1
     assert checked >= 15, f"検査したフィールドが少なすぎる: {checked}"
+
+
+def test_the_same_group_and_family_is_one_required_point() -> None:
+    """**退行テスト。同じ基・同じ族・同じ座標の点が 2 行出ていた。**
+
+    オーナー指摘（2026-12-02）: 「同じファーマコフォアが同じ座標は想定して
+    いない。同じ座標で異なる（族）はあり得る」。
+
+    原因は `_point_identity` が**観測原子名**を鍵に入れていたこと。ProLIF が
+    返す接触原子は受容体側の残基ごとに違う部分集合になるので、**点は同じ重心
+    そのものなのに別の点と判定された**。実測（7JQD の 100 ns）—
+
+        点 1  Tyr109 ↔ Phe7  LumpedHydrophobe (15.330, -1.128, -1.227)
+              観測原子 CD1;CD2;CE1;CE2;CG;CZ
+        点 2  Phe110 ↔ Phe7  LumpedHydrophobe **同じ座標**・**同じ基**
+              観測原子 CD1;CE1;CG
+
+    上限 4 点のうち 1 枠が無駄になり、実質 3 点の条件になっていた。
+    """
+    from kagigata.exports.kagiana_query import select_points
+
+    def row(rank: int, kind: str, atoms: str, x: float) -> dict:
+        return {
+            "rank": rank,
+            "interaction_id": f"i{rank}",
+            "pharmacophore_type": kind,
+            "point_from_fdef": True,
+            "localized": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            "protein_chain": "A",
+            "protein_resseq": 100 + rank,
+            "protein_resname": "PHE",
+            "protein_atoms": "CG",
+            # **基は同じ**（対称を畳んだ 1 つの環）。
+            "ligand_feature_id": "PHE7.B:CD1+CD2+CE1+CE2+CG+CZ",
+            "ligand_atom_names": atoms,
+            "interaction_type": "Hydrophobic",
+            "binding_mode_id": "pose_0",
+            "subsite_index": "0",
+            "occupancy": "1.0",
+        }
+
+    # 同じ基・同じ族・同じ座標で、観測原子だけが違う 2 行 → **1 点**。
+    chosen = select_points(
+        [
+            row(1, "LumpedHydrophobe", "CD1;CD2;CE1;CE2;CG;CZ", 15.330),
+            row(2, "LumpedHydrophobe", "CD1;CE1;CG", 15.330),
+        ],
+        4,
+    )
+    assert [r["interaction_id"] for r in chosen] == ["i1"], chosen
+
+    # 同じ基・同じ族で**座標が違っても** 1 点（1 つの基は 2 箇所に置けない）。
+    chosen = select_points(
+        [
+            row(1, "LumpedHydrophobe", "CD1;CD2;CE1;CE2;CG;CZ", 15.330),
+            row(2, "LumpedHydrophobe", "CD1;CE1;CG", 7.830),
+        ],
+        4,
+    )
+    assert [r["interaction_id"] for r in chosen] == ["i1"], chosen
+
+    # **同じ座標でも族が違えば 2 点**（環重心の LumpedHydrophobe と Aromatic）。
+    chosen = select_points(
+        [
+            row(1, "LumpedHydrophobe", "CD1;CD2;CE1;CE2;CG;CZ", 15.330),
+            row(2, "Aromatic", "CD1;CD2;CE1;CE2;CG;CZ", 15.330),
+        ],
+        4,
+    )
+    assert [r["interaction_id"] for r in chosen] == ["i1", "i2"], chosen
+
+    # 枠は**次順位の別の基**で埋まる（無駄にしない）。
+    other = row(3, "LumpedHydrophobe", "CD2;CE3;CH2", 7.830)
+    other["ligand_feature_id"] = "TRP35.B:CD2+CE2+CE3+CH2+CZ2+CZ3"
+    chosen = select_points(
+        [
+            row(1, "LumpedHydrophobe", "CD1;CD2;CE1;CE2;CG;CZ", 15.330),
+            row(2, "LumpedHydrophobe", "CD1;CE1;CG", 15.330),
+            other,
+        ],
+        2,
+    )
+    assert [r["interaction_id"] for r in chosen] == ["i1", "i3"], chosen
