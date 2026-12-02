@@ -2895,3 +2895,106 @@ def test_the_list_shows_both_coordinate_definitions_of_one_ionic_site() -> None:
 
     chosen = select_points(rows, 4)
     assert sum(1 for row in chosen if row["pharmacophore_type"] == "PosIonizable") == 1, chosen
+
+
+# --------------------------------------------------------------------------
+# 候補の行が観測を転用しないこと（レビューの新しい指摘 1・2）
+# --------------------------------------------------------------------------
+def test_a_candidate_does_not_borrow_another_atoms_observation() -> None:
+    """**退行テスト。別の窒素の H 結合を「観測済み」として転用していた。**
+
+    レビュー指摘 [P1]。グアニジニウムを固定した 12 フレームで、ProLIF は
+    **一方の窒素の `HBDonor` を 12 回・別の窒素の `HBDonor` を 0 回**検出した
+    （後者で検出したのは `Cationic` だけ）。ところが CSV は**両方の窒素の上に
+    占有率 1.0 の `SingleAtomDonor`** を出し、後者に
+    `alternative_point_definition` を付けた。原子名まで前者のものになっていた。
+
+    「同じ部位に Donor がある」ことは「その N で H 結合が起きた」ことを
+    意味しない。観測を引き継げるのは、**その候補を入れ子に含む主の行だけ**。
+    """
+    import numpy as np
+    from rdkit import Chem
+
+    smiles = "[NH2+]=C(N)N"
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    nitrogens = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetSymbol() == "N"]
+    charged = max(
+        atom.GetIdx()
+        for atom in molecule.GetAtoms()
+        if atom.GetSymbol() == "N" and atom.GetFormalCharge() > 0
+    )
+    donor = next(index for index in nitrogens if index != charged)
+    rows, coordinates = _rows_for_site(smiles, [("HBDonor", donor), ("Cationic", charged)], 12)
+
+    def centre(row: dict) -> np.ndarray:
+        return np.array([float(row[axis]) for axis in "xyz"])
+
+    def nearest(row: dict) -> int:
+        return min(nitrogens, key=lambda index: np.linalg.norm(centre(row) - coordinates[index]))
+
+    donors = [row for row in rows if str(row["pharmacophore_type"]) == "Donor"]
+    by_atom = {nearest(row): row for row in donors}
+    assert donor in by_atom, f"観測した N の Donor が無い: {sorted(by_atom)}"
+    # **観測した N の H 結合は全フレーム。**
+    assert float(by_atom[donor]["occupancy"]) == pytest.approx(1.0)
+    assert "candidate_not_observed" not in str(by_atom[donor]["flags"])
+    # **観測していない N の Donor は占有率 0 で、候補として残る。**
+    assert charged in by_atom, f"もう一方の N の Donor 候補が消えている: {sorted(by_atom)}"
+    borrowed = by_atom[charged]
+    assert float(borrowed["occupancy"]) == 0.0, (
+        f"別の N の観測を転用している（占有率 {borrowed['occupancy']}）"
+    )
+    assert "candidate_not_observed" in str(borrowed["flags"]), borrowed["flags"]
+    # **識別子が重ならない。** 重なると検索対応表と再順位付けが行を取り違える。
+    identifiers = [str(row["interaction_id"]) for row in rows]
+    assert len(identifiers) == len(set(identifiers)), identifiers
+
+
+def test_a_candidate_that_shadows_a_real_row_is_dropped() -> None:
+    """**退行テスト。run を分けると実観測の行と候補が二重に出た。**
+
+    レビュー指摘 [P2]。候補はレプリカごとに作られるので、**ある run で観測され
+    なかった族が別の run では観測されている**ことがある。実測（メチルアンモニウム
+    と GLU4、塩橋 4/4・H 結合 2/4 フレーム）— 1 本で解析すると `Donor 0.5` と
+    `PosIonizable 1.0` の 2 行。同じ 4 フレームを 2 本に分けて H 結合の 2 フレームを
+    一方にまとめると、`Donor 0.5` のほかに**同じ N 座標・同じ定義・同じ ID の
+    `Donor 0.0`** まで出た。
+
+    相手残基・相互作用・族・定義原子が同じなら、実観測の行が答えである。
+    """
+    import numpy as np
+
+    from kagigata.analysis.candidates import drop_shadowed_candidates
+    from kagigata.analysis.groups import GroupedObservations
+
+    def group(interaction: str, family: str, atoms: tuple[int, ...], candidate: bool):
+        made = GroupedObservations(
+            protein_chain="A",
+            protein_resseq=4,
+            protein_resname="GLU",
+            interaction=interaction,
+            ligand_feature_id="c1",
+        )
+        made.point_feature_atoms = {(family, atoms)}
+        made.series_by_run = {"rep0": np.ones(2, dtype=bool)}
+        if candidate:
+            made.candidate_of = ("A", 4, "", "c1", "Cationic")
+            made.geometry_family = family
+        return made
+
+    real = group("HBDonor", "Donor", (1,), candidate=False)
+    shadow = group("HBDonor", "Donor", (1,), candidate=True)
+    other_atom = group("HBDonor", "Donor", (5,), candidate=True)
+    other_type = group("Cationic", "PosIonizable", (1,), candidate=True)
+
+    kept = drop_shadowed_candidates([real, shadow, other_atom, other_type])
+
+    def present(group: object) -> bool:
+        """**同一性で見る。** 束は numpy 配列を持つので `in` は使えない。"""
+        return any(item is group for item in kept)
+
+    assert present(real), "実観測の行を落としている"
+    assert not present(shadow), "実観測と同じものを指す候補が残っている"
+    # 定義原子や型が違う候補は残す。
+    assert present(other_atom)
+    assert present(other_type)

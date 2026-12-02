@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 
 from ..analysis.annotate import annotate, summarise_directions
+from ..analysis.candidates import drop_shadowed_candidates
 from ..analysis.charge_record import _charge_record
 from ..analysis.feature_record import ligand_feature_record as _ligand_feature_record
 from ..analysis.fingerprint import FingerprintResult, run_fingerprint
@@ -530,6 +531,12 @@ def analyze(
     #
     # 実測で、陰性対照の 1 位が占有率 0.870・再現性 1.0 と報告された。実際は
     # 3 本のうち 1 本でしか見えておらず、run 等重みなら約 0.29 である。
+    # **実観測の行と同じものを指す候補を落とす。** 候補は run ごとに作られるので、
+    # ある run で観測されなかった族が別の run では観測されていることがある
+    # （`analysis/candidates.py` に実測）。統合したあとでなければ判定できない。
+    kept = drop_shadowed_candidates(list(merged.values()))
+    merged = {group.key: group for group in kept}
+
     _fill_absent_runs(merged.values(), frames_by_run)
 
     worst = max(

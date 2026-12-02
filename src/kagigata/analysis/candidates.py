@@ -159,54 +159,56 @@ def candidate_groups(
 
         for family, candidates in sorted(by_family.items()):
             for source in primaries:
-                chosen = _nested_candidate(
+                for atoms, weights in _nested_candidates(
                     candidates, source, taken=taken, site=site, family=family
-                )
-                if chosen is None:
-                    continue
-                atoms, weights = chosen
-                key = (*site, family, atoms)
-                if key in made:
-                    break
-                # その族の接触が**この部位で観測されているか**。
-                observed = next(
-                    (group for group in primaries if family in _families_of(group.interaction)),
-                    None,
-                )
-                interaction = (
-                    observed.interaction
-                    if observed is not None
-                    else DEFAULT_INTERACTION_FOR_FAMILY[family]
-                )
-                if interaction not in BY_INTERACTION:  # pragma: no cover - 表と一致している
-                    break
-                group = _make_candidate(
-                    source=observed if observed is not None else source,
-                    observed=observed,
-                    family=family,
-                    atoms=atoms,
-                    weights=weights,
-                    definition=definitions.get((family, atoms), ""),
-                    interaction=interaction,
-                    restored=restored,
-                    run_id=run_id,
-                    n_frames=n_frames,
-                )
-                if group is not None:
-                    made[key] = group
-                break
+                ):
+                    key = (*site, family, atoms)
+                    if key in made:
+                        continue
+                    # **観測を引き継げるのは、この候補を入れ子に含む主の行だけ。**
+                    #
+                    # レビュー指摘 [P1]: 「この部位にその族の接触があるか」で
+                    # 探していたので、**別の原子の観測を転用していた**。実測
+                    # （グアニジニウムを固定した 12 フレーム、ProLIF が N2 の
+                    # HBDonor を 12 回・N0 の HBDonor を 0 回検出）— CSV が
+                    # **N0 の座標に占有率 1.0 の `SingleAtomDonor`** を出し、
+                    # 原子名も N2 のもの（`H5;N1`）になった。
+                    # 同じ部位に Donor があることは、その N で H 結合が起きた
+                    # ことを意味しない。
+                    observed = source if family in _families_of(source.interaction) else None
+                    interaction = (
+                        source.interaction
+                        if observed is not None
+                        else DEFAULT_INTERACTION_FOR_FAMILY[family]
+                    )
+                    if interaction not in BY_INTERACTION:  # pragma: no cover - 表と一致
+                        continue
+                    group = _make_candidate(
+                        source=source,
+                        observed=observed,
+                        family=family,
+                        atoms=atoms,
+                        weights=weights,
+                        definition=definitions.get((family, atoms), ""),
+                        interaction=interaction,
+                        restored=restored,
+                        run_id=run_id,
+                        n_frames=n_frames,
+                    )
+                    if group is not None:
+                        made[key] = group
     return list(made.values())
 
 
-def _nested_candidate(
+def _nested_candidates(
     candidates: dict[tuple[int, ...], tuple[float, ...]],
     source: GroupedObservations,
     *,
     taken: set[tuple[Any, ...]],
     site: tuple[Any, ...],
     family: str,
-) -> tuple[tuple[int, ...], tuple[float, ...]] | None:
-    """主の行の定義と**入れ子になっている**候補。1 つに決まらなければ `None`。
+) -> list[tuple[tuple[int, ...], tuple[float, ...]]]:
+    """主の行の定義と**入れ子になっている**候補をすべて。
 
     ## なぜ入れ子に限るか（実測）
 
@@ -221,22 +223,56 @@ def _nested_candidate(
     なる — グアニジニウムの `PosN`（N 1 個）と `Guanidine`（基全体）、
     環の `Hydrophobe`（炭素 1 個）と `LumpedHydrophobe`（環全体）。
 
-    ## なぜ 1 つに決まらないなら出さないか
+    ## 1 つに絞らない
 
-    5 員環には単原子の `Hydrophobe` が 5 つある。どれを「代わりの座標」として
-    出しても、同じだけ支持される他の 4 つから 1〜2 Å 離れた点を主張することに
-    なる（`analysis/fdef_points.py` と同じ論点）。
+    一度は「同じ族で 2 つ以上あるなら出さない」としていた（点を 1 つ選ぶときの
+    規則と同じ考え）。だが**ここは点を選ぶ場ではなく、候補を並べる場**である。
+    レビュー指摘: グアニジニウムの 3 つの N はそれぞれ別の `SingleAtomDonor`
+    で、H 結合を観測していない N も**一覧に残す**のが要件だった（占有率 0 で）。
+    絞ると要件そのものが消える。選ぶのは消費側の仕事で、こちらは並べる。
     """
     defining = [set(atoms) for _family, atoms in source.point_feature_atoms] or [
         {int(index) for index in source.ligand_atom_indices}
     ]
-    usable = [
+    return [
         (atoms, weights)
         for atoms, weights in sorted(candidates.items())
         if (*site, family, atoms) not in taken
         and any(set(atoms) <= base or set(atoms) >= base for base in defining)
     ]
-    return usable[0] if len(usable) == 1 else None
+
+
+def drop_shadowed_candidates(groups: list[GroupedObservations]) -> list[GroupedObservations]:
+    """**実観測の行と同じものを指す候補を落とす。** run を統合したあとに呼ぶ。
+
+    候補はレプリカごとに作られるので、**ある run で観測されなかった族が、別の
+    run では観測されている**ことがある。そのとき候補と実観測の行が並んで出る。
+
+    実測（レビュー指摘 [P2]。メチルアンモニウムと GLU4、塩橋 4/4・H 結合 2/4
+    フレーム）— 1 本で解析すると `Donor 0.5` と `PosIonizable 1.0` の 2 行。
+    同じ 4 フレームを 2 本に分け、H 結合の 2 フレームを一方にまとめると、
+    `Donor 0.5` のほかに**同じ N 座標・同じ定義・同じ ID の `Donor 0.0`**
+    （`candidate_not_observed`）まで出た。
+
+    相手残基・相互作用・族・定義原子が同じなら、**実観測の行が答え**である
+    （全フレームを合わせた占有率が出る）。型や定義原子が違う候補は残す。
+    """
+    real: set[tuple[Any, ...]] = set()
+    for group in groups:
+        if group.candidate_of is not None:
+            continue
+        for family, atoms in group.point_feature_atoms:
+            real.add((*group.key[:5], family, atoms))
+    if not real:
+        return list(groups)
+    kept: list[GroupedObservations] = []
+    for group in groups:
+        if group.candidate_of is not None and any(
+            (*group.key[:5], family, atoms) in real for family, atoms in group.point_feature_atoms
+        ):
+            continue
+        kept.append(group)
+    return kept
 
 
 def _site_key(group: GroupedObservations) -> tuple[Any, ...]:

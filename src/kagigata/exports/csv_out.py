@@ -74,6 +74,8 @@ def rows_for(
                     # **座標を出した fdef の型名。** 族名だけでは座標が決まらない
                     # （`PosN` は N 1 個、`Guanidine` は基全体で 1.2 Å 離れている）。
                     "point_definition": item.group.point_definition,
+                    # **候補の行が属する主の行。** 空なら主の行自身。
+                    "candidate_of": _candidate_of(item),
                     "ligand_feature_id": item.group.ligand_feature_id,
                     "coord_frame": COORD_FRAME,
                     "dir_kind": str(mapping.direction),
@@ -149,12 +151,35 @@ def _subsite_from_fdef(item: RankedInteraction, subsite: Any) -> bool:
 
 
 def _interaction_id(item: RankedInteraction, subsite: int) -> str:
-    """再順位付けしても安定する識別子。"""
+    """再順位付けしても安定する識別子。
+
+    **候補の行は座標の定義まで入れる。** 入れないと、同じ相互作用の別の定義が
+    主の行と**同じ ID** になる（実測: グアニジニウムで `A4-Cationic-c1-s0` が
+    2 行に付いた）。ID は検索対応表と再順位付けの鍵なので、重なると行が
+    取り違えられる。
+    """
     group = item.group
-    return (
+    base = (
         f"{group.protein_chain}{group.protein_resseq}{group.protein_icode}"
-        f"-{group.interaction}-{group.ligand_feature_id}-s{subsite}"
+        f"-{group.interaction}-{group.ligand_feature_id}"
     )
+    if group.candidate_of is not None:
+        base = f"{base}-{group.geometry_family}.{group.point_definition or 'none'}"
+    return f"{base}-s{subsite}"
+
+
+def _candidate_of(item: RankedInteraction) -> str:
+    """候補の行が属する**主の行の識別子**（サブサイトを除いた形）。
+
+    **CSV から親を引けるようにするためにある。** レビュー指摘 [P2]:
+    `kagigata rank` は CSV だけを見て順位を振り直すので、親が分からないと
+    候補に独立の順位が付いた（実測 — 初回は Donor と未観測 PosN がともに
+    1 位・0.948671 なのに、再順位付けで PosN だけ 2 位・0.098671 になった）。
+    """
+    if item.group.candidate_of is None:
+        return ""
+    chain, resseq, icode, feature, interaction = item.group.candidate_of
+    return f"{chain}{resseq}{icode}-{interaction}-{feature}"
 
 
 #: 指標の名前 → 出力列の名前。名前が違うものだけを書く。

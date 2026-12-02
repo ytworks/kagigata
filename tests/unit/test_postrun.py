@@ -1654,3 +1654,111 @@ def test_gc_keeps_the_trajectory_when_a_frame_number_is_missing(tmp_path: Path) 
     run_dir, paths = build("ok", [0, 1, 2, 3, 4])
     collect_garbage(run_dir, "results")
     assert not paths["trajectory"].exists()
+
+
+def test_reranking_gives_a_candidate_its_parents_rank_and_score(tmp_path: Path) -> None:
+    """**退行テスト。再順位付けが候補に独立の順位を振っていた。**
+
+    レビュー指摘 [P2]。候補の行（同じ部位の別の座標定義・観測していない族）は
+    初回の順位付けで**主の行の順位とスコアを受け継ぐ**。ところが `kagigata rank`
+    は CSV だけを見るので、候補を自分の `interaction_id` と占有率 0 で採番して
+    いた。実測 — メチルアンモニウムで H 結合だけを観測した CSV は初回出力で
+    Donor と同じ N 上の未観測 `PosN` がともに 1 位・0.948671 なのに、設定を
+    変えずに `kagigata rank` を掛けると **`PosN` だけ 2 位・0.098671** になった。
+
+    親は `candidate_of` 列で引く。**重みを変えたときも親の新しい値に追従する。**
+    """
+    parent = _row(
+        ID="r1",
+        tier="core",
+        rank="1",
+        score="0.9",
+        interaction_id="A4-HBDonor-c1-s0",
+        interaction_type="HBDonor",
+        pharmacophore_type="Donor",
+        point_definition="SingleAtomDonor",
+        protein_chain="A",
+        protein_resseq="4",
+        protein_resname="GLU",
+        ligand_feature_id="c1",
+        occupancy="1.0",
+        occupancy_ci95_lo="0.9",
+        reproducibility="1.0",
+        n_runs_observed="1",
+        frame_verdict="GREEN",
+        md_ns_per_run="100",
+        mean_lifetime_ns="50",
+        geom_quality="0.8",
+        rmsf="0.5",
+        reference_pdb="ref.pdb",
+        x="1.0",
+        y="2.0",
+        z="3.0",
+        point_from_fdef="True",
+    )
+    candidate = _row(
+        ID="r1",
+        tier="marginal",
+        rank="1",
+        score="0.9",
+        interaction_id="A4-Cationic-c1-PosIonizable.PosN-s0",
+        interaction_type="Cationic",
+        pharmacophore_type="PosIonizable",
+        point_definition="PosN",
+        candidate_of="A4-HBDonor-c1",
+        flags="candidate_not_observed",
+        protein_chain="A",
+        protein_resseq="4",
+        protein_resname="GLU",
+        ligand_feature_id="c1",
+        occupancy="0.0",
+        reproducibility="0.0",
+        n_runs_observed="0",
+        frame_verdict="GREEN",
+        md_ns_per_run="100",
+        mean_lifetime_ns="0",
+        geom_quality="0.0",
+        rmsf="0.5",
+        reference_pdb="ref.pdb",
+        x="1.0",
+        y="2.0",
+        z="3.0",
+        point_from_fdef="True",
+    )
+    run_dir = _run_dir(tmp_path, [parent, candidate])
+
+    def reranked(config: Config) -> dict[str, dict[str, Any]]:
+        rerank(run_dir, config)
+        return {
+            str(row["interaction_id"]): row for row in read_rows(find_rows(run_dir)[0].csv_path)
+        }
+
+    rows = reranked(Config())
+    assert len(rows) == 2, "行が消えている"
+    # **行順も変えない。** 候補は親の直後（実測: 末尾にまとめていたので、
+    # `kagigata rank` を掛けるだけで膜 run の候補 52 行が全部末尾に動いた）。
+    order = [str(row["interaction_id"]) for row in read_rows(find_rows(run_dir)[0].csv_path)]
+    assert order == ["A4-HBDonor-c1-s0", "A4-Cationic-c1-PosIonizable.PosN-s0"], order
+    child = rows["A4-Cationic-c1-PosIonizable.PosN-s0"]
+    adult = rows["A4-HBDonor-c1-s0"]
+    assert child["rank"] == adult["rank"] == "1", (child["rank"], adult["rank"])
+    assert child["score"] == adult["score"], (child["score"], adult["score"])
+    # **ティアは候補自身の占有率で決める**（観測 0 を `core` にしてはいけない）。
+    assert adult["tier"] == "core", adult["tier"]
+    assert child["tier"] == "marginal", child["tier"]
+
+    # **重みを変えたら、候補は親の新しいスコアに追従する。**
+    heavy = Config(
+        ranking={  # type: ignore[arg-type]
+            "w_occupancy": 0.1,
+            "w_reproducibility": 0.0,
+            "w_persistence": 0.0,
+            "w_geometry": 0.9,
+            "w_precision": 0.0,
+        }
+    )
+    rows = reranked(heavy)
+    child = rows["A4-Cationic-c1-PosIonizable.PosN-s0"]
+    adult = rows["A4-HBDonor-c1-s0"]
+    assert child["score"] == adult["score"], (child["score"], adult["score"])
+    assert child["rank"] == adult["rank"], (child["rank"], adult["rank"])

@@ -121,6 +121,17 @@ _PHARMACOPHORE: Final[tuple[Column, ...]] = (
         nullable=True,
     ),
     _c(
+        "candidate_of",
+        "string",
+        "pharmacophore",
+        "この行が**候補**なら、属する主の行の識別子（`interaction_id` から "
+        "`-s<サブサイト>` を除いた形）。空なら主の行そのもの。候補は順位とスコアを"
+        "主の行から受け継ぐので、`kagigata rank` で重みを変えたときもここから親を"
+        "引いて同じ値にする。`flags` の `alternative_point_definition` / "
+        "`candidate_not_observed` と対になる",
+        nullable=True,
+    ),
+    _c(
         "ligand_feature_env_smiles",
         "string",
         "pharmacophore",

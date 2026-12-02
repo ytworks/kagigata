@@ -55,6 +55,7 @@ FROZEN: tuple[str, ...] = (
     "pharmacophore_type",
     "ligand_feature_id",
     "point_definition",
+    "candidate_of",
     "ligand_feature_env_smiles",
     "ligand_atom_names",
     "ligand_chain",
