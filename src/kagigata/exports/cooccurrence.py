@@ -90,6 +90,13 @@ class Occupancy:
     unresolved: dict[tuple[tuple[str, ...], str], frozenset[tuple[int, frozenset[str]]]] = field(
         default_factory=dict
     )
+    #: **所属が矛盾する run**（記録が複数の結合モードに現れたもの）。
+    #:
+    #: レビュー指摘 [P2]: 1 本の run に矛盾したポーズ名が付いた成果物で、
+    #: その run に依存する共起を検証済みと報告していた。所属が決まらない記録は
+    #: どちらのポーズのものとも言えないので、**分母には残したまま未検証に
+    #: 落とす**（落とすと分母が検証対象から作り直され、もっと悪い）。
+    contradictory: frozenset[str] = frozenset()
     #: 基準が独立した記録から来たか。来ていなければ欠落の検出は弱い。
     coverage_declared: bool = False
 
@@ -152,6 +159,11 @@ class Occupancy:
         """
         gaps: list[str] = []
         for run in sorted(runs):
+            if run in self.contradictory:
+                # **所属が矛盾する run。** 記録はあるが、どのポーズのものか
+                # 決まらないので照合に使えない。
+                gaps.append(run)
+                continue
             total = int(self.analysed.get(run, 0))
             if total <= 0:
                 # その run を解析したという記録が無い。
@@ -202,6 +214,9 @@ def cooccurrence_from_records(
     unresolved: dict[tuple[tuple[str, ...], str], set[tuple[int, frozenset[str]]]] = {}
     seen_frames: dict[str, set[int]] = {}
     declared = {str(name): int(count) for name, count in (frames_by_run or {}).items() if count}
+    # **所属が矛盾する run を先に見つける。** 1 本の run の記録が複数の結合
+    # モードに現れたら、どちらのものとも言えない（レビュー指摘 [P2]）。
+    contradictory = _contradictory_runs(records) if binding_mode_id else frozenset()
     for record in records:
         if binding_mode_id:
             # **`None` を文字にしない。** parquet / CSV は欠けた列を `None` で
@@ -246,10 +261,28 @@ def cooccurrence_from_records(
         occupied=occupied,
         recorded={at: frozenset(frames) for at, frames in recorded.items()},
         unresolved={at: frozenset(items) for at, items in unresolved.items()},
+        contradictory=contradictory,
         # **基準は独立した記録から。** 無いときだけ記録から数える。
         analysed=declared or {run: len(frames) for run, frames in seen_frames.items()},
         coverage_declared=bool(declared),
     )
+
+
+def _contradictory_runs(records: list[dict[str, Any]]) -> frozenset[str]:
+    """記録が**複数の結合モード**に現れる run。所属が決まらない。
+
+    レビュー指摘 [P2]: `pose_1` の一部の記録の `binding_mode_id` だけを
+    `pose_0` に変えた成果物で、その run に依存する共起を検証済みと報告した。
+    **分母からは落とさない**（落とすと分母が検証対象から作り直される）。
+    """
+    modes: dict[str, set[str]] = {}
+    for record in records:
+        mode = record.get("binding_mode_id")
+        run = str(record.get("run_id") or "")
+        if mode is None or not str(mode).strip() or not run:
+            continue
+        modes.setdefault(run, set()).add(str(mode))
+    return frozenset(run for run, found in modes.items() if len(found) > 1)
 
 
 def _finite_point(record: dict[str, Any]) -> tuple[float, float, float] | None:

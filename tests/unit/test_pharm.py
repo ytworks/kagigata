@@ -3998,6 +3998,65 @@ def test_an_old_coverage_record_keeps_each_run_with_its_own_pose() -> None:
     assert _declared_for("pose_0", blocks, None, flat) == {"p0/rep_0": 12}
 
 
+def test_a_run_with_a_contradictory_pose_is_unverified_but_keeps_the_denominator() -> None:
+    """**退行テスト。所属が矛盾する run に依存する共起を検証済みと報告していた。**
+
+    レビュー指摘 [P2]。「宣言がそのポーズの run を定める」だけでは足りない —
+    記録が**両方のポーズに現れる**（重複した）run では、どちらのポーズのものとも
+    言えないのに、各ポーズの記録が完全に見えるので検証済みになる。
+
+    **分母は保ったまま未検証に落とす**（宣言から落とすと、分母が検証対象から
+    作り直されてもっと悪い。それが元の欠陥だった）。正常な run は影響しない。
+    """
+    from kagigata.exports.cooccurrence import cooccurrence_from_records
+    from kagigata.exports.kagiana_query import select_points
+
+    far = 5.53
+
+    def records_for(run: str, mode: str) -> list[dict[str, Any]]:
+        made = [
+            _frame_record(frame, resseq, place, run_id=run, atoms=atoms, feature=feature)
+            for resseq, place, atoms, feature in (
+                (9, 0.0, "O1", "LIG1.B:O1"),
+                (10, far, "O2", "LIG1.B:O2"),
+            )
+            for frame in range(12)
+        ]
+        for record in made:
+            record["binding_mode_id"] = mode
+        return made
+
+    rows = [
+        _acceptor_row(1, 9, 0.0, "O1", per_run={"dup/rep_0": 1.0}, feature="LIG1.B:O1"),
+        _acceptor_row(2, 10, far, "O2", per_run={"dup/rep_0": 1.0}, feature="LIG1.B:O2"),
+    ]
+    # **同じ run の記録が 2 つのポーズに現れる。**
+    records = records_for("dup/rep_0", "pose_0") + records_for("dup/rep_0", "pose_1")
+    report: dict[str, Any] = {}
+    table = cooccurrence_from_records(records, "pose_0", frames_by_run={"dup/rep_0": 12})
+    select_points(rows, 4, table, report=report)
+    support = report["cooccurrence_support"]
+    assert support["verified"] is False, support
+    assert support["missing_runs"] == ["dup/rep_0"], support
+    # **分母は残っている**（宣言から落としていない）。
+    assert table.analysed == {"dup/rep_0": 12}, table.analysed
+
+    # 対照: 所属が一貫していれば検証済み・12/12。
+    clean: dict[str, Any] = {}
+    one_mode = records_for("p0/rep_0", "pose_0")
+    rows_clean = [
+        _acceptor_row(1, 9, 0.0, "O1", per_run={"p0/rep_0": 1.0}, feature="LIG1.B:O1"),
+        _acceptor_row(2, 10, far, "O2", per_run={"p0/rep_0": 1.0}, feature="LIG1.B:O2"),
+    ]
+    select_points(
+        rows_clean,
+        4,
+        cooccurrence_from_records(one_mode, "pose_0", frames_by_run={"p0/rep_0": 12}),
+        report=clean,
+    )
+    assert clean["cooccurrence_support"]["n_frames_all_points"] == 12, clean
+
+
 def test_a_declared_run_defines_which_records_belong_to_the_pose() -> None:
     """**退行テスト。宣言外の run の記録がポーズに混ざっていた。**
 
