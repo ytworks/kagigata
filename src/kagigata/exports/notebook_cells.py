@@ -180,6 +180,11 @@ def selected(points):
 
 SHOWN = selected(POINTS)
 print(f"{len(SHOWN)} 点を描く（全 {len(POINTS)} 行のうち）")
+if len(SHOWN) == 0:
+    # **空の絵の理由を言う。** いちばん多いのは POSE の取り違えで、
+    # そのポーズに行が無いだけのことがある。
+    print("描く点が無い。あるポーズ:", sorted(POINTS["binding_mode_id"].unique()))
+    print(f"いまの POSE={POSE!r} / TIERS={TIERS} / MIN_OCCUPANCY={MIN_OCCUPANCY}")
 """
 
 #: 3D の組み立て。
@@ -201,13 +206,21 @@ def build_view(points, width=950, height=700):
     view = py3Dmol.view(width=width, height=height)
 
     # --- model 0: 参照構造（入力 PDB そのもの。座標系の基準） ---
-    reference = (HERE / VIEWER["reference"]["path"]).read_text(encoding="utf-8")
-    view.addModel(reference, "pdb")
-    view.setStyle({"model": 0}, {"cartoon": {"color": RECEPTOR_COLOUR, "opacity": 0.7}})
+    # **無いこともある。** CSV の `reference_pdb` は相対パスなので、`report` を
+    # 別の作業ディレクトリから叩くと外れる（理由は `VIEWER["notes"]`）。
+    # そのときは点だけを描く — 座標は CSV にあるので絵は成立する。
+    models = 0
+    if VIEWER["reference"]["path"]:
+        reference = (HERE / VIEWER["reference"]["path"]).read_text(encoding="utf-8")
+        view.addModel(reference, "pdb")
+        view.setStyle({"model": 0}, {"cartoon": {"color": RECEPTOR_COLOUR, "opacity": 0.7}})
+        models = 1
 
-    # PPI では相手鎖が「リガンド」。入力 PDB に入っているので色を変えるだけ。
-    for chain in VIEWER["ligand_chains"]:
-        view.setStyle({"model": 0, "chain": chain}, {"cartoon": {"color": LIGAND_COLOUR}})
+        # PPI では相手鎖が「リガンド」。入力 PDB に入っているので色を変えるだけ。
+        for chain in VIEWER["ligand_chains"]:
+            view.setStyle({"model": 0, "chain": chain}, {"cartoon": {"color": LIGAND_COLOUR}})
+    else:
+        print("参照構造が無いので点だけを描く:", VIEWER["notes"])
 
     # --- 接触している残基を棒で出す ---
     # **原子の通し番号で選ぶ。** 残基番号で選ぶと挿入コードを区別できず、
@@ -227,7 +240,7 @@ def build_view(points, width=950, height=700):
     ligand = VIEWER["ligands"].get(POSE)
     if ligand:
         view.addModel((HERE / ligand["path"]).read_text(encoding="utf-8"), "sdf")
-        view.setStyle({"model": 1}, {"stick": {"colorscheme": "cyanCarbon", "radius": 0.16}})
+        view.setStyle({"model": models}, {"stick": {"colorscheme": "cyanCarbon", "radius": 0.16}})
 
     # --- ファーマコフォア ---
     for _, point in points.iterrows():
@@ -332,6 +345,13 @@ LIGNETWORK: Final[str] = """\
 # ----------------------------------------------------------------------
 from kagigata.exports.lignetwork import read_ligand, records_for, build_network
 
+# **そのポーズの配位子が無いこともある**（POSE を書き換えたとき）。
+if POSE not in VIEWER["ligands"]:
+    raise KeyError(
+        f"{POSE} の配位子（ligand.sdf）が複製されていない。"
+        f"あるのは {sorted(VIEWER['ligands'])}"
+    )
+
 ligand = read_ligand(HERE / VIEWER["ligands"][POSE]["path"])
 drawn = records_for(
     POINTS[POINTS["binding_mode_id"] == POSE].to_dict("records"),
@@ -342,8 +362,13 @@ print(f"{len(drawn.edges)} 本の辺")
 for item in drawn.dropped:
     print("落とした:", item["reason"], "—", item["what"])
 
-NETWORK = build_network(drawn, ligand)
-NETWORK.display()
+# **出す辺が無い状態は設定で起こり得る**（閾値を上げた、候補の行しか無い）。
+# そのときは図を組まずにそう言う。
+NETWORK = build_network(drawn, ligand) if drawn.edges else None
+if NETWORK is None:
+    print("出す辺が無いので描かない。VIEWER['lignetwork_min_occupancy'] を下げて試すこと")
+else:
+    NETWORK.display()
 """
 
 #: PNG として落とすセル。**CLI から PNG は出せない**ので、ここが唯一の経路。
@@ -351,7 +376,10 @@ SAVE_PNG: Final[str] = """\
 # **これが PNG を得る唯一の経路。** `LigNetwork.save_png()` は
 # `canvas.toDataURL()` をブラウザにダウンロードさせる JavaScript で、
 # ノートブックの外（CLI）からは使えない。上のセルを実行した後に実行すること。
-NETWORK.save_png()
+if NETWORK is None:
+    print("図が無いので保存できない（上のセルを見ること）")
+else:
+    NETWORK.save_png()
 """
 
 

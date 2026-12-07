@@ -547,3 +547,321 @@ def test_the_notebook_does_not_duplicate_the_numbers(tmp_path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     assert "12.3456" not in text
     assert "pharmacophores.csv" in text, "CSV を読む経路が無い"
+
+
+# --------------------------------------------------------------------------
+# ノートブックのセルを**実際に走らせる**
+# --------------------------------------------------------------------------
+#
+# **ここが一番効くテストである。** 上のテストは「正しい ipynb か」「指し示す
+# データが在るか」までしか見ない。セルの中の Python は生成した文字列なので、
+# 綴り間違いや pandas の使い方の誤りは**開いた人が初めて踏む**。
+#
+# py3Dmol は公式イメージに入っていない（ロックを触らない判断）。だから
+# **偽物を挿して呼び出しを記録する** — 絵の見え方はブラウザでしか決まらないが、
+# 「どんな図形を何個置こうとしたか」はここで確かめられる。
+class _FakeView:
+    """py3Dmol の view の代わり。**呼び出しを記録するだけ。**"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        def record(*args: Any, **kwargs: Any) -> Any:
+            self.calls.append((name, args))
+            return None
+
+        return record
+
+    def of(self, name: str) -> list[tuple[Any, ...]]:
+        return [args for called, args in self.calls if called == name]
+
+
+@pytest.fixture
+def notebook_run(tmp_path: Path, ligand_sdf: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """セルを走らせられる exports ディレクトリと、偽の py3Dmol を用意する。"""
+    import sys
+    import types
+
+    pytest.importorskip("pandas")
+    pytest.importorskip("prolif")
+    from kagigata.exports.csv_out import write_csv
+    from kagigata.exports.notebook import write_notebook
+
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    rows = [
+        # 棒が出る残基（挿入コードつき）。方向ベクトルも持たせる。
+        _row(
+            interaction_id="a",
+            protein_resname="TYR",
+            protein_resseq=113,
+            protein_icode="A",
+            pharmacophore_type="Aromatic",
+            ligand_atom_names="C4",
+            point_atoms="C4+C5+C6+C7+C8+C9",
+            interaction_type="PiStacking",
+            occupancy=0.8,
+            r68=1.2,
+            localized="True",
+            direction_x=0.0,
+            direction_y=0.0,
+            direction_z=1.0,
+            x=1.0,
+            y=2.0,
+            z=3.0,
+        ),
+        # `localized` が false の行（薄く細く描かれる側）。
+        _row(
+            interaction_id="b",
+            protein_resname="ASP",
+            protein_resseq=113,
+            tier="marginal",
+            occupancy=0.3,
+            r68=2.0,
+            localized="False",
+            x=4.0,
+            y=5.0,
+            z=6.0,
+        ),
+    ]
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    write_csv(exports / "pharmacophores.csv", rows)
+    write_notebook(
+        exports,
+        rows,
+        reference_pdb=tmp_path / "reference.pdb",
+        ligand_sdfs={"pose_0": ligand_sdf},
+        source_mode="small-molecule",
+        row_id="r1",
+    )
+
+    view = _FakeView()
+    fake = types.ModuleType("py3Dmol")
+    fake.view = lambda **kwargs: view  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "py3Dmol", fake)
+    # **セルは `Path.cwd()` を見る**（Jupyter が作業ディレクトリをノートブックの
+    # 場所にするため）。それを再現する。
+    monkeypatch.chdir(exports)
+    return view
+
+
+def test_every_code_cell_is_valid_python(tmp_path: Path) -> None:
+    """**生成したコードが構文として通ること。** 綴り間違いをここで捕まえる。"""
+    import ast
+    import json
+
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    path, _ = _write_notebook(tmp_path, [_row()])
+    document = json.loads(path.read_text(encoding="utf-8"))
+    checked = 0
+    for index, cell in enumerate(document["cells"]):
+        if cell["cell_type"] != "code":
+            continue
+        source = "".join(cell["source"])
+        try:
+            ast.parse(source)
+        except SyntaxError as error:  # pragma: no cover - 壊れていなければ通らない
+            raise AssertionError(f"セル {index} が構文として通らない: {error}") from error
+        checked += 1
+    assert checked >= 4, f"検査した code セルが {checked} 個しかない"
+
+
+def test_the_cells_actually_run(notebook_run: Any) -> None:
+    """**セルを順に走らせて、図形が置かれることを確かめる。**
+
+    py3Dmol は偽物（呼び出しを記録するだけ）。ブラウザでの見え方は確かめられ
+    ないが、**データの道筋が通っていること**はここで分かる — CSV を読み、
+    残基ラベルを引き、絞り込み、球と矢印を置くまで。
+    """
+    from kagigata.exports import notebook_cells as cells
+
+    namespace: dict[str, Any] = {}
+    for source in (cells.IMPORTS, cells.RESIDUE_LABEL, cells.FILTERS, cells.VIEW):
+        exec(compile(source, "<cell>", "exec"), namespace)
+
+    view = notebook_run
+    # 参照構造と配位子の 2 モデルが載る。
+    assert len(view.of("addModel")) == 2, "参照構造と配位子の両方が要る"
+    # **挿入コードつきの残基が原子の通し番号で選ばれる。**
+    styles = [args for args in view.of("addStyle") if args and isinstance(args[0], dict)]
+    serial_selections = [args[0]["serial"] for args in styles if "serial" in args[0]]
+    assert serial_selections, "接触残基を通し番号で選んでいない"
+    assert 3 in serial_selections[0] and 4 in serial_selections[0], "113A の原子が入っていない"
+    # 2 行とも球になり、方向のある行だけ矢印が付く。
+    assert len(view.of("addSphere")) == 2
+    assert len(view.of("addArrow")) == 1
+    # `localized` が false の行は小さく薄い。
+    radii = sorted(args[0]["radius"] for args in view.of("addSphere"))
+    assert radii[0] < radii[1], "localized=false の点が同じ大きさで描かれている"
+
+
+def test_the_filters_cell_narrows_the_points(notebook_run: Any) -> None:
+    """**絞り込みの変数が効くこと。** 書き換えて再実行するのが使い方なので。"""
+    from kagigata.exports import notebook_cells as cells
+
+    namespace: dict[str, Any] = {}
+    exec(compile(cells.IMPORTS, "<cell>", "exec"), namespace)
+    exec(compile(cells.RESIDUE_LABEL, "<cell>", "exec"), namespace)
+    exec(compile(cells.FILTERS, "<cell>", "exec"), namespace)
+
+    assert len(namespace["SHOWN"]) == 2
+    # ティアを絞ると減る。
+    namespace["TIERS"] = ["core"]
+    assert len(namespace["selected"](namespace["POINTS"])) == 1
+    # 占有率でも絞れる。
+    namespace["TIERS"] = ["core", "supporting", "marginal"]
+    namespace["MIN_OCCUPANCY"] = 0.5
+    assert len(namespace["selected"](namespace["POINTS"])) == 1
+    # **残基ラベルが引けている**（綴りを組み立てていない）。
+    assert set(namespace["POINTS"]["_residue_label"]) == {"TYR113A.A", "ASP113.A"}
+
+
+def test_the_2d_cell_runs_against_the_copied_ligand(notebook_run: Any) -> None:
+    """**2D 図のセルが、複製した SDF で通ること。**
+
+    ノートブックは `viewer/ligand.pose_0.sdf` を読む。`exports/` だけを渡しても
+    開けるという設計がここで効いているかを確かめる。
+    """
+    import sys
+    import types
+
+    # `NETWORK.display()` は IPython を要求する。描画の中身はここでは見ない
+    # （`build_network` の単体テストが見る）ので、偽物で足りる。
+    # **`__spec__` を持たせる。** prolif の `@requires` は
+    # `importlib.util.find_spec` で在るかを見るので、素の `ModuleType` では
+    # `ValueError: IPython.display.__spec__ is None` になる。
+    from importlib.machinery import ModuleSpec
+
+    from kagigata.exports import notebook_cells as cells
+
+    display = types.ModuleType("IPython.display")
+    display.__spec__ = ModuleSpec("IPython.display", loader=None)
+    display.HTML = lambda *args, **kwargs: None  # type: ignore[attr-defined]
+    display.Javascript = lambda *args, **kwargs: None  # type: ignore[attr-defined]
+    display.display = lambda *args, **kwargs: None  # type: ignore[attr-defined]
+    ipython = types.ModuleType("IPython")
+    ipython.__spec__ = ModuleSpec("IPython", loader=None)
+    ipython.display = display  # type: ignore[attr-defined]
+    sys.modules.setdefault("IPython", ipython)
+    sys.modules["IPython.display"] = display
+
+    namespace: dict[str, Any] = {}
+    for source in (cells.IMPORTS, cells.RESIDUE_LABEL, cells.FILTERS, cells.LEGEND):
+        exec(compile(source, "<cell>", "exec"), namespace)
+    exec(compile(cells.LIGNETWORK, "<cell>", "exec"), namespace)
+
+    assert namespace["drawn"].edges, "2D 図の辺が 1 本も出ていない"
+    assert namespace["NETWORK"] is not None
+
+
+def test_blank_cells_read_the_same_from_pandas_and_from_the_csv_reader(
+    ligand_sdf: Path,
+) -> None:
+    """**空欄はどの読み手でも空欄。**
+
+    `run` と `report` は `csv.DictReader` で読むので空欄は `""` だが、
+    **ノートブックは pandas で読むので空欄は `NaN`** になる。
+    `str(nan or "")` は `"nan"` なので、修正前は:
+
+    - `candidate_of` が `"nan"` になり**全ての行が候補として落ちた**
+      （実測で 2D 図の辺が 0 本になった）
+    - `protein_icode` が `"nan"` になりラベルが `ASP113nan.A` になる
+
+    同じ関数が呼び手によって違う答えを出すのは、このリポジトリが何度も
+    直してきた壊れ方である。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for, residue_label, text_of
+
+    nan = float("nan")
+    assert text_of(nan) == ""
+    assert text_of(None) == ""
+    assert text_of("  ASP  ") == "ASP"
+    # 本物の値は潰さない。
+    assert text_of(0) == "0"
+    assert text_of(-1) == "-1"
+
+    # pandas の空欄（NaN）が入った行でもラベルが壊れない。
+    assert residue_label("ASP", 113, nan, "A") == "ASP113.A"
+
+    # pandas の空欄が入った行が候補扱いで落ちない。
+    row = _row(candidate_of=nan, point_atoms=nan, protein_icode=nan)
+    drawn = records_for([row], read_ligand(ligand_sdf))
+    assert drawn.edges, "pandas 由来の空欄で全ての行が落ちている"
+    assert drawn.edges[0]["protein"] == "ASP189.A"
+
+
+def test_an_empty_diagram_fails_by_name_not_by_pandas(ligand_sdf: Path) -> None:
+    """**出す辺が無いときは名指しで落ちる。**
+
+    空の表を `set_index` に渡すと pandas の
+    `KeyError: "None of [...] are in the columns"` になり、ノートブックを
+    開いた人には何が起きたか分からない（実測で踏んだ）。出す辺が無いのは
+    設定で起こり得る状態なので、理由を言う。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import build_network, read_ligand, records_for
+
+    molecule = read_ligand(ligand_sdf)
+    drawn = records_for([_row(occupancy=0.0)], molecule)
+    assert not drawn.edges
+    with pytest.raises(ValueError, match="出す辺が 1 本も無い"):
+        build_network(drawn, molecule)
+
+
+def test_the_cells_run_without_a_reference_structure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**参照構造が無くてもセルが通り、点だけを描く。**
+
+    `reference_pdb` は相対パスなので、`report` を別の作業ディレクトリから叩くと
+    外れる。そのとき「点だけを描く」と記録にも README にも書いてあるので、
+    **セルが実際にそう動くこと**を確かめる（修正前は `HERE / ""` が
+    ディレクトリになり `IsADirectoryError` で落ちた）。
+    """
+    import sys
+    import types
+
+    pytest.importorskip("pandas")
+    from kagigata.exports import notebook_cells as cells
+    from kagigata.exports.csv_out import write_csv
+    from kagigata.exports.notebook import write_notebook
+
+    rows = [_row(interaction_id="a", x=1.0, y=2.0, z=3.0, r68=1.0, localized="True")]
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    write_csv(exports / "pharmacophores.csv", rows)
+    write_notebook(exports, rows, reference_pdb="no/such/file.pdb", source_mode="ppi", row_id="r1")
+
+    view = _FakeView()
+    fake = types.ModuleType("py3Dmol")
+    fake.view = lambda **kwargs: view  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "py3Dmol", fake)
+    monkeypatch.chdir(exports)
+
+    namespace: dict[str, Any] = {}
+    for source in (cells.IMPORTS, cells.RESIDUE_LABEL, cells.FILTERS, cells.VIEW):
+        exec(compile(source, "<cell>", "exec"), namespace)
+
+    assert not view.of("addModel"), "参照構造が無いのにモデルを載せている"
+    assert len(view.of("addSphere")) == 1, "点が描かれていない"
+
+
+def test_an_empty_selection_says_which_poses_exist(
+    notebook_run: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**空の絵の理由を言う。** いちばん多いのは POSE の取り違え。"""
+    from kagigata.exports import notebook_cells as cells
+
+    namespace: dict[str, Any] = {}
+    exec(compile(cells.IMPORTS, "<cell>", "exec"), namespace)
+    exec(compile(cells.RESIDUE_LABEL, "<cell>", "exec"), namespace)
+    # 存在しないポーズを選ばせる。
+    source = cells.FILTERS.replace('POSE = "pose_0"', 'POSE = "pose_9"')
+    exec(compile(source, "<cell>", "exec"), namespace)
+
+    assert len(namespace["SHOWN"]) == 0
+    printed = capsys.readouterr().out
+    assert "描く点が無い" in printed
+    assert "pose_0" in printed, "あるポーズを教えていない"

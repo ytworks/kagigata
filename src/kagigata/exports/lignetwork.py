@@ -130,9 +130,34 @@ def atom_indices_by_name(molecule: Any) -> dict[str, int]:
     return found
 
 
+def text_of(value: Any) -> str:
+    """セルの値を文字列にする。**空欄はどの綴りで来ても空文字になる。**
+
+    **これが無いと読み手によって結果が変わる。** `run` と `report` は
+    `csv.DictReader` で読むので空欄は `""` だが、**ノートブックは pandas で
+    読むので空欄は `NaN`** になる。`str(nan or "")` は `"nan"` なので:
+
+    - `candidate_of` が `"nan"` になり、**全ての行が候補として落ちた**
+      （実測で 2D 図の辺が 0 本になった）
+    - `protein_icode` が `"nan"` になり、ラベルが `ASP113nan.A` になる
+
+    同じ関数が呼び手によって違う答えを出すのは、このリポジトリが何度も
+    直してきた壊れ方である。だから入口で揃える。
+    """
+    if value is None:
+        return ""
+    # NaN は自分と等しくない（pandas の空欄がこれで来る）。
+    if isinstance(value, float) and value != value:
+        return ""
+    text = str(value).strip()
+    # pandas の `NA` / `NaT` は `str()` でこの綴りになる。原子名も残基名も
+    # 挿入コードもこの値を取らないので、空欄として扱って安全である。
+    return "" if text in ("nan", "NaN", "<NA>", "None", "NaT") else text
+
+
 def _names_of(label: Any, separator: str) -> list[str]:
     """`;` または `+` 区切りの原子名ラベルを名前の並びにする。"""
-    return [piece.strip() for piece in str(label or "").split(separator) if piece.strip()]
+    return [piece.strip() for piece in text_of(label).split(separator) if piece.strip()]
 
 
 def _definition_atoms(row: dict[str, Any]) -> list[str]:
@@ -142,7 +167,7 @@ def _definition_atoms(row: dict[str, Any]) -> list[str]:
     （`io/schema.py`）。環の重心が要る種では**環の全原子**が欲しいので、
     いちばん大きい定義を取る（同数なら綴り順。並びで結果が変わらないように）。
     """
-    groups = [_names_of(piece, "+") for piece in str(row.get("point_atoms") or "").split("|")]
+    groups = [_names_of(piece, "+") for piece in text_of(row.get("point_atoms")).split("|")]
     groups = [group for group in groups if group]
     if not groups:
         return []
@@ -182,10 +207,10 @@ def residue_label(resname: Any, resseq: Any, icode: Any, chain: Any) -> str:
     `notebook.py` もこれを呼ぶ。綴りが 2 通りあると、2D 図の `ASP113A.A` と
     ノートブックの照合表の鍵が食い違い、**3D で接触残基の棒が静かに出なくなる**。
     """
-    name = str(resname or "UNK").strip()
-    number = str("" if resseq in ("", None) else resseq).strip()
-    insertion = str(icode or "").strip()
-    chain_id = str(chain or "").strip()
+    name = text_of(resname) or "UNK"
+    number = text_of(resseq)
+    insertion = text_of(icode)
+    chain_id = text_of(chain)
     label = f"{name}{number}{insertion}"
     return f"{label}.{chain_id}" if chain_id else label
 
@@ -268,10 +293,10 @@ def records_for(
     n_candidates = 0
 
     for row in rows:
-        if str(row.get("candidate_of") or "").strip():
+        if text_of(row.get("candidate_of")):
             n_candidates += 1
             continue
-        interaction = str(row.get("interaction_type") or "").strip()
+        interaction = text_of(row.get("interaction_type"))
         label = protein_label(row)
         occupancy = _float_or_none(row.get("occupancy"))
         if occupancy is None or occupancy < min_occupancy:
@@ -341,6 +366,17 @@ def build_network(drawn: Drawn, molecule: Any) -> Any:
     import pandas as pd
     from prolif.plotting.network import LigNetwork
 
+    if not drawn.edges:
+        # **名指しで落ちる。** 空の表を `set_index` に渡すと pandas の
+        # `KeyError: "None of [...] are in the columns"` になり、ノートブックを
+        # 開いた人には何が起きたか分からない（実測で踏んだ）。出す辺が無いのは
+        # 設定で起こり得る状態なので、理由を言う。
+        raise ValueError(
+            "出す辺が 1 本も無いので 2D 図を組めない。"
+            f"落とした行: {len(drawn.dropped)} 件（理由は `Drawn.dropped`）。"
+            "占有率の閾値を下げるか、候補でない行があるかを確かめること"
+        )
+
     frame = (
         pd.DataFrame(drawn.edges)
         .set_index(["ligand", "protein", "interaction", "atoms"])
@@ -402,5 +438,6 @@ __all__ = [
     "read_ligand",
     "records_for",
     "residue_label",
+    "text_of",
     "write_lignetwork",
 ]

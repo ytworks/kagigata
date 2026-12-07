@@ -42,7 +42,7 @@ from ..files import atomic_write, atomic_write_json, sha256_of
 from ..io.schema import ANALYSIS_VERSION, CLAIMS, COORD_FRAME, RANKING_VERSION
 from . import notebook_cells as cells
 from .colours import COLOURS, FALLBACK, opacity_of
-from .lignetwork import residue_label
+from .lignetwork import residue_label, text_of
 
 #: ノートブックと複製した構造の置き場所。
 NOTEBOOK_NAME = "pharmacophores.ipynb"
@@ -113,7 +113,7 @@ def _copy_into(source: Path, destination: Path) -> dict[str, Any]:
 def _worst_verdict(rows: list[dict[str, Any]]) -> str:
     """その行たちの最悪の `frame_verdict`。**最悪を出す**（良い方を出すと嘘になる）。"""
     order = {"GREEN": 0, "AMBER": 1, "RED": 2}
-    found = [str(row.get("frame_verdict") or "") for row in rows]
+    found = [text_of(row.get("frame_verdict")) for row in rows]
     return max(
         (verdict for verdict in found if verdict in order),
         key=lambda verdict: order[verdict],
@@ -122,7 +122,7 @@ def _worst_verdict(rows: list[dict[str, Any]]) -> str:
 
 
 def _chains_of(rows: list[dict[str, Any]], column: str) -> list[str]:
-    return sorted({str(row.get(column) or "").strip() for row in rows} - {""})
+    return sorted({text_of(row.get(column)) for row in rows} - {""})
 
 
 def _code(source: str) -> dict[str, Any]:
@@ -205,17 +205,17 @@ def build_viewer_record(
             row.get("protein_icode"),
             row.get("protein_chain"),
         )
-        key = str(row.get("interaction_id") or "").strip()
+        key = text_of(row.get("interaction_id"))
         if key:
             row_residue[key] = label
         if label in residues:
             continue
         found = serials.get(label, [])
         residues[label] = {
-            "resname": str(row.get("protein_resname") or ""),
-            "resseq": str(row.get("protein_resseq") or ""),
-            "icode": str(row.get("protein_icode") or "").strip(),
-            "chain": str(row.get("protein_chain") or ""),
+            "resname": text_of(row.get("protein_resname")),
+            "resseq": text_of(row.get("protein_resseq")),
+            "icode": text_of(row.get("protein_icode")),
+            "chain": text_of(row.get("protein_chain")),
             "serials": sorted(found),
             "n_atoms": len(found),
         }
