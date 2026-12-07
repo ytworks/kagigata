@@ -349,7 +349,18 @@ def analyse_and_export(
             ]
     analysis_versions = versions
     csv_path = write_csv(exports / "pharmacophores.csv", rows)
-    pml_path = write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
+    # **`output.pymol_script` を実際に読む。** この設定は定義も文書化もされて
+    # いたのに `src/` のどこからも読まれておらず、無条件に書いていた。設定に
+    # あるのに効かないのは、このリポジトリが [P1] として何度も直してきた
+    # 壊れ方である（「設定にあるのに効かない」）。
+    #
+    # **`report --pymol` はこの設定で止めない。** あちらは利用者が明示的に
+    # 「書き直せ」と言う口なので、フラグが設定に勝つ。
+    pml_path = (
+        write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
+        if config.output.pymol_script
+        else None
+    )
 
     # **フレーム単位の生記録を書く。** 書いていなかったので、`gc --level results`
     # が「parquet があるから軌道を捨ててよい」という前提のまま軌道を消していた
@@ -430,7 +441,9 @@ def analyse_and_export(
         "md": md_summary,
         "outputs": {
             "pharmacophores_csv": str(csv_path),
-            "pymol": str(pml_path),
+            # **書かなかったときは空文字にする。** 書いていないパスを返すと
+            # 呼び出し側が存在しないファイルを開く。
+            "pymol": str(pml_path) if pml_path is not None else "",
             "kagiana_query": str(query_path),
             # **結合モードごとのクエリを全部返す。** ポーズが複数あるときは
             # どれを使うかを利用者が決める（こちらが「正しいポーズ」を選んで

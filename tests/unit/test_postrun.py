@@ -493,7 +493,7 @@ def test_inspect_refuses_an_unknown_row(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # analyze --reanalyze（MD をやり直さない解析のやり直し）
 # --------------------------------------------------------------------------
-def _synthetic_run(out: Path) -> tuple[Any, str]:
+def _synthetic_run(out: Path, *, output: dict[str, Any] | None = None) -> tuple[Any, str]:
     """合成フィクスチャから、解析をやり直せる run ディレクトリを組む。
 
     **GPU も MD も使わない。** `run` が残すはずのものを手で置くので、
@@ -525,7 +525,7 @@ def _synthetic_run(out: Path) -> tuple[Any, str]:
 
     directory = RunDir.create(out)
     directory.prepare()
-    config = Config(md={"replicas": 1})  # type: ignore[arg-type]
+    config = Config(md={"replicas": 1}, output=output or {})  # type: ignore[arg-type]
     directory.write_resolved_config(config)
 
     row_id = "r1"
@@ -589,6 +589,29 @@ def test_reanalysis_produces_the_outputs_without_running_md(tmp_path: Path) -> N
         "provenance.json",
     } <= written, written
     assert read_rows(exports / "pharmacophores.csv"), "行が 1 つも出ていない"
+
+
+def test_pymol_script_false_actually_stops_writing_it(tmp_path: Path) -> None:
+    """**`output.pymol_script: false` が効くこと。**
+
+    この設定は定義も文書化もされていたのに `src/` のどこからも読まれておらず、
+    解析は無条件に `.pml` を書いていた。修正前のコードでこのテストは落ちる。
+    設定にあるのに効かないのは、このリポジトリが [P1] として何度も直してきた
+    壊れ方である。
+
+    **出力 CSV は書かれる**（止めるのは副産物だけ）ことも一緒に見る。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.runner.postrun import reanalyze
+
+    directory, row_id = _synthetic_run(tmp_path / "out", output={"pymol_script": False})
+    result = reanalyze(tmp_path / "out")
+
+    exports = directory.row_dir(row_id) / "exports"
+    assert (exports / "pharmacophores.csv").exists(), "出力 CSV まで止めてはいけない"
+    assert not (exports / "pharmacophores.pml").exists()
+    # **書いていないパスを返さない。** 返すと呼び出し側が無いファイルを開く。
+    assert result["reanalyzed"][0]["outputs"]["pymol"] == ""
 
 
 def test_reanalysis_does_not_touch_the_job_records(tmp_path: Path) -> None:
