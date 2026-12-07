@@ -70,6 +70,37 @@ def ligand_tempdir() -> Any:
                 os.environ["TMPDIR"] = was_env
 
 
+def assign_am1bcc_charges(molecule: Any) -> Any:
+    """AM1-BCC の電荷を付け、付かなかったことを名指しする。付いた電荷を返す。
+
+    **包むのはここでなければならない**（レビュー指摘 [P2]）。電荷をポーズ間で
+    使い回すために、計算を `addSolvent` 中のコールバックから**外に出した**。その結果、
+    以前は `_solvate_or_name_the_failure` が `SYSTEM_BUILD_FAILED` に変換していた
+    `sqm` の失敗が、素の例外のまま `runner/pipeline.py` の `except Exception` に落ち、
+    `code="unexpected"` ＋「`--debug` を付けて再実行して報告すること」になっていた。
+    **電荷計算の位置を動かした副作用であり、動かした側で包み直す責任がある。**
+
+    呼び方は `openmmforcefields` にそろえる（`use_conformers` を渡さない）。そうすると
+    生成器は `_molecule_has_user_charges` でこの電荷を採用し、AM1-BCC を省くので、
+    結果は生成器が自分で計算した場合とビット一致する（実測で最大差 0.000e+00）。
+    """
+    from .system import SystemBuildError
+
+    try:
+        molecule.assign_partial_charges(
+            partial_charge_method="am1bcc", normalize_partial_charges=True
+        )
+    except Exception as error:
+        raise SystemBuildError(
+            ErrorCode.SYSTEM_BUILD_FAILED,
+            f"AM1-BCC の電荷付与に失敗した: {type(error).__name__}: {error}",
+            "電荷は AmberTools の `sqm` が計算する（`antechamber` / `sqm` / `parmchk2` が"
+            "要る。`kagigata doctor` はこの 3 つを検査していない）。"
+            "配位子の価数・プロトン化・形式電荷が `sqm` で扱えるかも確かめること",
+        ) from error
+    return molecule.partial_charges
+
+
 def register_ligand(config: Config, molecule: Any) -> Any:
     """配位子のテンプレート生成器の `generator` を、失敗を名指しして返す。
 
@@ -138,6 +169,7 @@ def _ligand_generator(config: Config, molecule: Any) -> Any:
 __all__ = [
     "GAFF2_FORCEFIELD",
     "OPENFF_FORCEFIELD",
+    "assign_am1bcc_charges",
     "ligand_tempdir",
     "register_ligand",
 ]

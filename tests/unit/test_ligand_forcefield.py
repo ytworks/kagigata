@@ -149,6 +149,37 @@ def test_the_pipeline_entrance_classifies_a_forcefield_failure(monkeypatch: Any)
     assert "gaff.dat が読めない" in caught.value.message
 
 
+def test_a_failed_charge_assignment_is_named_not_reported(monkeypatch: Any) -> None:
+    """**AM1-BCC の失敗も `system_build_failed` で返ること**（レビュー指摘 [P2]）。
+
+    電荷をポーズ間で使い回すために、計算を `addSolvent` 中のコールバックから**外に
+    出した**。以前は `_solvate_or_name_the_failure` が変換していた `sqm` の失敗が、
+    素の例外のまま `runner/pipeline.py` の `except Exception` に落ち、
+    `code="unexpected"` ＋「`--debug` で報告」になっていた。**位置を動かした側で
+    包み直す責任がある。**
+
+    検査は `_openff_molecule` の入口で行う。本番の経路（`_build_pose`）が電荷を
+    手に入れるのはここだけなので、ここが包まれていれば行エラーは分類される。
+    AmberTools は要らない（失敗を注入するので電荷計算まで行かない）。
+    """
+    from openff.toolkit import Molecule
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("sqm failed")
+
+    monkeypatch.setattr(Molecule, "assign_partial_charges", fail)
+
+    with pytest.raises(SystemBuildError) as caught:
+        _openff_molecule(molecule_from_smiles("CCO"), charge_cache={})
+
+    assert caught.value.code == ErrorCode.SYSTEM_BUILD_FAILED
+    # 原因が残ること。これが無いと利用者は何を直せばよいか分からない。
+    assert "sqm failed" in caught.value.message
+    assert "AM1-BCC" in caught.value.message
+    # hint は電荷を計算している実体（AmberTools）を名指しする。
+    assert "sqm" in (caught.value.hint or "")
+
+
 @_NEEDS_AMBERTOOLS
 def test_the_charges_are_am1bcc_not_whatever_came_with_the_pose() -> None:
     """**電荷が AM1-BCC の値そのものであること**（レビュー指摘 [P2]）。

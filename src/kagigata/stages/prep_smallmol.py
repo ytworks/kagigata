@@ -446,13 +446,14 @@ def _openff_molecule(posed: Any, charge_cache: dict[str, Any] | None = None) -> 
     if charge_cache is None:
         return molecule
 
+    from ..prep.ligandff import assign_am1bcc_charges
+
     key = molecule.to_smiles(mapped=True)
     cached = charge_cache.get(key)
     if cached is None:
-        molecule.assign_partial_charges(
-            partial_charge_method="am1bcc", normalize_partial_charges=True
-        )
-        charge_cache[key] = molecule.partial_charges
+        # **失敗は `assign_am1bcc_charges` が `SYSTEM_BUILD_FAILED` に変換する。**
+        # ここで素の例外を上げると `code="unexpected"` になる（レビュー指摘 [P2]）。
+        charge_cache[key] = assign_am1bcc_charges(molecule)
     else:
         molecule.partial_charges = cached
     return molecule
