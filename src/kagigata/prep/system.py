@@ -26,6 +26,26 @@ from ..config.schema import Config
 from ..engines.backend import REQUIRED_EWALD_TOLERANCE, Backend, StockOpenMM
 from ..errors import ErrorCode, KagigataError
 
+#: GAFF2 の版を**ここで固定する。** 設定の文字列 `"gaff2"` は版を指定していない。
+#: `GAFFTemplateGenerator` の既定は `INSTALLED_FORCEFIELDS` の末尾で、あの一覧は
+#: **手書きのリテラル**（ソートでも計算でもない）。`openmmforcefields` が新しい GAFF を
+#: 末尾に足した日に、**設定も記録も変えずに物理が動く**。`provenance` に残るのは
+#: `"gaff2"` という版を持たない文字列だけなので、系の再利用照合
+#: （`prep/reference.py`）では**原理的に捕まらない** — 比べる文字列が両方 `"gaff2"` に
+#: なるためである。
+#:
+#: **`gaff-2.11` のほうが新しい、と読んでこれを「直さない」こと。** 一覧の並びは
+#: 十進の大小と一致しない。各データファイルが自分で名乗る日付は 2.1 = April 2016、
+#: **2.11 = May 2016**、**2.2.20 = March 2021** で、約 5 年離れている。決定的なのは
+#: **AmberTools 24 自身の `gaff2.dat` が `gaff-2.2.20.dat` とバイト一致する**こと
+#: （md5 `51ef91e0f806bbd735bb38f0278e3024`。`gaff-2.11.dat` は別物）。設定値の名前が
+#: `gaff2` なのだから、この固定は「AmberTools 24 が gaff2 と呼ぶもの」への固定である。
+GAFF2_FORCEFIELD: Final = "gaff-2.2.20"  # March 2021
+
+#: OpenFF の版。`SMIRNOFFTemplateGenerator` の既定は一覧の末尾ではなく自前の定数なので
+#: 危険は低いが、**記録の読者に「2 つの既定の決まり方が違う」ことを説明させない**。
+OPENFF_FORCEFIELD: Final = "openff-2.2.1"
+
 
 class SystemBuildError(KagigataError):
     """系を組み立てられない。"""
@@ -206,6 +226,8 @@ def _solvate_or_name_the_failure(call: Any, *args: Any, **kwargs: Any) -> Any:
             ErrorCode.SYSTEM_BUILD_FAILED,
             f"力場を割り当てられない: {type(error).__name__}: {error}",
             "当たらなかった残基を入力から除くか、COFACTOR 列で明示すること。"
+            "**配位子のパラメータを作れないなら `prep.ligand_forcefield` を"
+            "もう一方に変えて試すこと**（黙ってもう一方に落ちることはしない）。"
             "キャップ残基（ACE / NME / NH2）と鎖の切断の扱いは "
             "provenance の prep.conditioning に出る",
         ) from error
@@ -334,8 +356,10 @@ def build_system(
 ) -> BuiltSystem:
     """溶媒化して力場を割り当て、系を作る。
 
-    `ligand_molecule` は OpenFF の `Molecule`。渡すと `SMIRNOFFTemplateGenerator`
-    で配位子のパラメータを作る。
+    `ligand_molecule` は OpenFF の `Molecule`（**GAFF2 経路でも同じ**。
+    `GAFFTemplateGenerator` も RDKit の `Mol` を受け取らないので、`openff.toolkit` は
+    どちらの力場でも必須依存である）。渡すと `prep.ligand_forcefield` が選んだ生成器で
+    配位子のパラメータを作る。
     """
     from openmm import app, unit
 
@@ -345,6 +369,10 @@ def build_system(
     ligand_note = "なし"
     if ligand_molecule is not None:
         forcefield.registerTemplateGenerator(_ligand_generator(config, ligand_molecule).generator)
+        # **設定値をそのまま残して良い。** 指定した力場で作れなければ落ちるので
+        # （`_ligand_generator`）、記録と実体が食い違わない。保存した系を使い回すときの
+        # 照合はこの値で行う（`prep/reference.py`）。解決済みの版（`gaff-2.2.20`）に
+        # 「直す」と設定値との文字列比較が常に外れ、保存済みの系が全部拒否される。
         ligand_note = config.prep.ligand_forcefield
 
     solvation: dict[str, Any] = {}
@@ -482,19 +510,35 @@ def _hydrogen_mass(config: Config) -> Any:
 
 
 def _ligand_generator(config: Config, molecule: Any) -> Any:
-    """配位子のテンプレート生成器。OpenFF を試し、駄目なら GAFF2。"""
+    """配位子のテンプレート生成器。**指定した力場だけを使う。**
+
+    版は `GAFF2_FORCEFIELD` / `OPENFF_FORCEFIELD` で固定する。**電荷はどちらの
+    力場でも AM1-BCC**（AmberTools の `sqm`）で、変わるのは結合項と Lennard-Jones の
+    出所だけである。
+
+    **駄目ならもう一方に落ちる、ということはしない。** 以前は OpenFF を try/except で
+    囲んでいたが、2 つの理由で外した:
+
+    1. **効いていなかった。** コンストラクタは offxml を読むまでしかせず、分子の
+       パラメータ化と電荷付与は `addSolvent` 中のコールバックで走るので、「この分子を
+       OpenFF でパラメータ化できない」という失敗は**try の外**で起きていた。
+    2. **効いたとしても記録が嘘になる。** 落ちても `provenance.ligand_forcefield` は
+       設定値のままで（`build_system` を見ること）、`prep/reference.py` はその値だけを
+       設定と比べる。配位子力場は `effective_forcefields` の一覧照合には現れないので
+       **検出口はその値比較 1 か所だけ**であり、そこに嘘が入ると、GAFF2 で作られた系が
+       `openff` 指定で黙って再利用され、`gaff2` 指定では実体が合っているのに拒否される。
+
+    作れない配位子は `_solvate_or_name_the_failure` が `SYSTEM_BUILD_FAILED` で
+    名指しして落とす。差し替えは設定で行う — 設定に残り、記録に乗り、照合の対象になる。
+    """
     from openmmforcefields.generators import (
         GAFFTemplateGenerator,
         SMIRNOFFTemplateGenerator,
     )
 
     if config.prep.ligand_forcefield == "gaff2":
-        return GAFFTemplateGenerator(molecules=[molecule])
-    try:
-        return SMIRNOFFTemplateGenerator(molecules=[molecule])
-    except Exception:
-        # フォールバックしたことは呼び出し側が provenance に記録する。
-        return GAFFTemplateGenerator(molecules=[molecule])
+        return GAFFTemplateGenerator(molecules=[molecule], forcefield=GAFF2_FORCEFIELD)
+    return SMIRNOFFTemplateGenerator(molecules=[molecule], forcefield=OPENFF_FORCEFIELD)
 
 
 def check_membrane_core(core_residues: tuple[tuple[str, int], ...], lipid: str) -> None:

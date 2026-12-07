@@ -13,8 +13,10 @@ PPI の頭部（`prep_ppi.py`）と**同じ型を返す**ので、ここから�
    **ドッキングのポーズの座標**を渡す（`frame/rigidcore.py` の
    `anchor_positions`）。ドッキングは溶媒化前の座標で起きるので、ポーズは
    入力 PDB の座標系にある。
-3. **配位子の力場を割り当てる。** OpenFF（電荷は openff-nagl）。失敗したら
-   GAFF2 に落ち、落ちたことを記録する。
+3. **配位子の力場を割り当てる。** `prep.ligand_forcefield` が選ぶ（OpenFF か GAFF2。
+   版はコードで固定）。**電荷はどちらも AM1-BCC**（AmberTools の `sqm`）。
+   **指定した力場で作れなければ落ちる** — 黙ってもう一方に落ちない。落ちた系を
+   正しい名前で記録できないと、系の再利用照合が嘘の値で通る。
 """
 
 from __future__ import annotations
