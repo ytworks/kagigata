@@ -168,12 +168,26 @@ def protein_label(row: dict[str, Any]) -> str:
     `"LEU-1.A"` を `LEU0`（鎖も落ちる）に潰す。だが `_make_interactions` は
     **渡した文字列をラベルにそのまま使う**ので、自分で組めば保たれる。
     """
-    name = str(row.get("protein_resname") or "UNK").strip()
-    resseq = str(row.get("protein_resseq") or "").strip()
-    icode = str(row.get("protein_icode") or "").strip()
-    chain = str(row.get("protein_chain") or "").strip()
-    label = f"{name}{resseq}{icode}"
-    return f"{label}.{chain}" if chain else label
+    return residue_label(
+        row.get("protein_resname"),
+        row.get("protein_resseq"),
+        row.get("protein_icode"),
+        row.get("protein_chain"),
+    )
+
+
+def residue_label(resname: Any, resseq: Any, icode: Any, chain: Any) -> str:
+    """残基のラベル。**2D 図と 3D ノートブックが同じ綴りを使う。**
+
+    `notebook.py` もこれを呼ぶ。綴りが 2 通りあると、2D 図の `ASP113A.A` と
+    ノートブックの照合表の鍵が食い違い、**3D で接触残基の棒が静かに出なくなる**。
+    """
+    name = str(resname or "UNK").strip()
+    number = str("" if resseq in ("", None) else resseq).strip()
+    insertion = str(icode or "").strip()
+    chain_id = str(chain or "").strip()
+    label = f"{name}{number}{insertion}"
+    return f"{label}.{chain_id}" if chain_id else label
 
 
 def ligand_label(molecule: Any) -> str:
@@ -387,5 +401,6 @@ __all__ = [
     "protein_label",
     "read_ligand",
     "records_for",
+    "residue_label",
     "write_lignetwork",
 ]

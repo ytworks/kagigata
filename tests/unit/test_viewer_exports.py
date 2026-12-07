@@ -324,3 +324,226 @@ def test_no_html_is_written_when_there_is_nothing_to_draw(tmp_path: Path, ligand
     assert payload["n_edges"] == 0
     assert payload["n_dropped"] == 1
     assert "書いていない" in payload["note"]
+
+
+# --------------------------------------------------------------------------
+# 3D ノートブック（py3Dmol）
+# --------------------------------------------------------------------------
+#: 挿入コード（113 と 113A）と負の残基番号を持つ最小の PDB。
+#: **桁をずらさないこと** — 通し番号は 7-11 桁、鎖は 22 桁、残基番号は 23-26 桁、
+#: 挿入コードは 27 桁（3Dmol のパーサと同じ切り方）。
+_PDB_WITH_ICODES = """\
+ATOM      1  N   ASP A 113      0.000   0.000   0.000  1.00  0.00           N
+ATOM      2  CA  ASP A 113      1.000   0.000   0.000  1.00  0.00           C
+ATOM      3  N   TYR A 113A     2.000   0.000   0.000  1.00  0.00           N
+ATOM      4  CA  TYR A 113A     3.000   0.000   0.000  1.00  0.00           C
+ATOM      5  N   LEU A  -1      4.000   0.000   0.000  1.00  0.00           N
+END
+"""
+
+
+def _write_notebook(
+    tmp_path: Path, rows: list[dict[str, Any]], **overrides: Any
+) -> tuple[Path, dict[str, Any]]:
+    from kagigata.exports.notebook import write_notebook
+
+    exports = tmp_path / "exports"
+    exports.mkdir(parents=True, exist_ok=True)
+    options: dict[str, Any] = {
+        "reference_pdb": tmp_path / "reference.pdb",
+        "source_mode": "ppi",
+        "row_id": "r1",
+    }
+    options.update(overrides)
+    return write_notebook(exports, rows, **options)
+
+
+def test_the_notebook_is_a_valid_nbformat_4_document(tmp_path: Path) -> None:
+    """**Jupyter が開ける JSON であること。**
+
+    nbformat 4 の code セルは `outputs` と `execution_count` を必須にしている。
+    欠けると Jupyter は「ノートブックが壊れています」と言って開かない —
+    `nbformat` を使わずに組んでいるので、形は自分で検査するしかない。
+    """
+    import json
+
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    path, _ = _write_notebook(tmp_path, [_row(source_mode="ppi")])
+
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document["nbformat"] == 4
+    assert document["metadata"]["kernelspec"]["name"] == "python3"
+    assert document["cells"], "セルが無い"
+    for cell in document["cells"]:
+        assert cell["cell_type"] in {"code", "markdown"}
+        assert cell["source"], f"中身の無いセル: {cell['cell_type']}"
+        if cell["cell_type"] == "code":
+            assert cell["outputs"] == []
+            assert cell["execution_count"] is None
+
+
+def test_the_reference_structure_is_copied_with_its_hash(tmp_path: Path) -> None:
+    """**構造を複製する。** CSV の `reference_pdb` は相対パスで作業ディレクトリに依る。
+
+    複製すれば `exports/` だけを渡して開ける。sha256 を残すので来歴は切れない。
+    """
+    from kagigata.files import sha256_of
+
+    reference = tmp_path / "reference.pdb"
+    reference.write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    path, record = _write_notebook(tmp_path, [_row()])
+
+    copied = path.parent / record["reference"]["path"]
+    assert copied.is_file()
+    assert copied.read_text(encoding="utf-8") == _PDB_WITH_ICODES
+    assert record["reference"]["sha256"] == sha256_of(reference)
+    assert record["reference"]["source"] == str(reference)
+
+
+def test_insertion_codes_select_different_atoms(tmp_path: Path) -> None:
+    """**挿入コードの違う残基は別の原子を選ぶ。**
+
+    3Dmol の選択で残基番号を使うと `resi 113` が `113A` も掴む（PyMOL
+    スクリプトで `resi 113A` と書いて直した [P1] 欠陥と同じもの）。だから
+    参照 PDB をこちらで読んで原子の通し番号に解いてある。
+    """
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    rows = [
+        _row(protein_resname="ASP", protein_resseq=113, interaction_id="a"),
+        _row(protein_resname="TYR", protein_resseq=113, protein_icode="A", interaction_id="b"),
+        _row(protein_resname="LEU", protein_resseq=-1, interaction_id="c"),
+    ]
+    _path, record = _write_notebook(tmp_path, rows)
+
+    # **113 と 113A は別の原子。** 残基番号だけで選ぶと両方掴む。
+    assert record["residues"]["ASP113.A"]["serials"] == [1, 2]
+    assert record["residues"]["TYR113A.A"]["serials"] == [3, 4]
+    assert not set(record["residues"]["ASP113.A"]["serials"]) & set(
+        record["residues"]["TYR113A.A"]["serials"]
+    ), "挿入コードが混ざっている"
+    # **負の残基番号も解ける**（部分集合トポロジでは 9999 になる番号）。
+    assert record["residues"]["LEU-1.A"]["serials"] == [5]
+
+
+def test_the_notebook_looks_the_residue_up_instead_of_spelling_it(tmp_path: Path) -> None:
+    """**ラベルは行ごとに解いて渡す。**
+
+    ノートブックの側で綴りを組むと（挿入コードを入れ忘れるなど）照合表の鍵と
+    食い違い、接触残基の棒が静かに出なくなる。だから `interaction_id` →
+    ラベルの対応を記録に入れる。
+    """
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    rows = [_row(protein_resseq=113, protein_icode="A", interaction_id="A113A-Hydrophobic-c1-s0")]
+    _path, record = _write_notebook(tmp_path, rows)
+    assert record["row_residue"] == {"A113A-Hydrophobic-c1-s0": "ASP113A.A"}
+    assert set(record["row_residue"].values()) <= set(record["residues"])
+
+
+def test_residues_absent_from_the_reference_are_named(tmp_path: Path) -> None:
+    """**参照 PDB に無い残基を名指しする。**
+
+    膜は系の組み立て時に足すので、脂質の接触は入力 PDB に相手が居ない
+    （`membrane.exclude_lipid_interactions: false` の run）。点は描けるが
+    棒は出ない、という事実を記録に残す。
+    """
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    rows = [_row(protein_resname="POP", protein_resseq=9001, protein_chain="M")]
+    _path, record = _write_notebook(tmp_path, rows)
+
+    assert record["residues_not_in_reference"] == ["POP9001.M"]
+    assert any("参照 PDB に無い残基" in note["reason"] for note in record["notes"])
+
+
+def test_a_missing_reference_is_reported_not_guessed(tmp_path: Path) -> None:
+    """参照 PDB が無くてもノートブックは書く。**理由を記録に残す。**
+
+    `reference_pdb` は相対パスなので、`report` を別の作業ディレクトリから
+    叩くと外れる。そのとき点だけを描くのは正しい（座標は CSV にある）が、
+    構造が出ない理由が分からないと「壊れている」と読まれる。
+    """
+    path, record = _write_notebook(tmp_path, [_row()], reference_pdb="no/such/file.pdb")
+
+    assert path.is_file()
+    assert record["reference"]["path"] == ""
+    assert not (path.parent / "viewer" / "reference.pdb").exists()
+    assert any("見つからない" in note["reason"] for note in record["notes"])
+
+
+def test_the_worst_frame_verdict_is_reported(tmp_path: Path) -> None:
+    """**最悪の `frame_verdict` を出す。** 良い方を出すと座標の品質で嘘をつく。"""
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    rows = [
+        _row(frame_verdict="GREEN", interaction_id="a"),
+        _row(frame_verdict="RED", interaction_id="b"),
+        _row(frame_verdict="AMBER", interaction_id="c"),
+    ]
+    _path, record = _write_notebook(tmp_path, rows)
+    assert record["frame_verdict"] == "RED"
+    # RED の注意書きが本文に入る（「座標を信用しない」）。
+    import json
+
+    document = json.loads((_path).read_text(encoding="utf-8"))
+    intro = "".join(document["cells"][0]["source"])
+    assert "RED" in intro
+    assert "信用しない" in intro
+
+
+def test_the_small_molecule_ligand_is_copied_and_gets_the_2d_cells(
+    tmp_path: Path, ligand_sdf: Path
+) -> None:
+    """**低分子のリガンドを重ねる。**
+
+    入力 PDB に低分子は存在しないので、これが無いと視覚出力にリガンドが
+    一切映らない（PyMOL スクリプトの現状）。2D 図のセルも低分子だけに付く。
+    """
+    import json
+
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    path, record = _write_notebook(
+        tmp_path,
+        [_row(source_mode="small-molecule")],
+        source_mode="small-molecule",
+        ligand_sdfs={"pose_0": ligand_sdf},
+    )
+
+    assert record["ligands"]["pose_0"]["path"] == "viewer/ligand.pose_0.sdf"
+    assert (path.parent / "viewer" / "ligand.pose_0.sdf").is_file()
+    sources = "".join("".join(cell["source"]) for cell in json.loads(path.read_text())["cells"])
+    assert "save_png" in sources, "PNG を得る唯一の経路がノートブックに無い"
+    assert "lignetwork" in sources
+
+
+def test_ppi_has_no_2d_cells(tmp_path: Path) -> None:
+    """**PPI に 2D 図のセルは付かない。** LigNetwork はリガンドの分子を要求する。"""
+    import json
+
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    path, record = _write_notebook(tmp_path, [_row(source_mode="ppi", ligand_chain="D")])
+
+    assert record["ligands"] == {}
+    assert record["ligand_chains"] == ["D"]
+    sources = "".join("".join(cell["source"]) for cell in json.loads(path.read_text())["cells"])
+    assert "save_png" not in sources
+
+
+def test_the_notebook_carries_the_shared_colour_table(tmp_path: Path) -> None:
+    """**色は共有の表から来る。** PyMOL と違う色で同じ点を描かないため。"""
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    _path, record = _write_notebook(tmp_path, [_row()])
+
+    assert record["colours"] == {name: entry.css for name, entry in colours.COLOURS.items()}
+    assert record["fallback_colour"] == colours.FALLBACK.css
+    assert record["opacity"]["core"] == colours.opacity_of("core")
+
+
+def test_the_notebook_does_not_duplicate_the_numbers(tmp_path: Path) -> None:
+    """**成果物の数値をノートブックに写さない。**
+
+    写すと CSV と 2 つの真実ができる。ノートブックは実行時に CSV を読むので、
+    座標が中に入っていないことを検査する。
+    """
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    path, _record = _write_notebook(tmp_path, [_row(x=12.3456, y=1.0, z=2.0)])
+    text = path.read_text(encoding="utf-8")
+    assert "12.3456" not in text
+    assert "pharmacophores.csv" in text, "CSV を読む経路が無い"
