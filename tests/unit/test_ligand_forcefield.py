@@ -1,14 +1,14 @@
-"""配位子の力場の選択（`prep/system.py` の `_ligand_generator`）。
+"""配位子の力場の選択と電荷（`prep/system.py` と `stages/prep_smallmol.py`）。
 
-**この関数には単体テストが 1 件も無かった。** `SMIRNOFF` / `GAFFTemplate` /
+**`_ligand_generator` には単体テストが 1 件も無かった。** `SMIRNOFF` / `GAFFTemplate` /
 `openmmforcefields` の語がテストのどこにも出てこなかった。既定を GAFF2 に変えるのは
-「テストされていない分岐を本番の既定経路に昇格させる」ことなので、最低限
-**設定した力場がそのまま使われるか**と、**GAFF2 で本当にパラメータが作れるか**を見る。
+「テストされていない分岐を本番の既定経路に昇格させる」ことなので、ここで押さえる。
 
-後者が別に要るのは、コンストラクタが dat / offxml を読むまでしかせず、分子の
-パラメータ化と AM1-BCC 電荷付与は `addSolvent` 中のコールバックで遅延実行される
-からである。これは「OpenFF を try/except で囲むフォールバック」が効かなかった理由
-でもある（例外が try の外で起きていた）。
+**電荷は値で検査する。** 「合計が 0」「どれかが非ゼロ」では足りない — レビュー指摘
+[P2]: 水素付きエタノールの Gasteiger 電荷は合計 7.98e-17・最大 0.3967 なので**両方を
+満たす**し、生成器は入力に非ゼロ電荷があれば AM1-BCC を省く
+（`_molecule_has_user_charges`）。つまりドッキング電荷が混入しても気付けない。
+AM1-BCC と Gasteiger は原子ごとに最大 0.2031 違うので、**原子別の実測値**と照合する。
 """
 
 from __future__ import annotations
@@ -16,34 +16,56 @@ from __future__ import annotations
 import shutil
 from typing import Any
 
+import numpy as np
 import pytest
 
 from kagigata.config.schema import Config
+from kagigata.errors import ErrorCode
 
 pytest.importorskip("openmm")
 pytest.importorskip("openff.toolkit")
 pytest.importorskip("openmmforcefields")
 
 from kagigata.prep.ligand import molecule_from_smiles
-from kagigata.prep.system import (
+from kagigata.prep.ligandff import (
     GAFF2_FORCEFIELD,
     OPENFF_FORCEFIELD,
     _ligand_generator,
+    ligand_tempdir,
+    register_ligand,
 )
+from kagigata.prep.system import SystemBuildError, build_system
 from kagigata.stages.prep_smallmol import _openff_molecule
 
 #: AM1-BCC の電荷付与に要る外部コマンド。**公式イメージとロックには入っている**
-#: （`ambertools` 経由）。無い環境で黙って無検査にならないよう、skip の理由に書く。
+#: （`ambertools`）。無い環境で黙って無検査にならないよう、skip の理由に書く。
 AMBERTOOLS = ("antechamber", "sqm", "parmchk2")
 
+#: エタノール（`molecule_from_smiles("CCO")` の原子順 C, C, O, H×6）の AM1-BCC 電荷。
+#: ロック環境（ambertools 24.8 / openff-toolkit 0.19.0 / gaff-2.2.20）の実測値。
+#: **同じ分子の Gasteiger 電荷は `[-0.0418, 0.0402, -0.3967, ...]`** で、原子ごとに
+#: 最大 0.2031 違う。ここが値で検査する意味である。
+ETHANOL_AM1BCC = np.array(
+    [-0.1361, 0.1264, -0.5998, 0.0424, 0.0424, 0.0424, 0.0432, 0.0432, 0.3960]
+)
 
-def _ethanol() -> Any:
+#: 電荷の許容差。AM1-BCC と Gasteiger の差（0.2031）の 2 桁下に取る。
+CHARGE_TOLERANCE = 1.0e-3
+
+_AMBERTOOLS_MISSING = any(shutil.which(name) is None for name in AMBERTOOLS)
+_NEEDS_AMBERTOOLS = pytest.mark.skipif(
+    _AMBERTOOLS_MISSING,
+    reason=f"{' / '.join(AMBERTOOLS)} が無い（公式イメージとロックには入っている）",
+)
+
+
+def _ethanol(charge_cache: dict[str, Any] | None = None) -> Any:
     """本番と同じ道で配位子を作る。
 
-    `molecule_from_smiles` は固定シードで埋め込むので、配座は決定的である
-    （テスト方針 4）。原子 9 個なので AM1-BCC も速い。
+    `molecule_from_smiles` は固定シードで埋め込むので配座は決定的（テスト方針 4）。
+    原子 9 個なので AM1-BCC も速い（実測 1 秒台）。
     """
-    return _openff_molecule(molecule_from_smiles("CCO"))
+    return _openff_molecule(molecule_from_smiles("CCO"), charge_cache=charge_cache)
 
 
 def test_the_configured_forcefield_is_the_one_that_is_used() -> None:
@@ -65,14 +87,17 @@ def test_the_configured_forcefield_is_the_one_that_is_used() -> None:
     assert openff.forcefield == OPENFF_FORCEFIELD
 
 
-def test_requesting_openff_does_not_silently_become_gaff2(monkeypatch: Any) -> None:
-    """**明示した力場が作れないとき、黙ってもう一方に落ちないこと。**
+def test_a_forcefield_that_cannot_be_initialised_is_named_not_reported(monkeypatch: Any) -> None:
+    """**力場の初期化失敗は `system_build_failed` で返ること**（レビュー指摘 [P2]）。
 
-    落ちても `provenance.ligand_forcefield` には設定値が残るので、差し替えると
-    **嘘の来歴が系の再利用照合をすり抜ける**（`prep/reference.py` はこの値だけを
-    設定と比べる）。GAFF2 で作られた系が `openff` として保存されると、`openff`
-    指定の行では黙って再利用され、`gaff2` 指定の行では実体が合っているのに拒否
-    される。照合の唯一の検出口に嘘を流し込む経路そのものを塞ぐ。
+    生成器の初期化は溶媒化の包み（`_solvate_or_name_the_failure`）の**外**で起きる。
+    包まないと素の例外が `runner/pipeline.py` の `except Exception` に落ち、
+    `code="unexpected"` ＋「`--debug` を付けて再実行して報告すること」になる —
+    **利用者は `prep.ligand_forcefield` を直せば済むのに、報告を促される。**
+
+    併せて**黙ってもう一方に落ちないこと**も押さえる。落ちても来歴は設定値のままな
+    ので、差し替えると嘘の来歴が系の再利用照合をすり抜ける（`prep/reference.py` は
+    この値だけを設定と比べ、配位子力場は力場一覧の照合には現れない）。
     """
     import openmmforcefields.generators as generators
 
@@ -80,36 +105,120 @@ def test_requesting_openff_does_not_silently_become_gaff2(monkeypatch: Any) -> N
         raise RuntimeError("offxml が読めない")
 
     monkeypatch.setattr(generators, "SMIRNOFFTemplateGenerator", refuse)
+    config = Config(prep={"ligand_forcefield": "openff"})
 
-    with pytest.raises(RuntimeError, match="offxml が読めない"):
-        _ligand_generator(Config(prep={"ligand_forcefield": "openff"}), _ethanol())
+    with pytest.raises(SystemBuildError) as caught:
+        register_ligand(config, _ethanol())
+
+    assert caught.value.code == ErrorCode.SYSTEM_BUILD_FAILED
+    # **原因が本文に残ること。** これが無いと利用者は何を直せばよいか分からない。
+    assert "offxml が読めない" in caught.value.message
+    assert "openff" in caught.value.message
+    # hint は残基ではなく設定を名指しする（溶媒化の hint を使い回さない理由）。
+    assert "ligand_forcefield" in (caught.value.hint or "")
 
 
-@pytest.mark.skipif(
-    any(shutil.which(name) is None for name in AMBERTOOLS),
-    reason=f"{' / '.join(AMBERTOOLS)} が無い（公式イメージとロックには入っている）",
-)
+def test_the_pipeline_entrance_classifies_a_forcefield_failure(monkeypatch: Any) -> None:
+    """**`build_system` の入口から `system_build_failed` が返ること**（[P2]）。
+
+    `_register_ligand` を直接見るだけでは、`build_system` が包みを通さずに生成器を
+    作る経路が残っていても気付けない。失敗は溶媒化より前に起きるので、このテストは
+    系を組まずに戻る（速い）。
+    """
+    import openmmforcefields.generators as generators
+
+    from kagigata.engines.backend import get_backend
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("gaff.dat が読めない")
+
+    monkeypatch.setattr(generators, "GAFFTemplateGenerator", refuse)
+    molecule = _ethanol()
+    config = Config(md={"backend": "openmm"})
+
+    with pytest.raises(SystemBuildError) as caught:
+        build_system(
+            molecule.to_topology().to_openmm(),
+            molecule.conformers[0].to_openmm(),
+            config,
+            get_backend("openmm"),
+            ligand_molecule=molecule,
+        )
+
+    assert caught.value.code == ErrorCode.SYSTEM_BUILD_FAILED
+    assert "gaff.dat が読めない" in caught.value.message
+
+
+@_NEEDS_AMBERTOOLS
+def test_the_charges_are_am1bcc_not_whatever_came_with_the_pose() -> None:
+    """**電荷が AM1-BCC の値そのものであること**（レビュー指摘 [P2]）。
+
+    合計と非ゼロだけでは Gasteiger 電荷でも通る（合計 7.98e-17・最大 0.3967）。
+    しかも生成器は入力に非ゼロ電荷があれば AM1-BCC を省くので、ドッキング由来の
+    電荷が混入しても静かに通る。**原子別の実測値**と照合して初めて分離できる。
+    """
+    from openff.units import unit
+
+    molecule = _ethanol(charge_cache={})
+    charges = molecule.partial_charges.m_as(unit.elementary_charge)
+
+    assert np.allclose(charges, ETHANOL_AM1BCC, atol=CHARGE_TOLERANCE)
+
+
+@_NEEDS_AMBERTOOLS
+def test_the_charges_are_computed_once_and_shared_between_poses(monkeypatch: Any) -> None:
+    """**同じ配位子の AM1-BCC をポーズごとに計算し直さないこと**（[P2]）。
+
+    `prepare_poses` は採用ポーズごとに新しい分子と生成器を作る。旧 OpenFF 経路は
+    Interchange のキャッシュが効いていたが、GAFF2 経路は生成器ごとに
+    `assign_partial_charges` を直接呼ぶので、使い回さないと**ポーズの数だけ**走る
+    （実測でイマチニブ 1 回 104 秒 — 4 ポーズで 7 分が消える）。
+
+    鍵は写像付き SMILES なので、**原子の並びまで一致して初めて**移す。
+    """
+    from openff.toolkit import Molecule
+    from openff.units import unit
+
+    calls: list[str] = []
+    original = Molecule.assign_partial_charges
+
+    def counted(self: Any, partial_charge_method: str, **kwargs: Any) -> Any:
+        calls.append(partial_charge_method)
+        return original(self, partial_charge_method, **kwargs)
+
+    monkeypatch.setattr(Molecule, "assign_partial_charges", counted)
+
+    cache: dict[str, Any] = {}
+    first = _ethanol(charge_cache=cache)
+    second = _ethanol(charge_cache=cache)
+
+    assert calls == ["am1bcc"], f"AM1-BCC が {len(calls)} 回走った"
+    assert np.allclose(
+        first.partial_charges.m_as(unit.elementary_charge),
+        second.partial_charges.m_as(unit.elementary_charge),
+        atol=0.0,
+    )
+
+
+@_NEEDS_AMBERTOOLS
 def test_gaff2_really_parameterises_a_small_ligand(monkeypatch: Any, tmp_path: Any) -> None:
-    """**GAFF2 経路が系の組み立てまで通ること。**
+    """**既定の GAFF2 経路が系の組み立てまで通ること。**
 
-    生成器を作るだけでは何も確かめられない（コンストラクタは dat を読むだけ）。
-    観測するのは「落ちないこと」ではなく、**部分電荷の合計が形式電荷に一致し、
-    少なくとも 1 原子が非ゼロ**であること（＝AM1-BCC が実際に走った。Gasteiger の
-    漏れや全ゼロではない）と、結合・角・二面角・非結合の 4 つの力が揃うこと。
+    生成器を作るだけでは何も確かめられない（コンストラクタは `gaff.dat` を読むだけ）。
+    パラメータ化は `addSolvent` / `createSystem` 中のコールバックで走る。
     """
     import openmm as mm
     from openmm import app, unit
 
-    # **リポジトリに何も書かせない。** antechamber と sqm は CWD に中間ファイルを
-    # 残し得る。生成器の `cache=` も渡さない。
+    # **リポジトリに何も書かせない。** antechamber と parmchk2 は掃除しない
+    # ディレクトリを残す（`ligand_tempdir` がまとめて捨てる）。
     monkeypatch.chdir(tmp_path)
 
-    molecule = _ethanol()
-    generator = _ligand_generator(Config(prep={"ligand_forcefield": "gaff2"}), molecule)
-
-    forcefield = app.ForceField()
-    forcefield.registerTemplateGenerator(generator.generator)
-    system = forcefield.createSystem(molecule.to_topology().to_openmm())
+    molecule = _ethanol(charge_cache={})
+    with ligand_tempdir():
+        forcefield = app.ForceField()
+        forcefield.registerTemplateGenerator(register_ligand(Config(), molecule))
+        system = forcefield.createSystem(molecule.to_topology().to_openmm())
 
     names = {type(force).__name__ for force in system.getForces()}
     assert {
@@ -120,13 +229,47 @@ def test_gaff2_really_parameterises_a_small_ligand(monkeypatch: Any, tmp_path: A
     } <= names
 
     nonbonded = next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
-    charges = [
-        nonbonded.getParticleParameters(index)[0].value_in_unit(unit.elementary_charge)
-        for index in range(system.getNumParticles())
-    ]
+    charges = np.array(
+        [
+            nonbonded.getParticleParameters(index)[0].value_in_unit(unit.elementary_charge)
+            for index in range(system.getNumParticles())
+        ]
+    )
     assert len(charges) == molecule.n_atoms
-    # エタノールは中性。AM1-BCC は合計を形式電荷に正規化する。
-    assert abs(sum(charges)) < 1e-5
-    # **全ゼロではないこと。** 電荷が付かないまま系が組まれると、静電相互作用の
-    # 無い MD が静かに走る。
-    assert any(abs(charge) > 1e-3 for charge in charges)
+    # **系に入った電荷も AM1-BCC の値であること**（事前に付けた電荷が採用される）。
+    assert np.allclose(charges, ETHANOL_AM1BCC, atol=CHARGE_TOLERANCE)
+
+
+@_NEEDS_AMBERTOOLS
+def test_the_parameterisation_leaves_no_temporary_files(monkeypatch: Any, tmp_path: Any) -> None:
+    """**一時ファイルを残さないこと**（レビュー指摘 [P3]）。
+
+    ロック版の `GAFFTemplateGenerator.generate_residue_template` は外側で
+    `tempfile.mkdtemp()` したディレクトリに `molecule.sdf` / `molecule.gaff.mol2` /
+    `molecule.frcmod` を書いたまま返る（内側の `TemporaryDirectory` が掃除するのは
+    別のディレクトリ）。**調製 1 回につき 1 つ溜まる。**
+    """
+    import tempfile
+
+    from openmm import app
+
+    monkeypatch.chdir(tmp_path)
+    holding = tmp_path / "tmp"
+    holding.mkdir()
+    monkeypatch.setenv("TMPDIR", str(holding))
+    monkeypatch.setattr(tempfile, "tempdir", str(holding))
+
+    molecule = _ethanol(charge_cache={})
+    with ligand_tempdir():
+        forcefield = app.ForceField()
+        forcefield.registerTemplateGenerator(register_ligand(Config(), molecule))
+        forcefield.createSystem(molecule.to_topology().to_openmm())
+
+    # **「空であること」では検査しない。** 無関係なものが `TMPDIR` に現れる（実測で
+    # torch が `torchinductor_uid_*` を作る）。残ってはいけないものを名指しする。
+    leaked = sorted(
+        str(path.relative_to(holding))
+        for name in ("molecule.sdf", "molecule.gaff.mol2", "molecule.frcmod")
+        for path in holding.rglob(name)
+    )
+    assert leaked == [], f"パラメータ化が一時ファイルを残した: {leaked}"

@@ -106,6 +106,8 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
         )
 
     specs: list[PoseSpec] = []
+    # **電荷はポーズ間で使い回す**（レビュー指摘 [P2]）。空の辞書を全ポーズに渡す。
+    charge_cache: dict[str, Any] = {}
     for pose in selected:
         specs.append(
             _build_pose(
@@ -118,6 +120,7 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
                 receptor_info=receptor_info,
                 prep_info=prep_info,
                 docking_provenance=docked.provenance,
+                charge_cache=charge_cache,
             )
         )
     return specs
@@ -134,12 +137,18 @@ def _build_pose(
     receptor_info: dict[str, Any],
     prep_info: dict[str, Any],
     docking_provenance: dict[str, Any],
+    charge_cache: dict[str, Any] | None = None,
 ) -> PoseSpec:
-    """1 ポーズぶんの系を組んで置き、`PoseSpec` を返す。"""
+    """1 ポーズぶんの系を組んで置き、`PoseSpec` を返す。
+
+    `charge_cache` はポーズ間で AM1-BCC の結果を共有する辞書（`prepare_poses` が
+    1 つ作って全ポーズに渡す）。
+    """
     from ..engines.backend import get_backend
     from ..engines.poses import pose_coordinates, pose_to_rdkit
     from ..files import read_json
     from ..frame.inputframe import FRAME_JSON, InputFrame, build_input_frame
+    from ..prep.ligandff import ligand_tempdir
     from ..prep.reference import (
         check_prep_conditions_unchanged,
         check_reference_unchanged,
@@ -202,14 +211,17 @@ def _build_pose(
     combined_topology, combined_positions = _add_ligand(topology, positions, posed)
     frame = build_input_frame(topology, row.pdb_path)
 
-    offmol = _openff_molecule(posed)
-    built = build_system(
-        combined_topology,
-        combined_positions,
-        config,
-        get_backend(config.md.backend),
-        ligand_molecule=offmol,
-    )
+    offmol = _openff_molecule(posed, charge_cache=charge_cache)
+    # **一時ファイルを溜めない**（レビュー指摘 [P3]）。GAFF のテンプレート生成は
+    # `addSolvent` 中のコールバックで走り、掃除しないディレクトリを残す。
+    with ligand_tempdir():
+        built = build_system(
+            combined_topology,
+            combined_positions,
+            config,
+            get_backend(config.md.backend),
+            ligand_molecule=offmol,
+        )
     ligand_indices = np.array(
         [
             atom.index
@@ -402,7 +414,7 @@ def _add_ligand(topology: Any, positions: Any, posed: Any) -> tuple[Any, Any]:
     return modeller.topology, modeller.positions
 
 
-def _openff_molecule(posed: Any) -> Any:
+def _openff_molecule(posed: Any, charge_cache: dict[str, Any] | None = None) -> Any:
     """OpenFF の `Molecule`。力場の割り当てに要る（**GAFF2 経路でも同じ**。
     `GAFFTemplateGenerator` も RDKit の `Mol` を受け取らないので、`openff.toolkit`
     はどちらの力場でも必須依存である）。
@@ -411,13 +423,39 @@ def _openff_molecule(posed: Any) -> Any:
 
     **ポーズの配座は電荷に使われない。** 電荷の割り当ては配座に依る（AM1-BCC 系）が、
     `openmmforcefields` は `use_conformers` を渡さずに `assign_partial_charges` を
-    呼び、そのあと `generate_conformers(n_conformers=1)` で**こちらが入れた配座を
-    上書きする**。したがって電荷は投入ポーズではなく、**その場で作られた 1 配座**で
-    決まる。ポーズの配座で付けるべきかは未決（`PROGRESS.md` の開けている項目）。
+    呼ぶので、投入ポーズの配座は使われない。しかも `antechamber -c bcc` が書く
+    `sqm.in` は「Run semi-empirical minimization」で `maxcyc` を指定しないため、
+    **AM1 で構造最適化してから電荷を付ける**（`grms_tol=0.0005`）。
+
+    **電荷はポーズ間で使い回す**（レビュー指摘 [P2]）。使い回さないと、同じ配位子の
+    AM1-BCC が採用ポーズの数だけ走る（旧 OpenFF 経路は Interchange のキャッシュが
+    効いていたが、GAFF2 経路は生成器ごとに `assign_partial_charges` を直接呼ぶ）。
+    実測でイマチニブ 1 回 104 秒なので、4 ポーズで 7 分が消える。
+
+    **鍵は写像付き SMILES にする。** 化学だけでなく**原子の並び**まで一致して初めて
+    電荷を移せる。Meeko の往復で並びが変わり得るので、並びが違えば鍵も違い、
+    そのときは計算し直す（速くならないだけで、間違えはしない）。付け方は
+    `openmmforcefields` と同じ呼び方（`use_conformers` を渡さない）にそろえてあるので、
+    生成器が自分で計算した場合と同じ電荷になる。副産物として、`use_conformers` を
+    渡さないときに内部で作られる配座がポーズごとに違っても、**1 つの run の中で
+    電荷が 1 組に決まる**。
     """
     from openff.toolkit import Molecule
 
-    return Molecule.from_rdkit(posed, allow_undefined_stereo=True)
+    molecule = Molecule.from_rdkit(posed, allow_undefined_stereo=True)
+    if charge_cache is None:
+        return molecule
+
+    key = molecule.to_smiles(mapped=True)
+    cached = charge_cache.get(key)
+    if cached is None:
+        molecule.assign_partial_charges(
+            partial_charge_method="am1bcc", normalize_partial_charges=True
+        )
+        charge_cache[key] = molecule.partial_charges
+    else:
+        molecule.partial_charges = cached
+    return molecule
 
 
 __all__ = [
