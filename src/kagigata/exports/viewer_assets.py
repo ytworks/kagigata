@@ -281,14 +281,20 @@ function draw() {
 function focusOn(point) {
   // **`center()` は原子の選択条件を取る**（座標ではない）。MD の平均座標に置いた
   // 球は原子ではないので座標を渡しても選択が空になり、**カメラが原点へ飛んだ**。
-  // そこでその座標に見えない原子を 1 つ置き、それを選んで寄る。
+  // そこでその座標に見えない原子を 1 つ置き、それを選んで中心にする。
+  //
+  // **モデルの番号は `addModel()` の戻り値から取る。** `getNumModels()` は
+  // 3Dmol 2.4.2 に無く、呼ぶと TypeError でカメラが動かない（レビュー指摘 [P2]）。
+  //
+  // **`center()` だけを呼ぶ。** `zoomTo()` と `zoom()` のアニメーションを同時に
+  // 始めると遠ざかる（同指摘）。倍率は変えず、中心だけを動かす。
   if (!viewer) { return; }
   var xyz = "1\\n\\nC " + point.x + " " + point.y + " " + point.z + "\\n";
-  viewer.addModel(xyz, "xyz");
-  var index = viewer.getNumModels() - 1;
-  viewer.setStyle({model: index}, {});  // 何も描かない（寄るためだけの原子）
-  viewer.zoomTo({model: index}, 300);
-  viewer.zoom(0.4, 300);
+  var model = viewer.addModel(xyz, "xyz");
+  if (!model || typeof model.getID !== "function") { return; }
+  var id = model.getID();
+  viewer.setStyle({model: id}, {});  // 何も描かない（中心にするためだけの原子）
+  viewer.center({model: id}, 300);
 }
 
 function resetView() {

@@ -49,7 +49,7 @@ from ..io.schema import CLAIMS, COORD_FRAME
 from ..io.vocabulary import PHARMACOPHORE_TYPES, TIERS
 from . import viewer_assets as assets
 from .colours import COLOURS, FALLBACK, colour_of, opacity_of
-from .lignetwork import residue_label, text_of
+from .ligand_atoms import normalise_pdb_chain, residue_label, text_of
 
 #: 成果物の名前。
 VIEWER_NAME = "pharmacophores.html"
@@ -126,9 +126,16 @@ def atom_serials_by_residue(pdb_text: str) -> tuple[dict[str, list[int]], int]:
             # hybrid-36 など桁あふれの綴り。番号で選べないので数えて報告する。
             unreadable += 1
             continue
-        # **鎖は解析と同じ規則で正規化する**（`residue_label` が `normalise_chain`
-        # を通すので、空欄はどちらの側でも `A` になる）。
-        label = residue_label(line[17:20].strip(), line[22:26].strip(), line[26:27], line[21:22])
+        # **PDB の鎖欄だけを解析と同じ規則で正規化する**（空欄 → `A`）。
+        # CSV 側では正規化しない — レビュー指摘 [P2]: `ASP113` が鎖 A と B の
+        # 両方にある参照構造に鎖欄が空の旧 CSV を渡すと、警告なしで鎖 A に
+        # 棒が付いた。CSV の空欄は「帰属が記録されていない」であって「鎖 A」ではない。
+        label = residue_label(
+            line[17:20].strip(),
+            line[22:26].strip(),
+            line[26:27],
+            normalise_pdb_chain(line[21:22]),
+        )
         serials.setdefault(label, []).append(serial)
     return serials, unreadable
 
@@ -188,6 +195,31 @@ def _point_of(index: int, row: dict[str, Any], label: str) -> dict[str, Any] | N
     }
 
 
+def _serials_for(
+    label: str, row: dict[str, Any], serials: dict[str, list[int]]
+) -> tuple[list[int], list[str]]:
+    """その残基の原子の通し番号。**鎖が決まらないときは空と候補の鎖を返す。**
+
+    レビュー指摘 [P2]: 鎖欄が空の旧 CSV を、`ASP113` が鎖 A と B の両方にある
+    参照構造に当てると、**警告なしで鎖 A に棒が付いた**（PDB の空欄を `A` に
+    する規則を CSV 側にも当てていた）。CSV の空欄は「帰属が記録されていない」
+    であって「鎖 A」ではない。
+
+    - 行に鎖があれば、そのラベルで引く（従来どおり）。
+    - 行に鎖が無ければ、鎖を外した綴りで候補を探す。**1 つなら使い、
+      複数なら使わずに候補を返す**（推測で片方に付けない）。
+    """
+    if label in serials:
+        return sorted(serials[label]), []
+    if text_of(row.get("protein_chain")):
+        return [], []
+    # 鎖の記録が無い行。鎖だけが違う候補を探す。
+    candidates = {key.rsplit(".", 1)[1]: key for key in serials if key.rsplit(".", 1)[0] == label}
+    if len(candidates) == 1:
+        return sorted(serials[next(iter(candidates.values()))]), []
+    return [], sorted(candidates)
+
+
 def _worst_verdict(rows: list[dict[str, Any]]) -> str:
     """最悪の `frame_verdict`。**1 件も無ければ `UNKNOWN`。**
 
@@ -224,7 +256,7 @@ def build_data(
     lignetwork: dict[str, Any] | None = None,
     analysis_version: str = "",
     ranking_version: str = "",
-    expected_sha256: str = "",
+    expected_sha256: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """ページに埋め込む JSON。**鍵は `viewer_assets.DATA_KEYS` と 1 対 1。**
 
@@ -232,14 +264,28 @@ def build_data(
     空なら「不明」と出す（レビュー指摘 [P2]: 現在の定数を書いていたので、
     解析版 18 の CSV から作ったページが「解析版 42」と自称した）。
 
-    `expected_sha256` は解析時に記録した参照 PDB のハッシュ。渡されたら
-    埋め込む前に照合する（レビュー指摘 [P1]）。
+    `expected_sha256` は解析時に記録した参照 PDB のハッシュ**の集合**（ポーズごと）。
+    1 つなら照合する（レビュー指摘 [P1]）。**2 つ以上なら矛盾しているので
+    照合できず、重ね合わせを止める**（レビュー指摘 [P2] 2 巡目: 矛盾する記録を
+    空として扱っていたので、どちらにも一致しない 3 つ目の PDB が GREEN で
+    埋め込まれた）。
     """
     notes: list[dict[str, Any]] = []
     reference = Path(reference_pdb)
     pdb_text = ""
-    actual_sha = sha256_of(reference) if reference.is_file() else ""
-    if not reference.is_file():
+    actual_sha = sha256_of(reference) if text_of(reference_pdb) and reference.is_file() else ""
+    if not text_of(reference_pdb):
+        # **そもそも記録が無い**（行が 0 の成果物など）。「見つからない」と
+        # 書くと存在しないパスを探したように読めるので、区別する。
+        notes.append(
+            {
+                "reason": "出力 CSV に参照 PDB が記録されていない"
+                "（行が 0 件の成果物など）。構造を埋め込んでいないので、"
+                "点とリガンドだけを描く",
+                "what": "",
+            }
+        )
+    elif not reference.is_file():
         # **無い参照は推測しない。** CSV の値は相対パスで、`report` を別の
         # 作業ディレクトリから叩くと外れる。点だけを描き、理由をページに出す。
         notes.append(
@@ -250,14 +296,26 @@ def build_data(
                 "what": str(reference),
             }
         )
-    elif expected_sha256 and actual_sha != expected_sha256:
+    elif len(expected_sha256) > 1:
+        # **記録が矛盾していたら照合できない**（レビュー指摘 [P2]）。
+        # 空として扱うと、どちらにも一致しない 3 つ目の PDB が GREEN で
+        # 埋め込まれた。照合できないなら重ねない。
+        notes.append(
+            {
+                "reason": "ポーズごとに記録された参照 PDB のハッシュが矛盾している。"
+                "どれが解析時の構造か決められないので、**重ね合わせを止めた**",
+                "what": sorted(value[:12] + "…" for value in expected_sha256),
+            }
+        )
+    elif expected_sha256 and actual_sha not in expected_sha256:
         # **差し替えられた構造に古い点を重ねない**（レビュー指摘 [P1]）。
         # 実測の壊れ方: 参照原子の X を 11 Å から 71 Å に動かすと、点は 11 Å の
         # ままで**ページは警告なしの GREEN** だった。重ね合わせを止める。
+        recorded = next(iter(expected_sha256))
         notes.append(
             {
                 "reason": f"参照 PDB {reference} の中身が解析時と違う"
-                f"（記録 {expected_sha256[:12]}… / 現在 {actual_sha[:12]}…）。"
+                f"（記録 {recorded[:12]}… / 現在 {actual_sha[:12]}…）。"
                 "点は解析時の構造から出ているので、**この PDB に重ねると数 Å ずれる**。"
                 "構造を埋め込んでいないので、点だけを描く",
                 "what": str(reference),
@@ -291,8 +349,17 @@ def build_data(
             continue
         points.append(point)
         if label not in residues:
-            found = sorted(serials.get(label, []))
+            found, ambiguous = _serials_for(label, row, serials)
             residues[label] = {"serials": found, "n_atoms": len(found)}
+            if ambiguous:
+                notes.append(
+                    {
+                        "reason": "出力 CSV に鎖の帰属が無く、参照 PDB の複数の鎖に"
+                        "同じ残基がある。**どの鎖か決められないので棒を出さない**"
+                        "（点は描く）",
+                        "what": f"{label} → 鎖 {ambiguous}",
+                    }
+                )
     if skipped:
         notes.append(
             {"reason": "座標の無い行（点を定義できなかった接触）", "what": f"{skipped} 行"}
@@ -337,9 +404,9 @@ def build_data(
         "claims": CLAIMS,
         "reference": {
             "text": pdb_text,
-            "source": str(reference),
+            "source": str(reference) if text_of(reference_pdb) else "",
             "sha256": actual_sha,
-            "expected_sha256": expected_sha256,
+            "expected_sha256": sorted(expected_sha256),
         },
         "ligands": ligands,
         "receptor_chains": _chains_of(rows, "protein_chain"),
@@ -436,7 +503,7 @@ def render_page(data: dict[str, Any], exports_dir: Path) -> str:
         "coord_frame": html.escape(data["coord_frame"]),
         "analysis_version": html.escape(str(data["analysis_version"])),
         "ranking_version": html.escape(str(data["ranking_version"])),
-        "reference_source": html.escape(data["reference"]["source"] or "（見つからない）"),
+        "reference_source": html.escape(data["reference"]["source"] or "（記録なし）"),
         "frame_verdict": html.escape(data["frame_verdict"]),
         "verdict_note": html.escape(data["verdict_note"]),
         "pose_options": pose_options,
@@ -468,7 +535,7 @@ def write_viewer_html(
     lignetwork: dict[str, Any] | None = None,
     analysis_version: str = "",
     ranking_version: str = "",
-    expected_sha256: str = "",
+    expected_sha256: frozenset[str] = frozenset(),
 ) -> tuple[Path, dict[str, Any]]:
     """自己完結の HTML を書く。返すのは `(パス, 記録)`。"""
     directory = Path(exports_dir)
@@ -499,7 +566,7 @@ def write_viewer_html(
         "reference": {
             "source": data["reference"]["source"],
             "sha256": data["reference"]["sha256"],
-            "expected_sha256": expected_sha256,
+            "expected_sha256": sorted(expected_sha256),
             "embedded": bool(data["reference"]["text"]),
         },
         "ligands_embedded": sorted(data["ligands"]),

@@ -16,23 +16,25 @@ from pathlib import Path
 from typing import Any
 
 from .. import jsonio
-from ..exports.lignetwork import write_lignetwork
+from ..exports.lignetwork import remove_stale, write_lignetwork
 from ..exports.viewer_html import write_viewer_html
 
 #: 2D 図のファイル名（結合モードごと）。
 LIGNETWORK_NAME = "lignetwork.{mode}.html"
 
 
-def recorded_reference_sha(row_dir: str | Path) -> str:
-    """解析時に記録した参照 PDB の SHA-256（`md/pose_*/pose.json`）。無ければ空。
+def recorded_reference_shas(row_dir: str | Path) -> frozenset[str]:
+    """解析時に記録した参照 PDB の SHA-256（`md/pose_*/pose.json`）。**全部返す。**
 
     レビュー指摘 [P1]: これを照合していなかったので、`report --viewer` で解析後に
     同じパスの PDB を差し替えると**古い点を新しい構造に重ねた**。実測の壊れ方 —
     参照原子の X を 11 Å から 71 Å へ動かしても、点は 11 Å のままで**ページは
     警告なしの GREEN** だった。
 
-    **ポーズ間で食い違ったら空を返す**（どれが正しいか決められないので、
-    照合しないほうがまし。ポーズは同じ入力 PDB から作るので、本番では一致する）。
+    **矛盾を畳まない**（レビュー指摘 [P2] 2 巡目）。1 巡目はポーズ間で食い違ったら
+    空を返していたが、空は「記録が無い」と同じ意味なので照合が外れ、**どちらにも
+    一致しない 3 つ目の PDB が GREEN で埋め込まれた**。矛盾は呼び出し側が
+    「照合できない」として扱えるよう、集合のまま渡す。
     """
     from ..files import read_json
 
@@ -45,7 +47,7 @@ def recorded_reference_sha(row_dir: str | Path) -> str:
         recorded = str(provenance.get("input_pdb_sha256") or "")
         if recorded:
             found.add(recorded)
-    return found.pop() if len(found) == 1 else ""
+    return frozenset(found)
 
 
 def discover_ligand_sdfs(row_dir: str | Path) -> dict[str, Path]:
@@ -80,7 +82,8 @@ def write_viewer_outputs(
     min_occupancy: float = 0.1,
     analysis_version: str = "",
     ranking_version: str = "",
-    expected_sha256: str = "",
+    expected_sha256: frozenset[str] = frozenset(),
+    frame_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """3D ビューアと 2D 図を書く。返すのは `outputs` に入れる記録。
 
@@ -93,19 +96,31 @@ def write_viewer_outputs(
 
     if lignetwork and ligand_sdfs:
         for mode, sdf in sorted(ligand_sdfs.items()):
+            target = exports / LIGNETWORK_NAME.format(mode=mode)
             mode_rows = rows_by_mode.get(mode) or []
             if not mode_rows:
-                written[mode] = {
+                # **古い図を残さない**（レビュー指摘 [P2]）。初回は `pose_0` に
+                # 接触があり、再出力時に CSV が `pose_1` だけになっても
+                # `lignetwork.pose_0.html` がそのまま開けた。
+                record = {
                     "path": "",
                     "note": f"{mode} の行が出力 CSV に無いので 2D 図を書いていない",
                 }
+                remove_stale(target, record, "この成果物にその行が無い")
+                written[mode] = record
                 continue
             try:
                 path, record = write_lignetwork(
-                    exports / LIGNETWORK_NAME.format(mode=mode),
+                    target,
                     mode_rows,
                     sdf,
                     min_occupancy=min_occupancy,
+                    # **原子ごとの占有率を記録から数えるために渡す**（レビュー指摘 [P1]）。
+                    frame_records=[
+                        item
+                        for item in (frame_records or [])
+                        if str(item.get("binding_mode_id") or "") in ("", mode)
+                    ],
                 )
             except (OSError, ValueError) as error:
                 # **落ちても成果物を道連れにしない。** 2D 図は副産物で、

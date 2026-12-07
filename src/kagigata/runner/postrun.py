@@ -119,11 +119,15 @@ def report(
         if pymol:
             path = write_pymol(row_output.exports_dir / PYMOL_NAME, rows, reference)
             entry["pymol"] = {"path": str(path), "reference_pdb": reference}
-        if (viewer or lignetwork) and rows:
+        # **行が 0 でもビューアは作る**（レビュー指摘 [P2]）。ヘッダだけの CSV と
+        # 2 ポーズの SDF を置くと `n_interactions=0` だけで HTML が出なかった。
+        # リガンド構造が残っている run ならポーズは見せられるし、復元できない
+        # 項目（参照・判定・版）は「不明」と出せばよい。
+        if viewer or lignetwork:
             from .rows import read_versions
             from .viewer import (
                 discover_ligand_sdfs,
-                recorded_reference_sha,
+                recorded_reference_shas,
                 rows_by_mode_of,
                 write_viewer_outputs,
             )
@@ -141,7 +145,7 @@ def report(
                     # **ポーズの仕様を読まない。** CSV だけで動ける経路にして
                     # あるので、系の記録が掃除されていても SDF を拾える。
                     ligand_sdfs=discover_ligand_sdfs(row_dir),
-                    source_mode=str(rows[0].get("source_mode", "")),
+                    source_mode=str(rows[0].get("source_mode", "")) if rows else "",
                     row_id=row_output.row_id,
                     viewer=viewer,
                     lignetwork=lignetwork,
@@ -149,7 +153,9 @@ def report(
                     analysis_version=versions.get("analysis_version", ""),
                     ranking_version=versions.get("ranking_version", ""),
                     # **解析時の参照 PDB と同じ中身かを照合する**（レビュー指摘 [P1]）。
-                    expected_sha256=recorded_reference_sha(row_dir),
+                    expected_sha256=recorded_reference_shas(row_dir),
+                    # **原子ごとの占有率はフレーム記録から数える**（レビュー指摘 [P1]）。
+                    frame_records=_frame_records_of(row_output.exports_dir),
                 )
             )
         written.append(entry)

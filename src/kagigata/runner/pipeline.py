@@ -418,9 +418,14 @@ def analyse_and_export(
         analysis_version=str(ANALYSIS_VERSION),
         ranking_version=str(RANKING_VERSION),
         # 解析時の参照 PDB の sha。`report` でページを作り直すときの照合に使う。
-        expected_sha256=str((poses[0].provenance or {}).get("input_pdb_sha256") or "")
-        if poses
-        else "",
+        # **ポーズごとに集める**（矛盾していたら照合できないので、畳まない）。
+        expected_sha256=frozenset(
+            sha
+            for pose in poses
+            if (sha := str((pose.provenance or {}).get("input_pdb_sha256") or ""))
+        ),
+        # 原子ごとの占有率をフレーム記録から数える。
+        frame_records=frame_records,
     )
     # **調製で構造に手を入れたことを provenance に出す。** 記録は系と一緒に
     # （`system/system.json`）残っているが、利用者が読むのは行の

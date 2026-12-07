@@ -723,50 +723,122 @@ def test_the_javascript_is_syntactically_balanced(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # レビュー指摘（PR #4）の退行テスト
 # --------------------------------------------------------------------------
-def test_each_atom_group_keeps_its_own_occupancy(ligand_sdf: Path) -> None:
-    """**[P1] 原子ごとの辺に群の占有率を付けない。**
+def _frames(
+    group: dict[str, Any], hits: dict[str, list[int]], n_frames: int
+) -> list[dict[str, Any]]:
+    """`io/frames.frame_rows` と同じ形のフレーム記録。
 
-    レビューの再現条件: 同じ Asp に 2 つの酸素が 12 フレーム中 6 回ずつ交互に
-    接触する。CSV は `point_atoms` が別々の 2 行を出し、どちらも
-    `subsite_occupancy=0.5`、`occupancy` は群の 1.0 である。接触原子
-    （`ligand_atom_names`）は**両方の行で同じ**なので、それを渡すと 2 行が 1 本に
-    潰れて**占有率 100% の辺**になった。
+    `hits` は `{定義原子のラベル: 成立したフレーム}`。**成立しなかったフレームも
+    書く**（本番と同じ。分母はこの記録だけで決まる）。
+    """
+    records: list[dict[str, Any]] = []
+    for frame in range(n_frames):
+        present = [atoms for atoms, frames in hits.items() if frame in frames]
+        if not present:
+            records.append(
+                {**group, "run_id": "rep0", "frame": frame, "present": False, "point_atoms": ""}
+            )
+            continue
+        for atoms in present:
+            records.append(
+                {**group, "run_id": "rep0", "frame": frame, "present": True, "point_atoms": atoms}
+            )
+    return records
+
+
+#: フレーム記録と出力 CSV の行を突き合わせる鍵（本番と同じ列）。
+_GROUP = {
+    "binding_mode_id": "pose_0",
+    "protein_chain": "A",
+    "protein_resseq": 189,
+    "protein_icode": "",
+    "protein_resname": "ASP",
+    "interaction_type": "Cationic",
+    "ligand_feature_id": "n0",
+}
+
+
+def _two_subsite_rows() -> list[dict[str, Any]]:
+    """同じ残基に 2 つの原子が接触する 2 行（接触原子は共通）。"""
+    shared = "N1;N3"
+    return [
+        _row(
+            interaction_id=f"s{index}",
+            protein_chain="A",
+            protein_resseq=189,
+            protein_resname="ASP",
+            interaction_type="Cationic",
+            pharmacophore_type="PosIonizable",
+            ligand_feature_id="n0",
+            ligand_atom_names=shared,
+            point_atoms=atoms,
+            occupancy=1.0,
+            subsite_occupancy=0.5,
+            n_subsites=2,
+            subsite_index=index,
+        )
+        for index, atoms in enumerate(("N1", "N3"))
+    ]
+
+
+def test_alternating_contacts_each_get_half(ligand_sdf: Path) -> None:
+    """**[P1] 交互に接触する 2 原子は各 50%。**
+
+    レビューの再現条件 1: 12 フレーム中 6 回ずつ交互。
     """
     pytest.importorskip("prolif")
     from kagigata.exports.lignetwork import read_ligand, records_for
 
-    molecule = read_ligand(ligand_sdf)
-    # ベンザミジンの N1 と N3 を「交互に接触する 2 つの原子」に見立てる。
-    shared = "N1;N3"
-    rows = [
-        _row(
-            interaction_id="s0",
-            interaction_type="Cationic",
-            pharmacophore_type="PosIonizable",
-            ligand_atom_names=shared,
-            point_atoms="N1",
-            occupancy=1.0,
-            subsite_occupancy=0.5,
-            n_subsites=2,
-            subsite_index=0,
-        ),
-        _row(
-            interaction_id="s1",
-            interaction_type="Cationic",
-            pharmacophore_type="PosIonizable",
-            ligand_atom_names=shared,
-            point_atoms="N3",
-            occupancy=1.0,
-            subsite_occupancy=0.5,
-            n_subsites=2,
-            subsite_index=1,
-        ),
-    ]
-    drawn = records_for(rows, molecule)
+    records = _frames(_GROUP, {"N1": list(range(0, 6)), "N3": list(range(6, 12))}, 12)
+    drawn = records_for(_two_subsite_rows(), read_ligand(ligand_sdf), frame_records=records)
 
     assert len(drawn.edges) == 2, "2 つの原子が 1 本の辺に潰れている"
-    assert {edge["atoms"] for edge in drawn.edges} == {(0,), (2,)}
-    assert [edge["weight"] for edge in drawn.edges] == [0.5, 0.5], "群の占有率が乗っている"
+    assert [edge["weight"] for edge in drawn.edges] == [pytest.approx(0.5)] * 2
+    assert drawn.estimated_occupancy is False, "記録から数えたのに推定と言っている"
+
+
+def test_simultaneous_contacts_each_get_full(ligand_sdf: Path) -> None:
+    """**[P1] 同時に接触する 2 原子は各 100%。**
+
+    レビューの再現条件 2（1 巡目の修正が落としたほう）: 両方が 12/12 フレームで
+    **同時に**接触する。`subsite_occupancy` は観測点数の割合なので、掛けると
+    どちらも 50% になった。**フレームを原子ごとに重複除去して数える**のが正しい。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    both = list(range(12))
+    records = _frames(_GROUP, {"N1": both, "N3": both}, 12)
+    drawn = records_for(_two_subsite_rows(), read_ligand(ligand_sdf), frame_records=records)
+
+    assert len(drawn.edges) == 2
+    assert [edge["weight"] for edge in drawn.edges] == [pytest.approx(1.0)] * 2, (
+        "同時成立なのに占有率が半分になっている"
+    )
+
+
+def test_without_frame_records_the_occupancy_is_marked_as_an_estimate(
+    ligand_sdf: Path,
+) -> None:
+    """**記録が無ければ原子ごとに分けられない。** 推定であることを図に出す。"""
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    drawn = records_for(_two_subsite_rows(), read_ligand(ligand_sdf))
+    assert drawn.estimated_occupancy is True
+    assert all(edge["weight"] == pytest.approx(1.0) for edge in drawn.edges)
+
+
+def test_the_estimate_is_visible_in_the_figure_record(tmp_path: Path, ligand_sdf: Path) -> None:
+    """推定だったことが HTML を書いた記録に出る（図を見る人に届く）。"""
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import write_lignetwork
+
+    _path, payload = write_lignetwork(
+        tmp_path / "lignetwork.pose_0.html", _two_subsite_rows(), ligand_sdf
+    )
+    assert payload["estimated_occupancy"] is True
+    assert "推定値" in payload["note"]
 
 
 def test_a_single_subsite_row_keeps_the_group_occupancy(ligand_sdf: Path) -> None:
@@ -778,6 +850,7 @@ def test_a_single_subsite_row_keeps_the_group_occupancy(ligand_sdf: Path) -> Non
         [_row(occupancy=0.8, subsite_occupancy=1.0, n_subsites=1)], read_ligand(ligand_sdf)
     )
     assert drawn.edges[0]["weight"] == pytest.approx(0.8)
+    assert drawn.estimated_occupancy is True, "記録が無いので推定である"
 
 
 def test_the_halogen_is_the_drawn_atom_for_a_halogen_bond(tmp_path: Path) -> None:
@@ -955,7 +1028,9 @@ def test_a_swapped_reference_pdb_is_refused_not_overlaid(tmp_path: Path) -> None
         _PDB_WITH_ICODES.replace("0.000   0.000   0.000", "71.000   0.000   0.000"),
         encoding="utf-8",
     )
-    page, record = _write_page(tmp_path, [_row(x=1.0, y=2.0, z=3.0)], expected_sha256=recorded)
+    page, record = _write_page(
+        tmp_path, [_row(x=1.0, y=2.0, z=3.0)], expected_sha256=frozenset({recorded})
+    )
 
     assert record["reference"]["embedded"] is False, "差し替えられた構造を重ねている"
     assert any("解析時と違う" in note["reason"] for note in record["notes"])
@@ -970,7 +1045,9 @@ def test_a_matching_reference_is_still_embedded(tmp_path: Path) -> None:
     reference.write_text(_PDB_WITH_ICODES, encoding="utf-8")
     recorded = __import__("kagigata.files", fromlist=["sha256_of"]).sha256_of(reference)
 
-    _page, record = _write_page(tmp_path, [_row(x=1.0, y=2.0, z=3.0)], expected_sha256=recorded)
+    _page, record = _write_page(
+        tmp_path, [_row(x=1.0, y=2.0, z=3.0)], expected_sha256=frozenset({recorded})
+    )
     assert record["reference"]["embedded"] is True
     assert not any("解析時と違う" in note["reason"] for note in record["notes"])
 
@@ -1158,3 +1235,183 @@ def test_a_group_definition_does_not_replace_the_contact_atoms(ligand_sdf: Path)
 
     assert len(drawn.edges) == 2, "同じ環に触った 2 行が 1 本に潰れている"
     assert {edge["atoms"] for edge in drawn.edges} == {(5, 7), (4, 8)}
+
+
+def test_a_fluorine_acceptor_is_not_dropped(tmp_path: Path) -> None:
+    """**[P2] prolif が検出した受容原子を描画側で落とさないこと。**
+
+    レビューの再現条件: prolif 2.2.3 はフルオロメタンの F を `HBAcceptor` として
+    検出する（SMARTS に `[$([F&$(F-[#6])&!$(F-[#6][F,Cl,Br,I])])]` がある）。
+    こちらが「受容原子は N/O/S/Se」という**手書きの元素一覧**を持っていたので
+    辺が 0 本になった。元素を列挙せず prolif のパターンに聞く。
+    """
+    pytest.importorskip("prolif")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CF"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=1) == 0
+    path = tmp_path / "fluoromethane.sdf"
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+
+    ligand = read_ligand(path)
+    fluorine = next(
+        i for i in range(ligand.GetNumAtoms()) if ligand.GetAtomWithIdx(i).GetSymbol() == "F"
+    )
+    drawn = records_for(
+        [_row(interaction_type="HBAcceptor", ligand_atom_names="F2", point_atoms="F2")], ligand
+    )
+    assert drawn.edges, "prolif が検出した F の辺が落ちている"
+    assert drawn.edges[0]["atoms"][0] == fluorine
+
+
+def test_the_halogen_survives_a_carbon_only_definition(tmp_path: Path) -> None:
+    """**[P2] 定義原子が炭素でもハロゲン結合が消えないこと。**
+
+    レビューの再現条件 2 巡目: C–Br の `XBDonor` は `ligand_atom_names=Br2;C1` に
+    対して `point_atoms=C1`。「単原子の定義を優先」にしたので C1 だけが残り、
+    **占有率 100% の辺が「鍵になる原子が無い」で除外された**。接触原子を残す。
+    """
+    pytest.importorskip("prolif")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("BrC"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=1) == 0
+    path = tmp_path / "halide.sdf"
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+
+    ligand = read_ligand(path)
+    bromine = next(
+        i for i in range(ligand.GetNumAtoms()) if ligand.GetAtomWithIdx(i).GetSymbol() == "Br"
+    )
+    drawn = records_for(
+        [_row(interaction_type="XBDonor", ligand_atom_names="BR1;C2", point_atoms="C2")], ligand
+    )
+    assert drawn.edges, "ハロゲン結合の辺が落ちている"
+    # prolif は XBDonor で `atoms[1]` を描く。そこがハロゲンでなければならない。
+    assert drawn.edges[0]["atoms"][1] == bromine
+
+
+def test_the_recorded_donor_hydrogen_is_kept(ligand_sdf: Path) -> None:
+    """**[P2] CSV に記録された水素を別の水素に置き換えないこと。**
+
+    レビューの再現条件: CSV の H7 を落としたあと、最初の隣接水素 H6 に辺が付いた。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = read_ligand(ligand_sdf)
+    # ベンザミジンの N1（番号 0）には H10 と H11 が付く。CSV が H11 を記録した
+    # なら H11 が描かれなければならない。
+    drawn = records_for(
+        [_row(interaction_type="HBDonor", ligand_atom_names="H11;N1", point_atoms="N1")],
+        molecule,
+    )
+    atoms = drawn.edges[0]["atoms"]
+    assert molecule.GetAtomWithIdx(atoms[1]).GetAtomicNum() == 1
+    assert atoms[1] == 10, "記録された H11（番号 10）ではない水素が描かれている"
+
+
+def test_conflicting_recorded_hashes_stop_the_overlay(tmp_path: Path) -> None:
+    """**[P2] 記録が矛盾していたら重ね合わせを止めること。**
+
+    レビューの再現条件: 同じ run の 2 ポーズに異なる SHA-256 を記録すると、
+    どちらにも一致しない 3 つ目の PDB が `GREEN` で埋め込まれた（矛盾を
+    「記録が無い」と同じ空集合に畳んでいたため）。
+    """
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    _page, record = _write_page(
+        tmp_path,
+        [_row(x=1.0, y=2.0, z=3.0)],
+        expected_sha256=frozenset({"a" * 64, "b" * 64}),
+    )
+    assert record["reference"]["embedded"] is False, "矛盾した記録のまま重ねている"
+    assert any("矛盾" in note["reason"] for note in record["notes"])
+
+
+def test_a_blank_csv_chain_is_not_attached_to_an_ambiguous_residue(tmp_path: Path) -> None:
+    """**[P2] 鎖の記録が無い行を、同じ残基が複数の鎖にあるとき当てないこと。**
+
+    レビューの再現条件: `ASP113` が鎖 A と B の両方にある参照構造に、鎖欄が空の
+    旧 CSV を渡すと**警告なしで鎖 A に棒が付いた**。PDB の空欄に `A` を当てる
+    規則を CSV 側にも当てていた。CSV の空欄は「帰属が記録されていない」である。
+    """
+    (tmp_path / "reference.pdb").write_text(
+        "ATOM      1  N   ASP A 113      0.000   0.000   0.000  1.00  0.00           N\n"
+        "ATOM      2  N   ASP B 113     10.000   0.000   0.000  1.00  0.00           N\nEND\n",
+        encoding="utf-8",
+    )
+    page, record = _write_page(
+        tmp_path,
+        [_row(protein_chain="", protein_resname="ASP", protein_resseq=113, x=1.0, y=2.0, z=3.0)],
+    )
+    residues = _embedded_data(page)["residues"]
+    assert residues["ASP113"]["serials"] == [], "どちらの鎖か決めずに棒を付けている"
+    assert any("決められない" in note["reason"] for note in record["notes"])
+
+
+def test_a_blank_csv_chain_resolves_when_there_is_only_one(tmp_path: Path) -> None:
+    """候補が 1 つなら使う（曖昧でないので推測ではない）。"""
+    (tmp_path / "reference.pdb").write_text(
+        "ATOM      1  N   ASP A 113      0.000   0.000   0.000  1.00  0.00           N\nEND\n",
+        encoding="utf-8",
+    )
+    page, _record = _write_page(
+        tmp_path,
+        [_row(protein_chain="", protein_resname="ASP", protein_resseq=113, x=1.0, y=2.0, z=3.0)],
+    )
+    assert _embedded_data(page)["residues"]["ASP113"]["serials"] == [1]
+
+
+def test_the_camera_uses_the_model_handle_not_a_count(tmp_path: Path) -> None:
+    """**[P2] `getNumModels()` を呼ばないこと。**
+
+    3Dmol 2.4.2 にあの関数は無く（手元の 3Dmol の配布物でも 0 件）、呼ぶと
+    `TypeError` でカメラが動かなかった。`addModel()` の戻り値の `getID()` を使う。
+    併せて `zoomTo()` と `zoom()` を同時にアニメーションさせない（遠ざかる）。
+    """
+    # 呼び出しの形で見る（説明の文には名前が出る）。
+    assert "viewer.getNumModels" not in viewer_assets.JS
+    assert "model.getID()" in viewer_assets.JS
+    assert "viewer.center({model: id}, 300)" in viewer_assets.JS
+    # 中心だけを動かす（倍率はいじらない）。
+    assert "viewer.zoom(" not in viewer_assets.JS
+
+
+def test_a_csv_with_no_rows_still_gets_a_page(tmp_path: Path, ligand_sdf: Path) -> None:
+    """**[P2] 行が 0 件でもビューアを作ること。**
+
+    レビューの再現条件: ヘッダだけの CSV と 2 ポーズの SDF を置いて
+    `report --viewer` を実行すると、`n_interactions=0` だけで HTML が出なかった。
+    リガンド構造が残っている run ならポーズは見せられる。復元できない項目
+    （参照・判定）は「不明」と出す。
+    """
+    page, record = _write_page(
+        tmp_path,
+        [],
+        reference_pdb="",
+        source_mode="small-molecule",
+        ligand_sdfs={"pose_0": ligand_sdf, "pose_1": ligand_sdf},
+    )
+
+    assert page.is_file()
+    assert record["n_points"] == 0
+    assert record["poses"] == ["pose_0", "pose_1"]
+    assert record["frame_verdict"] == "UNKNOWN"
+    assert record["ligands_embedded"] == ["pose_0", "pose_1"]
+    # **「見つからない」と書かない**（探したわけではない）。
+    assert any("記録されていない" in note["reason"] for note in record["notes"])
+    assert "記録なし" in page.read_text(encoding="utf-8")
