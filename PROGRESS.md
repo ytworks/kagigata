@@ -77,6 +77,33 @@ cuPotential（NVIDIA 独自バイナリ）の再配布という論点も消え�
 （`docs/LICENSING.md`）。代わりに**ビルドが通ること自体が検査対象**になるので、
 CI の `image` ジョブ（`WITH_CUPOTENTIAL=0`）がその番をする。
 
+### 既定を gaff2 にしたレビュー 5 件を直した（2026-12-07）
+
+**本番経路を 1 本通した。** `examples/trypsin`（3PTB + ベンザミジン、2 ns × 3 レプリカ
+× 4 ポーズ）で、4 ポーズすべてが `provenance.ligand_forcefield = gaff2` で調製され、
+MD も 12 ジョブ中 10 本まで進んだ（残りは手で止めた）。**新しい既定は本番経路を通る。**
+完走と陽性対照（S1 Asp189 の塩橋）の確認はまだ。
+
+| # | 指摘 | 実測（修正前） |
+|---|---|---|
+| P2 | 力場の初期化失敗が `unexpected` になる | 生成器の初期化は `_solvate_or_name_the_failure` の**外**。素の例外が `pipeline` の `except Exception` に落ち、設定を直せば済むのに「`--debug` で報告」を促す |
+| P2 | 同じ配位子の AM1-BCC がポーズ数だけ走る | `prepare_poses` はポーズごとに分子と生成器を作る。旧 OpenFF 経路は Interchange のキャッシュが効いていた。イマチニブ 1 回 104 秒 → 4 ポーズで 7 分 |
+| P2 | 電荷のテストが Gasteiger でも通る | 水素付きエタノールの Gasteiger は合計 **7.98e-17**・最大 **0.3967** で、「合計 0」と「非ゼロ」の両方を満たす。しかも生成器は入力に非ゼロ電荷があれば AM1-BCC を省く |
+| P3 | 調製のたびに一時ファイルが残る | `molecule.sdf` / `molecule.gaff.mol2` / `molecule.frcmod` が `mkdtemp()` のディレクトリに残る（内側の `TemporaryDirectory` は別のディレクトリを掃除している）。実測で確認 |
+| P3 | `maxcyc=0` の単点という根拠が実装と違う | `antechamber -c bcc` が書く `sqm.in` は「Run semi-empirical minimization」＋ `grms_tol=0.0005` で、**`maxcyc` の指定が無い**（= sqm の既定で構造最適化）。OpenFF 0.19.0 は `-ek` を渡さない |
+
+**電荷の共有は物理を動かさない。** 事前に `assign_partial_charges` を
+`openmmforcefields` と同じ呼び方（`use_conformers` を渡さない）で呼ぶと、生成器は
+`_molecule_has_user_charges` でそれを採用して AM1-BCC を省く。実測で**最大差
+0.000e+00**（ビット一致）。鍵は**写像付き SMILES**にしてあるので、化学だけでなく
+原子の並びまで一致して初めて移す（Meeko の往復で並びが変わり得る）。副産物として、
+`use_conformers` を渡さないときに内部で作られる配座がポーズごとに違っても、
+**1 つの run の中で電荷が 1 組に決まる**。
+
+**電荷は原子別の実測値で検査するようにした。** AM1-BCC と Gasteiger はエタノールで
+原子ごとに最大 **0.2031** 違うので、許容差 1e-3 で照合すればドッキング電荷の混入を
+分離できる。
+
 ### 配位子の力場の既定を gaff2 にした（2026-12-07）
 
 | 設定 | 旧 | 新 | 理由 |
@@ -1520,9 +1547,14 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
   `use_conformers` を渡さずに `assign_partial_charges` を呼び、そのあと
   `generate_conformers(n_conformers=1)` で**こちらが入れたポーズの配座を上書きする**。
   `_openff_molecule` の「ポーズの配座を入れて渡す」は実行されていない意図だった
-  （docstring は実測に直した）。ポーズの配座で付けるべきかは**未決** — `sqm` は
-  `maxcyc=0` の単点なので、歪んだポーズは歪んだ電荷になり、良くなる保証がない。
-  変えると物理が動くので、文書を直す作業とは分けてある。
+  （docstring は実測に直した）。ポーズの配座で付けるべきかは**未決**。
+  **「`sqm` は単点だから配座を変えても無駄」という理由付けは誤りだった**
+  （レビュー指摘 [P3]）。`antechamber -c bcc` が書く `sqm.in` は実測で
+  「Run semi-empirical minimization」と `grms_tol=0.0005` を持ち、**`maxcyc` を
+  指定しない**ので sqm の既定（構造最適化あり）で走る。OpenFF Toolkit 0.19.0 は
+  `-ek` を渡さないので入力を変えていない。つまり投入配座は**最適化の出発点**で
+  あって電荷を決める構造ではない。渡せば結果は変わり得るが、良くなるとは限らない
+  （出発点が違えば別の極小に落ちる）。変えると物理が動くので、別の判断にしてある。
 - **`doctor` が `antechamber` / `sqm` / `parmchk2` を検査していない。** 配位子の電荷
   付与がこの 3 つに依存しているのに、`check_executables` が見るのは `vina` /
   `nvidia-smi` / `obabel` だけで、しかも `ok=True` 固定。失敗は `addSolvent` の中から
