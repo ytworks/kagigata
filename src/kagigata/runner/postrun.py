@@ -120,8 +120,18 @@ def report(
             path = write_pymol(row_output.exports_dir / PYMOL_NAME, rows, reference)
             entry["pymol"] = {"path": str(path), "reference_pdb": reference}
         if (viewer or lignetwork) and rows:
-            from .viewer import discover_ligand_sdfs, rows_by_mode_of, write_viewer_outputs
+            from .rows import read_versions
+            from .viewer import (
+                discover_ligand_sdfs,
+                recorded_reference_sha,
+                rows_by_mode_of,
+                write_viewer_outputs,
+            )
 
+            # **版は成果物のヘッダから引き継ぐ。** 現在の定数を書くと、古い CSV
+            # から作ったページが新しい版を自称する（レビュー指摘 [P2]）。
+            versions = read_versions(row_output.csv_path)
+            row_dir = row_output.exports_dir.parent
             entry.update(
                 write_viewer_outputs(
                     row_output.exports_dir,
@@ -130,12 +140,16 @@ def report(
                     reference_pdb=reference,
                     # **ポーズの仕様を読まない。** CSV だけで動ける経路にして
                     # あるので、系の記録が掃除されていても SDF を拾える。
-                    ligand_sdfs=discover_ligand_sdfs(row_output.exports_dir.parent),
+                    ligand_sdfs=discover_ligand_sdfs(row_dir),
                     source_mode=str(rows[0].get("source_mode", "")),
                     row_id=row_output.row_id,
                     viewer=viewer,
                     lignetwork=lignetwork,
                     min_occupancy=min_occupancy,
+                    analysis_version=versions.get("analysis_version", ""),
+                    ranking_version=versions.get("ranking_version", ""),
+                    # **解析時の参照 PDB と同じ中身かを照合する**（レビュー指摘 [P1]）。
+                    expected_sha256=recorded_reference_sha(row_dir),
                 )
             )
         written.append(entry)

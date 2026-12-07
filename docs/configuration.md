@@ -210,4 +210,4 @@ seed: 0
 | `pymol_script` | true | 行数あたりの QC 価値が最も高い出力。座標系の取り違えを 10 秒で目視判定できる |
 | `viewer_html` | true | 自己完結の 3D ビューア（1 枚の HTML）。**低分子のリガンドが映る唯一の出力** — 入力 PDB に低分子は存在しないので、PyMOL スクリプトには受容体しか出ない。構造も点も埋め込むので**ブラウザで開くだけ**（成果物を移しても動く）。3Dmol.js だけは表示時に CDN から読む |
 | `lignetwork` | true | 低分子の 2D 相互作用図。**辺の太さが占有率**。PPI では出ない（LigNetwork はリガンドの分子を要求する）。**画像ではなく HTML** で、PNG はノートブックの `save_png()` セルからしか出ない（ProLIF のあの関数はブラウザにダウンロードさせる JavaScript で、CLI からは使えない） |
-| `lignetwork_min_occupancy` | 0.1 | `n_runs_observed` の観測判定と同じ値で、「その run で見えた」と言える下限。下げると一過性の接触で図が埋まる。落とした行の数と理由は `viewer/viewer.json` に残る |
+| `lignetwork_min_occupancy` | 0.1 | `n_runs_observed` の観測判定と同じ値で、「その run で見えた」と言える下限。下げると一過性の接触で図が埋まる。落とした行の数と理由は `report` の JSON 出力の `rows[].lignetwork[<ポーズ>].dropped` に残る。**閾値を上げて辺が 0 本になったら前回の図は消す**（古い条件の答えを `exports/` に残さない） |

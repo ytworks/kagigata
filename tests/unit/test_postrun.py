@@ -2019,23 +2019,32 @@ def test_report_finds_the_ligand_sdf_without_the_pose_spec(tmp_path: Path) -> No
     assert found["pose_0"].name == "ligand.sdf"
 
 
-def test_a_row_without_a_chain_is_not_guessed_onto_one(tmp_path: Path) -> None:
-    """**鎖の無い行を参照 PDB の鎖つき残基に当てない。**
+def test_a_blank_chain_uses_the_same_rule_as_the_analysis(tmp_path: Path) -> None:
+    """**空の鎖 ID は解析と同じ規則で `A` にする。**
 
-    当てると `LEU57` がどの鎖の 57 番かを勝手に決めることになる。同定の
-    曖昧さを推測で埋めないのがこのリポジトリの規約なので、「参照に無い残基」
-    として名指しで記録する（点は描ける。棒が出ないだけ）。
+    レビュー指摘 [P2]: `frame/inputframe.atom_identities_of_pdb` は
+    `line[21:22].strip() or "A"` で空欄を `A` にする。ビューア側が生の桁を使って
+    いたので、鎖欄が空の単鎖 PDB では**解析側が `ASP113.A`、ビューアが `ASP113`**
+    になり、同じファイルを渡したのに「参照 PDB に無い残基」として棒が出なかった。
+
+    **これは推測ではなく、解析が既に採っている規則の共有である。**（以前この
+    テストは「鎖の無い行を当てない」と書いていたが、当てないことで食い違いが
+    起きていた。規則を 1 つにするほうが正しい。）
     """
     from kagigata.runner.postrun import report
 
     reference = tmp_path / "reference.pdb"
+    # **22 桁目（鎖）を空にする。** これがレビューの再現条件（単鎖 PDB）。
     reference.write_text(
-        "ATOM      1  N   LEU A  57      0.000   0.000   0.000  1.00  0.00           N\nEND\n",
+        "ATOM      1  N   LEU    57      0.000   0.000   0.000  1.00  0.00           N\nEND\n",
         encoding="utf-8",
     )
+    assert reference.read_text(encoding="utf-8").splitlines()[0][21] == " "
     rows = [
         _row(
             ID="r1",
+            # 解析はここに `A` を入れる（空欄を `A` に正規化しているので）。
+            protein_chain="A",
             protein_resseq="57",
             protein_resname="LEU",
             reference_pdb=str(reference),
@@ -2047,5 +2056,6 @@ def test_a_row_without_a_chain_is_not_guessed_onto_one(tmp_path: Path) -> None:
     run_dir = _run_dir(tmp_path, rows, with_frames=False)
 
     entry = report(run_dir, viewer=True)["rows"][0]
-    assert entry["viewer"]["residues_not_in_reference"] == ["LEU57"]
-    assert any("参照 PDB に無い残基" in note["reason"] for note in entry["viewer"]["notes"])
+    # 鎖欄が空の PDB も、行の `A` と同じ `LEU57.A` に揃う（棒が出る）。
+    assert entry["viewer"]["residues_not_in_reference"] == []
+    assert entry["viewer"]["n_residues"] == 1

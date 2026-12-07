@@ -31,7 +31,9 @@ DATA_KEYS: Final[tuple[str, ...]] = (
     "source_mode",
     "coord_frame",
     "analysis_version",
+    "ranking_version",
     "frame_verdict",
+    "local_frame_rmsd",
     "verdict_note",
     "claims",
     "reference",
@@ -244,13 +246,21 @@ function draw() {
       opacity: point.localized ? opacity : Math.min(opacity, 0.25)
     }));
     if (point.direction) {
-      shapes.push(viewer.addArrow({
-        start: {x: point.x, y: point.y, z: point.z},
-        end: {x: point.x + 2 * point.direction[0],
-              y: point.y + 2 * point.direction[1],
-              z: point.z + 2 * point.direction[2]},
-        radius: 0.08, color: colour
-      }));
+      // **軸（環の法線）は両側に出す。** `dir_kind=axial` は正負が等価な軸で、
+      // 固有ベクトルの符号は物理的な向きを表さない。片側だけに矢印を出すと、
+      // 環の一方の面が選ばれたように見える。`polar` は片向きで正しい。
+      var signs = point.dir_kind === "axial" ? [1, -1] : [1];
+      for (var s = 0; s < signs.length; s++) {
+        shapes.push(viewer.addArrow({
+          start: {x: point.x, y: point.y, z: point.z},
+          end: {x: point.x + signs[s] * 2 * point.direction[0],
+                y: point.y + signs[s] * 2 * point.direction[1],
+                z: point.z + signs[s] * 2 * point.direction[2]},
+          radius: 0.08, color: colour,
+          // 軸は先端を細くしない（向きを主張しないため）。
+          mid: point.dir_kind === "axial" ? 1.0 : 0.75
+        }));
+      }
     }
     if (withLabels || chosen) {
       viewer.addLabel(point.label, {
@@ -260,14 +270,25 @@ function draw() {
       });
     }
   }
+  if (selectedId !== null) {
+    for (var f = 0; f < points.length; f++) {
+      if (points[f].id === selectedId) { focusOn(points[f]); break; }
+    }
+  }
   viewer.render();
 }
 
-function zoomTo(point) {
+function focusOn(point) {
+  // **`center()` は原子の選択条件を取る**（座標ではない）。MD の平均座標に置いた
+  // 球は原子ではないので座標を渡しても選択が空になり、**カメラが原点へ飛んだ**。
+  // そこでその座標に見えない原子を 1 つ置き、それを選んで寄る。
   if (!viewer) { return; }
-  viewer.zoomTo({}, 0);
-  viewer.center({x: point.x, y: point.y, z: point.z}, 300);
-  viewer.zoom(2.2, 300);
+  var xyz = "1\\n\\nC " + point.x + " " + point.y + " " + point.z + "\\n";
+  viewer.addModel(xyz, "xyz");
+  var index = viewer.getNumModels() - 1;
+  viewer.setStyle({model: index}, {});  // 何も描かない（寄るためだけの原子）
+  viewer.zoomTo({model: index}, 300);
+  viewer.zoom(0.4, 300);
 }
 
 function resetView() {
@@ -308,33 +329,48 @@ function renderTable(points) {
     if (left === right) { return a.rank - b.rank; }
     return (left < right ? -1 : 1) * (sortAsc ? 1 : -1);
   });
-  var head = "<tr>";
-  for (var c = 0; c < COLUMNS.length; c++) {
-    var mark = COLUMNS[c].key === sortKey ? (sortAsc ? " \\u25b2" : " \\u25bc") : "";
-    head += '<th data-sort="' + COLUMNS[c].key + '">' + COLUMNS[c].title + mark + "</th>";
-  }
-  head += "</tr>";
+  // **セルの中身は textContent で入れる。** 保存済み CSV の文字列
+  // （`ligand_atom_names` や残基名）を連結して innerHTML に渡すと、そこに
+  // 含まれる HTML が**共有先でページを開いたときにマークアップとして解釈される**。
+  // 色見本は要素として別に作る。
+  var thead = byId("thead");
+  var tbody = byId("tbody");
+  thead.textContent = "";
+  tbody.textContent = "";
 
-  var body = "";
+  var headRow = document.createElement("tr");
+  for (var c = 0; c < COLUMNS.length; c++) {
+    var th = document.createElement("th");
+    th.setAttribute("data-sort", COLUMNS[c].key);
+    var mark = COLUMNS[c].key === sortKey ? (sortAsc ? " \\u25b2" : " \\u25bc") : "";
+    th.textContent = COLUMNS[c].title + mark;
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+
   for (var i = 0; i < sorted.length; i++) {
     var point = sorted[i];
-    body += '<tr data-id="' + point.id + '"' +
-      (selectedId === point.id ? ' class="on"' : "") + ">";
+    var tr = document.createElement("tr");
+    tr.setAttribute("data-id", String(point.id));
+    if (selectedId === point.id) { tr.className = "on"; }
     for (var j = 0; j < COLUMNS.length; j++) {
       var column = COLUMNS[j];
       var value = point[column.key];
       var text = column.digits !== undefined ? fmt(value, column.digits)
                                              : (value === null ? "" : String(value));
+      var td = document.createElement("td");
+      td.className = (column.num ? "num" : "") + (point.candidate ? " faint" : "");
       if (column.key === "type") {
-        text = '<span class="swatch" style="background:' + colourOf(point) + '"></span>' + text;
+        var swatch = document.createElement("span");
+        swatch.className = "swatch";
+        swatch.style.background = colourOf(point);
+        td.appendChild(swatch);
       }
-      body += '<td class="' + (column.num ? "num" : "") +
-        (point.candidate ? " faint" : "") + '">' + text + "</td>";
+      td.appendChild(document.createTextNode(text));
+      tr.appendChild(td);
     }
-    body += "</tr>";
+    tbody.appendChild(tr);
   }
-  byId("thead").innerHTML = head;
-  byId("tbody").innerHTML = body;
 }
 
 // ---- 組み立て -------------------------------------------------------------
@@ -365,12 +401,7 @@ function attach() {
     if (!row) { return; }
     var id = Number(row.getAttribute("data-id"));
     selectedId = selectedId === id ? null : id;
-    draw();
-    if (selectedId !== null) {
-      for (var i = 0; i < DATA.points.length; i++) {
-        if (DATA.points[i].id === selectedId) { zoomTo(DATA.points[i]); break; }
-      }
-    }
+    draw();  // 選んだ点へは draw() の中で寄る（モデルを組み直すので順序が要る）
   });
   var tabs = document.querySelectorAll("nav button");
   for (var t = 0; t < tabs.length; t++) {
@@ -385,8 +416,32 @@ function attach() {
         panes[p].className = "tab" + (panes[p].id === "tab-" + name ? " active" : "");
       }
       if (name === "three" && viewer) { viewer.render(); }
+      if (name === "net") { checkNetworkFrames(); }
     });
   }
+}
+
+function checkNetworkFrames() {
+  // **2D 図も描画時に unpkg から vis-network を読む**（3D とは依存先が別）。
+  // オフラインだと表は読めるのに 2D が出ないので、タブの上でそう言う。
+  var warning = byId("net-offline");
+  if (!warning) { return; }
+  var frames = document.querySelectorAll("iframe.net");
+  var broken = 0;
+  for (var i = 0; i < frames.length; i++) {
+    try {
+      // srcdoc の iframe は親と同じ出自なので中を見られる。見られない環境
+      // （file:// の制限など）では分からないので、そのときは何も主張しない。
+      var inner = frames[i].contentWindow;
+      if (inner && inner.document.readyState === "complete" &&
+          typeof inner.vis === "undefined") {
+        broken += 1;
+      }
+    } catch (error) {
+      return;
+    }
+  }
+  warning.style.display = broken ? "block" : "none";
 }
 
 function start() {
@@ -396,6 +451,7 @@ function start() {
     byId("fallback").style.display = "block";
     byId("viewer").style.display = "none";
     draw();
+    checkNetworkFrames();
     return;
   }
   viewer = window.$3Dmol.createViewer(byId("viewer"), {backgroundAlpha: 0});
@@ -424,7 +480,8 @@ PAGE: Final[str] = """\
   <div class="meta">
     行 <code>%(row_id)s</code> ・ %(source_mode)s ・
     座標系 <code>%(coord_frame)s</code>（入力 PDB の座標系） ・
-    解析版 %(analysis_version)s ・ 参照 <code>%(reference_source)s</code>
+    解析版 %(analysis_version)s ・ 順位付け版 %(ranking_version)s ・
+    参照 <code>%(reference_source)s</code>
   </div>
 </header>
 
@@ -467,10 +524,11 @@ PAGE: Final[str] = """\
     <div id="stage">
       <div id="viewer"></div>
       <div id="fallback">
-        <strong>3Dmol.js を読み込めなかった。</strong>
-        このページは表示のときに
-        <code>%(threedmol_url)s</code>
-        を読む。ネットワークの無い環境では 3D が出ない（下の表と 2D 図は出る）。
+        <strong>3Dmol.js を読み込めなかったので 3D が出ない。</strong>
+        3D は表示のときに <code>%(threedmol_url)s</code> を読む。
+        <strong>下の表は読める</strong>（点と指標はページに埋め込んである）。
+        <strong>2D 図は別の依存先</strong>（vis-network）なので、こちらが
+        読めなくても 2D は出ることがある。2D タブを見ること。
       </div>
       <div class="actions">
         <button class="action" id="reset">全体に戻す</button>
@@ -488,6 +546,12 @@ PAGE: Final[str] = """\
 </section>
 
 <section id="tab-net" class="tab">
+  <div id="net-offline" class="banner AMBER" style="display:none">
+    <strong>2D 図を描けていない。</strong>
+    2D は描画のときに <code>unpkg.com</code> から vis-network を読む
+    （3D の 3Dmol.js とは<strong>別の依存先</strong>）。オフラインの端末で
+    初めて開くと、表と 3D は出ても 2D だけが出ない。
+  </div>
 %(network)s
 </section>
 

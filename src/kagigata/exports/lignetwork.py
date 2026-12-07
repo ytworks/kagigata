@@ -201,18 +201,29 @@ def protein_label(row: dict[str, Any]) -> str:
     )
 
 
-def residue_label(resname: Any, resseq: Any, icode: Any, chain: Any) -> str:
-    """残基のラベル。**2D 図と 3D ノートブックが同じ綴りを使う。**
+def normalise_chain(chain: Any) -> str:
+    """鎖 ID を**解析と同じ規則**で正規化する。空欄は `A`。
 
-    `notebook.py` もこれを呼ぶ。綴りが 2 通りあると、2D 図の `ASP113A.A` と
-    ノートブックの照合表の鍵が食い違い、**3D で接触残基の棒が静かに出なくなる**。
+    レビュー指摘 [P2]: `frame/inputframe.atom_identities_of_pdb` は
+    `line[21:22].strip() or "A"` で空欄を `A` にする。こちらが生の桁を使うと、
+    鎖欄が空の単鎖 PDB で**解析側は `ASP113.A`、こちらは `ASP113`** になり、
+    同じファイルを渡したのに「参照 PDB に無い残基」として棒が出なかった。
+    規則は 1 つにする。
+    """
+    return text_of(chain) or "A"
+
+
+def residue_label(resname: Any, resseq: Any, icode: Any, chain: Any) -> str:
+    """残基のラベル。**2D 図と 3D ビューアが同じ綴りを使う。**
+
+    `viewer_html.py` もこれを呼ぶ。綴りが 2 通りあると、2D 図の `ASP113A.A` と
+    ビューアの照合表の鍵が食い違い、**3D で接触残基の棒が静かに出なくなる**。
     """
     name = text_of(resname) or "UNK"
     number = text_of(resseq)
     insertion = text_of(icode)
-    chain_id = text_of(chain)
     label = f"{name}{number}{insertion}"
-    return f"{label}.{chain_id}" if chain_id else label
+    return f"{label}.{normalise_chain(chain)}"
 
 
 def ligand_label(molecule: Any) -> str:
@@ -311,16 +322,32 @@ def _ligand_atoms_for(
 ) -> tuple[tuple[int, ...], str | None]:
     """その行のリガンド原子番号の並び。駄目なときは `(空, 理由)`。
 
-    **その行が座標を決めた定義原子（`point_atoms`）を優先する。**
+    **どの原子名を使うかは 3 通りある。**
+
+    | 種 / 定義 | 使う名前 | 理由 |
+    |---|---|---|
+    | π 系 | `point_atoms`（環の全原子） | prolif が重心を計算するので環が要る |
+    | `point_atoms` が**単原子** | `point_atoms` | その行の点はその 1 原子。行ごとに分かれる |
+    | それ以外 | `ligand_atom_names` | 実際に触った原子に辺を引く |
 
     レビュー指摘 [P1]: 接触原子（`ligand_atom_names`）は**群の全ての観測を
     合わせた集合**なので、サブサイトに分かれた行でも同じ値になる。実測 —
     同じ Asp に O1 と O6 が 12 フレーム中 6 回ずつ交互に接触する入力では、CSV は
     `point_atoms` が O1 と O6 の 2 行を出すのに `ligand_atom_names` はどちらも
     `O1;O6` で、そのまま渡すと 2 行が同じ鍵に潰れて **O1 に占有率 100% の辺が
-    1 本**描かれた。行ごとの座標を決めた原子を使えば、辺も原子ごとに分かれる。
+    1 本**描かれた。**単原子の定義ならそれを使えば行ごとに分かれる。**
+
+    **単原子に限るのは、群の定義で辺の相手を見失わないため。** `LumpedHydrophobe`
+    の `point_atoms` は環や鎖の全原子なので、それを渡すと `atoms[0]`（prolif が
+    描く原子）が綴り順で決まる環の 1 原子になり、**実際に触った原子と無関係の
+    場所に辺が付く**。実測で `runs/ff-verify` の辺が 10 本から 4 本に減り、
+    接触していない環原子に寄った（この指摘の修正中に出した退行）。
     """
-    names = _definition_atoms(row) or _names_of(row.get("ligand_atom_names"), ";")
+    definition = _definition_atoms(row)
+    if interaction in PI_INTERACTIONS or len(definition) == 1:
+        names = definition or _names_of(row.get("ligand_atom_names"), ";")
+    else:
+        names = _names_of(row.get("ligand_atom_names"), ";") or definition
     if not names:
         return (), "リガンド側の原子名が空"
 
@@ -575,6 +602,7 @@ __all__ = [
     "atom_indices_by_name",
     "build_network",
     "ligand_label",
+    "normalise_chain",
     "protein_label",
     "read_ligand",
     "records_for",

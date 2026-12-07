@@ -289,6 +289,7 @@ def analyse_and_export(
         write_coverage,
         write_frames,
     )
+    from ..io.versions import ANALYSIS_VERSION, RANKING_VERSION
     from ..stages.analyze import analyze
     from .viewer import rows_by_mode_of, write_viewer_outputs
 
@@ -413,6 +414,13 @@ def analyse_and_export(
         viewer=config.output.viewer_html,
         lignetwork=config.output.lignetwork,
         min_occupancy=config.output.lignetwork_min_occupancy,
+        # **いま書いた版をそのまま渡す**（`write_csv` と同じ値）。
+        analysis_version=str(ANALYSIS_VERSION),
+        ranking_version=str(RANKING_VERSION),
+        # 解析時の参照 PDB の sha。`report` でページを作り直すときの照合に使う。
+        expected_sha256=str((poses[0].provenance or {}).get("input_pdb_sha256") or "")
+        if poses
+        else "",
     )
     # **調製で構造に手を入れたことを provenance に出す。** 記録は系と一緒に
     # （`system/system.json`）残っているが、利用者が読むのは行の

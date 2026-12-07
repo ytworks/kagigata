@@ -64,7 +64,8 @@ class Output(_Block):
         description=(
             "2D 図に出す最小の占有率。既定 0.1 は `n_runs_observed` の観測判定と"
             "同じ値で、「その run で見えた」と言える下限。下げると一過性の接触で"
-            "図が埋まる。落とした行の数と理由は `viewer/viewer.json` に残る"
+            "図が埋まる。落とした行の数と理由は " + "`report` の JSON 出力の\n"
+            "`rows[].lignetwork[<ポーズ>].dropped` に残る"
         ),
     )
 

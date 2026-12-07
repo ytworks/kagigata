@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from ..files import atomic_write, sha256_of
-from ..io.schema import ANALYSIS_VERSION, CLAIMS, COORD_FRAME, RANKING_VERSION
+from ..io.schema import CLAIMS, COORD_FRAME
 from ..io.vocabulary import PHARMACOPHORE_TYPES, TIERS
 from . import viewer_assets as assets
 from .colours import COLOURS, FALLBACK, colour_of, opacity_of
@@ -55,20 +55,30 @@ from .lignetwork import residue_label, text_of
 VIEWER_NAME = "pharmacophores.html"
 
 #: `frame_verdict` ごとの注意書き。**RED は座標を信用しない。**
+#:
+#: レビュー指摘 [P2]: ここに閾値（「1.0 Å 未満」）を書いていたが、閾値は設定で
+#: 動く（`frame.verdict_green_a` / `verdict_amber_a`）。`verdict_green_a=1.5` なら
+#: RMSD 1.4 Å は GREEN なのに「1.0 Å 未満」と表示した。**閾値を書かず、記録された
+#: 判定と実測の RMSD を出す。**
 VERDICT_NOTES = {
     "GREEN": (
-        "frame_verdict は GREEN。ポケット局所フィットの RMSD が 1.0 Å 未満で、"
-        "座標はそのまま設計の制約に使える。"
+        "frame_verdict は GREEN。ポケット局所フィットの RMSD が run の GREEN の"
+        "閾値を下回っており、座標はそのまま設計の制約に使える。"
     ),
     "AMBER": (
-        "frame_verdict は AMBER（1.0〜2.0 Å）。300 K の主鎖の熱運動がこの範囲に"
-        "入るので、剛直な界面でも AMBER になる（実測で陽性対照の barnase が "
-        "1.1391 Å）。おおむね使えるが、1〜2 Å の食い違いを前提に読むこと。"
+        "frame_verdict は AMBER。300 K の主鎖の熱運動がこの範囲に入るので、"
+        "剛直な界面でも AMBER になる（実測で陽性対照の barnase が 1.1391 Å）。"
+        "おおむね使えるが、1〜2 Å の食い違いを前提に読むこと。"
     ),
     "RED": (
-        "frame_verdict は RED（2.0 Å 超）。この行の座標は信用しないこと。"
-        "点がポケットの外に見えても、それは参照座標系の復元がずれているという"
-        "ことで、点の位置の情報ではない。"
+        "frame_verdict は RED。この行の座標は信用しないこと。点がポケットの外に"
+        "見えても、それは参照座標系の復元がずれているということで、点の位置の"
+        "情報ではない。"
+    ),
+    # **判定が 1 件も無い成果物を GREEN と断定しない**（レビュー指摘 [P2]）。
+    "UNKNOWN": (
+        "frame_verdict が記録されていない。参照座標系の品質を確かめられないので、"
+        "**座標をそのまま設計の制約に使う前に `local_frame_rmsd` 列を見ること。**"
     ),
 }
 
@@ -116,6 +126,8 @@ def atom_serials_by_residue(pdb_text: str) -> tuple[dict[str, list[int]], int]:
             # hybrid-36 など桁あふれの綴り。番号で選べないので数えて報告する。
             unreadable += 1
             continue
+        # **鎖は解析と同じ規則で正規化する**（`residue_label` が `normalise_chain`
+        # を通すので、空欄はどちらの側でも `A` になる）。
         label = residue_label(line[17:20].strip(), line[22:26].strip(), line[26:27], line[21:22])
         serials.setdefault(label, []).append(serial)
     return serials, unreadable
@@ -164,6 +176,9 @@ def _point_of(index: int, row: dict[str, Any], label: str) -> dict[str, Any] | N
         "lifetime": _float_or_none(row.get("mean_lifetime_ns")),
         "atoms": text_of(row.get("ligand_atom_names")),
         "localized": text_of(row.get("localized")).lower() == "true",
+        # **方向の種類。** `axial`（環の法線）は正負が等価な軸なので、矢印を
+        # 片側だけに出すと環の一方の面が選ばれたように見える（レビュー指摘 [P2]）。
+        "dir_kind": text_of(row.get("dir_kind")),
         "candidate": bool(text_of(row.get("candidate_of"))),
         "direction": _direction_of(row),
         "label": (
@@ -174,13 +189,25 @@ def _point_of(index: int, row: dict[str, Any], label: str) -> dict[str, Any] | N
 
 
 def _worst_verdict(rows: list[dict[str, Any]]) -> str:
+    """最悪の `frame_verdict`。**1 件も無ければ `UNKNOWN`。**
+
+    レビュー指摘 [P2]: 既定が `GREEN` だったので、判定が記録されていない成果物を
+    「品質は良い」と断定していた。無いことは良いことではない。
+    """
     order = {"GREEN": 0, "AMBER": 1, "RED": 2}
     found = [text_of(row.get("frame_verdict")) for row in rows]
     return max(
         (verdict for verdict in found if verdict in order),
         key=lambda verdict: order[verdict],
-        default="GREEN",
+        default="UNKNOWN",
     )
+
+
+def _worst_fit_rmsd(rows: list[dict[str, Any]]) -> float | None:
+    """記録された `local_frame_rmsd` の最大値。**実測値を帯に出すため。**"""
+    values = [_float_or_none(row.get("local_frame_rmsd")) for row in rows]
+    measured = [value for value in values if value is not None]
+    return max(measured) if measured else None
 
 
 def _chains_of(rows: list[dict[str, Any]], column: str) -> list[str]:
@@ -195,14 +222,24 @@ def build_data(
     source_mode: str,
     row_id: str,
     lignetwork: dict[str, Any] | None = None,
+    analysis_version: str = "",
+    ranking_version: str = "",
+    expected_sha256: str = "",
 ) -> dict[str, Any]:
-    """ページに埋め込む JSON。**鍵は `viewer_assets.DATA_KEYS` と 1 対 1。**"""
+    """ページに埋め込む JSON。**鍵は `viewer_assets.DATA_KEYS` と 1 対 1。**
+
+    `analysis_version` / `ranking_version` は**その成果物を作った版**。
+    空なら「不明」と出す（レビュー指摘 [P2]: 現在の定数を書いていたので、
+    解析版 18 の CSV から作ったページが「解析版 42」と自称した）。
+
+    `expected_sha256` は解析時に記録した参照 PDB のハッシュ。渡されたら
+    埋め込む前に照合する（レビュー指摘 [P1]）。
+    """
     notes: list[dict[str, Any]] = []
     reference = Path(reference_pdb)
     pdb_text = ""
-    if reference.is_file():
-        pdb_text = reference.read_text(encoding="utf-8", errors="replace")
-    else:
+    actual_sha = sha256_of(reference) if reference.is_file() else ""
+    if not reference.is_file():
         # **無い参照は推測しない。** CSV の値は相対パスで、`report` を別の
         # 作業ディレクトリから叩くと外れる。点だけを描き、理由をページに出す。
         notes.append(
@@ -213,6 +250,21 @@ def build_data(
                 "what": str(reference),
             }
         )
+    elif expected_sha256 and actual_sha != expected_sha256:
+        # **差し替えられた構造に古い点を重ねない**（レビュー指摘 [P1]）。
+        # 実測の壊れ方: 参照原子の X を 11 Å から 71 Å に動かすと、点は 11 Å の
+        # ままで**ページは警告なしの GREEN** だった。重ね合わせを止める。
+        notes.append(
+            {
+                "reason": f"参照 PDB {reference} の中身が解析時と違う"
+                f"（記録 {expected_sha256[:12]}… / 現在 {actual_sha[:12]}…）。"
+                "点は解析時の構造から出ているので、**この PDB に重ねると数 Å ずれる**。"
+                "構造を埋め込んでいないので、点だけを描く",
+                "what": str(reference),
+            }
+        )
+    else:
+        pdb_text = reference.read_text(encoding="utf-8", errors="replace")
     serials, unreadable = atom_serials_by_residue(pdb_text)
     if unreadable:
         notes.append(
@@ -263,21 +315,31 @@ def build_data(
             continue
         ligands[mode] = path.read_text(encoding="utf-8", errors="replace")
 
-    poses = sorted({point["pose"] for point in points}) or ["pose_0"]
+    # **ポーズは行と埋め込んだ SDF の和にする**（レビュー指摘 [P2]）。
+    # 点が 1 つも出なかったポーズでも、どの位置のリガンドを解析したかは見たい。
+    poses = sorted({point["pose"] for point in points} | set(ligands)) or ["pose_0"]
     verdict = _worst_verdict(rows)
+    fit_rmsd = _worst_fit_rmsd(rows)
+    note = VERDICT_NOTES.get(verdict, "")
+    if fit_rmsd is not None:
+        note += f"（記録された local_frame_rmsd の最大は {fit_rmsd:.4f} Å）"
     return {
         "row_id": row_id,
         "source_mode": source_mode,
         "coord_frame": COORD_FRAME,
-        "analysis_version": ANALYSIS_VERSION,
-        "ranking_version": RANKING_VERSION,
+        # **その成果物を作った版を出す。** 現在の定数を書くと、古い CSV から
+        # 作ったページが新しい版を自称する（レビュー指摘 [P2]）。
+        "analysis_version": analysis_version or "不明",
+        "ranking_version": ranking_version or "不明",
         "frame_verdict": verdict,
-        "verdict_note": VERDICT_NOTES.get(verdict, ""),
+        "verdict_note": note,
+        "local_frame_rmsd": fit_rmsd,
         "claims": CLAIMS,
         "reference": {
             "text": pdb_text,
             "source": str(reference),
-            "sha256": sha256_of(reference) if reference.is_file() else "",
+            "sha256": actual_sha,
+            "expected_sha256": expected_sha256,
         },
         "ligands": ligands,
         "receptor_chains": _chains_of(rows, "protein_chain"),
@@ -373,6 +435,7 @@ def render_page(data: dict[str, Any], exports_dir: Path) -> str:
         "source_mode": html.escape(data["source_mode"] or "（不明）"),
         "coord_frame": html.escape(data["coord_frame"]),
         "analysis_version": html.escape(str(data["analysis_version"])),
+        "ranking_version": html.escape(str(data["ranking_version"])),
         "reference_source": html.escape(data["reference"]["source"] or "（見つからない）"),
         "frame_verdict": html.escape(data["frame_verdict"]),
         "verdict_note": html.escape(data["verdict_note"]),
@@ -385,9 +448,12 @@ def render_page(data: dict[str, Any], exports_dir: Path) -> str:
         "claims": html.escape(data["claims"]),
         "css": assets.CSS,
         "js": assets.JS,
-        # **`</script>` を含み得る文字列を JSON にして埋める。**
-        # PDB にも SDF にも出ないが、出たらページが途中で終わる。
-        "data": json.dumps(data, ensure_ascii=False).replace("</", "<\\/"),
+        # **スクリプトを閉じ得る綴りを逃がす。** `</script>` はページを途中で
+        # 終わらせ、`<!--` は HTML のスクリプトデータの状態遷移を起こす。
+        # PDB にも SDF にも出ない綴りだが、出たらページ全体が壊れる。
+        "data": json.dumps(data, ensure_ascii=False)
+        .replace("</", "<\\/")
+        .replace("<!--", "<\\!--"),
     }
 
 
@@ -400,6 +466,9 @@ def write_viewer_html(
     source_mode: str = "",
     row_id: str = "",
     lignetwork: dict[str, Any] | None = None,
+    analysis_version: str = "",
+    ranking_version: str = "",
+    expected_sha256: str = "",
 ) -> tuple[Path, dict[str, Any]]:
     """自己完結の HTML を書く。返すのは `(パス, 記録)`。"""
     directory = Path(exports_dir)
@@ -410,6 +479,9 @@ def write_viewer_html(
         source_mode=source_mode,
         row_id=row_id,
         lignetwork=lignetwork,
+        analysis_version=analysis_version,
+        ranking_version=ranking_version,
+        expected_sha256=expected_sha256,
     )
     target = directory / VIEWER_NAME
     with atomic_write(target) as handle:
@@ -422,9 +494,12 @@ def write_viewer_html(
         "n_residues": len(data["residues"]),
         "residues_not_in_reference": data["residues_not_in_reference"],
         "poses": data["poses"],
+        "analysis_version": data["analysis_version"],
+        "ranking_version": data["ranking_version"],
         "reference": {
             "source": data["reference"]["source"],
             "sha256": data["reference"]["sha256"],
+            "expected_sha256": expected_sha256,
             "embedded": bool(data["reference"]["text"]),
         },
         "ligands_embedded": sorted(data["ligands"]),

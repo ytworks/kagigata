@@ -937,3 +937,224 @@ def test_a_stale_diagram_is_removed_when_the_threshold_empties_it(
     assert second is None
     assert not target.exists(), "古い条件の図が残っている"
     assert payload["removed_stale"] == str(target)
+
+
+def test_a_swapped_reference_pdb_is_refused_not_overlaid(tmp_path: Path) -> None:
+    """**[P1] 解析後に差し替えられた構造に古い点を重ねないこと。**
+
+    レビューの再現条件: `report --viewer` で、解析後に同じパスの PDB を差し替える
+    （参照原子の X を 11 Å から 71 Å に動かす）。点は 11 Å のままなのに、ページは
+    **警告なしの GREEN** で新しい構造に重ねていた。
+    """
+    reference = tmp_path / "reference.pdb"
+    reference.write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    recorded = __import__("kagigata.files", fromlist=["sha256_of"]).sha256_of(reference)
+
+    # 解析後に中身を差し替える（パスは同じ）。
+    reference.write_text(
+        _PDB_WITH_ICODES.replace("0.000   0.000   0.000", "71.000   0.000   0.000"),
+        encoding="utf-8",
+    )
+    page, record = _write_page(tmp_path, [_row(x=1.0, y=2.0, z=3.0)], expected_sha256=recorded)
+
+    assert record["reference"]["embedded"] is False, "差し替えられた構造を重ねている"
+    assert any("解析時と違う" in note["reason"] for note in record["notes"])
+    assert "解析時と違う" in page.read_text(encoding="utf-8")
+    # 点は描ける（座標は CSV にある）。
+    assert record["n_points"] == 1
+
+
+def test_a_matching_reference_is_still_embedded(tmp_path: Path) -> None:
+    """照合が通れば従来どおり埋め込む（照合を入れて全部止めてしまわない）。"""
+    reference = tmp_path / "reference.pdb"
+    reference.write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    recorded = __import__("kagigata.files", fromlist=["sha256_of"]).sha256_of(reference)
+
+    _page, record = _write_page(tmp_path, [_row(x=1.0, y=2.0, z=3.0)], expected_sha256=recorded)
+    assert record["reference"]["embedded"] is True
+    assert not any("解析時と違う" in note["reason"] for note in record["notes"])
+
+
+def test_the_page_reports_the_version_of_the_csv_it_read(tmp_path: Path) -> None:
+    """**[P2] 元の CSV の版を引き継ぐこと。**
+
+    レビューの再現条件: `# analysis_version=18` の CSV に `report --viewer` を
+    実行すると、HTML は「解析版 42」（現在の定数）と表示した。旧版とは残基帰属の
+    扱いが違うので、どの版で測ったかを後から確かめられない。
+    """
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    page, record = _write_page(
+        tmp_path,
+        [_row(x=1.0, y=2.0, z=3.0)],
+        analysis_version="18",
+        ranking_version="2",
+    )
+    assert record["analysis_version"] == "18"
+    assert record["ranking_version"] == "2"
+    text = page.read_text(encoding="utf-8")
+    assert "解析版 18" in text
+    assert "順位付け版 2" in text
+
+
+def test_an_unknown_version_says_so(tmp_path: Path) -> None:
+    """版が記録されていなければ「不明」と出す（現在の定数で埋めない）。"""
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    _page, record = _write_page(tmp_path, [_row(x=1.0, y=2.0, z=3.0)])
+    assert record["analysis_version"] == "不明"
+    assert record["ranking_version"] == "不明"
+
+
+def test_the_banner_shows_the_measured_rmsd_and_no_threshold(tmp_path: Path) -> None:
+    """**[P2] 帯に閾値を書かず、記録された判定と実測値を出すこと。**
+
+    レビュー指摘: 閾値は設定で動く（`verdict_green_a=1.5` なら RMSD 1.4 Å は
+    GREEN）のに、帯は「1.0 Å 未満」と断定していた。
+    """
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    rows = [
+        _row(interaction_id="a", frame_verdict="GREEN", local_frame_rmsd=1.4, x=1.0, y=0.0, z=0.0),
+        _row(interaction_id="b", frame_verdict="GREEN", local_frame_rmsd=0.9, x=2.0, y=0.0, z=0.0),
+    ]
+    page, _record = _write_page(tmp_path, rows)
+    text = page.read_text(encoding="utf-8")
+
+    assert "1.0 Å 未満" not in text, "設定で動く閾値を断定している"
+    assert "1.4000 Å" in text, "記録された RMSD の最大値を出していない"
+
+
+def test_no_verdict_is_unknown_not_green(tmp_path: Path) -> None:
+    """**[P2] 判定が 1 件も無い成果物を GREEN と断定しないこと。**"""
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    page, record = _write_page(tmp_path, [_row(frame_verdict="", x=1.0, y=2.0, z=3.0)])
+
+    assert record["frame_verdict"] == "UNKNOWN"
+    assert "記録されていない" in page.read_text(encoding="utf-8")
+
+
+def test_a_pose_without_points_can_still_be_selected(tmp_path: Path, ligand_sdf: Path) -> None:
+    """**[P2] 点の無いポーズも選べること。**
+
+    レビューの再現条件: 2 ポーズの SDF が揃っていて `pose_1` の行だけ座標が空だと、
+    両方の SDF が埋め込まれるのに**プルダウンには `pose_0` しか出なかった**。
+    接触点が得られなかったポーズでも、どの位置のリガンドを解析したかは見たい。
+    """
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    rows = [
+        _row(interaction_id="a", binding_mode_id="pose_0", x=1.0, y=2.0, z=3.0),
+        _row(interaction_id="b", binding_mode_id="pose_1", x="", y="", z=""),
+    ]
+    page, record = _write_page(
+        tmp_path,
+        rows,
+        source_mode="small-molecule",
+        ligand_sdfs={"pose_0": ligand_sdf, "pose_1": ligand_sdf},
+    )
+
+    assert record["poses"] == ["pose_0", "pose_1"]
+    assert '<option value="pose_1">' in page.read_text(encoding="utf-8")
+
+
+def test_axial_directions_carry_their_kind(tmp_path: Path) -> None:
+    """**[P2] 軸と極性を区別できるよう `dir_kind` を点に載せること。**
+
+    `dir_kind=axial`（環の法線）は正負が等価な軸で、固有ベクトルの符号は物理的な
+    向きを表さない。片側だけに矢印を出すと環の一方の面が選ばれたように見える。
+    """
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    rows = [
+        _row(
+            interaction_id="a",
+            dir_kind="axial",
+            direction_x=0.0,
+            direction_y=0.0,
+            direction_z=1.0,
+            x=1.0,
+            y=2.0,
+            z=3.0,
+        )
+    ]
+    page, _record = _write_page(tmp_path, rows)
+    point = _embedded_data(page)["points"][0]
+    assert point["dir_kind"] == "axial"
+    # JS は軸を両側に描く。
+    assert 'point.dir_kind === "axial" ? [1, -1] : [1]' in viewer_assets.JS
+
+
+def test_the_table_is_built_without_innerhtml(tmp_path: Path) -> None:
+    """**[P2] CSV の文字列をマークアップとして解釈させないこと。**
+
+    `report --viewer` は保存済み CSV の `ligand_atom_names` などを読む。セルを
+    連結して `innerHTML` に渡すと、そこに含まれる HTML が**共有先でページを開いた
+    ときに**解釈される。
+    """
+    assert "innerHTML" not in viewer_assets.JS.replace("innerHTML に渡すと", "")
+    assert "createTextNode" in viewer_assets.JS
+    assert "textContent" in viewer_assets.JS
+
+    # **CSV 由来の文字列は埋め込み JSON の中だけに在る**（本文に素で出ない）。
+    # JSON の中では `<` は普通の文字で、閉じ得る綴り（`</` と `<!--`）だけを
+    # 逃がしてある。本文に出ていなければ、ブラウザはマークアップとして読まない。
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    page, _record = _write_page(
+        tmp_path,
+        [_row(ligand_atom_names="<img src=x onerror=alert(1)>", x=1.0, y=2.0, z=3.0)],
+    )
+    text = page.read_text(encoding="utf-8")
+    marker = "window.KAGIGATA_DATA = "
+    start = text.index(marker)
+    end = text.index(";</script>", start)
+    outside = text[:start] + text[end:]
+    assert "<img src=x" not in outside, "CSV の文字列が本文に素で入っている"
+    assert "<img src=x" in text[start:end], "JSON に値が入っていない（検査が空振り）"
+
+
+def test_the_offline_guidance_separates_3d_from_2d(tmp_path: Path) -> None:
+    """**[P2] 3D と 2D の依存先を分けて案内すること。**
+
+    埋め込んだ 2D 図も描画時に unpkg から vis-network を読む。3Dmol.js が読めた
+    かどうかとは独立なので、1 つの案内にまとめると嘘になる。
+    """
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    page, _record = _write_page(tmp_path, [_row(x=1.0, y=2.0, z=3.0)])
+    text = page.read_text(encoding="utf-8")
+
+    assert "2D 図は別の依存先" in text
+    assert 'id="net-offline"' in text, "2D タブに読み込み失敗の案内が無い"
+    assert "checkNetworkFrames" in viewer_assets.JS
+
+
+def test_a_group_definition_does_not_replace_the_contact_atoms(ligand_sdf: Path) -> None:
+    """**群の定義原子で辺の相手を見失わないこと。**
+
+    `LumpedHydrophobe` の `point_atoms` は環や鎖の**全原子**なので、それを辺の
+    原子にすると `atoms[0]`（prolif が描く原子）が綴り順で決まる環の 1 原子に
+    なり、**実際に触った原子と無関係の場所に辺が付く**。しかも同じ環に触った
+    複数の行が 1 本に潰れる。
+
+    これは [P1] の修正中にこちらが出した退行で、実測で `runs/ff-verify` の辺が
+    10 本から 4 本に減った。単原子の定義だけを使うことで両方を満たす。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    ring = "C4+C5+C6+C7+C8+C9"
+    rows = [
+        _row(
+            interaction_id="h0",
+            pharmacophore_type="LumpedHydrophobe",
+            point_atoms=ring,
+            ligand_atom_names="C6;C8",
+            occupancy=0.5,
+        ),
+        _row(
+            interaction_id="h1",
+            pharmacophore_type="LumpedHydrophobe",
+            point_atoms=ring,
+            ligand_atom_names="C5;C9",
+            occupancy=0.4,
+        ),
+    ]
+    drawn = records_for(rows, read_ligand(ligand_sdf))
+
+    assert len(drawn.edges) == 2, "同じ環に触った 2 行が 1 本に潰れている"
+    assert {edge["atoms"] for edge in drawn.edges} == {(5, 7), (4, 8)}

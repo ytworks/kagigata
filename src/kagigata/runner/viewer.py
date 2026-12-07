@@ -23,6 +23,31 @@ from ..exports.viewer_html import write_viewer_html
 LIGNETWORK_NAME = "lignetwork.{mode}.html"
 
 
+def recorded_reference_sha(row_dir: str | Path) -> str:
+    """解析時に記録した参照 PDB の SHA-256（`md/pose_*/pose.json`）。無ければ空。
+
+    レビュー指摘 [P1]: これを照合していなかったので、`report --viewer` で解析後に
+    同じパスの PDB を差し替えると**古い点を新しい構造に重ねた**。実測の壊れ方 —
+    参照原子の X を 11 Å から 71 Å へ動かしても、点は 11 Å のままで**ページは
+    警告なしの GREEN** だった。
+
+    **ポーズ間で食い違ったら空を返す**（どれが正しいか決められないので、
+    照合しないほうがまし。ポーズは同じ入力 PDB から作るので、本番では一致する）。
+    """
+    from ..files import read_json
+
+    found: set[str] = set()
+    for spec in sorted((Path(row_dir) / "md").glob("pose_*/pose.json")):
+        try:
+            provenance = read_json(spec).get("provenance") or {}
+        except (OSError, ValueError):
+            continue
+        recorded = str(provenance.get("input_pdb_sha256") or "")
+        if recorded:
+            found.add(recorded)
+    return found.pop() if len(found) == 1 else ""
+
+
 def discover_ligand_sdfs(row_dir: str | Path) -> dict[str, Path]:
     """`md/pose_*/system/ligand.sdf` を結合モードごとに集める。
 
@@ -53,6 +78,9 @@ def write_viewer_outputs(
     viewer: bool = True,
     lignetwork: bool = True,
     min_occupancy: float = 0.1,
+    analysis_version: str = "",
+    ranking_version: str = "",
+    expected_sha256: str = "",
 ) -> dict[str, Any]:
     """3D ビューアと 2D 図を書く。返すのは `outputs` に入れる記録。
 
@@ -104,6 +132,9 @@ def write_viewer_outputs(
             source_mode=source_mode,
             row_id=row_id,
             lignetwork=written,
+            analysis_version=analysis_version,
+            ranking_version=ranking_version,
+            expected_sha256=expected_sha256,
         )
         payload["viewer"] = record
     else:
