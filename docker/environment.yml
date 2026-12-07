@@ -86,8 +86,13 @@ dependencies:
   - openff-nagl
   - openff-nagl-models
   - openmmforcefields>=0.14
-  # openff-nagl の電荷付与にだけ要る。CUDA ビルドより約 3 GB 小さく、
-  # 代わりの AM1-BCC（AmberTools 経由）は遅く巨大なので、これが最良の選択。
+  # **openff-nagl はいまは使っていない。** `src/` のどこからも import されておらず、
+  # `am1bcc` の capability も提供しない（提供するのは `openff-gnn-am1bcc-*.pt` という
+  # 別の手法）。電荷はどちらの力場経路も AmberTools の `sqm` が AM1-BCC で付ける。
+  # pytorch-cpu は nagl のためだけに入っている（CUDA ビルドより約 3 GB 小さいという
+  # 判断自体は残す）。**外すには `openff-toolkit-base` への切り替えとロックの再生成が
+  # 要る**ので（`openff-toolkit` が `openff-nagl` を hard depend している）、別の
+  # 作業として開けてある（`PROGRESS.md`）。
   - pytorch-cpu
   # 相互作用フィンガープリント。ProLIF は MDAnalysis 経由でフレームを読む。
   # 版は固定する: 相互作用の名前と幾何の基準が版で動き、出力の意味が変わるため。

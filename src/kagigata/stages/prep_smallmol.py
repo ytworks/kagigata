@@ -401,11 +401,17 @@ def _add_ligand(topology: Any, positions: Any, posed: Any) -> tuple[Any, Any]:
 
 
 def _openff_molecule(posed: Any) -> Any:
-    """OpenFF の `Molecule`。力場の割り当てに要る。
+    """OpenFF の `Molecule`。力場の割り当てに要る（**GAFF2 経路でも同じ**。
+    `GAFFTemplateGenerator` も RDKit の `Mol` を受け取らないので、`openff.toolkit`
+    はどちらの力場でも必須依存である）。
 
-    **水素付きのまま、ポーズの配座を入れて渡す。** 電荷の割り当ては配座に依る
-    （AM1-BCC 系）ので、どの配座で割り当てたかが再現性に関わる。水素を外すと
-    そもそも割り当てが通らない。
+    **水素付きのまま渡す。** 外すとそもそも割り当てが通らない。
+
+    **ポーズの配座は電荷に使われない。** 電荷の割り当ては配座に依る（AM1-BCC 系）が、
+    `openmmforcefields` は `use_conformers` を渡さずに `assign_partial_charges` を
+    呼び、そのあと `generate_conformers(n_conformers=1)` で**こちらが入れた配座を
+    上書きする**。したがって電荷は投入ポーズではなく、**その場で作られた 1 配座**で
+    決まる。ポーズの配座で付けるべきかは未決（`PROGRESS.md` の開けている項目）。
     """
     from openff.toolkit import Molecule
 
