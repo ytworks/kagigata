@@ -63,11 +63,19 @@ def report(
     pymol: bool = False,
     query: bool = False,
     top_k: int = 4,
+    notebook: bool = False,
+    lignetwork: bool = False,
+    min_occupancy: float = 0.1,
 ) -> dict[str, Any]:
     """出力 CSV から副産物を書き直す。**解析も MD もやり直さない。**
 
     `--top-k` を変えて kagiana のクエリを作り直すのが主な用途。あちらは
     **全点一致を要求する**ので、点が多いと何もヒットしなくなる。
+
+    `notebook` / `lignetwork` は視覚出力を後から足す口である。**既存の run に
+    後付けできる**ことが要点で、そのために映す構造を「入力座標系に既にある
+    ファイル」（入力 PDB と `ligand.sdf`）に限ってある。MD の代表フレームを
+    使う設計にすると、ここでは軌道を読み直すことになっていた。
     """
     written: list[dict[str, Any]] = []
     for row_output in find_rows(run_dir):
@@ -107,12 +115,34 @@ def report(
                 "top_k": top_k,
                 "per_mode": written_queries,
             }
+        reference = str(rows[0].get("reference_pdb", "")) if rows else ""
         if pymol:
-            reference = rows[0].get("reference_pdb", "") if rows else ""
             path = write_pymol(row_output.exports_dir / PYMOL_NAME, rows, reference)
             entry["pymol"] = {"path": str(path), "reference_pdb": reference}
+        if (notebook or lignetwork) and rows:
+            from .viewer import discover_ligand_sdfs, rows_by_mode_of, write_viewer_outputs
+
+            entry.update(
+                write_viewer_outputs(
+                    row_output.exports_dir,
+                    rows,
+                    rows_by_mode_of(rows),
+                    reference_pdb=reference,
+                    # **ポーズの仕様を読まない。** CSV だけで動ける経路にして
+                    # あるので、系の記録が掃除されていても SDF を拾える。
+                    ligand_sdfs=discover_ligand_sdfs(row_output.exports_dir.parent),
+                    source_mode=str(rows[0].get("source_mode", "")),
+                    row_id=row_output.row_id,
+                    notebook=notebook,
+                    lignetwork=lignetwork,
+                    min_occupancy=min_occupancy,
+                )
+            )
         written.append(entry)
-    return {"rows": written, "csv_only": not (pymol or query)}
+    return {
+        "rows": written,
+        "csv_only": not (pymol or query or notebook or lignetwork),
+    }
 
 
 @dataclass(frozen=True)

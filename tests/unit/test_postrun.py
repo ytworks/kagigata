@@ -1918,3 +1918,119 @@ def test_an_old_artifact_with_an_ambiguous_parent_is_left_alone(tmp_path: Path) 
     skipped = report["skipped_rows"]
     assert skipped and skipped[0]["reason"] == "candidate_parent_unknown", skipped
     assert "reanalyze" in skipped[0]["hint"], skipped
+
+
+# --------------------------------------------------------------------------
+# 視覚出力を既存の run に後付けする（`report --notebook` / `--lignetwork`）
+# --------------------------------------------------------------------------
+def test_report_adds_the_notebook_to_an_existing_run(tmp_path: Path) -> None:
+    """**既存の run に後から足せること。** 軌道も解析もやり直さない。
+
+    映す構造を「入力座標系に既にあるファイル」に限ってあるのはこのためで、
+    MD の代表フレームを使う設計にすると、ここで軌道を読み直すことになっていた。
+    """
+    from kagigata.runner.postrun import report
+
+    reference = tmp_path / "reference.pdb"
+    reference.write_text(
+        "ATOM      1  N   LEU A  57      0.000   0.000   0.000  1.00  0.00           N\n"
+        "ATOM      2  CA  LEU A  57      1.000   0.000   0.000  1.00  0.00           C\nEND\n",
+        encoding="utf-8",
+    )
+    # **鎖を入れる。** 本番の行は必ず埋まっている（`rows_for` が束から取る）。
+    # 鎖の無い行を参照 PDB の鎖つき残基に当てるのは推測なので、こちらは
+    # 「参照に無い残基」として記録する（下のテストがその側を見る）。
+    rows = [
+        _row(
+            ID="r1",
+            protein_chain="A",
+            protein_resseq="57",
+            protein_resname="LEU",
+            reference_pdb=str(reference),
+        )
+    ]
+    run_dir = _run_dir(tmp_path, rows, with_frames=False)
+
+    result = report(run_dir, notebook=True)
+
+    exports = run_dir / "rows" / "r1" / "exports"
+    assert (exports / "pharmacophores.ipynb").exists()
+    assert (exports / "viewer" / "viewer.json").exists()
+    assert (exports / "viewer" / "reference.pdb").exists()
+    entry = result["rows"][0]
+    assert entry["notebook"].endswith("pharmacophores.ipynb")
+    # 残基が参照 PDB の原子番号に解けている（3D で棒を出す選択に使う）。
+    assert entry["viewer"]["n_residues"] == 1
+    assert not entry["viewer"]["residues_not_in_reference"]
+    assert result["csv_only"] is False
+
+
+def test_report_without_the_flags_writes_nothing_new(tmp_path: Path) -> None:
+    """フラグが無ければ視覚出力は書かない（既存の `--pymol` / `--query` と同じ形）。"""
+    from kagigata.runner.postrun import report
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
+    result = report(run_dir)
+
+    exports = run_dir / "rows" / "r1" / "exports"
+    assert not (exports / "pharmacophores.ipynb").exists()
+    assert not (exports / "viewer").exists()
+    assert result["csv_only"] is True
+
+
+def test_report_says_why_ppi_has_no_2d_diagram(tmp_path: Path) -> None:
+    """**PPI で 2D 図を頼まれたら、出ない理由を返す。** 黙って無視しない。"""
+    from kagigata.runner.postrun import report
+
+    rows = [_row(ID="r1", source_mode="ppi")]
+    run_dir = _run_dir(tmp_path, rows, with_frames=False)
+    result = report(run_dir, lignetwork=True)
+
+    entry = result["rows"][0]
+    assert entry["lignetwork"] == {}
+    assert "低分子だけ" in entry["lignetwork_note"]
+    assert not list((run_dir / "rows" / "r1" / "exports").glob("lignetwork.*.html"))
+
+
+def test_report_finds_the_ligand_sdf_without_the_pose_spec(tmp_path: Path) -> None:
+    """**`pose.json` を読まずに `ligand.sdf` を見つける。**
+
+    `report` は出力 CSV だけで動ける経路にしてある（系の記録が掃除されていても
+    視覚出力は書ける）。だから SDF はディレクトリの形から拾う。
+    """
+    pytest.importorskip("rdkit")
+    from kagigata.runner.viewer import discover_ligand_sdfs
+
+    row_dir = tmp_path / "rows" / "r1"
+    for pose in (0, 2):
+        system = row_dir / "md" / f"pose_{pose}" / "system"
+        system.mkdir(parents=True)
+        (system / "ligand.sdf").write_text("placeholder", encoding="utf-8")
+    # ポーズでないディレクトリは拾わない。
+    (row_dir / "md" / "receptor.pdbqt").write_text("x", encoding="utf-8")
+
+    found = discover_ligand_sdfs(row_dir)
+    assert sorted(found) == ["pose_0", "pose_2"]
+    assert found["pose_0"].name == "ligand.sdf"
+
+
+def test_a_row_without_a_chain_is_not_guessed_onto_one(tmp_path: Path) -> None:
+    """**鎖の無い行を参照 PDB の鎖つき残基に当てない。**
+
+    当てると `LEU57` がどの鎖の 57 番かを勝手に決めることになる。同定の
+    曖昧さを推測で埋めないのがこのリポジトリの規約なので、「参照に無い残基」
+    として名指しで記録する（点は描ける。棒が出ないだけ）。
+    """
+    from kagigata.runner.postrun import report
+
+    reference = tmp_path / "reference.pdb"
+    reference.write_text(
+        "ATOM      1  N   LEU A  57      0.000   0.000   0.000  1.00  0.00           N\nEND\n",
+        encoding="utf-8",
+    )
+    rows = [_row(ID="r1", protein_resseq="57", protein_resname="LEU", reference_pdb=str(reference))]
+    run_dir = _run_dir(tmp_path, rows, with_frames=False)
+
+    entry = report(run_dir, notebook=True)["rows"][0]
+    assert entry["viewer"]["residues_not_in_reference"] == ["LEU57"]
+    assert any("参照 PDB に無い残基" in note["reason"] for note in entry["viewer"]["notes"])

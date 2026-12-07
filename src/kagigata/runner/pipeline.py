@@ -290,6 +290,7 @@ def analyse_and_export(
         write_frames,
     )
     from ..stages.analyze import analyze
+    from .viewer import rows_by_mode_of, write_viewer_outputs
 
     target_ns = row.md_ns or config.md.ns
     exports = run_dir.row_dir(row.row_id) / "exports"
@@ -392,6 +393,27 @@ def analyse_and_export(
     )
     query_path = queries[0]["path"] if queries else ""
     n_points = sum(int(entry["n_points"]) for entry in queries)
+
+    # **視覚出力。** 3D ノートブックと、低分子の 2D 相互作用図。
+    # `report` と同じ関数を通すので、どの入口から来ても同じものが出る。
+    # **低分子のリガンドが映る唯一の出力**（`.pml` は入力 PDB だけを読むので、
+    # 入力 PDB に存在しない低分子は受容体しか出ない）。
+    viewer = write_viewer_outputs(
+        exports,
+        rows,
+        rows_by_mode_of(rows),
+        reference_pdb=reference_pdb,
+        ligand_sdfs={
+            f"pose_{pose.pose_index}": sdf
+            for pose in poses
+            if (sdf := _ligand_sdf_for(pose)) is not None
+        },
+        source_mode=row.mode,
+        row_id=row.row_id,
+        notebook=config.output.notebook,
+        lignetwork=config.output.lignetwork,
+        min_occupancy=config.output.lignetwork_min_occupancy,
+    )
     # **調製で構造に手を入れたことを provenance に出す。** 記録は系と一緒に
     # （`system/system.json`）残っているが、利用者が読むのは行の
     # `exports/provenance.json` である。鎖の切断・置換した非標準残基・落とした
@@ -453,6 +475,8 @@ def analyse_and_export(
             "frames": str(frames_path),
             "provenance": str(provenance_path),
             "n_query_points": n_points,
+            # 視覚出力（3D ノートブックと低分子の 2D 図）。
+            **viewer,
         },
     }
 

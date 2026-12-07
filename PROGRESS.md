@@ -4,6 +4,13 @@
 
 ## 現在の状態
 
+**視覚出力を 2 つ足した（2026-12-08、オーナーの要求）: 3D ノートブック（py3Dmol、
+両モード）と低分子の 2D 相互作用図（ProLIF の LigNetwork）。** 本番 5 系すべてに
+`kagigata report --notebook --lignetwork` で後付けできる（軌道も解析もやり直さない）。
+**解析・順位付けの版は上げない** — 絵は既に出した列を見せるだけで、測定を 1 つも
+増やさない。併せて**既存の欠陥 2 件**（疎水の主役が白い球、`output.pymol_script` が
+読まれていない）を直した。詳細は下の節。
+
 **配位子の力場の既定を OpenFF から GAFF2 に変えた（2026-12-07、オーナー判断）。
 併せて、効いていなかったフォールバックを外し、力場の版をコードで固定し、「電荷は
 openff-nagl」という誤りを実測に合わせた**（下の節）。**保存済みの系は 1 件も
@@ -76,6 +83,93 @@ Dockerfile があれば十分」** — 成果物は `docker/Dockerfile` ＋
 cuPotential（NVIDIA 独自バイナリ）の再配布という論点も消える
 （`docs/LICENSING.md`）。代わりに**ビルドが通ること自体が検査対象**になるので、
 CI の `image` ジョブ（`WITH_CUPOTENTIAL=0`）がその番をする。
+
+### 視覚出力を 2 つ足した（2026-12-08、オーナーの要求）
+
+**要求**: 低分子で MD の結果に基づいた LigPlot 風の 2D 図、両モードで標的・リガンド・
+全ファーマコフォアを重ねた 3D ノートブック（py3Dmol、種で色分け）。
+
+**オーナー判断 3 件**: ① 3D に重ねる構造は**入力座標系にある既存ファイルだけ**
+（MD の代表フレームは書き出さない）→ 本番 5 系に後付けできる。
+② ノートブックは**自己完結**でロックは触らない（py3Dmol は利用者が入れる）。
+③ 2D 図は**ProLIF の LigNetwork** を使い、自作しない。
+
+**LigNetwork は CLI から画像を書けない。** 実測（prolif 2.2.3）— `save()` が書くのは
+HTML（表示時に unpkg から vis-network を読む）で、`save_png()` は
+`@requires("IPython.display")`・docstring に "Not available outside of a notebook"、
+実体は `canvas.toDataURL()` を `link.click()` でブラウザにダウンロードさせる
+JavaScript である。ヘッドレスブラウザは公式イメージに無い。**だから HTML を
+`exports/` に書き、同じ図をノートブックのセルにも埋め、その下に `save_png()` の
+セルを置いた。** 要求のうち「画像ファイルが CLI から出る」部分だけは
+LigNetwork では満たせない（README と protocol に書いた）。**未決**: 真の PNG が
+要るなら自作の描画か headless ブラウザが必要で、どちらも別の判断。
+
+**`from_fingerprint` は使わない。決定的な理由はラベル。** `fp.ifp` が埋まっていない
+（`fingerprint.py` は `generate()` をフレームごとに呼ぶだけ）という理由もあるが、
+あの経路の残基ラベルは**部分集合トポロジ由来**で、挿入コードが落ち負の残基番号が
+9999 になる場所である。`identity_of` で直した帰属を、**利用者が見る図に**戻すことに
+なる。代わりに `LigNetwork(df, mol)` に DataFrame を直接渡す。実測で確かめた要点:
+
+| 実測 | 使い方 |
+|---|---|
+| `_make_interactions` は protein ノードの `label` に**渡した文字列をそのまま**使い、`ResidueId.from_string` は残基型の色（`.name`）だけに使う | 自分で組んだ `ASP113A.A` と `LEU-1.A` がそのまま出る。`str(ResidueId(...))` は `ASP113.A` と `LEU0` に潰すので経由させない |
+| 辺の太さは `weight * _max_interaction_width` | 占有率を weight に入れる＝「MD の結果に基づいた図」 |
+| `_LIG_PI_INTERACTIONS` の種は `atoms` から環の重心を計算 | π 系は環の全原子（`point_atoms`）を渡す |
+| `_DISPLAYED_ATOM = {"HBDonor": 1, "XBDonor": 1}` | **重原子を先・水素を後**に並べる。保存名は綴り順に潰れていて元の順序が無いので化学から決め直す。水素は**原子番号**で判定（単独の Hg は原子名が `HG1`） |
+
+**原子名 → 原子番号は分子から名前を作って引く。** `_add_ligand` が
+`<元素記号><番号+1>` で名前を付け、その index が SDF の原子番号そのもの（実測、
+`runs/gaff2-check`: SDF が `N C N C C C C C C H×9`、部分集合トポロジが
+`N1 C2 N3 C4 … H18`）。**名前を解析せず作る側に寄せた** — 存在しない名前は単に
+辞書を外すので、推測で別の原子を指さずに落として理由を記録できる。
+
+**3D で接触残基を選ぶのは原子の通し番号。** 3Dmol の選択で残基番号を使うと挿入
+コードを区別できず `resi 113` が `113A` も掴む（PyMOL スクリプトで `resi 113A` と
+書いて直した [P1] 欠陥と同じもの）。参照 PDB をこちらで読んで通し番号に解いた。
+3Dmol 3.0.0 の PDB パーサが PDB の 7-11 桁を `serial`、27 桁を `icode` に入れ、
+`serial` が文書にある選択項目であることをライブラリのソースで確認した。
+**ブラウザでの実挙動確認は試みたが実行を拒否されたので、ライブラリのソースと
+Python 側での解決に寄せた**（そのほうが安全でもある — 未文書の `icode` 選択に
+依存しない）。**鎖の無い行は当てない**（どの鎖かを推測することになる）ので、
+「参照 PDB に無い残基」として名指しで記録する。
+
+**ノートブックは数値を複製しない。** 実行時に隣の `pharmacophores.csv` と
+`viewer/viewer.json` を読むので、セルのソースは run に依らず同じ
+（`notebook_cells.py` の定数）。座標がノートブックの中に無いことをテストで縛った。
+構造は `viewer/` に複製する（CSV の `reference_pdb` は相対パスで作業ディレクトリに
+依るため。sha256 を記録に残す）。`nbformat` は使わない（イメージに無く、ノートブックは
+JSON である）。code セルの `outputs` と `execution_count` を自分で入れ、形をテストで縛る。
+
+**併せて直した既存の欠陥 2 件:**
+
+| 欠陥 | 実測 |
+|---|---|
+| `pymol_out.COLOURS` に `LumpedHydrophobe` が無く `.get(..., "white")` が働いていた | 低分子の run（`runs/ff-verify`）の **rank 1 がその種**。いちばん重要な点が背景に溶ける色で出ていた。色の表を `exports/colours.py` に 1 か所化し、既定を magenta に、`Hydrophobe`（黄）と `LumpedHydrophobe`（橙）を別の色にした |
+| `output.pymol_script` が `src/` のどこからも読まれていない | grep で `blocks.py` と `docs/configuration.md` にしか出ない。false にしても `.pml` が書かれていた |
+
+**`test_stdout_purity.py` を正規表現から AST に変えた。** 走査が `print\s*\(` の
+テキスト検索だったので、**ノートブックのソースを文字列定数として持つモジュール**の
+`print(...)` を違反として挙げた（docstring 内の `print(` でも同じことが起きる）。
+許可リストに足して逃げると、そのファイルで本物の `print()` を書いたときに捕まらない。
+問いを正確に聞く形（構文木に `print` の名前と `sys.stdout` が現れるか）にして、
+**走査器そのものを positive control で縛った**。`notebook_cells.py` は走査対象のまま。
+
+**`config/blocks.py` が 603 行になったので `config/keeping.py` を切り出した**
+（`output` / `retention`）。区切りは自然で、あちらは**計算をどう回すか**、
+こちらは**何を残すか**である。
+
+**本番で通した**（`report`、MD も解析もやり直さない）:
+
+| 系 | 結果 |
+|---|---|
+| `ff-verify`（低分子） | ノートブック 10 セル、2D 図 4 残基 10 辺、2D 座標はポーズの配座に整列。候補 70 行を畳んだ記録つき。行の無い `pose_1` は「書いていない」と理由を記録 |
+| `barnase-100ns`（PPI） | 17 残基が通し番号に解けた（ARG83.A → 615-620 が実際に N/CA/C/O/CB/CG と一致）。2D は出さず理由を記録 |
+| `glp1r-100ns`（PPI、RED） | 56 残基。**RED の警告（「この行の座標は信用しない」）が本文に出た** |
+
+**まだ人が見ていない**: ブラウザでの実際の見え方（点がポケットの中か、低分子の
+リガンドが映るか、`save_png()` で PNG が落ちるか）。公式イメージに py3Dmol も
+Jupyter も無いので CI では実行できない。見る手順は
+`spikes/viewer_render_check.py` に残した。
 
 ### 既定を gaff2 にしたレビュー 5 件を直した（2026-12-07）
 

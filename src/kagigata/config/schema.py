@@ -24,14 +24,16 @@ from .blocks import (
     Docking,
     Frame,
     Membrane,
-    Output,
     Prep,
     QualityControl,
     Ranking,
     Resources,
-    Retention,
 )
 from .cutoffs import PRESENCE_CUTOFFS, STRICT_CUTOFFS
+
+# **成果物と保持は `keeping.py`。** `blocks.py` が 600 行の上限に当たったときの
+# 継ぎ目で、区切りとしても自然（あちらは計算をどう回すか、こちらは何を残すか）。
+from .keeping import Output, Retention
 
 
 class Config(BaseModel):

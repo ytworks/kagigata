@@ -128,20 +128,58 @@ def rank_command(
 @click.option("--pymol", is_flag=True, help="PyMOL スクリプトを書き直す。")
 @click.option("--query", is_flag=True, help="kagiana の feature-point CSV を書き直す。")
 @click.option("--top-k", default=4, show_default=True, help="クエリに入れる上位の点の数。")
+@click.option(
+    "--notebook",
+    is_flag=True,
+    help="3D ノートブック（py3Dmol）と参照構造の複製を書き直す。",
+)
+@click.option(
+    "--lignetwork",
+    is_flag=True,
+    help="低分子の 2D 相互作用図（HTML）を書き直す。PPI では出ない。",
+)
+@click.option(
+    "--min-occupancy",
+    default=0.1,
+    show_default=True,
+    help="2D 図に出す最小の占有率。",
+)
 @click.pass_context
 def report_command(
-    ctx: click.Context, output_dir: str, pymol: bool, query: bool, top_k: int
+    ctx: click.Context,
+    output_dir: str,
+    pymol: bool,
+    query: bool,
+    top_k: int,
+    notebook: bool,
+    lignetwork: bool,
+    min_occupancy: float,
 ) -> None:
     """副産物を書き直す。**解析も MD もやり直さない。**
 
     主な用途は `--top-k` を変えて kagiana のクエリを作り直すこと。あちらは
     **全点一致を要求する**ので、点が多いと何もヒットしない。
+
+    `--notebook` / `--lignetwork` は視覚出力を**既存の run に後付けする**口。
+    映すのは入力座標系に既にある構造（入力 PDB と `ligand.sdf`）なので、
+    軌道を読み直さない。
     """
     from .runner.postrun import report
 
     settings = settings_of(ctx)
     jsonio.emit(
-        jsonio.ok(report(output_dir, pymol=pymol, query=query, top_k=top_k)), fmt=settings.fmt
+        jsonio.ok(
+            report(
+                output_dir,
+                pymol=pymol,
+                query=query,
+                top_k=top_k,
+                notebook=notebook,
+                lignetwork=lignetwork,
+                min_occupancy=min_occupancy,
+            )
+        ),
+        fmt=settings.fmt,
     )
 
 

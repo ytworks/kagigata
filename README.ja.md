@@ -57,8 +57,8 @@ kagigata status --output runs/tryp     # 副作用なし。進捗と ETA
 ```
 
 成果物は**行ごと**に `runs/tryp/rows/<ID>/exports/` へ出る:
-`pharmacophores.csv`（相互作用1件＝1行）、`pharmacophores.pml`、`kagiana_query.csv`、
-`query_map.csv`（検索点から元の接触・残基・構成原子へ戻る対応表）。
+`pharmacophores.csv`（相互作用1件＝1行）、`pharmacophores.pml`、`pharmacophores.ipynb`、
+`kagiana_query.csv`、`query_map.csv`（検索点から元の接触・残基・構成原子へ戻る対応表）。
 **座標は入力 PDB の座標系**なので、`.pml` を入力 PDB に重ねれば10秒で目視確認できる。
 
 `examples/` の CSV はほとんどが `MD_NS` と `REPLICAS` を上書きして短くしてある（検証を速く
@@ -93,6 +93,33 @@ Asp189 との塩橋が塩橋ではなく H 結合として出る（プロトン�
 `pharmacophores.pml`（入力 PDB にファーマコフォアを置く PyMOL スクリプト。座標がポケットに
 落ちていることを確かめる最短の方法）、`kagiana_query.csv`、そして `frames.parquet`
 （MD を流し直さずに全統計を再計算できる）。
+
+### 目で見る
+
+`pharmacophores.ipynb` は標的・リガンド・**抽出した全ファーマコフォア**を
+[py3Dmol](https://pypi.org/project/py3Dmol/) で 3D に重ね、フィーチャの族で色分けする。
+**低分子のリガンドが映る唯一の出力**でもある — ドッキングしたリガンドは入力 PDB に
+存在しないので、`.pml` には受容体しか出ない。ノートブックは実行時に隣の
+`pharmacophores.csv` と `viewer/viewer.json` を読むので数値を複製せず、絞り込み
+（ティア・占有率・ポーズ・別の座標定義）を書き換えて再実行できる。描く構造は `viewer/` に
+複製するので **`exports/` だけで完結する** — `reference_pdb` 列は相対パスで、作業
+ディレクトリに依るためである。py3Dmol は自分で入れること（`pip install py3Dmol`）。
+**意図して公式イメージに入れていない。**
+
+低分子では `lignetwork.pose_<n>.html` が LigPlot 風の 2D 相互作用図で、ProLIF の
+`LigNetwork` で作る。**辺 1 本が出力 CSV の主の行 1 行で、太さが占有率**である。
+何であって何でないかに注意: `LigNetwork` が書くのは**画像ではなく対話的な HTML** で、
+開くときに vis-network を CDN から読む。**CLI から PNG は書けない** — ProLIF の
+`save_png()` はブラウザに canvas をダウンロードさせる JavaScript なので、ノートブックが
+そのセルを持っており、画像ファイルを得る経路はそこだけである。残基ラベルは ProLIF に
+任せずこちらで組む。あちらの経路は部分集合トポロジから読むので、**挿入コードが落ち、
+負の残基番号が 9999 になる**ためである。
+
+どちらも `run` が書き、既存の run にも後から足せる（軌道を読み直さない）:
+
+```bash
+kagigata report --output runs/tryp --notebook --lignetwork
+```
 
 ### 順位付けが主張できること、できないこと
 

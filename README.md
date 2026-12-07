@@ -58,7 +58,7 @@ kagigata status --output runs/tryp     # side-effect free; progress and ETA
 ```
 
 Results land **per row** in `runs/tryp/rows/<ID>/exports/`: `pharmacophores.csv` (one row per
-interaction), `pharmacophores.pml`, `kagiana_query.csv` and
+interaction), `pharmacophores.pml`, `pharmacophores.ipynb`, `kagiana_query.csv` and
 `query_map.csv` (maps each query point back to its contact, residue and atoms).
 **Coordinates are in the input PDB's
 frame**, so loading the `.pml` over the input PDB confirms them visually in ten seconds.
@@ -97,6 +97,34 @@ Alongside it: `provenance.json` (versions, seeds, every cutoff, the score formul
 `pharmacophores.pml` (a PyMOL script that drops the features onto the input PDB — the fastest way
 to see that the coordinates landed in the pocket), `kagiana_query.csv`, and `frames.parquet`,
 from which every statistic can be recomputed without re-running MD.
+
+### Looking at it
+
+`pharmacophores.ipynb` overlays the target, the ligand and **every extracted pharmacophore** in
+3D with [py3Dmol](https://pypi.org/project/py3Dmol/), coloured by feature family. It is the only
+output in which a small molecule's ligand is visible at all: a docked ligand is not in the input
+PDB, so the `.pml` shows the receptor alone. The notebook reads `pharmacophores.csv` and
+`viewer/viewer.json` next to it at run time, so nothing is duplicated and you can edit the
+filters (tier, occupancy, pose, alternative point definitions) and re-run. The structures it
+draws are copied into `viewer/`, which makes the `exports/` directory self-contained — the
+`reference_pdb` column is a relative path and depends on the working directory. Install
+py3Dmol yourself (`pip install py3Dmol`); it is deliberately not in the official image.
+
+For small molecules, `lignetwork.pose_<n>.html` is a LigPlot-style 2D interaction diagram built
+with ProLIF's `LigNetwork`, **one edge per primary CSV row, its width the occupancy**. Note what
+it is and is not: `LigNetwork` writes interactive HTML, not an image, and it pulls vis-network
+from a CDN when you open it. There is no way to write a PNG from the CLI — ProLIF's `save_png()`
+is JavaScript that makes the browser download the canvas, so the notebook carries that cell and
+it is the only route to an image file. Residue labels are built here rather than by ProLIF,
+because its own path reads them from the subset topology, where insertion codes are dropped and
+negative residue numbers become 9999.
+
+Both are written by `run` and can be added to an existing run afterwards, without re-reading any
+trajectory:
+
+```bash
+kagigata report --output runs/tryp --notebook --lignetwork
+```
 
 ### What the ranking does and does not claim
 
