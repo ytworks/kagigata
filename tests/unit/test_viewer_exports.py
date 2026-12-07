@@ -718,3 +718,222 @@ def test_the_javascript_is_syntactically_balanced(tmp_path: Path) -> None:
     assert source.count('"use strict"') == 1
     # `%` は PAGE の書式指定なので、JS と CSS に素の `%` を置いてはいけない。
     assert "%" not in viewer_assets.JS
+
+
+# --------------------------------------------------------------------------
+# レビュー指摘（PR #4）の退行テスト
+# --------------------------------------------------------------------------
+def test_each_atom_group_keeps_its_own_occupancy(ligand_sdf: Path) -> None:
+    """**[P1] 原子ごとの辺に群の占有率を付けない。**
+
+    レビューの再現条件: 同じ Asp に 2 つの酸素が 12 フレーム中 6 回ずつ交互に
+    接触する。CSV は `point_atoms` が別々の 2 行を出し、どちらも
+    `subsite_occupancy=0.5`、`occupancy` は群の 1.0 である。接触原子
+    （`ligand_atom_names`）は**両方の行で同じ**なので、それを渡すと 2 行が 1 本に
+    潰れて**占有率 100% の辺**になった。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = read_ligand(ligand_sdf)
+    # ベンザミジンの N1 と N3 を「交互に接触する 2 つの原子」に見立てる。
+    shared = "N1;N3"
+    rows = [
+        _row(
+            interaction_id="s0",
+            interaction_type="Cationic",
+            pharmacophore_type="PosIonizable",
+            ligand_atom_names=shared,
+            point_atoms="N1",
+            occupancy=1.0,
+            subsite_occupancy=0.5,
+            n_subsites=2,
+            subsite_index=0,
+        ),
+        _row(
+            interaction_id="s1",
+            interaction_type="Cationic",
+            pharmacophore_type="PosIonizable",
+            ligand_atom_names=shared,
+            point_atoms="N3",
+            occupancy=1.0,
+            subsite_occupancy=0.5,
+            n_subsites=2,
+            subsite_index=1,
+        ),
+    ]
+    drawn = records_for(rows, molecule)
+
+    assert len(drawn.edges) == 2, "2 つの原子が 1 本の辺に潰れている"
+    assert {edge["atoms"] for edge in drawn.edges} == {(0,), (2,)}
+    assert [edge["weight"] for edge in drawn.edges] == [0.5, 0.5], "群の占有率が乗っている"
+
+
+def test_a_single_subsite_row_keeps_the_group_occupancy(ligand_sdf: Path) -> None:
+    """サブサイトが 1 つの行は占有率をそのまま使う（掛け算で薄めない）。"""
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    drawn = records_for(
+        [_row(occupancy=0.8, subsite_occupancy=1.0, n_subsites=1)], read_ligand(ligand_sdf)
+    )
+    assert drawn.edges[0]["weight"] == pytest.approx(0.8)
+
+
+def test_the_halogen_is_the_drawn_atom_for_a_halogen_bond(tmp_path: Path) -> None:
+    """**[P2] ハロゲン結合の辺が炭素に付かないこと。**
+
+    レビューの再現条件: C–Br の `XBDonor` は `ligand_atom_names` が `Br2;C1` の
+    綴り順で保存され、**両方が重原子なので並べ替えが起きず**、prolif が
+    `atoms[1]` として C1 を描いた。供与原子はハロゲンである。
+    """
+    pytest.importorskip("prolif")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("BrC"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=1) == 0
+    path = tmp_path / "halide.sdf"
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+
+    ligand = read_ligand(path)
+    names = {ligand.GetAtomWithIdx(i).GetSymbol(): i for i in range(ligand.GetNumAtoms())}
+    drawn = records_for(
+        [_row(interaction_type="XBDonor", ligand_atom_names="BR1;C2", point_atoms="")], ligand
+    )
+    atoms = drawn.edges[0]["atoms"]
+    # prolif は XBDonor で `atoms[1]` を描く。そこがハロゲンでなければならない。
+    assert atoms[1] == names["Br"], "描画原子が炭素になっている"
+
+
+def test_the_acceptor_is_the_drawn_atom_for_an_acceptor(tmp_path: Path) -> None:
+    """**[P2] 受容側の辺が炭素に付かないこと。**
+
+    レビューの再現条件: C=O の `XBAcceptor` は `C1;O2` の順で保存され、
+    `_DISPLAYED_ATOM` に無い種は `atoms[0]` が描かれるので**先頭の C1**に
+    辺が付いた。受容原子は O である。
+    """
+    pytest.importorskip("prolif")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CC=O"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=1) == 0
+    path = tmp_path / "aldehyde.sdf"
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+
+    ligand = read_ligand(path)
+    oxygen = next(
+        i for i in range(ligand.GetNumAtoms()) if ligand.GetAtomWithIdx(i).GetSymbol() == "O"
+    )
+    drawn = records_for(
+        [_row(interaction_type="XBAcceptor", ligand_atom_names="C2;O3", point_atoms="")], ligand
+    )
+    assert drawn.edges[0]["atoms"][0] == oxygen, "描画原子が炭素になっている"
+
+
+def test_a_donor_without_an_explicit_hydrogen_still_gets_one(ligand_sdf: Path) -> None:
+    """**供与体の水素を分子から補う。**
+
+    `point_atoms` は重原子しか挙げないことがある。そのまま渡すと prolif が
+    `atoms[1]` を引いて IndexError になる（`_DISPLAYED_ATOM["HBDonor"] = 1`）。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = read_ligand(ligand_sdf)
+    drawn = records_for(
+        [_row(interaction_type="HBDonor", ligand_atom_names="N1", point_atoms="N1")], molecule
+    )
+    atoms = drawn.edges[0]["atoms"]
+    assert len(atoms) >= 2, "水素が無いので prolif が atoms[1] を引けない"
+    assert molecule.GetAtomWithIdx(atoms[1]).GetAtomicNum() == 1
+
+
+def test_two_rings_on_one_residue_do_not_point_at_the_same_centroid(tmp_path: Path) -> None:
+    """**[P2] 同じ残基への別の環で、両方の辺が同じ環を指さないこと。**
+
+    レビューの再現条件: ビフェニルの 2 環がそれぞれ `PHE10.A` と `FaceToFace`
+    接触すると、prolif 2.2.3 は重心ノードの ID を `(リガンド, 残基, 種)` で作る
+    ので 2 行目が 1 行目を上書きし、**両方の辺が同じ環を指した**。
+
+    **固定した版では正しく描けない**ので、占有率の高い環だけを描いて落とした環を
+    記録に残す（落ちた環は記録で分かるが、間違った環は絵から分からない）。
+    """
+    pytest.importorskip("prolif")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1-c1ccccc1"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=1) == 0
+    path = tmp_path / "biphenyl.sdf"
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+    ligand = read_ligand(path)
+
+    rows = [
+        _row(
+            interaction_id="r0",
+            protein_resname="PHE",
+            protein_resseq=10,
+            interaction_type="FaceToFace",
+            pharmacophore_type="Aromatic",
+            point_atoms="C1+C2+C3+C4+C5+C6",
+            occupancy=0.9,
+        ),
+        _row(
+            interaction_id="r1",
+            protein_resname="PHE",
+            protein_resseq=10,
+            interaction_type="FaceToFace",
+            pharmacophore_type="Aromatic",
+            point_atoms="C7+C8+C9+C10+C11+C12",
+            occupancy=0.4,
+        ),
+    ]
+    drawn = records_for(rows, ligand)
+
+    assert len(drawn.edges) == 1, "同じ重心 ID の辺が 2 本残っている（両方が同じ環を指す）"
+    assert drawn.edges[0]["weight"] == pytest.approx(0.9), "占有率の高い環を残していない"
+    assert any("重心ノード" in item["reason"] for item in drawn.dropped)
+
+
+def test_a_stale_diagram_is_removed_when_the_threshold_empties_it(
+    tmp_path: Path, ligand_sdf: Path
+) -> None:
+    """**[P2] 閾値で辺が 0 本になったら古い図を残さないこと。**
+
+    レビューの再現条件: 占有率 0.4 の 1 行を `--min-occupancy 0.1` で出し、同じ
+    run に `0.9` を指定すると `n_edges=0` でも前回の HTML が残り、**新しい条件で
+    除外した接触が `exports/` から開けた**。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import write_lignetwork
+
+    target = tmp_path / "lignetwork.pose_0.html"
+    rows = [_row(occupancy=0.4)]
+
+    first, _ = write_lignetwork(target, rows, ligand_sdf, min_occupancy=0.1)
+    assert first is not None and target.exists()
+
+    second, payload = write_lignetwork(target, rows, ligand_sdf, min_occupancy=0.9)
+    assert second is None
+    assert not target.exists(), "古い条件の図が残っている"
+    assert payload["removed_stale"] == str(target)

@@ -236,16 +236,91 @@ def ligand_label(molecule: Any) -> str:
     return max(sorted(counts), key=lambda label: counts[label])
 
 
+#: ハロゲン（`XBDonor` の供与原子）。
+_HALOGENS = frozenset({9, 17, 35, 53, 85})
+
+#: H 結合・ハロゲン結合の受容原子になる元素（N・O・S・Se）。
+_ACCEPTORS = frozenset({7, 8, 16, 34})
+
+#: `atoms[0]` が**その種の鍵になる原子**でなければならない種 → 元素の集合。
+#: `_DISPLAYED_ATOM` に無い種は `atoms[0]` が描かれるので、ここで先頭を決める。
+#:
+#: レビュー指摘 [P2]: `ligand_atom_names` は名前順なので、C=O の `XBAcceptor` は
+#: `C1;O2` の順で保存され、**先頭の C1 に辺が付いた**。受容原子は O である。
+_KEY_ELEMENTS_FIRST: dict[str, frozenset[int]] = {
+    "XBAcceptor": _ACCEPTORS,
+    "HBAcceptor": _ACCEPTORS,
+}
+
+#: `atoms[1]` が描かれる種（prolif の `_DISPLAYED_ATOM`）→ そこに来るべき元素。
+#:
+#: レビュー指摘 [P2]: C–Br の `XBDonor` は `Br2;C1` の順で保存され、**両方が
+#: 重原子なので並べ替えが起きず、2 番目の C1 が描かれた**。供与原子はハロゲンである。
+_KEY_ELEMENTS_SECOND: dict[str, frozenset[int]] = {
+    "XBDonor": _HALOGENS,
+    "HBDonor": frozenset({1}),  # 供与体に付いた水素
+}
+
+
+def _ordered_for_display(
+    interaction: str, indices: list[int], molecule: Any
+) -> tuple[tuple[int, ...], str | None]:
+    """prolif が描く原子が**その種の鍵になる原子**になるように並べる。
+
+    `_DISPLAYED_ATOM` が `{"HBDonor": 1, "XBDonor": 1}` なので、この 2 種では
+    `atoms[1]`、それ以外では `atoms[0]` が描かれる（実測で確認）。
+    `ligand_atom_names` は綴り順に潰れていて元の順序が無いので、**順序は
+    化学から決め直す**（原子名では決められない。単独の Hg イオンは原子名が `HG1`）。
+    """
+
+    def element(index: int) -> int:
+        return int(molecule.GetAtomWithIdx(index).GetAtomicNum())
+
+    wanted_second = _KEY_ELEMENTS_SECOND.get(interaction)
+    if wanted_second is not None:
+        key = [index for index in indices if element(index) in wanted_second]
+        rest = [index for index in indices if element(index) not in wanted_second]
+        if not key and wanted_second == frozenset({1}):
+            # **供与体の水素を分子から補う。** `point_atoms` は重原子しか
+            # 挙げないことがあり、そのまま渡すと prolif が `atoms[1]` を引いて
+            # IndexError になる。
+            for index in rest:
+                for neighbour in molecule.GetAtomWithIdx(index).GetNeighbors():
+                    if neighbour.GetAtomicNum() == 1:
+                        key = [int(neighbour.GetIdx())]
+                        break
+                if key:
+                    break
+        if not key:
+            return (), f"{interaction} の鍵になる原子が無い（描画原子を決められない）"
+        return (*rest, key[0]), None
+
+    wanted_first = _KEY_ELEMENTS_FIRST.get(interaction)
+    if wanted_first is not None:
+        key = [index for index in indices if element(index) in wanted_first]
+        rest = [index for index in indices if element(index) not in wanted_first]
+        if not key:
+            return (), f"{interaction} の受容原子が無い（描画原子を決められない）"
+        return (key[0], *rest), None
+
+    return tuple(indices), None
+
+
 def _ligand_atoms_for(
     row: dict[str, Any], interaction: str, molecule: Any, by_name: dict[str, int]
 ) -> tuple[tuple[int, ...], str | None]:
-    """その行のリガンド原子番号の並び。駄目なときは `(空, 理由)`。"""
-    if interaction in PI_INTERACTIONS:
-        # 環の重心を計算させるので**環の全原子**が要る。座標を決めた fdef の
-        # 定義原子がそれで、接触原子（環のうち触った 1〜2 個）では足りない。
-        names = _definition_atoms(row) or _names_of(row.get("ligand_atom_names"), ";")
-    else:
-        names = _names_of(row.get("ligand_atom_names"), ";")
+    """その行のリガンド原子番号の並び。駄目なときは `(空, 理由)`。
+
+    **その行が座標を決めた定義原子（`point_atoms`）を優先する。**
+
+    レビュー指摘 [P1]: 接触原子（`ligand_atom_names`）は**群の全ての観測を
+    合わせた集合**なので、サブサイトに分かれた行でも同じ値になる。実測 —
+    同じ Asp に O1 と O6 が 12 フレーム中 6 回ずつ交互に接触する入力では、CSV は
+    `point_atoms` が O1 と O6 の 2 行を出すのに `ligand_atom_names` はどちらも
+    `O1;O6` で、そのまま渡すと 2 行が同じ鍵に潰れて **O1 に占有率 100% の辺が
+    1 本**描かれた。行ごとの座標を決めた原子を使えば、辺も原子ごとに分かれる。
+    """
+    names = _definition_atoms(row) or _names_of(row.get("ligand_atom_names"), ";")
     if not names:
         return (), "リガンド側の原子名が空"
 
@@ -265,13 +340,69 @@ def _ligand_atoms_for(
     if interaction in PI_INTERACTIONS and len(indices) < _MIN_RING_ATOMS:
         return (), f"環の重心に要る原子が足りない（{len(indices)} < {_MIN_RING_ATOMS}）"
 
-    if interaction in DONOR_INTERACTIONS and len(indices) > 1:
-        # `atoms[1]` が描画されるので**重原子を先、水素を後**。保存されている
-        # 名前は `";".join(sorted(...))` で綴り順に潰れていて元の順序が無いので、
-        # 順序は化学から決め直す。**原子名ではなく原子番号で水素を判定する**
-        # （リガンドが単独の Hg イオンなら名前は `HG1` で、名前では区別できない）。
-        indices.sort(key=lambda index: molecule.GetAtomWithIdx(index).GetAtomicNum() == 1)
-    return tuple(indices), None
+    return _ordered_for_display(interaction, indices, molecule)
+
+
+def _without_colliding_centroids(edges: list[dict[str, Any]], drawn: Drawn) -> list[dict[str, Any]]:
+    """同じ `(残基, 種)` に向かう π の辺を 1 本に絞る。**絵が嘘をつくのを防ぐ。**
+
+    レビュー指摘 [P2]: prolif 2.2.3 の `_make_interactions` は環の重心ノードの
+    ID を `f"centroid({リガンド}, {残基}, {種})"` で作り、**原子集合を含めない**。
+    ビフェニルの 2 環がそれぞれ同じ `PHE10.A` と `FaceToFace` 接触する入力では、
+    2 行目の座標が 1 行目を上書きし、**両方の辺が同じ環を指した**。
+
+    **固定した版ではこれを正しく描けない。** ID を分ける手段が無く（ラベルも色も
+    凡例もあの文字列から引かれる）、内部を書き換えるのは版が動いた日に壊れる。
+    だから**間違った絵を出す代わりに、占有率が高い環だけを描いて落とした環を
+    記録に残す**。落ちた環は記録を読めば分かるが、間違った環は絵から分からない。
+    """
+    kept: list[dict[str, Any]] = []
+    best: dict[tuple[str, str], dict[str, Any]] = {}
+    for edge in edges:
+        if edge["interaction"] not in PI_INTERACTIONS:
+            kept.append(edge)
+            continue
+        key = (str(edge["protein"]), str(edge["interaction"]))
+        rival = best.get(key)
+        if rival is None:
+            best[key] = edge
+            continue
+        loser, winner = (
+            (rival, edge) if float(edge["weight"]) > float(rival["weight"]) else (edge, rival)
+        )
+        best[key] = winner
+        drawn.dropped.append(
+            {
+                "reason": "同じ残基・同じ種に向かう別の環（prolif 2.2.3 は重心ノードを"
+                "(リガンド, 残基, 種) で作るので区別できない。占有率の高い環を描いた）",
+                "what": f"{key[0]} {key[1]} 原子 {loser['atoms']}",
+                "occupancy": loser["weight"],
+            }
+        )
+    kept.extend(best[key] for key in sorted(best))
+    return sorted(kept, key=lambda edge: (str(edge["protein"]), str(edge["interaction"])))
+
+
+def _atom_occupancy(row: dict[str, Any]) -> float | None:
+    """その行（＝その原子群）に帰属する占有率。
+
+    レビュー指摘 [P1]: `occupancy` は**群全体**の値である。群がサブサイトに
+    分かれた行にそれを付けると、原子ごとの辺に群の占有率が乗る。実測 — 同じ Asp に
+    O1 と O6 が 12 フレーム中 6 回ずつ交互に接触する入力で、各行は
+    `subsite_occupancy=0.5` なのに辺は**占有率 100%** で描かれた。
+
+    `subsite_occupancy` は「全点に対するその塊の割合」（`stats/cluster.Subsite`
+    の `fraction`）なので、積がその塊に帰属する占有率になる。サブサイトが
+    1 つの行では `subsite_occupancy` が 1.0 なので、積は `occupancy` のままである。
+    """
+    occupancy = _float_or_none(row.get("occupancy"))
+    if occupancy is None:
+        return None
+    fraction = _float_or_none(row.get("subsite_occupancy"))
+    subsites = _float_or_none(row.get("n_subsites"))
+    if fraction is None or subsites is None or subsites <= 1:
+        return occupancy
+    return occupancy * fraction
 
 
 def records_for(
@@ -298,7 +429,7 @@ def records_for(
             continue
         interaction = text_of(row.get("interaction_type"))
         label = protein_label(row)
-        occupancy = _float_or_none(row.get("occupancy"))
+        occupancy = _atom_occupancy(row)
         if occupancy is None or occupancy < min_occupancy:
             drawn.dropped.append(
                 {
@@ -352,7 +483,7 @@ def records_for(
         )
     # **並びを鍵から決める。** 入力の行順に依らせると、同じ成果物から作った図の
     # 辺の順序が経路（`run` と `report`）で変わり得る。
-    drawn.edges = [seen[key] for key in sorted(seen)]
+    drawn.edges = _without_colliding_centroids([seen[key] for key in sorted(seen)], drawn)
     return drawn
 
 
@@ -399,21 +530,30 @@ def write_lignetwork(
     *,
     min_occupancy: float = 0.1,
 ) -> tuple[Path | None, dict[str, Any]]:
-    """2D 相互作用図の HTML を書く。**出す辺が無ければ書かない。**
+    """2D 相互作用図の HTML を書く。**出す辺が無ければ書かず、古い図を消す。**
 
     返すのは `(書いたパス or None, 記録)`。空の図を書かないのは、
     「相互作用が無い」と「閾値で全部落ちた」を見分けられなくするため —
     記録には落とした理由が残る。
+
+    **前回の図が残っていたら消す。** レビュー指摘 [P2]: 占有率 0.4 の 1 行を
+    `--min-occupancy 0.1` で出し、同じ run に `0.9` を指定すると `n_edges=0` でも
+    `lignetwork.pose_0.html` が前回の内容で残り、**新しい条件で除外した接触が
+    `exports/` から開けた**。書かない判断をしたなら、古い答えも残してはいけない。
     """
     molecule = read_ligand(ligand_sdf)
     drawn = records_for(rows, molecule, min_occupancy=min_occupancy)
+    target = Path(path)
     if not drawn.edges:
         payload = drawn.payload()
         payload["note"] = "出す辺が 1 本も無いので HTML を書いていない"
+        if target.exists():
+            target.unlink()
+            payload["note"] += "。**前回の図は消した**（古い条件の答えを残さない）"
+            payload["removed_stale"] = str(target)
         return None, payload
 
     network = build_network(drawn, molecule)
-    target = Path(path)
     # **`save` に書き込みハンドルを渡す**（file-like を受ける）。公開 API を
     # 使いながら、書き込みは `atomic_write` に通す。
     with atomic_write(target) as handle:
@@ -422,7 +562,8 @@ def write_lignetwork(
     payload["path"] = str(target)
     payload["note"] = (
         "辺の太さは占有率。**表示時に unpkg から vis-network を読む**ので"
-        "ネットワークが要る。PNG はノートブックの `save_png()` セルから出る"
+        "ネットワークが要る（3D のページとは依存先が別）。画像で要るときは"
+        "図を右クリックして保存する"
     )
     return target, payload
 
