@@ -521,7 +521,7 @@ tier = core       : occupancy_ci95_lo ≥ 0.5 かつ n_runs_observed ≥ 2 か�
 | 出力 | 何を見せるか |
 |---|---|
 | `pharmacophores.pml` | 入力 PDB にファーマコフォアを重ねる PyMOL スクリプト |
-| `pharmacophores.ipynb` | 同じものを py3Dmol で 3D に。**低分子のリガンドが映る唯一の出力** |
+| `pharmacophores.html` | 同じものを 3D で。**低分子のリガンドが映る唯一の出力**。構造も点も埋め込んだ 1 枚の HTML で、ブラウザで開くだけ |
 | `lignetwork.pose_<n>.html` | 低分子の 2D 相互作用図（ProLIF の `LigNetwork`） |
 
 **骨組みは入力構造であって MD の代表フレームではない。** ファーマコフォアの座標は
@@ -557,8 +557,10 @@ MD 全体の統計（平均と広がり）だが、絵の中で受容体とし�
 
 **2D 図は画像ではない。** `LigNetwork` が書くのは対話的な HTML で、表示時に
 vis-network を CDN から読む。ProLIF の `save_png()` はブラウザに canvas を
-ダウンロードさせる JavaScript なので**CLI からは画像を書けない**。画像が要るときは
-ノートブックのそのセルを実行する。
+ダウンロードさせる JavaScript なので**CLI からは画像を書けない**。2D 図は
+3D のページの中にも埋め込んであり（`iframe srcdoc`）、画像で要るときは図を
+右クリックして保存する。**3D のページには「PNG で保存」のボタンがある**
+（3Dmol の `pngURI()`）。
 
 ## 正直さのための列
 

@@ -13,15 +13,16 @@ AI エージェントは標準出力を JSON として解析する。パッケ�
 ## なぜ AST で見るか（正規表現をやめた）
 
 走査は `print\\s*\\(` の正規表現だった。**文字列リテラルの中を区別できない**ので、
-`exports/notebook_cells.py`（Jupyter のノートブックに入る Python のソースを
-文字列定数として持つモジュール）の `print(...)` を違反として挙げた。あれは
-**ノートブックの中身であって、CLI が実行する文ではない** — 出力先は Jupyter の
-セルで、標準出力とは関係がない。docstring の中の `print(` でも同じことが起きる。
+**他の実行環境のソースを文字列定数として持つモジュール**の `print(...)` を違反
+として挙げた。実際に踏んだのは Jupyter のセルの中身を持っていたモジュールで、
+あれは CLI が実行する文ではなく、出力先は Jupyter のセルだった（いまは
+`exports/viewer_assets.py` がビューアの JavaScript を同じ形で持つ）。
+docstring の中の `print(` でも同じことが起きる。
 
 許可リストに足して逃げると、そのファイルで**本物の** `print()` を書いたときに
 捕まらなくなる。だから問いを正確に聞く形に変えた: 構文木に `print` の名前と
 `sys.stdout` が現れるか。文字列の中身は構文木に名前として現れないので、
-`notebook_cells.py` も走査対象のままでよい。
+そういうモジュールも走査対象のままでよい。
 
 **走査そのものを positive control で縛る**（`test_the_scan_catches_real_writes`）。
 検査器が何も捕まえなくなったら、こちらが落ちる。
@@ -112,17 +113,17 @@ def test_no_stdout_writes_outside_the_emitter() -> None:
     )
 
 
-def test_the_notebook_cells_are_still_scanned() -> None:
-    """**ノートブックのセルを持つモジュールも走査対象のまま。**
+def test_modules_holding_foreign_source_are_still_scanned() -> None:
+    """**他言語のソースを文字列で持つモジュールも走査対象のまま。**
 
-    許可リストに足して逃げると、あのファイルで本物の `print()` を書いたときに
-    捕まらない。文字列の中身を見ないようにしたので、走査から外す必要が無い。
+    `exports/viewer_assets.py` はビューアの JavaScript と CSS を文字列定数として
+    持つ。許可リストに足して逃げると、そのファイルで**本物の** `print()` を
+    書いたときに捕まらない。構文木を見るようにしたので、走査から外す必要が無い。
     """
-    cells = PACKAGE_ROOT / "exports" / "notebook_cells.py"
-    assert cells.exists()
-    assert cells in _sources(), "notebook_cells.py が走査から外れている"
-    # 中身には（ノートブックのソースとして）`print(` が在る。
-    assert "print(" in cells.read_text(encoding="utf-8")
+    assets = PACKAGE_ROOT / "exports" / "viewer_assets.py"
+    assert assets.exists()
+    assert assets in _sources(), "viewer_assets.py が走査から外れている"
+    assert not stdout_writes(assets.read_text(encoding="utf-8"))
 
 
 def test_allowed_files_exist() -> None:

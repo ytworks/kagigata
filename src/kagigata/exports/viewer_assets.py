@@ -1,0 +1,523 @@
+"""自己完結ビューアの HTML・CSS・JavaScript。**`viewer_html.py` から切り出し**（600 行の上限）。
+
+あちらは「どのデータを埋めるか」、ここは「ブラウザで何が起きるか」。
+
+## なぜ run に依らない定数か
+
+**この JS は全ての run で同一である。** run ごとに変わるのは埋め込む JSON
+だけなので、JS の正しさは**一度確かめれば済む**（per-run のリスクではない）。
+逆に言えば、CI が縛らなければならないのは**データの形**である:
+`DATA_KEYS` が JS の読む鍵を宣言し、単体テストが「JS がその鍵を参照している」と
+「生成したデータがその鍵を持っている」の両方を検査する。これで、片方だけを
+変えて絵が静かに壊れる経路を塞ぐ。
+
+## 3Dmol.js は CDN から読む
+
+同梱しない（イメージもリポジトリも配布物を増やさない判断）。読めなかったときは
+**黙って空の枠を出さず**、何が起きたかと対処をページ上に書く。
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+#: 3Dmol.js の取得元。**版を固定する**（描画と選択の意味が版で動く）。
+THREEDMOL_URL: Final[str] = "https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.4.2/3Dmol-min.js"
+
+#: 埋め込む JSON が持たなければならない鍵。**JS が読むものと 1 対 1。**
+#: 単体テストが両側を照合する（片方だけ変えると絵が静かに壊る）。
+DATA_KEYS: Final[tuple[str, ...]] = (
+    "row_id",
+    "source_mode",
+    "coord_frame",
+    "analysis_version",
+    "frame_verdict",
+    "verdict_note",
+    "claims",
+    "reference",
+    "ligands",
+    "receptor_chains",
+    "ligand_chains",
+    "residues",
+    "residues_not_in_reference",
+    "points",
+    "poses",
+    "colours",
+    "fallback_colour",
+    "opacity",
+    "notes",
+    "lignetwork",
+)
+
+CSS: Final[str] = """\
+:root {
+  --bg: #ffffff; --fg: #1a1a1a; --muted: #666; --line: #d8d8d8;
+  --panel: #f6f6f6; --accent: #2b6cb0;
+  --green: #2f855a; --amber: #b7791f; --red: #c53030;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 14px/1.6 -apple-system, "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
+}
+header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 17px; margin: 0 0 4px; }
+.meta { color: var(--muted); font-size: 12px; }
+.meta code { background: var(--panel); padding: 1px 4px; border-radius: 3px; }
+.banner { padding: 10px 16px; font-size: 13px; border-bottom: 1px solid var(--line); }
+.banner.GREEN { background: #f0fff4; color: var(--green); }
+.banner.AMBER { background: #fffaf0; color: var(--amber); }
+.banner.RED { background: #fff5f5; color: var(--red); font-weight: 600; }
+nav { display: flex; gap: 2px; padding: 8px 16px 0; border-bottom: 1px solid var(--line); }
+nav button {
+  border: 1px solid var(--line); border-bottom: none; background: var(--panel);
+  padding: 6px 14px; cursor: pointer; font: inherit; border-radius: 4px 4px 0 0;
+}
+nav button[aria-selected="true"] { background: var(--bg); font-weight: 600; }
+.tab { display: none; padding: 16px; }
+.tab.active { display: block; }
+.layout { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.controls { width: 250px; flex: 0 0 250px; }
+.controls fieldset {
+  border: 1px solid var(--line); border-radius: 5px; margin: 0 0 12px; padding: 8px 10px;
+}
+.controls legend { font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 4px; }
+.controls label { display: block; font-size: 13px; cursor: pointer; }
+.swatch {
+  display: inline-block; width: 11px; height: 11px; border-radius: 50%;
+  vertical-align: -1px; margin-right: 4px; border: 1px solid rgba(0,0,0,.25);
+}
+#stage { flex: 1 1 520px; min-width: 420px; }
+#viewer {
+  width: 100%; height: 620px; position: relative;
+  border: 1px solid var(--line); border-radius: 5px; background: #fbfbfb;
+}
+#fallback { padding: 24px; color: var(--red); font-size: 13px; display: none; }
+.actions { margin-top: 8px; display: flex; gap: 8px; align-items: center; }
+button.action {
+  font: inherit; padding: 5px 12px; cursor: pointer;
+  border: 1px solid var(--line); border-radius: 4px; background: var(--panel);
+}
+#count { color: var(--muted); font-size: 12px; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { border-bottom: 1px solid var(--line); padding: 4px 6px; text-align: left; }
+th { background: var(--panel); cursor: pointer; white-space: nowrap; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: #eef5fb; }
+tbody tr.on { background: #ddeaf6; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+.faint { color: var(--muted); }
+.claims { max-width: 62em; color: var(--muted); font-size: 12px; }
+iframe.net { width: 100%; height: 620px; border: 1px solid var(--line); border-radius: 5px; }
+ul.notes { max-width: 62em; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171a; --fg: #e8e8e8; --muted: #9aa0a6; --line: #343840;
+    --panel: #1e2126; --accent: #7cb3e8;
+    --green: #68d391; --amber: #f6c667; --red: #fc8181;
+  }
+  :root:not([data-theme="light"]) #viewer { background: #1a1d21; }
+  :root:not([data-theme="light"]) .banner.GREEN { background: #16251c; }
+  :root:not([data-theme="light"]) .banner.AMBER { background: #2a2113; }
+  :root:not([data-theme="light"]) .banner.RED { background: #2d1718; }
+  :root:not([data-theme="light"]) tbody tr:hover { background: #22303d; }
+  :root:not([data-theme="light"]) tbody tr.on { background: #2b3f52; }
+}
+"""
+
+JS: Final[str] = """\
+"use strict";
+
+// kagigata のビューア。**DATA は run ごとに変わる唯一の部分**で、この JS は
+// どの run でも同一である（だから正しさは一度確かめれば済む）。
+var DATA = window.KAGIGATA_DATA;
+var viewer = null;
+var shapes = [];
+var labels = [];
+var selectedId = null;
+
+function byId(id) { return document.getElementById(id); }
+
+function fmt(value, digits) {
+  if (value === null || value === undefined || value !== value) { return ""; }
+  return Number(value).toFixed(digits);
+}
+
+// ---- 絞り込み -------------------------------------------------------------
+function checkedValues(name) {
+  var found = [];
+  var boxes = document.querySelectorAll('input[data-group="' + name + '"]:checked');
+  for (var i = 0; i < boxes.length; i++) { found.push(boxes[i].value); }
+  return found;
+}
+
+function selectedPoints() {
+  var pose = byId("pose").value;
+  var tiers = checkedValues("tier");
+  var types = checkedValues("type");
+  var minOcc = Number(byId("occ").value);
+  var showCandidates = byId("candidates").checked;
+  var showUnobserved = byId("unobserved").checked;
+  return DATA.points.filter(function (point) {
+    if (point.pose !== pose) { return false; }
+    if (tiers.indexOf(point.tier) < 0) { return false; }
+    if (types.indexOf(point.type) < 0) { return false; }
+    if (!showCandidates && point.candidate) { return false; }
+    var occupancy = point.occupancy === null ? 0 : point.occupancy;
+    if (!showUnobserved && occupancy <= 0) { return false; }
+    if (occupancy < minOcc) { return false; }
+    return true;
+  });
+}
+
+// ---- 3D -------------------------------------------------------------------
+function colourOf(point) {
+  return DATA.colours[point.type] || DATA.fallback_colour;
+}
+
+function buildModels() {
+  viewer.removeAllModels();
+  var models = 0;
+  if (DATA.reference.text) {
+    viewer.addModel(DATA.reference.text, "pdb");
+    viewer.setStyle({model: 0}, {cartoon: {color: "#d9d9d9", opacity: 0.7}});
+    for (var i = 0; i < DATA.ligand_chains.length; i++) {
+      // PPI では相手鎖が「リガンド」。入力 PDB に入っているので色を変えるだけ。
+      viewer.setStyle({model: 0, chain: DATA.ligand_chains[i]},
+                      {cartoon: {color: "#5fa8d3"}});
+    }
+    models = 1;
+  }
+  var sdf = DATA.ligands[byId("pose").value];
+  if (sdf) {
+    // 低分子は入力 PDB に無いので別モデルとして重ねる。
+    viewer.addModel(sdf, "sdf");
+    viewer.setStyle({model: models}, {stick: {colorscheme: "cyanCarbon", radius: 0.16}});
+    models += 1;
+  }
+  return models;
+}
+
+function serialsFor(points) {
+  var wanted = {};
+  for (var i = 0; i < points.length; i++) {
+    var entry = DATA.residues[points[i].residue];
+    if (!entry) { continue; }
+    for (var j = 0; j < entry.serials.length; j++) { wanted[entry.serials[j]] = true; }
+  }
+  return Object.keys(wanted).map(Number);
+}
+
+function draw() {
+  var points = selectedPoints();
+  byId("count").textContent =
+    points.length + " 点を表示（全 " + DATA.points.length + " 行）";
+  renderTable(points);
+  if (!viewer) { return; }
+
+  buildModels();
+  for (var i = 0; i < shapes.length; i++) { viewer.removeShape(shapes[i]); }
+  shapes = [];
+  viewer.removeAllLabels();
+  labels = [];
+
+  // **接触残基は原子の通し番号で選ぶ。** 残基番号で選ぶと挿入コードを
+  // 区別できず、113 の選択が 113A も掴む（番号は kagigata が解いてある）。
+  var serials = serialsFor(points);
+  if (DATA.reference.text && serials.length) {
+    viewer.addStyle({model: 0, serial: serials}, {stick: {color: "#8c8c8c"}});
+  }
+
+  var withLabels = byId("labels").checked;
+  for (var k = 0; k < points.length; k++) {
+    var point = points[k];
+    var colour = colourOf(point);
+    var opacity = DATA.opacity[point.tier];
+    if (opacity === undefined) { opacity = 0.3; }
+    var radius = point.r68 > 0 ? point.r68 : 0.5;
+    var chosen = selectedId === point.id;
+    shapes.push(viewer.addSphere({
+      center: {x: point.x, y: point.y, z: point.z},
+      // localized が false の点は平均点に意味が無いので小さく薄く描く。
+      radius: point.localized ? Math.max(radius, 0.25) : 0.2,
+      color: chosen ? "#ff00ff" : colour,
+      opacity: point.localized ? opacity : Math.min(opacity, 0.25)
+    }));
+    if (point.direction) {
+      shapes.push(viewer.addArrow({
+        start: {x: point.x, y: point.y, z: point.z},
+        end: {x: point.x + 2 * point.direction[0],
+              y: point.y + 2 * point.direction[1],
+              z: point.z + 2 * point.direction[2]},
+        radius: 0.08, color: colour
+      }));
+    }
+    if (withLabels || chosen) {
+      viewer.addLabel(point.label, {
+        position: {x: point.x, y: point.y, z: point.z},
+        backgroundColor: colour, backgroundOpacity: 0.7,
+        fontColor: "white", fontSize: 10
+      });
+    }
+  }
+  viewer.render();
+}
+
+function zoomTo(point) {
+  if (!viewer) { return; }
+  viewer.zoomTo({}, 0);
+  viewer.center({x: point.x, y: point.y, z: point.z}, 300);
+  viewer.zoom(2.2, 300);
+}
+
+function resetView() {
+  selectedId = null;
+  draw();
+  if (!viewer) { return; }
+  var serials = serialsFor(selectedPoints());
+  if (DATA.reference.text && serials.length) {
+    viewer.zoomTo({model: 0, serial: serials});
+  } else {
+    viewer.zoomTo();
+  }
+  viewer.render();
+}
+
+// ---- 表 -------------------------------------------------------------------
+var sortKey = "rank";
+var sortAsc = true;
+
+var COLUMNS = [
+  {key: "rank", title: "順位", num: true},
+  {key: "tier", title: "ティア"},
+  {key: "type", title: "種"},
+  {key: "residue", title: "相手残基"},
+  {key: "interaction", title: "相互作用"},
+  {key: "occupancy", title: "占有率", num: true, digits: 2},
+  {key: "r68", title: "r68 (Å)", num: true, digits: 2},
+  {key: "distance", title: "距離 (Å)", num: true, digits: 2},
+  {key: "lifetime", title: "寿命 (ns)", num: true, digits: 2},
+  {key: "atoms", title: "リガンド原子"}
+];
+
+function renderTable(points) {
+  var sorted = points.slice().sort(function (a, b) {
+    var left = a[sortKey], right = b[sortKey];
+    if (left === null || left === undefined) { return 1; }
+    if (right === null || right === undefined) { return -1; }
+    if (left === right) { return a.rank - b.rank; }
+    return (left < right ? -1 : 1) * (sortAsc ? 1 : -1);
+  });
+  var head = "<tr>";
+  for (var c = 0; c < COLUMNS.length; c++) {
+    var mark = COLUMNS[c].key === sortKey ? (sortAsc ? " \\u25b2" : " \\u25bc") : "";
+    head += '<th data-sort="' + COLUMNS[c].key + '">' + COLUMNS[c].title + mark + "</th>";
+  }
+  head += "</tr>";
+
+  var body = "";
+  for (var i = 0; i < sorted.length; i++) {
+    var point = sorted[i];
+    body += '<tr data-id="' + point.id + '"' +
+      (selectedId === point.id ? ' class="on"' : "") + ">";
+    for (var j = 0; j < COLUMNS.length; j++) {
+      var column = COLUMNS[j];
+      var value = point[column.key];
+      var text = column.digits !== undefined ? fmt(value, column.digits)
+                                             : (value === null ? "" : String(value));
+      if (column.key === "type") {
+        text = '<span class="swatch" style="background:' + colourOf(point) + '"></span>' + text;
+      }
+      body += '<td class="' + (column.num ? "num" : "") +
+        (point.candidate ? " faint" : "") + '">' + text + "</td>";
+    }
+    body += "</tr>";
+  }
+  byId("thead").innerHTML = head;
+  byId("tbody").innerHTML = body;
+}
+
+// ---- 組み立て -------------------------------------------------------------
+function attach() {
+  var inputs = document.querySelectorAll("input, select");
+  for (var i = 0; i < inputs.length; i++) {
+    inputs[i].addEventListener("change", function () { selectedId = null; draw(); });
+  }
+  byId("occ").addEventListener("input", function () {
+    byId("occval").textContent = Number(byId("occ").value).toFixed(2);
+  });
+  byId("reset").addEventListener("click", resetView);
+  byId("png").addEventListener("click", function () {
+    if (!viewer) { return; }
+    var link = document.createElement("a");
+    link.href = viewer.pngURI();
+    link.download = DATA.row_id + "-pharmacophores.png";
+    link.click();
+  });
+  byId("thead").addEventListener("click", function (event) {
+    var key = event.target.getAttribute("data-sort");
+    if (!key) { return; }
+    if (key === sortKey) { sortAsc = !sortAsc; } else { sortKey = key; sortAsc = true; }
+    draw();
+  });
+  byId("tbody").addEventListener("click", function (event) {
+    var row = event.target.closest("tr");
+    if (!row) { return; }
+    var id = Number(row.getAttribute("data-id"));
+    selectedId = selectedId === id ? null : id;
+    draw();
+    if (selectedId !== null) {
+      for (var i = 0; i < DATA.points.length; i++) {
+        if (DATA.points[i].id === selectedId) { zoomTo(DATA.points[i]); break; }
+      }
+    }
+  });
+  var tabs = document.querySelectorAll("nav button");
+  for (var t = 0; t < tabs.length; t++) {
+    tabs[t].addEventListener("click", function (event) {
+      var name = event.target.getAttribute("data-tab");
+      var all = document.querySelectorAll("nav button");
+      for (var a = 0; a < all.length; a++) {
+        all[a].setAttribute("aria-selected", all[a].getAttribute("data-tab") === name);
+      }
+      var panes = document.querySelectorAll(".tab");
+      for (var p = 0; p < panes.length; p++) {
+        panes[p].className = "tab" + (panes[p].id === "tab-" + name ? " active" : "");
+      }
+      if (name === "three" && viewer) { viewer.render(); }
+    });
+  }
+}
+
+function start() {
+  attach();
+  if (typeof window.$3Dmol === "undefined") {
+    // **黙って空の枠を出さない。** 何が起きたかと対処を書く。
+    byId("fallback").style.display = "block";
+    byId("viewer").style.display = "none";
+    draw();
+    return;
+  }
+  viewer = window.$3Dmol.createViewer(byId("viewer"), {backgroundAlpha: 0});
+  resetView();
+}
+
+window.addEventListener("load", start);
+"""
+
+#: ページの骨。`%(name)s` を `viewer_html.py` が埋める。
+#: **`%` は書式指定なので、CSS と JS の中に素の `%` を置かないこと。**
+PAGE: Final[str] = """\
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%(title)s</title>
+<style>
+%(css)s
+</style>
+</head>
+<body>
+<header>
+  <h1>%(heading)s</h1>
+  <div class="meta">
+    行 <code>%(row_id)s</code> ・ %(source_mode)s ・
+    座標系 <code>%(coord_frame)s</code>（入力 PDB の座標系） ・
+    解析版 %(analysis_version)s ・ 参照 <code>%(reference_source)s</code>
+  </div>
+</header>
+
+<div class="banner %(frame_verdict)s">%(verdict_note)s</div>
+
+<nav>
+  <button data-tab="three" aria-selected="true">3D</button>
+  <button data-tab="net">2D 相互作用図</button>
+  <button data-tab="about">記録と但し書き</button>
+</nav>
+
+<section id="tab-three" class="tab active">
+  <div class="layout">
+    <div class="controls">
+      <fieldset>
+        <legend>結合モード</legend>
+        <select id="pose">%(pose_options)s</select>
+        <p class="meta">順位はモードの中でだけ意味がある。重ねると別の仮説が混ざる。</p>
+      </fieldset>
+      <fieldset>
+        <legend>ティア</legend>
+%(tier_boxes)s
+      </fieldset>
+      <fieldset>
+        <legend>ファーマコフォアの種</legend>
+%(type_boxes)s
+      </fieldset>
+      <fieldset>
+        <legend>絞り込み</legend>
+        <label>占有率 &ge; <output id="occval">0.00</output><br>
+          <input type="range" id="occ" min="0" max="1" step="0.05" value="0" style="width:100%%">
+        </label>
+        <label><input type="checkbox" id="candidates" checked>
+          同じ接触の別の座標定義も出す</label>
+        <label><input type="checkbox" id="unobserved">
+          一度も成立しなかった候補も出す</label>
+        <label><input type="checkbox" id="labels"> ラベルを全点に出す</label>
+      </fieldset>
+    </div>
+    <div id="stage">
+      <div id="viewer"></div>
+      <div id="fallback">
+        <strong>3Dmol.js を読み込めなかった。</strong>
+        このページは表示のときに
+        <code>%(threedmol_url)s</code>
+        を読む。ネットワークの無い環境では 3D が出ない（下の表と 2D 図は出る）。
+      </div>
+      <div class="actions">
+        <button class="action" id="reset">全体に戻す</button>
+        <button class="action" id="png">PNG で保存</button>
+        <span id="count"></span>
+      </div>
+    </div>
+  </div>
+  <p class="meta" style="margin-top:12px">
+    <strong>点がポケットの中にあるかを見ること。</strong>
+    外に飛んでいれば参照座標系の復元が壊れている（数値では気付けない壊れ方で、
+    だからこの絵がある）。表の行を押すとその点に寄る。
+  </p>
+  <table><thead id="thead"></thead><tbody id="tbody"></tbody></table>
+</section>
+
+<section id="tab-net" class="tab">
+%(network)s
+</section>
+
+<section id="tab-about" class="tab">
+  <h2>この絵の限界</h2>
+  <ul class="notes">
+    <li><strong>骨組みは入力構造で、MD の代表フレームではない。</strong>
+      ファーマコフォアの座標は MD 全体の統計だが、受容体として描いているのは入力 PDB、
+      低分子として描いているのは<strong>投入したドッキングポーズ</strong>である。
+      MD 中にどれだけ動いたかは <code>ligand_rmsd_from_start_a</code> 列で見ること。</li>
+    <li><strong><code>localized</code> が false の点は平均点に意味が無い</strong>
+      （多峰の雲を平均すると、フィーチャが一度も存在しない座標が出る）。
+      小さく薄い球で描いてある。</li>
+    <li><strong>占有率 0 の行は一度も成立しなかった候補。</strong>
+      既定では出さない。出すときは<strong>測っていない制約</strong>だと知って見ること。</li>
+  </ul>
+  <h2>記録</h2>
+  %(notes)s
+  <h2>スコアが主張できること、できないこと</h2>
+  <p class="claims">%(claims)s</p>
+</section>
+
+<script src="%(threedmol_url)s"></script>
+<script>window.KAGIGATA_DATA = %(data)s;</script>
+<script>
+%(js)s
+</script>
+</body>
+</html>
+"""
+
+
+__all__ = ["CSS", "DATA_KEYS", "JS", "PAGE", "THREEDMOL_URL"]

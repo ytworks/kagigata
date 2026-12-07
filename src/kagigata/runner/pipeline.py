@@ -394,7 +394,7 @@ def analyse_and_export(
     query_path = queries[0]["path"] if queries else ""
     n_points = sum(int(entry["n_points"]) for entry in queries)
 
-    # **視覚出力。** 3D ノートブックと、低分子の 2D 相互作用図。
+    # **視覚出力。** 自己完結の 3D ビューアと、低分子の 2D 相互作用図。
     # `report` と同じ関数を通すので、どの入口から来ても同じものが出る。
     # **低分子のリガンドが映る唯一の出力**（`.pml` は入力 PDB だけを読むので、
     # 入力 PDB に存在しない低分子は受容体しか出ない）。
@@ -410,7 +410,7 @@ def analyse_and_export(
         },
         source_mode=row.mode,
         row_id=row.row_id,
-        notebook=config.output.notebook,
+        viewer=config.output.viewer_html,
         lignetwork=config.output.lignetwork,
         min_occupancy=config.output.lignetwork_min_occupancy,
     )
@@ -475,7 +475,7 @@ def analyse_and_export(
             "frames": str(frames_path),
             "provenance": str(provenance_path),
             "n_query_points": n_points,
-            # 視覚出力（3D ノートブックと低分子の 2D 図）。
+            # 視覚出力（3D ビューアと低分子の 2D 図）。
             **viewer,
         },
     }

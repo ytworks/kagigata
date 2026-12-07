@@ -63,7 +63,7 @@ def report(
     pymol: bool = False,
     query: bool = False,
     top_k: int = 4,
-    notebook: bool = False,
+    viewer: bool = False,
     lignetwork: bool = False,
     min_occupancy: float = 0.1,
 ) -> dict[str, Any]:
@@ -72,7 +72,7 @@ def report(
     `--top-k` を変えて kagiana のクエリを作り直すのが主な用途。あちらは
     **全点一致を要求する**ので、点が多いと何もヒットしなくなる。
 
-    `notebook` / `lignetwork` は視覚出力を後から足す口である。**既存の run に
+    `viewer` / `lignetwork` は視覚出力を後から足す口である。**既存の run に
     後付けできる**ことが要点で、そのために映す構造を「入力座標系に既にある
     ファイル」（入力 PDB と `ligand.sdf`）に限ってある。MD の代表フレームを
     使う設計にすると、ここでは軌道を読み直すことになっていた。
@@ -119,7 +119,7 @@ def report(
         if pymol:
             path = write_pymol(row_output.exports_dir / PYMOL_NAME, rows, reference)
             entry["pymol"] = {"path": str(path), "reference_pdb": reference}
-        if (notebook or lignetwork) and rows:
+        if (viewer or lignetwork) and rows:
             from .viewer import discover_ligand_sdfs, rows_by_mode_of, write_viewer_outputs
 
             entry.update(
@@ -133,7 +133,7 @@ def report(
                     ligand_sdfs=discover_ligand_sdfs(row_output.exports_dir.parent),
                     source_mode=str(rows[0].get("source_mode", "")),
                     row_id=row_output.row_id,
-                    notebook=notebook,
+                    viewer=viewer,
                     lignetwork=lignetwork,
                     min_occupancy=min_occupancy,
                 )
@@ -141,7 +141,7 @@ def report(
         written.append(entry)
     return {
         "rows": written,
-        "csv_only": not (pymol or query or notebook or lignetwork),
+        "csv_only": not (pymol or query or viewer or lignetwork),
     }
 
 

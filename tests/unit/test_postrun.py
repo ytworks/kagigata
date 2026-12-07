@@ -1921,9 +1921,9 @@ def test_an_old_artifact_with_an_ambiguous_parent_is_left_alone(tmp_path: Path) 
 
 
 # --------------------------------------------------------------------------
-# 視覚出力を既存の run に後付けする（`report --notebook` / `--lignetwork`）
+# 視覚出力を既存の run に後付けする（`report --viewer` / `--lignetwork`）
 # --------------------------------------------------------------------------
-def test_report_adds_the_notebook_to_an_existing_run(tmp_path: Path) -> None:
+def test_report_adds_the_viewer_to_an_existing_run(tmp_path: Path) -> None:
     """**既存の run に後から足せること。** 軌道も解析もやり直さない。
 
     映す構造を「入力座標系に既にあるファイル」に限ってあるのはこのためで、
@@ -1947,18 +1947,24 @@ def test_report_adds_the_notebook_to_an_existing_run(tmp_path: Path) -> None:
             protein_resseq="57",
             protein_resname="LEU",
             reference_pdb=str(reference),
+            # **座標を入れる。** ビューアは描ける点の相手残基だけを棒にする
+            # （見えない点の残基に棒を出すと、何の棒か分からない）。
+            x="1.0",
+            y="0.0",
+            z="0.0",
         )
     ]
     run_dir = _run_dir(tmp_path, rows, with_frames=False)
 
-    result = report(run_dir, notebook=True)
+    result = report(run_dir, viewer=True)
 
     exports = run_dir / "rows" / "r1" / "exports"
-    assert (exports / "pharmacophores.ipynb").exists()
-    assert (exports / "viewer" / "viewer.json").exists()
-    assert (exports / "viewer" / "reference.pdb").exists()
+    # **ファイル 1 つで完結する。** 複製したディレクトリも隣のファイルも作らない。
+    assert (exports / "pharmacophores.html").exists()
+    assert not (exports / "viewer").exists()
     entry = result["rows"][0]
-    assert entry["notebook"].endswith("pharmacophores.ipynb")
+    assert entry["viewer"]["path"].endswith("pharmacophores.html")
+    assert entry["viewer"]["reference"]["embedded"] is True
     # 残基が参照 PDB の原子番号に解けている（3D で棒を出す選択に使う）。
     assert entry["viewer"]["n_residues"] == 1
     assert not entry["viewer"]["residues_not_in_reference"]
@@ -1973,8 +1979,7 @@ def test_report_without_the_flags_writes_nothing_new(tmp_path: Path) -> None:
     result = report(run_dir)
 
     exports = run_dir / "rows" / "r1" / "exports"
-    assert not (exports / "pharmacophores.ipynb").exists()
-    assert not (exports / "viewer").exists()
+    assert not (exports / "pharmacophores.html").exists()
     assert result["csv_only"] is True
 
 
@@ -2028,9 +2033,19 @@ def test_a_row_without_a_chain_is_not_guessed_onto_one(tmp_path: Path) -> None:
         "ATOM      1  N   LEU A  57      0.000   0.000   0.000  1.00  0.00           N\nEND\n",
         encoding="utf-8",
     )
-    rows = [_row(ID="r1", protein_resseq="57", protein_resname="LEU", reference_pdb=str(reference))]
+    rows = [
+        _row(
+            ID="r1",
+            protein_resseq="57",
+            protein_resname="LEU",
+            reference_pdb=str(reference),
+            x="1.0",
+            y="0.0",
+            z="0.0",
+        )
+    ]
     run_dir = _run_dir(tmp_path, rows, with_frames=False)
 
-    entry = report(run_dir, notebook=True)["rows"][0]
+    entry = report(run_dir, viewer=True)["rows"][0]
     assert entry["viewer"]["residues_not_in_reference"] == ["LEU57"]
     assert any("参照 PDB に無い残基" in note["reason"] for note in entry["viewer"]["notes"])

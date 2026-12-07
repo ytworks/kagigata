@@ -1,13 +1,13 @@
-"""視覚出力（3D ノートブックと 2D 相互作用図）を書く。**`run` と `report` が共有する。**
+"""視覚出力（3D ビューアと 2D 相互作用図）を書く。**`run` と `report` が共有する。**
 
-`exports/notebook.py` と `exports/lignetwork.py` が「どう書くか」を持ち、ここは
+`exports/viewer_html.py` と `exports/lignetwork.py` が「どう書くか」を持ち、ここは
 「run ディレクトリのどこから材料を集めて、どの順で呼ぶか」を持つ。
 2 つの入口（`run` の `analyse_and_export` と `report`）が同じものを書くために
 1 か所に置いてある — どの入口から来ても同じディレクトリ状態になることは
 テスト方針 2 が要求している。
 
-**2D 図を先に書く。** その記録（出した辺と落とした行の理由）を
-`viewer/viewer.json` に入れるので、ノートブックより前に走らせる必要がある。
+**2D 図を先に書く。** その HTML を 3D のページの中に埋め込む（`iframe srcdoc`）
+ので、ビューアより前に走らせる必要がある。
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from typing import Any
 
 from .. import jsonio
 from ..exports.lignetwork import write_lignetwork
-from ..exports.notebook import write_notebook
+from ..exports.viewer_html import write_viewer_html
 
 #: 2D 図のファイル名（結合モードごと）。
 LIGNETWORK_NAME = "lignetwork.{mode}.html"
@@ -50,11 +50,11 @@ def write_viewer_outputs(
     ligand_sdfs: dict[str, Path],
     source_mode: str,
     row_id: str,
-    notebook: bool = True,
+    viewer: bool = True,
     lignetwork: bool = True,
     min_occupancy: float = 0.1,
 ) -> dict[str, Any]:
-    """ノートブックと 2D 図を書く。返すのは `outputs` に入れる記録。
+    """3D ビューアと 2D 図を書く。返すのは `outputs` に入れる記録。
 
     `rows_by_mode` の鍵は `binding_mode_id`（`pose_<n>`）。2D 図は**結合モード
     ごとに出す** — 順位はモードの中でだけ意味があり、別のポーズの接触を 1 枚に
@@ -95,33 +95,19 @@ def write_viewer_outputs(
             "LigNetwork はそれを要求する"
         )
 
-    if notebook:
-        path, record = write_notebook(
+    if viewer:
+        _path, record = write_viewer_html(
             exports,
             rows,
             reference_pdb=reference_pdb,
             ligand_sdfs=ligand_sdfs,
             source_mode=source_mode,
             row_id=row_id,
-            lignetwork_min_occupancy=min_occupancy,
             lignetwork=written,
         )
-        payload["notebook"] = str(path)
-        # **記録は要点だけ返す。** 全文は `viewer/viewer.json` にある
-        # （`residues` は残基ごとの原子番号で、数百要素になる）。
-        payload["viewer"] = {
-            "path": str(Path(record["reference"]["path"]).parent / "viewer.json")
-            if record["reference"]["path"]
-            else "viewer/viewer.json",
-            "frame_verdict": record["frame_verdict"],
-            "n_residues": len(record["residues"]),
-            "residues_not_in_reference": record["residues_not_in_reference"],
-            "reference": record["reference"],
-            "ligands": sorted(record["ligands"]),
-            "notes": record["notes"],
-        }
+        payload["viewer"] = record
     else:
-        payload["notebook"] = ""
+        payload["viewer"] = {"path": ""}
     return payload
 
 

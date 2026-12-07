@@ -69,8 +69,8 @@ output:
   keep: analysis
   lignetwork: true
   lignetwork_min_occupancy: 0.1
-  notebook: true
   pymol_script: true
+  viewer_html: true
 prep:
   cap_breaks_within_a: 10.0
   chain_break_a: 2.0
@@ -208,6 +208,6 @@ seed: 0
 | `keep` | analysis | 再開用の全系状態を捨てる。`results` なら軌道も捨てて約 5 MB/行 |
 | `kagiana_top_k` | 4 | kagiana は**全点一致**を要求するので、クエリは上位 K 点のみ |
 | `pymol_script` | true | 行数あたりの QC 価値が最も高い出力。座標系の取り違えを 10 秒で目視判定できる |
-| `notebook` | true | 3D ノートブック（py3Dmol）。**低分子のリガンドが映る唯一の出力** — 入力 PDB に低分子は存在しないので、PyMOL スクリプトには受容体しか出ない。開く側に `pip install py3Dmol` が要る（公式イメージには入れていない。ロックを触らない判断） |
+| `viewer_html` | true | 自己完結の 3D ビューア（1 枚の HTML）。**低分子のリガンドが映る唯一の出力** — 入力 PDB に低分子は存在しないので、PyMOL スクリプトには受容体しか出ない。構造も点も埋め込むので**ブラウザで開くだけ**（成果物を移しても動く）。3Dmol.js だけは表示時に CDN から読む |
 | `lignetwork` | true | 低分子の 2D 相互作用図。**辺の太さが占有率**。PPI では出ない（LigNetwork はリガンドの分子を要求する）。**画像ではなく HTML** で、PNG はノートブックの `save_png()` セルからしか出ない（ProLIF のあの関数はブラウザにダウンロードさせる JavaScript で、CLI からは使えない） |
 | `lignetwork_min_occupancy` | 0.1 | `n_runs_observed` の観測判定と同じ値で、「その run で見えた」と言える下限。下げると一過性の接触で図が埋まる。落とした行の数と理由は `viewer/viewer.json` に残る |

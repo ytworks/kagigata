@@ -40,12 +40,13 @@ class Output(_Block):
             "座標系の取り違えを 10 秒で目視判定できる"
         ),
     )
-    notebook: bool = Field(
+    viewer_html: bool = Field(
         default=True,
         description=(
-            "3D ノートブック（py3Dmol）と参照構造の複製を出すか。既定 true。"
+            "自己完結の 3D ビューア（1 枚の HTML）を出すか。既定 true。"
             "**低分子のリガンドが映る唯一の出力**（入力 PDB に低分子は無いので、"
-            "PyMOL スクリプトには受容体しか出ない）。開くには `pip install py3Dmol`"
+            "PyMOL スクリプトには受容体しか出ない）。構造も点も埋め込むので"
+            "**ブラウザで開くだけ**（3Dmol.js だけは表示時に CDN から読む）"
         ),
     )
     lignetwork: bool = Field(

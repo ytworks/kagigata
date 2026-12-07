@@ -129,9 +129,9 @@ def rank_command(
 @click.option("--query", is_flag=True, help="kagiana の feature-point CSV を書き直す。")
 @click.option("--top-k", default=4, show_default=True, help="クエリに入れる上位の点の数。")
 @click.option(
-    "--notebook",
+    "--viewer",
     is_flag=True,
-    help="3D ノートブック（py3Dmol）と参照構造の複製を書き直す。",
+    help="自己完結の 3D ビューア（1 枚の HTML。ブラウザで開くだけ）を書き直す。",
 )
 @click.option(
     "--lignetwork",
@@ -151,7 +151,7 @@ def report_command(
     pymol: bool,
     query: bool,
     top_k: int,
-    notebook: bool,
+    viewer: bool,
     lignetwork: bool,
     min_occupancy: float,
 ) -> None:
@@ -160,7 +160,7 @@ def report_command(
     主な用途は `--top-k` を変えて kagiana のクエリを作り直すこと。あちらは
     **全点一致を要求する**ので、点が多いと何もヒットしない。
 
-    `--notebook` / `--lignetwork` は視覚出力を**既存の run に後付けする**口。
+    `--viewer` / `--lignetwork` は視覚出力を**既存の run に後付けする**口。
     映すのは入力座標系に既にある構造（入力 PDB と `ligand.sdf`）なので、
     軌道を読み直さない。
     """
@@ -174,7 +174,7 @@ def report_command(
                 pymol=pymol,
                 query=query,
                 top_k=top_k,
-                notebook=notebook,
+                viewer=viewer,
                 lignetwork=lignetwork,
                 min_occupancy=min_occupancy,
             )
