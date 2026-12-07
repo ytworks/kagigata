@@ -13,8 +13,10 @@ PPI の頭部（`prep_ppi.py`）と**同じ型を返す**ので、ここから�
    **ドッキングのポーズの座標**を渡す（`frame/rigidcore.py` の
    `anchor_positions`）。ドッキングは溶媒化前の座標で起きるので、ポーズは
    入力 PDB の座標系にある。
-3. **配位子の力場を割り当てる。** OpenFF（電荷は openff-nagl）。失敗したら
-   GAFF2 に落ち、落ちたことを記録する。
+3. **配位子の力場を割り当てる。** `prep.ligand_forcefield` が選ぶ（OpenFF か GAFF2。
+   版はコードで固定）。**電荷はどちらも AM1-BCC**（AmberTools の `sqm`）。
+   **指定した力場で作れなければ落ちる** — 黙ってもう一方に落ちない。落ちた系を
+   正しい名前で記録できないと、系の再利用照合が嘘の値で通る。
 """
 
 from __future__ import annotations
@@ -104,6 +106,8 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
         )
 
     specs: list[PoseSpec] = []
+    # **電荷はポーズ間で使い回す**（レビュー指摘 [P2]）。空の辞書を全ポーズに渡す。
+    charge_cache: dict[str, Any] = {}
     for pose in selected:
         specs.append(
             _build_pose(
@@ -116,6 +120,7 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
                 receptor_info=receptor_info,
                 prep_info=prep_info,
                 docking_provenance=docked.provenance,
+                charge_cache=charge_cache,
             )
         )
     return specs
@@ -132,12 +137,18 @@ def _build_pose(
     receptor_info: dict[str, Any],
     prep_info: dict[str, Any],
     docking_provenance: dict[str, Any],
+    charge_cache: dict[str, Any] | None = None,
 ) -> PoseSpec:
-    """1 ポーズぶんの系を組んで置き、`PoseSpec` を返す。"""
+    """1 ポーズぶんの系を組んで置き、`PoseSpec` を返す。
+
+    `charge_cache` はポーズ間で AM1-BCC の結果を共有する辞書（`prepare_poses` が
+    1 つ作って全ポーズに渡す）。
+    """
     from ..engines.backend import get_backend
     from ..engines.poses import pose_coordinates, pose_to_rdkit
     from ..files import read_json
     from ..frame.inputframe import FRAME_JSON, InputFrame, build_input_frame
+    from ..prep.ligandff import ligand_tempdir
     from ..prep.reference import (
         check_prep_conditions_unchanged,
         check_reference_unchanged,
@@ -200,14 +211,17 @@ def _build_pose(
     combined_topology, combined_positions = _add_ligand(topology, positions, posed)
     frame = build_input_frame(topology, row.pdb_path)
 
-    offmol = _openff_molecule(posed)
-    built = build_system(
-        combined_topology,
-        combined_positions,
-        config,
-        get_backend(config.md.backend),
-        ligand_molecule=offmol,
-    )
+    offmol = _openff_molecule(posed, charge_cache=charge_cache)
+    # **一時ファイルを溜めない**（レビュー指摘 [P3]）。GAFF のテンプレート生成は
+    # `addSolvent` 中のコールバックで走り、掃除しないディレクトリを残す。
+    with ligand_tempdir():
+        built = build_system(
+            combined_topology,
+            combined_positions,
+            config,
+            get_backend(config.md.backend),
+            ligand_molecule=offmol,
+        )
     ligand_indices = np.array(
         [
             atom.index
@@ -400,16 +414,49 @@ def _add_ligand(topology: Any, positions: Any, posed: Any) -> tuple[Any, Any]:
     return modeller.topology, modeller.positions
 
 
-def _openff_molecule(posed: Any) -> Any:
-    """OpenFF の `Molecule`。力場の割り当てに要る。
+def _openff_molecule(posed: Any, charge_cache: dict[str, Any] | None = None) -> Any:
+    """OpenFF の `Molecule`。力場の割り当てに要る（**GAFF2 経路でも同じ**。
+    `GAFFTemplateGenerator` も RDKit の `Mol` を受け取らないので、`openff.toolkit`
+    はどちらの力場でも必須依存である）。
 
-    **水素付きのまま、ポーズの配座を入れて渡す。** 電荷の割り当ては配座に依る
-    （AM1-BCC 系）ので、どの配座で割り当てたかが再現性に関わる。水素を外すと
-    そもそも割り当てが通らない。
+    **水素付きのまま渡す。** 外すとそもそも割り当てが通らない。
+
+    **ポーズの配座は電荷に使われない。** 電荷の割り当ては配座に依る（AM1-BCC 系）が、
+    `openmmforcefields` は `use_conformers` を渡さずに `assign_partial_charges` を
+    呼ぶので、投入ポーズの配座は使われない。しかも `antechamber -c bcc` が書く
+    `sqm.in` は「Run semi-empirical minimization」で `maxcyc` を指定しないため、
+    **AM1 で構造最適化してから電荷を付ける**（`grms_tol=0.0005`）。
+
+    **電荷はポーズ間で使い回す**（レビュー指摘 [P2]）。使い回さないと、同じ配位子の
+    AM1-BCC が採用ポーズの数だけ走る（旧 OpenFF 経路は Interchange のキャッシュが
+    効いていたが、GAFF2 経路は生成器ごとに `assign_partial_charges` を直接呼ぶ）。
+    実測でイマチニブ 1 回 104 秒なので、4 ポーズで 7 分が消える。
+
+    **鍵は写像付き SMILES にする。** 化学だけでなく**原子の並び**まで一致して初めて
+    電荷を移せる。Meeko の往復で並びが変わり得るので、並びが違えば鍵も違い、
+    そのときは計算し直す（速くならないだけで、間違えはしない）。付け方は
+    `openmmforcefields` と同じ呼び方（`use_conformers` を渡さない）にそろえてあるので、
+    生成器が自分で計算した場合と同じ電荷になる。副産物として、`use_conformers` を
+    渡さないときに内部で作られる配座がポーズごとに違っても、**1 つの run の中で
+    電荷が 1 組に決まる**。
     """
     from openff.toolkit import Molecule
 
-    return Molecule.from_rdkit(posed, allow_undefined_stereo=True)
+    molecule = Molecule.from_rdkit(posed, allow_undefined_stereo=True)
+    if charge_cache is None:
+        return molecule
+
+    from ..prep.ligandff import assign_am1bcc_charges
+
+    key = molecule.to_smiles(mapped=True)
+    cached = charge_cache.get(key)
+    if cached is None:
+        # **失敗は `assign_am1bcc_charges` が `SYSTEM_BUILD_FAILED` に変換する。**
+        # ここで素の例外を上げると `code="unexpected"` になる（レビュー指摘 [P2]）。
+        charge_cache[key] = assign_am1bcc_charges(molecule)
+    else:
+        molecule.partial_charges = cached
+    return molecule
 
 
 __all__ = [

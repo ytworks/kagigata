@@ -79,8 +79,11 @@ SYSTEM_CONDITIONS: tuple[tuple[str, str, str], ...] = (
     # **バロスタットの温度も系に焼き込まれる。** 310 K 指定で 300 K の系を
     # 使い回すと、バロスタットだけ 300 K のままで積分器が 310 K になる。
     ("temperature_k", "md.temperature_k", "provenance"),
-    # **配位子のパラメータは系の力。** OpenFF で作った系を GAFF2 指定で
-    # 使い回すと、設定したつもりの力場で計算していない。
+    # **配位子のパラメータは系の力。** GAFF2（既定）で作った系を `openff` 指定で
+    # 使い回すと、設定したつもりの力場で計算していない。配位子力場は
+    # `provenance.forcefields` の一覧照合には現れないので、**検出口はここだけ**である。
+    # **記録と実体は必ず一致する** — 指定した力場で作れなければ落ちるので
+    # （`prep/system.py` の `_ligand_generator`）、黙ってもう一方に落ちた系は残らない。
     ("ligand_forcefield", "prep.ligand_forcefield", "provenance"),
     # **保存先は `provenance.solvation`。** レビュー指摘 [P1]: 1 段浅い
     # `provenance` を渡していたので鍵が見つからず、照合が**黙って読み飛ばされ**
@@ -111,8 +114,9 @@ COVERED_BY_FORCEFIELDS: tuple[str, ...] = ("membrane.lipid_forcefield",)
 
 #: この値が保存されていたら照合しない設定（と、その値）。
 #:
-#: 配位子の無い系（PPI）は `ligand_forcefield` に「なし」を残す。設定の既定は
-#: `openff` のままなので、素朴に比べると**PPI の系が一切再利用できなくなる**。
+#: 配位子の無い系（PPI）は `ligand_forcefield` に「なし」を残す。設定側は常に力場名
+#: （既定 `gaff2`）なので、素朴に比べると**PPI の系が一切再利用できなくなる**。
+#: **記録側がこの値のときだけ**飛ばす（設定側が何であっても見ない）。
 SKIP_WHEN_STORED: dict[str, str] = {"prep.ligand_forcefield": "なし"}
 
 #: **系の組成にも物理にも入らない設定**と、その理由。

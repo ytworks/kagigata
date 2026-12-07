@@ -157,7 +157,14 @@ class Prep(_Block):
         description=("結晶水を保持するか。既定 false。true にすると軌道のディスクが約 10 倍になる"),
     )
     ligand_forcefield: Literal["openff", "gaff2"] = Field(
-        default="openff", description="配位子の力場。失敗時は gaff2 にフォールバックする"
+        default="gaff2",
+        description=(
+            "配位子の力場。既定 gaff2（GAFF2。版は gaff-2.2.20 に固定。設定の文字列は"
+            "版を指定しない）。openff にすると OpenFF 2.2.1。"
+            "**電荷はどちらも AM1-BCC**（AmberTools の sqm）で、変わるのは結合項と "
+            "Lennard-Jones の出所だけ。**指定した力場で作れなければ落ちる**"
+            "（黙ってもう一方に落ちない）。PPI では使わない"
+        ),
     )
     chain_break_a: float = Field(
         default=2.0,

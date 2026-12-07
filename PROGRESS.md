@@ -4,6 +4,13 @@
 
 ## 現在の状態
 
+**配位子の力場の既定を OpenFF から GAFF2 に変えた（2026-12-07、オーナー判断）。
+併せて、効いていなかったフォールバックを外し、力場の版をコードで固定し、「電荷は
+openff-nagl」という誤りを実測に合わせた**（下の節）。**保存済みの系は 1 件も
+拒否されない**（`runs/` の 5 件はすべて PPI で `ligand_forcefield: "なし"`）。
+解析・順位付けの版は上げない（配位子力場は「フレームから指標を作る過程」でも
+「スコア式」でもない）。
+
 **新しい標的 3 系（7JQD・GLP-1R / GIPR + チルゼパチド）を通そうとして、調製と
 平衡化に 6 つの欠陥が出た。6 つとも直した**（2026-12-01）。加えて**膜系でも
 cuPotential が使えるようになり**（拒否していたのは広すぎた）、**プラグインが
@@ -69,6 +76,98 @@ Dockerfile があれば十分」** — 成果物は `docker/Dockerfile` ＋
 cuPotential（NVIDIA 独自バイナリ）の再配布という論点も消える
 （`docs/LICENSING.md`）。代わりに**ビルドが通ること自体が検査対象**になるので、
 CI の `image` ジョブ（`WITH_CUPOTENTIAL=0`）がその番をする。
+
+### 既定を gaff2 にしたレビュー 5 件を直した（2026-12-07）
+
+**本番経路を 1 本通した。** `examples/trypsin`（3PTB + ベンザミジン、2 ns × 3 レプリカ
+× 4 ポーズ）で、4 ポーズすべてが `provenance.ligand_forcefield = gaff2` で調製され、
+MD も 12 ジョブ中 10 本まで進んだ（残りは手で止めた）。**新しい既定は本番経路を通る。**
+完走と陽性対照（S1 Asp189 の塩橋）の確認はまだ。
+
+| # | 指摘 | 実測（修正前） |
+|---|---|---|
+| P2 | 力場の初期化失敗が `unexpected` になる | 生成器の初期化は `_solvate_or_name_the_failure` の**外**。素の例外が `pipeline` の `except Exception` に落ち、設定を直せば済むのに「`--debug` で報告」を促す |
+| P2 | 同じ配位子の AM1-BCC がポーズ数だけ走る | `prepare_poses` はポーズごとに分子と生成器を作る。旧 OpenFF 経路は Interchange のキャッシュが効いていた。イマチニブ 1 回 104 秒 → 4 ポーズで 7 分 |
+| P2 | 電荷のテストが Gasteiger でも通る | 水素付きエタノールの Gasteiger は合計 **7.98e-17**・最大 **0.3967** で、「合計 0」と「非ゼロ」の両方を満たす。しかも生成器は入力に非ゼロ電荷があれば AM1-BCC を省く |
+| P3 | 調製のたびに一時ファイルが残る | `molecule.sdf` / `molecule.gaff.mol2` / `molecule.frcmod` が `mkdtemp()` のディレクトリに残る（内側の `TemporaryDirectory` は別のディレクトリを掃除している）。実測で確認 |
+| P3 | `maxcyc=0` の単点という根拠が実装と違う | `antechamber -c bcc` が書く `sqm.in` は「Run semi-empirical minimization」＋ `grms_tol=0.0005` で、**`maxcyc` の指定が無い**（= sqm の既定で構造最適化）。OpenFF 0.19.0 は `-ek` を渡さない |
+
+**電荷の共有は物理を動かさない。** 事前に `assign_partial_charges` を
+`openmmforcefields` と同じ呼び方（`use_conformers` を渡さない）で呼ぶと、生成器は
+`_molecule_has_user_charges` でそれを採用して AM1-BCC を省く。実測で**最大差
+0.000e+00**（ビット一致）。鍵は**写像付き SMILES**にしてあるので、化学だけでなく
+原子の並びまで一致して初めて移す（Meeko の往復で並びが変わり得る）。副産物として、
+`use_conformers` を渡さないときに内部で作られる配座がポーズごとに違っても、
+**1 つの run の中で電荷が 1 組に決まる**。
+
+**電荷は原子別の実測値で検査するようにした。** AM1-BCC と Gasteiger はエタノールで
+原子ごとに最大 **0.2031** 違うので、許容差 1e-3 で照合すればドッキング電荷の混入を
+分離できる。
+
+### 配位子の力場の既定を gaff2 にした（2026-12-07）
+
+| 設定 | 旧 | 新 | 理由 |
+|---|---|---|---|
+| `prep.ligand_forcefield` | openff | **gaff2** | オーナー判断。実体は `gaff-2.2.20`（March 2021）で、版はコードで固定した。実測では大きい配位子で速い（イマチニブ 104 s 対 142 s）。小さい配位子は数秒で差なし |
+
+**移行の影響は無い。** `runs/` の保存済み系は 5 件すべて PPI
+（`ligand_forcefield: "なし"`）で、`SKIP_WHEN_STORED` が記録側の「なし」を無条件に
+飛ばす。拒否が起きるのは「低分子モードで openff 既定のまま組んだ系がある run」だけで、
+それは存在しない。
+
+**フォールバックは最初から効いていなかった。** `try/except` が囲んでいたのは
+`SMIRNOFFTemplateGenerator` のコンストラクタだけで、コンストラクタは offxml を読むまで
+しかしない。分子のパラメータ化と AM1-BCC 電荷付与は `addSolvent` 中のコールバックで
+遅延実行されるので、「この分子を OpenFF でパラメータ化できない」という失敗は**try の
+外**で起きていた。退行テストは修正前のコードで `DID NOT RAISE` で落ちる。
+
+**効いたとしても記録が嘘になるので、分岐そのものを外した。** 落ちても
+`provenance.ligand_forcefield` は設定値のままで、コメントが約束する「呼び出し側が
+記録する」は未実装だった。`prep/reference.py` はこの値だけを設定と比べ、配位子力場は
+`effective_forcefields` の一覧照合には現れないので**検出口はその値比較 1 か所だけ**で
+ある。そこに嘘が入ると、GAFF2 で作られた系が `openff` 指定で黙って再利用され、
+`gaff2` 指定では実体が合っているのに拒否される。いまは指定した力場で作れなければ
+`SYSTEM_BUILD_FAILED` で落ち、差し替えは設定で行う（設定に残り、記録に乗り、照合の
+対象になる）。
+
+**版を固定した。** 設定の文字列 `"gaff2"` は版を指定していない。
+`GAFFTemplateGenerator` の既定は `INSTALLED_FORCEFIELDS` の末尾で、**あの一覧は手書きの
+リテラル**（ソートでも計算でもなく、同梱ファイルの全体ですらない — `dat/` に
+`gaff-1.7.dat` があるのに一覧に無い）。`openmmforcefields` が末尾に足した日に、設定も
+記録も変えずに物理が動く。provenance に残るのは版を持たない `gaff2` だけなので、
+**照合では原理的に捕まらない**（比べる文字列が両方 `gaff2` になる）。
+
+**`gaff-2.11` のほうが新しい、と読まないこと。** 一覧の並びは十進の大小と一致しない
+（十進なら 2.11 > 2.2、タプルなら (2,11) > (2,2,20)）。各データファイルが自分で名乗る
+日付は 2.1 = April 2016、**2.11 = May 2016**、**2.2.20 = March 2021**。決定的なのは
+**AmberTools 24 自身の `gaff2.dat` が `gaff-2.2.20.dat` とバイト一致する**こと
+（md5 `51ef91e0f806bbd735bb38f0278e3024`。`gaff-2.11.dat` は `ec6d41b1…` で別物）。
+設定値の名前が `gaff2` なのだから、この固定は「AmberTools 24 が gaff2 と呼ぶもの」への
+固定である。
+
+**電荷はどちらの経路も AM1-BCC**（AmberTools の `sqm`）。`openff-nagl` は `src/` の
+どこからも import されておらず、`am1bcc` の capability も提供しない（提供するのは
+`openff-gnn-am1bcc-*.pt` という別の手法で、実測で `am1bcc` を提供するのは
+`AmberToolsToolkitWrapper` だけ）。「電荷は openff-nagl」と書いていた 3 か所
+（`docs/protocol.md`・`stages/prep_smallmol.py`・`prep/store.py`）と、pytorch-cpu を
+入れている根拠のコメント（`docker/environment.yml`。「代わりの AM1-BCC（AmberTools
+経由）は遅く巨大」と、**現に走っている経路を代替案として貶していた**）を実測に
+合わせた。**依存は増えない** — `antechamber` / `sqm` / `parmchk2` は既にイメージにあり
+（`ambertools-24.8`）、OpenFF 経路も同じものを呼んでいた。`openff.toolkit` も
+**削れない**（`GAFFTemplateGenerator` も RDKit の `Mol` を受け取らない）。
+
+**`_ligand_generator` には単体テストが 1 件も無かった。** 既定を変えるのは
+「テストされていない分岐を本番の既定経路に昇格させる」ことなので
+`tests/unit/test_ligand_forcefield.py` を足した（設定した力場と版がそのまま使われること、
+明示した `openff` が黙って GAFF2 にならないこと、GAFF2 でエタノールが `createSystem`
+まで通って部分電荷の合計が形式電荷に一致すること）。退行テスト 2 件は修正前のコードで
+落ちることを確かめた。全体は 827 → 830 件、122.5 → 131.4 秒（＋7%）。
+
+**`docs/LICENSING.md` に AmberTools の行が無かった。** 24.8 は
+`GPL-3.0-or-later AND LGPL-3.0-or-later AND BSD-3-Clause AND MIT` を申告しており、
+配位子の電荷付与がこれに依存している。既定が OpenFF だった時代から常用経路にあった
+ので、これは既定とは無関係の見落ちである。「cuPotential を外せば LGPL の義務だけが
+残る」と読める記述だったので訂正した。結論（**イメージは配布しない**）は変わらない。
 
 ### 本番 100 ns × 5 系が通った（2026-12-02、計画の段 3）
 
@@ -1428,6 +1527,13 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
    科学的な結論（「安定ポーズなし」）に化ける。
 2. `frame_verdict` の閾値。barnase–barstar の fit RMSD が 0.62 / 0.97 / 1.036 Å で
    **閾値 1.0 Å に重なっている**。剛直な複合体を複数測るまで動かさない。
+3. **既定を変えてから最初の低分子系を通したら、`provenance.ligand_forcefield` が
+   `gaff2` で出ていることと `sqm` の所要時間を記録する。** いまある 5 系はすべて PPI
+   なので、新しい既定は本番の run を 1 本も通っていない（単体テストだけが通っている）。
+4. `openff-nagl` / `pytorch-cpu` を環境から外す。`src/` から使われておらず、イメージが
+   約 3 GB 小さくなる見込み。ただし `openff-toolkit`（full）が `openff-nagl>=0.5.2` を
+   hard depend しているので **`openff-toolkit-base` への切り替えとロックの再生成**が要る。
+   既定変更と同じ PR に入れると失敗の切り分けができないので分けた。
 
 **やらないと決めたこと（オーナー判断）。残タスクに戻さない。**
 **未知のタンパク質・独立標的での実測はしない。** 計画 §14 にある低分子の陰性対照
@@ -1437,6 +1543,37 @@ DNA は既定力場 `amber14-all.xml` にテンプレートがあるので**系�
 
 ## 開けている項目
 
+- **配位子の電荷を付ける配座は、投入ポーズではない。** `openmmforcefields` は
+  `use_conformers` を渡さずに `assign_partial_charges` を呼び、そのあと
+  `generate_conformers(n_conformers=1)` で**こちらが入れたポーズの配座を上書きする**。
+  `_openff_molecule` の「ポーズの配座を入れて渡す」は実行されていない意図だった
+  （docstring は実測に直した）。ポーズの配座で付けるべきかは**未決**。
+  **「`sqm` は単点だから配座を変えても無駄」という理由付けは誤りだった**
+  （レビュー指摘 [P3]）。`antechamber -c bcc` が書く `sqm.in` は実測で
+  「Run semi-empirical minimization」と `grms_tol=0.0005` を持ち、**`maxcyc` を
+  指定しない**ので sqm の既定（構造最適化あり）で走る。OpenFF Toolkit 0.19.0 は
+  `-ek` を渡さないので入力を変えていない。つまり投入配座は**最適化の出発点**で
+  あって電荷を決める構造ではない。渡せば結果は変わり得るが、良くなるとは限らない
+  （出発点が違えば別の極小に落ちる）。変えると物理が動くので、別の判断にしてある。
+- **`doctor` が `antechamber` / `sqm` / `parmchk2` を検査していない。** 配位子の電荷
+  付与がこの 3 つに依存しているのに、`check_executables` が見るのは `vina` /
+  `nvidia-smi` / `obabel` だけで、しかも `ok=True` 固定。失敗は `addSolvent` の中から
+  「残基が当たらない」話として出てくるので誘導が悪い（hint に 1 文足して緩和した）。
+  なお **`obabel` は公式イメージに入っていない**ので、あの関数を必須判定に変えると
+  公式イメージで `doctor` が落ちる。別の `Check` を足すのが筋。
+  `openff.toolkit` / `openmmforcefields` が `OPTIONAL_MODULES` にあるのも同じ構図で、
+  **低分子経路では必須・PPI 経路では不要**という区別を 2 分法が表現できていない。
+- **`--force-rerun prep` は存在しない。** `MANIFEST_MISMATCH` の hint が案内するが、
+  `cli.py` は `md` しか受け付けない。配位子を含む保存済みの系が 0 件なので今回の変更で
+  悪化はしないが、既定を変えた以上この hint を踏む利用者は現れ得る。
+- **`docs/plans/` が存在しない。** `CLAUDE.md`（「作業が属する計画を読む」「設計の前提を
+  変えるときは計画から」）・`docs/LICENSING.md`・`PROGRESS.md` が参照しているが、
+  **git 履歴に一度も存在しない**。今回の既定変更はオーナー判断で PROGRESS.md に
+  一本化した。慣習を復活させるか参照を外すかは未決。
+- **`CLAUDE.md` テスト方針 6 のゴールデンが存在しない。** `tests/unit/data/*_golden.json`
+  は git 履歴に一度も無く、`tests/unit/data/` ディレクトリ自体が無い。解析の数値を
+  実際に固定しているのは合成軌道（`tests/data/synthetic_*.xtc` ＋ `synthetic_truth.json`）
+  である。方針の文面が現状と食い違っている。
 - **GPU の空き判定は `nvidia-smi` だけでは決まらない。** 実測で外し方が 3 通り:
   使用率は合間に 0% に見え、Xid のあと 100% に張り付く。コンテナ内では他の
   PID 名前空間のプロセスが見えない（ホストから 0 MiB の GPU が 636 MiB に見えた）。

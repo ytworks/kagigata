@@ -25,6 +25,7 @@ import numpy as np
 from ..config.schema import Config
 from ..engines.backend import REQUIRED_EWALD_TOLERANCE, Backend, StockOpenMM
 from ..errors import ErrorCode, KagigataError
+from .ligandff import register_ligand
 
 
 class SystemBuildError(KagigataError):
@@ -206,6 +207,8 @@ def _solvate_or_name_the_failure(call: Any, *args: Any, **kwargs: Any) -> Any:
             ErrorCode.SYSTEM_BUILD_FAILED,
             f"力場を割り当てられない: {type(error).__name__}: {error}",
             "当たらなかった残基を入力から除くか、COFACTOR 列で明示すること。"
+            "**配位子のパラメータを作れないなら `prep.ligand_forcefield` を"
+            "もう一方に変えて試すこと**（黙ってもう一方に落ちることはしない）。"
             "キャップ残基（ACE / NME / NH2）と鎖の切断の扱いは "
             "provenance の prep.conditioning に出る",
         ) from error
@@ -334,8 +337,10 @@ def build_system(
 ) -> BuiltSystem:
     """溶媒化して力場を割り当て、系を作る。
 
-    `ligand_molecule` は OpenFF の `Molecule`。渡すと `SMIRNOFFTemplateGenerator`
-    で配位子のパラメータを作る。
+    `ligand_molecule` は OpenFF の `Molecule`（**GAFF2 経路でも同じ**。
+    `GAFFTemplateGenerator` も RDKit の `Mol` を受け取らないので、`openff.toolkit` は
+    どちらの力場でも必須依存である）。渡すと `prep.ligand_forcefield` が選んだ生成器で
+    配位子のパラメータを作る。
     """
     from openmm import app, unit
 
@@ -344,7 +349,11 @@ def build_system(
 
     ligand_note = "なし"
     if ligand_molecule is not None:
-        forcefield.registerTemplateGenerator(_ligand_generator(config, ligand_molecule).generator)
+        forcefield.registerTemplateGenerator(register_ligand(config, ligand_molecule))
+        # **設定値をそのまま残して良い。** 指定した力場で作れなければ落ちるので
+        # （`prep/ligandff.py`）、記録と実体が食い違わない。保存した系を使い回すときの
+        # 照合はこの値で行う（`prep/reference.py`）。解決済みの版（`gaff-2.2.20`）に
+        # 「直す」と設定値との文字列比較が常に外れ、保存済みの系が全部拒否される。
         ligand_note = config.prep.ligand_forcefield
 
     solvation: dict[str, Any] = {}
@@ -479,22 +488,6 @@ def _hydrogen_mass(config: Config) -> Any:
         return None
     # 4 fs を安定に回すのに要る質量。1.5 → 4 amu が通例。
     return 4.0 * unit.amu
-
-
-def _ligand_generator(config: Config, molecule: Any) -> Any:
-    """配位子のテンプレート生成器。OpenFF を試し、駄目なら GAFF2。"""
-    from openmmforcefields.generators import (
-        GAFFTemplateGenerator,
-        SMIRNOFFTemplateGenerator,
-    )
-
-    if config.prep.ligand_forcefield == "gaff2":
-        return GAFFTemplateGenerator(molecules=[molecule])
-    try:
-        return SMIRNOFFTemplateGenerator(molecules=[molecule])
-    except Exception:
-        # フォールバックしたことは呼び出し側が provenance に記録する。
-        return GAFFTemplateGenerator(molecules=[molecule])
 
 
 def check_membrane_core(core_residues: tuple[tuple[str, int], ...], lipid: str) -> None:
