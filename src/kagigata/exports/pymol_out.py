@@ -11,21 +11,17 @@ from pathlib import Path
 from typing import Any
 
 from ..files import atomic_write
+from .colours import COLOURS as COLOUR_TABLE
+from .colours import TRANSPARENCY as TRANSPARENCY_TABLE
+from .colours import colour_of, transparency_of
 
-#: ファーマコフォア種ごとの色。PyMOL の色名。
-#: 慣例に寄せる（ドナー = 青、アクセプタ = 赤、疎水 = 黄、芳香 = 緑）。
-COLOURS = {
-    "Donor": "blue",
-    "Acceptor": "red",
-    "Aromatic": "green",
-    "Hydrophobe": "yellow",
-    "PosIonizable": "marine",
-    "NegIonizable": "salmon",
-    "ZnBinder": "purple",
-}
+#: ファーマコフォア種ごとの PyMOL の色名。**表そのものは `colours.py` が持つ**
+#: （ノートブックの py3Dmol が別の色で同じ点を描くと、どちらが正しいか読み手に
+#: 分からない）。ここはその射影で、色を足すのはあちら。
+COLOURS = {name: entry.pymol for name, entry in COLOUR_TABLE.items()}
 
-#: ティアごとの透明度。core をはっきり見せる。
-TRANSPARENCY = {"core": 0.0, "supporting": 0.4, "marginal": 0.7}
+#: ティアごとの透明度。core をはっきり見せる。**表は `colours.py`。**
+TRANSPARENCY = dict(TRANSPARENCY_TABLE)
 
 
 def write_pymol(path: str | Path, rows: list[dict[str, Any]], reference_pdb: str) -> Path:
@@ -56,9 +52,11 @@ def write_pymol(path: str | Path, rows: list[dict[str, Any]], reference_pdb: str
         if row.get("x") in ("", None):
             continue
         name = _object_name(row)
-        colour = COLOURS.get(str(row.get("pharmacophore_type", "")), "white")
+        # **知らない種は白にしない。** 実測で `LumpedHydrophobe` が表に無く、
+        # 疎水接触の主役が背景に溶ける白い球で描かれていた（`colours.py`）。
+        colour = colour_of(str(row.get("pharmacophore_type", ""))).pymol
         radius = float(row.get("r68") or 0.5) or 0.5
-        transparency = TRANSPARENCY.get(str(row.get("tier", "marginal")), 0.7)
+        transparency = transparency_of(str(row.get("tier", "marginal")))
 
         lines.extend(
             [
