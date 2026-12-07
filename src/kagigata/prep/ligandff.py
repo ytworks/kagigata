@@ -94,8 +94,13 @@ def assign_am1bcc_charges(molecule: Any) -> Any:
         raise SystemBuildError(
             ErrorCode.SYSTEM_BUILD_FAILED,
             f"AM1-BCC の電荷付与に失敗した: {type(error).__name__}: {error}",
-            "電荷は AmberTools の `sqm` が計算する（`antechamber` / `sqm` / `parmchk2` が"
-            "要る。`kagigata doctor` はこの 3 つを検査していない）。"
+            # **確認先は `antechamber` と `sqm` だけにする**（レビュー指摘 [P3]）。
+            # `parmchk2` は GAFF2 が後段で不足パラメータ（frcmod）を補うコマンドで、
+            # 電荷付与には関わらない。しかもこの経路は `openff` 指定でも通るので、
+            # `parmchk2` を名指しすると GAFF2 を使っていない利用者まで無関係な
+            # コマンドを調べることになる。
+            "電荷は AmberTools が計算する（`antechamber -c bcc` が `sqm` を呼ぶ。"
+            "`kagigata doctor` はこの 2 つを検査していない）。"
             "配位子の価数・プロトン化・形式電荷が `sqm` で扱えるかも確かめること",
         ) from error
     return molecule.partial_charges
