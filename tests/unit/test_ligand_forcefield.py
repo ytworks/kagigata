@@ -25,7 +25,11 @@ pytest.importorskip("openff.toolkit")
 pytest.importorskip("openmmforcefields")
 
 from kagigata.prep.ligand import molecule_from_smiles
-from kagigata.prep.system import _ligand_generator
+from kagigata.prep.system import (
+    GAFF2_FORCEFIELD,
+    OPENFF_FORCEFIELD,
+    _ligand_generator,
+)
 from kagigata.stages.prep_smallmol import _openff_molecule
 
 #: AM1-BCC の電荷付与に要る外部コマンド。**公式イメージとロックには入っている**
@@ -40,6 +44,25 @@ def _ethanol() -> Any:
     （テスト方針 4）。原子 9 個なので AM1-BCC も速い。
     """
     return _openff_molecule(molecule_from_smiles("CCO"))
+
+
+def test_the_configured_forcefield_is_the_one_that_is_used() -> None:
+    """**設定した力場がそのまま使われ、版が固定されていること。**
+
+    来歴（`provenance.ligand_forcefield`）には設定値をそのまま入れるので、生成器が
+    設定と食い違うと嘘の来歴が系の再利用照合をすり抜ける。
+
+    **版は生成器に訊く。** 設定の文字列（`gaff2` / `openff`）は版を指定しないので、
+    固定しなければ `GAFFTemplateGenerator` は `INSTALLED_FORCEFIELDS` の末尾を使う。
+    あの一覧は手書きのリテラルなので、`openmmforcefields` の更新で動き得る。
+    """
+    gaff = _ligand_generator(Config(), _ethanol())
+    assert type(gaff).__name__ == "GAFFTemplateGenerator"
+    assert gaff.forcefield == GAFF2_FORCEFIELD
+
+    openff = _ligand_generator(Config(prep={"ligand_forcefield": "openff"}), _ethanol())
+    assert type(openff).__name__ == "SMIRNOFFTemplateGenerator"
+    assert openff.forcefield == OPENFF_FORCEFIELD
 
 
 def test_requesting_openff_does_not_silently_become_gaff2(monkeypatch: Any) -> None:

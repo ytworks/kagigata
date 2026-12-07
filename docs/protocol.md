@@ -88,9 +88,11 @@ AutoDock Vina 1.2.7 の Python バインディング。**マップは受容体�
 
 ### 2. 系の組み立て
 
-amber14（ff14SB）＋ TIP3P、中和＋0.15 M NaCl、パディング 10 Å。配位子は OpenFF
-（電荷は openff-nagl）。**HMR は溶質のみ**（水に適用すると再配向が約 1.5 倍遅くなり、
-水媒介解析が壊れる）。
+amber14（ff14SB）＋ TIP3P、中和＋0.15 M NaCl、パディング 10 Å。配位子は **GAFF2**
+（既定。`openmmforcefields` の `GAFFTemplateGenerator`、版は `gaff-2.2.20` に固定。
+`prep.ligand_forcefield: openff` にすると OpenFF 2.2.1）。**電荷はどちらの経路も
+AM1-BCC**（AmberTools の `sqm`）。**HMR は溶質のみ**（水に適用すると再配向が約 1.5 倍
+遅くなり、水媒介解析が壊れる）。
 
 **系はポーズ単位で 1 回だけ組み、レプリカで共有する。** 組み直すと `addSolvent` の
 水の配置が変わり、`sigma_between_run` に「溶媒配置の違い」が混ざる。

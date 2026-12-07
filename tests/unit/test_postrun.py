@@ -1536,7 +1536,7 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
         },
         "provenance": {
             "forcefields": ["amber14-all.xml", "amber14/tip3p.xml"],
-            "ligand_forcefield": "openff",
+            "ligand_forcefield": "gaff2",
             "solvation": {"mode": "water", "padding_a": 10.0, "salt_molar": 0.15},
             "hmr_solute_only": True,
             "temperature_k": 300.0,
@@ -1563,7 +1563,7 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
                 "amber14/tip3p.xml",
                 "amber19/lipid21.xml",
             ],
-            "ligand_forcefield": "openff",
+            "ligand_forcefield": "gaff2",
             "solvation": {
                 "mode": "membrane",
                 "lipid": "POPC",
@@ -1578,14 +1578,14 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
 
     # 同じ設定なら通る（偽の拒否をしない）。
     check_prep_conditions_unchanged(
-        None, Config(prep={"ligand_forcefield": "openff"}), row_id="p1", meta=water
+        None, Config(prep={"ligand_forcefield": "gaff2"}), row_id="p1", meta=water
     )
     check_prep_conditions_unchanged(
         None,
         Config(
             membrane=membrane_settings,
             md={"backend": "openmm"},
-            prep={"ligand_forcefield": "openff"},
+            prep={"ligand_forcefield": "gaff2"},
         ),
         row_id="p1",
         meta=membrane,
@@ -1594,7 +1594,7 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
     for pattern, config, meta in [
         ("hmr_solute_only", Config(md={"hmr_solute_only": False}), water),
         ("temperature_k", Config(md={"temperature_k": 310.0}), water),
-        ("ligand_forcefield", Config(prep={"ligand_forcefield": "gaff2"}), water),
+        ("ligand_forcefield", Config(prep={"ligand_forcefield": "openff"}), water),
         (
             "力場",
             Config(
@@ -1612,7 +1612,7 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
         with pytest.raises(ReferenceChanged, match=pattern):
             check_prep_conditions_unchanged(None, config, row_id="p1", meta=meta)
 
-    # **配位子の無い系（PPI）は「なし」が残る。** 既定の `openff` と素朴に
+    # **配位子の無い系（PPI）は「なし」が残る。** 既定の `gaff2` と素朴に
     # 比べると、PPI の系が一切再利用できなくなるので照合しない。
     ppi = dict(water)
     ppi["provenance"] = dict(water["provenance"], ligand_forcefield="なし")
