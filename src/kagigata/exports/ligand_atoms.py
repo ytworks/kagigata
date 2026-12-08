@@ -231,6 +231,24 @@ def ligand_pattern(interaction: str) -> Any | None:
     return pattern if pattern is not None and hasattr(pattern, "GetNumAtoms") else None
 
 
+def displayed_atom(interaction: str, atoms: tuple[int, ...]) -> int | None:
+    """prolif が**実際に辺を引く原子**。`_DISPLAYED_ATOM` と同じ規則。
+
+    `HBDonor` と `XBDonor` は `atoms[1]`、それ以外は `atoms[0]`（実測で
+    `LigNetwork._make_interactions` を確認）。
+
+    **占有率を集計する鍵はこれでなければならない**（レビュー指摘 [P1]）。
+    実測の壊れ方: ジメチルエーテルの O2 とのハロゲン結合は 12/12 フレーム
+    成立するが、角度に使う隣接炭素が 6 フレームずつ C1 と C3 に替わると
+    prolif の一致が `(1, 0)` と `(1, 2)` に分かれる。**描かれる端点はどちらも
+    O2 なのに**、組を鍵にすると 50% の辺が 2 本でき、閾値 0.6 で両方消えた。
+    """
+    if not atoms:
+        return None
+    index = 1 if interaction in DONOR_INTERACTIONS else 0
+    return atoms[index] if index < len(atoms) else atoms[0]
+
+
 def key_atoms(
     interaction: str, candidates: list[int], definition: set[int], molecule: Any
 ) -> tuple[int, ...] | None:
@@ -264,6 +282,7 @@ __all__ = [
     "PI_INTERACTIONS",
     "atom_indices_by_name",
     "definition_atoms",
+    "displayed_atom",
     "float_of",
     "key_atoms",
     "ligand_pattern",

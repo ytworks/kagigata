@@ -1578,20 +1578,32 @@ def test_an_old_record_without_the_definition_column_falls_back_to_an_estimate(
 
 
 def test_records_without_a_mode_are_not_shared_across_poses() -> None:
-    """**[P2] モードを持たない旧記録を全ポーズで使わないこと。**
+    """**[P2] モードを持たない記録を複数ポーズで使わないこと。**
 
-    レビューの再現条件: `pose_0` が 25%、`pose_1` が 75% の入力で、記録から
-    `binding_mode_id` を外すと**両方の図が 50%**（混ざった値）になった。
+    レビューの再現条件 2 巡。1 巡目は旧形式の記録が全モードに混ざった
+    （`pose_0` 25%・`pose_1` 75% の入力で両方 50%）。2 巡目は**タグ付きと
+    タグなしが混在する**場合で、`pose_0` のタグ付き run が 1/4、もう一方の run が
+    3/4 でタグなしという入力で、`pose_0` の図が 25% のはずが 50%（実測扱い）に
+    なった。
     """
-    from kagigata.exports.edge_occupancy import usable_modes
+    from kagigata.exports.edge_occupancy import untagged_records_are_usable
+    from kagigata.runner.viewer import _records_for_mode
 
-    records = [{"binding_mode_id": ""}]
     # モードが 1 つなら曖昧さが無いので使う。
-    assert usable_modes(records, {"pose_0"}) == {"pose_0"}
+    assert untagged_records_are_usable({"pose_0"}) is True
     # 2 つ以上あるなら使わない（CSV から推定する）。
-    assert usable_modes(records, {"pose_0", "pose_1"}) == set()
-    # モードを持つ記録はそのモードで使う。
-    assert usable_modes([{"binding_mode_id": "pose_1"}], {"pose_0", "pose_1"}) == {"pose_1"}
+    assert untagged_records_are_usable({"pose_0", "pose_1"}) is False
+
+    mixed = [
+        {"binding_mode_id": "pose_0", "run_id": "rep0"},
+        {"binding_mode_id": "", "run_id": "rep1"},
+    ]
+    # 候補が複数: **タグ付きだけ**（タグなしは混ぜない）。
+    kept = _records_for_mode(mixed, "pose_0", accept_untagged=False)
+    assert [item["run_id"] for item in kept] == ["rep0"]
+    # 候補が 1 つ: タグなしも使える。
+    kept = _records_for_mode(mixed, "pose_0", accept_untagged=True)
+    assert [item["run_id"] for item in kept] == ["rep0", "rep1"]
 
 
 def test_the_estimate_shows_on_the_standalone_figure(tmp_path: Path, ligand_sdf: Path) -> None:
@@ -1709,3 +1721,205 @@ def test_the_frame_records_are_not_read_for_a_3d_only_report(tmp_path: Path) -> 
         assert reads == [], f"使わない記録を読んでいる: {reads}"
     finally:
         postrun._frame_records_of = original  # type: ignore[assignment]
+
+
+def test_one_acceptor_keeps_one_edge_when_the_neighbour_changes(tmp_path: Path) -> None:
+    """**[P1] 描かれる原子が同じなら 1 本の辺にまとめること。**
+
+    レビューの再現条件: ジメチルエーテルの O2 と `SER10.A` のハロゲン結合は
+    12/12 フレーム成立する。角度に使う隣接炭素が 6 フレームずつ C1 と C3 に
+    替わると prolif の一致は `(1, 0)` と `(1, 2)` に分かれるが、**LigNetwork が
+    描く端点はどちらも O2** である。組を集計の鍵にしていたので 50% の辺が
+    2 本でき、`min_occupancy=0.6` で**両方消えた**。
+    """
+    pytest.importorskip("prolif")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("COC"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=1) == 0
+    path = tmp_path / "ether.sdf"
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+    ligand = read_ligand(path)
+    oxygen = next(
+        i for i in range(ligand.GetNumAtoms()) if ligand.GetAtomWithIdx(i).GetSymbol() == "O"
+    )
+
+    group = {
+        "binding_mode_id": "pose_0",
+        "protein_chain": "A",
+        "protein_resseq": 10,
+        "protein_icode": "",
+        "protein_resname": "SER",
+        "interaction_type": "XBAcceptor",
+        "ligand_feature_id": "o0",
+    }
+    # 6 フレームは C1 が、6 フレームは C3 が隣接炭素（**酸素は同じ**）。
+    records = [
+        {
+            **group,
+            "run_id": "rep0",
+            "frame": frame,
+            "present": True,
+            "ligand_atoms": "C1;O2" if frame < 6 else "C3;O2",
+            "point_atoms": "O2",
+            "distance_a": 3.3,
+        }
+        for frame in range(12)
+    ]
+    row = _row(
+        protein_chain="A",
+        protein_resseq=10,
+        protein_resname="SER",
+        interaction_type="XBAcceptor",
+        ligand_feature_id="o0",
+        ligand_atom_names="C1;O2",
+        point_atoms="O2",
+        occupancy=1.0,
+    )
+    drawn = records_for([row], ligand, frame_records=records, min_occupancy=0.6)
+
+    assert len(drawn.edges) == 1, "同じ酸素への辺が分裂している"
+    assert drawn.edges[0]["weight"] == pytest.approx(1.0), "閾値で消える値になっている"
+    assert drawn.edges[0]["atoms"][0] == oxygen, "描画原子が酸素でない"
+
+
+def test_each_edge_carries_its_own_distance(ligand_sdf: Path) -> None:
+    """**[P2] 辺ごとの距離を出すこと。**
+
+    レビューの再現条件: 同じ疎水接触群で C1 が 3 フレームすべて 3.50 Å、
+    C2 が 9 フレームすべて 4.50 Å。占有率は 25% と 75% に分かれるのに、
+    ツールチップは**両方 `4.25Å`**（CSV の群平均）だった。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    group = {**_GROUP, "interaction_type": "Hydrophobic", "ligand_feature_id": "c4"}
+    records = []
+    for frame in range(12):
+        if frame < 3:
+            records.append(
+                {
+                    **group,
+                    "run_id": "rep0",
+                    "frame": frame,
+                    "present": True,
+                    "ligand_atoms": "C4",
+                    "point_atoms": "C4",
+                    "distance_a": 3.50,
+                }
+            )
+        if frame < 9:
+            records.append(
+                {
+                    **group,
+                    "run_id": "rep0",
+                    "frame": frame,
+                    "present": True,
+                    "ligand_atoms": "C5",
+                    "point_atoms": "C5",
+                    "distance_a": 4.50,
+                }
+            )
+        if frame >= 9:
+            records.append(
+                {
+                    **group,
+                    "run_id": "rep0",
+                    "frame": frame,
+                    "present": False,
+                    "ligand_atoms": "",
+                    "point_atoms": "",
+                    "distance_a": None,
+                }
+            )
+    row = _row(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction_type="Hydrophobic",
+        ligand_feature_id="c4",
+        ligand_atom_names="C4;C5",
+        point_atoms="C4+C5",
+        occupancy=1.0,
+        mean_distance_a=4.25,
+    )
+    drawn = records_for([row], read_ligand(ligand_sdf), frame_records=records, min_occupancy=0.0)
+
+    pairs = sorted((round(edge["weight"], 4), edge["distance"]) for edge in drawn.edges)
+    assert pairs == [
+        (pytest.approx(0.25), pytest.approx(3.50)),
+        (pytest.approx(0.75), pytest.approx(4.50)),
+    ], pairs
+
+
+def test_short_records_fall_back_to_an_estimate(ligand_sdf: Path) -> None:
+    """**[P2] 分母が縮んだ記録を実測値として出さないこと。**
+
+    レビューの再現条件: CSV で 3/12（25%）、`frames_coverage.json` も 12 フレーム
+    なのに、記録から**不成立の末尾 6 フレームだけが欠ける**と図が 3/6（50%）に
+    なり、推定の注記も付かなかった。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    group = {**_GROUP, "interaction_type": "HBAcceptor", "ligand_feature_id": "n0"}
+    # 6 フレーム分の記録しかない（末尾の不成立が欠けている）。
+    records = [
+        {
+            **group,
+            "run_id": "rep0",
+            "frame": frame,
+            "present": frame < 3,
+            "ligand_atoms": "N1" if frame < 3 else "",
+            "point_atoms": "N1" if frame < 3 else "",
+        }
+        for frame in range(6)
+    ]
+    row = _row(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction_type="HBAcceptor",
+        ligand_feature_id="n0",
+        ligand_atom_names="N1",
+        point_atoms="N1",
+        occupancy=0.25,
+    )
+    drawn = records_for(
+        [row],
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 12},
+        min_occupancy=0.0,
+    )
+    assert drawn.edges[0]["weight"] == pytest.approx(0.25), "縮んだ分母で数えている"
+    assert drawn.estimated_occupancy is True, "推定なのに実測値と言っている"
+
+
+def test_only_generated_diagram_names_are_removed(tmp_path: Path) -> None:
+    """**[P2] 利用者が置いたファイルを消さないこと。**
+
+    レビューの再現条件: 比較用に `exports/lignetwork.review-copy.html` を置いて
+    `report --lignetwork` を再実行したら**それも消えた**。`lignetwork.*.html` の
+    グロブが控えまで拾っていた。消すのは自分が書く名前だけにする。
+    """
+    from kagigata.runner.viewer import _GENERATED_DIAGRAM
+
+    assert _GENERATED_DIAGRAM.fullmatch("lignetwork.pose_0.html") is not None
+    assert _GENERATED_DIAGRAM.fullmatch("lignetwork.pose_12.html") is not None
+    # 利用者の控えや別名には当たらない。
+    for name in (
+        "lignetwork.review-copy.html",
+        "lignetwork.pose_0.backup.html",
+        "lignetwork.pose_a.html",
+        "lignetwork.html",
+        "my-lignetwork.pose_0.html",
+    ):
+        assert _GENERATED_DIAGRAM.fullmatch(name) is None, name

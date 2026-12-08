@@ -43,6 +43,7 @@ from .ligand_atoms import (
     PI_INTERACTIONS,
     atom_indices_by_name,
     definition_atoms,
+    displayed_atom,
     float_of,
     key_atoms,
     names_of,
@@ -241,6 +242,7 @@ def records_for(
     *,
     min_occupancy: float = 0.1,
     frame_records: list[dict[str, Any]] | None = None,
+    expected_frames: dict[str, int] | None = None,
 ) -> Drawn:
     """出力 CSV の行から `LigNetwork` の DataFrame の素を作る。
 
@@ -261,13 +263,32 @@ def records_for(
     n_candidates = 0
 
     def endpoint_of(record: dict[str, Any], interaction: str) -> Any:
+        """その観測の `(集計の鍵, prolif に渡す原子の組)`。
+
+        **鍵は「描かれる原子」で、組とは別物**（レビュー指摘 [P1]）。角度に使う
+        隣の原子が替わると組は変わるが、**描かれる端点は同じ**なので、鍵を組に
+        すると 1 本の辺が分裂して閾値で消える（実測: ジメチルエーテルの O2 への
+        12/12 フレームの結合が 50% の辺 2 本になり、閾値 0.6 で両方消えた）。
+        """
         if edge_occupancy.is_pi(interaction):
-            return edge_occupancy.pi_endpoint(record)
-        return _endpoint_for(
+            ring = edge_occupancy.pi_endpoint(record)
+            if ring is None:
+                return None
+            indices = tuple(
+                by_name[name.upper()] for name in ring.split("+") if name.upper() in by_name
+            )
+            return (ring, indices)
+        atoms = _endpoint_for(
             names_of(record.get("ligand_atoms"), ";"), interaction, molecule, by_name
         )
+        if atoms is None:
+            return None
+        drawn_atom = displayed_atom(interaction, atoms)
+        return None if drawn_atom is None else (drawn_atom, atoms)
 
-    index = edge_occupancy.build(frame_records or [], endpoint_of=endpoint_of)
+    index = edge_occupancy.build(
+        frame_records or [], endpoint_of=endpoint_of, expected_frames=expected_frames
+    )
 
     for row in rows:
         if text_of(row.get("candidate_of")):
@@ -279,19 +300,19 @@ def records_for(
         fallback = float_of(row.get("occupancy"))
         distance = float_of(row.get("mean_distance_a")) or 0.0
 
-        measured = _measured_edges(row, group, interaction, molecule, by_name)
+        measured = _measured_edges(group)
         if measured is None:
             # **記録から端点ごとに分けられない。** 群の値で 1 本引き、推定と言う。
             if fallback is not None:
                 drawn.estimated_occupancy = True
             indices, problem = _ligand_atoms_for(row, interaction, molecule, by_name)
-            measured = [] if problem is not None else [(indices, fallback)]
+            measured = [] if problem is not None else [(indices, fallback, distance)]
             if problem is not None:
                 drawn.dropped.append(
                     {"reason": problem, "what": f"{label} {interaction}", "occupancy": fallback}
                 )
 
-        for indices, occupancy in measured:
+        for indices, occupancy, edge_distance in measured:
             if occupancy is None or occupancy < min_occupancy:
                 drawn.dropped.append(
                     {
@@ -308,7 +329,9 @@ def records_for(
                 "interaction": interaction,
                 "components": "ligand_protein",
                 "atoms": indices,
-                "distance": distance,
+                # **辺ごとの距離**（レビュー指摘 [P2]: 群平均を全ての辺に渡して
+                # いたので、3.50 Å と 4.50 Å の接触がどちらも `4.25Å` と出た）。
+                "distance": edge_distance,
                 "weight": occupancy,
             }
             existing = seen.get(key)
@@ -340,36 +363,30 @@ def records_for(
 
 
 def _measured_edges(
-    row: dict[str, Any],
     group: edge_occupancy.GroupFrames | None,
-    interaction: str,
-    molecule: Any,
-    by_name: dict[str, int],
-) -> list[tuple[tuple[int, ...], float | None]] | None:
-    """記録から出した `(端点, 占有率)` の並び。**帰属できなければ `None`。**
+) -> list[tuple[tuple[int, ...], float | None, float]] | None:
+    """記録から出した `(原子の組, 占有率, 距離)` の並び。**駄目なら `None`。**
 
     `None` を返す条件（どれも「記録に根拠が無い」）:
 
     - その群の記録が無い
     - 端点を決められなかった成立記録がある（形式 7 以前の `point_atoms` 欠落など。
       レビュー指摘 [P2]: 列が無いことを 0 フレームと読んで、12/12 の辺が消えた）
+    - 宣言されたフレーム数より記録が短い（同指摘: 3/12 が 3/6 になった）
     - 成立した端点が 1 つも無い
+
+    **鍵は描かれる原子 1 つ、prolif に渡す組は記録から選ぶ**（レビュー指摘 [P1]）。
     """
     if group is None or group.unattributable or not group.hits:
         return None
-    found: list[tuple[tuple[int, ...], float | None]] = []
+    found: list[tuple[tuple[int, ...], float | None, float]] = []
     for endpoint in sorted(group.hits, key=str):
-        occupancy = group.occupancy_of(endpoint)
-        if isinstance(endpoint, str):
-            # π の端点は環のラベル。描くには原子番号が要るので引き直す。
-            indices = tuple(
-                by_name[name.upper()] for name in endpoint.split("+") if name.upper() in by_name
-            )
-            if len(indices) < MIN_RING_ATOMS:
-                return None
-        else:
-            indices = endpoint
-        found.append((indices, occupancy))
+        indices = group.atoms_for(endpoint)
+        if indices is None:
+            return None
+        if isinstance(endpoint, str) and len(indices) < MIN_RING_ATOMS:
+            return None
+        found.append((indices, group.occupancy_of(endpoint), group.distance_of(endpoint) or 0.0))
     return found or None
 
 
@@ -459,6 +476,7 @@ def write_lignetwork(
     *,
     min_occupancy: float = 0.1,
     frame_records: list[dict[str, Any]] | None = None,
+    expected_frames: dict[str, int] | None = None,
 ) -> tuple[Path | None, dict[str, Any]]:
     """2D 相互作用図の HTML を書く。**出す辺が無ければ書かず、古い図を消す。**
 
@@ -467,7 +485,13 @@ def write_lignetwork(
     記録には落とした理由が残る。
     """
     molecule = read_ligand(ligand_sdf)
-    drawn = records_for(rows, molecule, min_occupancy=min_occupancy, frame_records=frame_records)
+    drawn = records_for(
+        rows,
+        molecule,
+        min_occupancy=min_occupancy,
+        frame_records=frame_records,
+        expected_frames=expected_frames,
+    )
     target = Path(path)
     if not drawn.edges:
         payload = drawn.payload()

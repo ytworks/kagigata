@@ -167,6 +167,9 @@ def report(
                     # **辺ごとの占有率はフレーム記録から数える**（レビュー指摘 [P1]）。
                     # **2D 図を出すときだけ読む** — 3D だけ・PPI では使わない。
                     frame_records=loaded_records,
+                    # **分母を宣言と照合する**（レビュー指摘 [P2]: 記録から
+                    # 不成立の末尾フレームが欠けると 3/12 が 3/6 になった）。
+                    expected_frames=_declared_frames_of(row_output.exports_dir),
                 )
             )
         written.append(entry)

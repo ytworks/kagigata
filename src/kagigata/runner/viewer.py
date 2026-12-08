@@ -12,16 +12,24 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 from .. import jsonio
-from ..exports.edge_occupancy import usable_modes
+from ..exports.edge_occupancy import untagged_records_are_usable
 from ..exports.lignetwork import remove_stale, write_lignetwork
 from ..exports.viewer_html import write_viewer_html
 
 #: 2D 図のファイル名（結合モードごと）。
 LIGNETWORK_NAME = "lignetwork.{mode}.html"
+
+#: **こちらが生成した 2D 図の名前**。片付けの対象をこれに厳密に限る。
+#:
+#: レビュー指摘 [P2]: `lignetwork.*.html` のグロブで片付けていたので、利用者が
+#: 比較用に置いた `lignetwork.review-copy.html` が消えた。**自分が書いたと
+#: 言える名前以外に触ってはいけない。**
+_GENERATED_DIAGRAM = re.compile(r"^lignetwork\.(?P<mode>pose_\d+)\.html$")
 
 
 def recorded_reference_shas(row_dir: str | Path) -> frozenset[str]:
@@ -70,14 +78,16 @@ def discover_ligand_sdfs(row_dir: str | Path) -> dict[str, Path]:
 
 
 def _records_for_mode(
-    records: list[dict[str, Any]] | None, mode: str, allowed: set[str]
+    records: list[dict[str, Any]] | None, mode: str, accept_untagged: bool
 ) -> list[dict[str, Any]]:
-    """そのモードに使えるフレーム記録。**モードを復元できない記録は渡さない。**"""
-    if mode not in allowed:
-        return []
-    return [
-        item for item in (records or []) if str(item.get("binding_mode_id") or "") in ("", mode)
-    ]
+    """そのモードに使えるフレーム記録。**帰属を特定できた記録だけ。**
+
+    タグなし（`binding_mode_id` が空）を混ぜてよいのは、候補のモードが 1 つで
+    曖昧さが無いときだけ（`accept_untagged`）。混在する成果物では、タグ付きの
+    記録だけを渡す。
+    """
+    allowed = {mode, ""} if accept_untagged else {mode}
+    return [item for item in (records or []) if str(item.get("binding_mode_id") or "") in allowed]
 
 
 def write_viewer_outputs(
@@ -96,6 +106,7 @@ def write_viewer_outputs(
     ranking_version: str = "",
     expected_sha256: frozenset[str] = frozenset(),
     frame_records: list[dict[str, Any]] | None = None,
+    expected_frames: dict[str, dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     """3D ビューアと 2D 図を書く。返すのは `outputs` に入れる記録。
 
@@ -106,11 +117,12 @@ def write_viewer_outputs(
     exports = Path(exports_dir)
     written: dict[str, Any] = {}
 
-    # **モードを持たない旧記録を全ポーズで使わない**（レビュー指摘 [P2]）。
-    # 空文字を全モードで採用していたので、`pose_0` が 25%・`pose_1` が 75% の
-    # 入力で両方の図が 50%（混ざった値）になった。
+    # **モードを持たない旧記録を全ポーズで使わない**（レビュー指摘 [P2] 2 巡）。
+    # 空文字を全モードで採用していたので、`pose_0` 25%・`pose_1` 75% の入力で
+    # 両方 50%（混ざった値）になり、**タグ付きとタグなしが混在する**場合でも
+    # `pose_0` の 25% が 50% になった。候補が複数ならタグなしは使わない。
     modes = set(rows_by_mode) | set(ligand_sdfs)
-    allowed = usable_modes(frame_records or [], modes)
+    accept_untagged = untagged_records_are_usable(modes)
 
     if lignetwork and ligand_sdfs:
         for mode, sdf in sorted(ligand_sdfs.items()):
@@ -135,7 +147,8 @@ def write_viewer_outputs(
                     min_occupancy=min_occupancy,
                     # **辺ごとの占有率を記録から数えるために渡す**（レビュー指摘 [P1]）。
                     # モードが復元できない記録は渡さない（上の `allowed`）。
-                    frame_records=_records_for_mode(frame_records, mode, allowed),
+                    frame_records=_records_for_mode(frame_records, mode, accept_untagged),
+                    expected_frames=(expected_frames or {}).get(mode),
                 )
             except (OSError, ValueError) as error:
                 # **落ちても成果物を道連れにしない。** 2D 図は副産物で、
@@ -151,8 +164,15 @@ def write_viewer_outputs(
         # `pose_0` の SDF ごと無くなるとループに入らず、前回の
         # `lignetwork.pose_0.html` が残って開けた。明示的な再出力では、
         # 以前の図と今回出せるモードを照合する。
-        for stale in sorted(exports.glob("lignetwork.*.html")):
-            mode = stale.name[len("lignetwork.") : -len(".html")]
+        # **自分が出す名前に厳密に一致するものだけ消す**（レビュー指摘 [P2]）。
+        # `lignetwork.*.html` のグロブは**利用者が保存した控えまで拾う** —
+        # 実測で、比較用に置いた `lignetwork.review-copy.html` が消えた。
+        # 消すのは `lignetwork.pose_<整数>.html` だけにする。
+        for stale in sorted(exports.glob("lignetwork.pose_*.html")):
+            match = _GENERATED_DIAGRAM.fullmatch(stale.name)
+            if match is None:
+                continue
+            mode = match.group("mode")
             if mode in written:
                 continue
             record = {

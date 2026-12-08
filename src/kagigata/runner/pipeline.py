@@ -424,8 +424,10 @@ def analyse_and_export(
             for pose in poses
             if (sha := str((pose.provenance or {}).get("input_pdb_sha256") or ""))
         ),
-        # 原子ごとの占有率をフレーム記録から数える。
+        # 辺ごとの占有率をフレーム記録から数える。
         frame_records=frame_records,
+        # 分母を宣言と照合する（記録が短い群は推定に倒す）。
+        expected_frames=coverage_by_mode,
     )
     # **調製で構造に手を入れたことを provenance に出す。** 記録は系と一緒に
     # （`system/system.json`）残っているが、利用者が読むのは行の

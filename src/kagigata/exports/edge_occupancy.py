@@ -51,8 +51,30 @@ class GroupFrames:
     frames: dict[str, set[int]] = field(default_factory=dict)
     #: 端点 → run → 成立したフレーム。**分子。**
     hits: dict[EndpointKey, dict[str, set[int]]] = field(default_factory=dict)
+    #: 端点 → prolif に渡す原子の組 → 現れた回数。**描画に使う組を選ぶため。**
+    #: 鍵は描かれる原子だが、prolif には角度に使う隣の原子まで渡す必要がある。
+    tuples: dict[EndpointKey, dict[tuple[int, ...], int]] = field(default_factory=dict)
+    #: 端点 → 帰属した観測の距離（Å）。**辺ごとの距離を出すため**（レビュー指摘
+    #: [P2]: 群平均を全ての辺に渡していたので、3.50 Å と 4.50 Å の接触が
+    #: どちらも `4.25Å` と表示された）。
+    distances: dict[EndpointKey, list[float]] = field(default_factory=dict)
     #: 端点を決められなかった成立記録があるか（列が無い・原子名が引けない）。
     unattributable: bool = False
+
+    def atoms_for(self, endpoint: EndpointKey) -> tuple[int, ...] | None:
+        """その端点を描くために prolif に渡す原子の組。**最も多く現れた組**。
+
+        同数なら並びで決める（経路によって図が変わらないように）。
+        """
+        counts = self.tuples.get(endpoint)
+        if not counts:
+            return None
+        return max(sorted(counts), key=lambda atoms: counts[atoms])
+
+    def distance_of(self, endpoint: EndpointKey) -> float | None:
+        """その端点に帰属した観測の平均距離（Å）。無ければ `None`。"""
+        values = self.distances.get(endpoint) or []
+        return sum(values) / len(values) if values else None
 
     def occupancy_of(self, endpoint: EndpointKey) -> float | None:
         """その端点の占有率。**run 等重み**（CSV の `occupancy` と同じ定義）。
@@ -88,32 +110,36 @@ def _group_key_of_record(record: dict[str, Any]) -> GroupKey:
     )
 
 
-def usable_modes(records: list[dict[str, Any]], modes: set[str]) -> set[str]:
-    """`binding_mode_id` を持たない記録を**どのモードに使ってよいか**。
+def untagged_records_are_usable(modes: set[str]) -> bool:
+    """`binding_mode_id` が空の記録を使ってよいか。**候補が 1 つのときだけ。**
 
-    レビュー指摘 [P2]: 旧形式の記録はモードを持たない。空文字を全モードで
-    採用していたので、`pose_0` が 25%・`pose_1` が 75% の入力で**両方の図が
-    50%**（混ざった値）になった。
+    レビュー指摘 [P2] 2 巡。1 巡目は旧形式の記録が全モードに混ざっていた
+    （`pose_0` 25%・`pose_1` 75% の入力で両方 50%）。2 巡目は**タグ付きと
+    タグなしが混在する**場合で、`pose_0` のタグ付き run が 1/4、もう一方の run が
+    3/4 でタグなしという入力で、`pose_0` の図が 25% のはずが **50%（実測扱い）**
+    になった。
 
-    **区別できないなら使わない。** モードが 1 つしか無い成果物では空文字に
-    曖昧さが無いので使う。2 つ以上あるなら、その記録は捨てて CSV から推定する。
+    **候補が複数あるなら、空タグはどのモードにも入れない。** 帰属を特定できた
+    記録だけを渡し、足りなければ CSV から推定する。
     """
-    if len(modes) <= 1:
-        return set(modes)
-    return {
-        mode for mode in modes if any(text_of(r.get("binding_mode_id")) == mode for r in records)
-    }
+    return len(modes) <= 1
 
 
 def build(
     records: list[dict[str, Any]],
     *,
     endpoint_of: Any,
+    expected_frames: dict[str, int] | None = None,
 ) -> dict[GroupKey, GroupFrames]:
     """フレーム記録を群 → 端点 → フレームに畳む。
 
-    `endpoint_of(record, interaction)` は**その観測の端点**を返す呼び出し可能。
-    `None` を返したら帰属不能として印を付ける（`unattributable`）。
+    `endpoint_of(record, interaction)` は**その観測の `(端点, 原子の組)`** を返す
+    呼び出し可能。`None` を返したら帰属不能として印を付ける（`unattributable`）。
+
+    `expected_frames`（run → 解析フレーム数）を渡すと**分母を照合する**。
+    レビュー指摘 [P2]: 記録から不成立の末尾 6 フレームだけが欠けると、
+    3/12（25%）の接触が **3/6（50%）**になり、推定の注記も付かなかった。
+    記録が宣言より短い群は帰属不能に倒す。
     """
     index: dict[GroupKey, GroupFrames] = {}
     for record in records:
@@ -131,12 +157,49 @@ def build(
         # `frames.csv` 経由では 100% になった）。既にある正規化を使う。
         if not _is_true(record.get("present")):
             continue
-        endpoint = endpoint_of(record, key[1])
-        if endpoint is None:
+        found = endpoint_of(record, key[1])
+        if found is None:
             group.unattributable = True
             continue
+        endpoint, atoms = found
         group.hits.setdefault(endpoint, {}).setdefault(run, set()).add(frame)
+        if atoms:
+            counts = group.tuples.setdefault(endpoint, {})
+            counts[atoms] = counts.get(atoms, 0) + 1
+        distance = _float_of(record.get("distance_a"))
+        if distance is not None:
+            group.distances.setdefault(endpoint, []).append(distance)
+
+    if expected_frames:
+        _flag_short_records(index, expected_frames)
     return index
+
+
+def _float_of(value: Any) -> float | None:
+    text = text_of(value)
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return None if number != number else number
+
+
+def _flag_short_records(index: dict[GroupKey, GroupFrames], expected: dict[str, int]) -> None:
+    """宣言されたフレーム数より記録が短い群を**帰属不能**にする。
+
+    分母が縮むと占有率が過大になり、しかも「実測値」として出てしまう
+    （レビュー指摘 [P2] の実測: 3/12 が 3/6 になった）。宣言は
+    `frames_coverage.json` が持つ（記録とは独立した記録）。
+    """
+    for group in index.values():
+        for run, declared in expected.items():
+            frames = group.frames.get(run)
+            if frames is None or len(frames) >= declared:
+                continue
+            group.unattributable = True
+            break
 
 
 def pi_endpoint(record: dict[str, Any]) -> str | None:
@@ -160,5 +223,5 @@ __all__ = [
     "group_key_of_row",
     "is_pi",
     "pi_endpoint",
-    "usable_modes",
+    "untagged_records_are_usable",
 ]
