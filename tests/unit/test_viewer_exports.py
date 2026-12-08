@@ -643,7 +643,7 @@ def test_the_2d_diagram_is_embedded_in_the_same_page(tmp_path: Path, ligand_sdf:
     text = page.read_text(encoding="utf-8")
     assert 'iframe class="net" srcdoc=' in text
     assert "2D ここ" in text
-    assert "太さが占有率" in text
+    assert "太さは成立フレームの割合" in text
 
 
 def test_ppi_says_why_there_is_no_2d_diagram(tmp_path: Path) -> None:
@@ -728,20 +728,37 @@ def _frames(
 ) -> list[dict[str, Any]]:
     """`io/frames.frame_rows` と同じ形のフレーム記録。
 
-    `hits` は `{定義原子のラベル: 成立したフレーム}`。**成立しなかったフレームも
+    `hits` は `{接触原子のラベル: 成立したフレーム}`。**成立しなかったフレームも
     書く**（本番と同じ。分母はこの記録だけで決まる）。
+
+    本番の記録は接触原子（`ligand_atoms`）と座標を決めた原子（`point_atoms`）の
+    両方を持つ。**辺の端点は接触原子で決まる**（レビュー指摘 [P1]）。
     """
     records: list[dict[str, Any]] = []
     for frame in range(n_frames):
         present = [atoms for atoms, frames in hits.items() if frame in frames]
         if not present:
             records.append(
-                {**group, "run_id": "rep0", "frame": frame, "present": False, "point_atoms": ""}
+                {
+                    **group,
+                    "run_id": "rep0",
+                    "frame": frame,
+                    "present": False,
+                    "ligand_atoms": "",
+                    "point_atoms": "",
+                }
             )
             continue
         for atoms in present:
             records.append(
-                {**group, "run_id": "rep0", "frame": frame, "present": True, "point_atoms": atoms}
+                {
+                    **group,
+                    "run_id": "rep0",
+                    "frame": frame,
+                    "present": True,
+                    "ligand_atoms": atoms,
+                    "point_atoms": atoms,
+                }
             )
     return records
 
@@ -1386,9 +1403,11 @@ def test_the_camera_uses_the_model_handle_not_a_count(tmp_path: Path) -> None:
     # 呼び出しの形で見る（説明の文には名前が出る）。
     assert "viewer.getNumModels" not in viewer_assets.JS
     assert "model.getID()" in viewer_assets.JS
-    assert "viewer.center({model: id}, 300)" in viewer_assets.JS
+    assert "viewer.center({model: id})" in viewer_assets.JS
     # 中心だけを動かす（倍率はいじらない）。
     assert "viewer.zoom(" not in viewer_assets.JS
+    # **アニメーションを付けない**（移動中に別の行を選ぶと最終位置がずれる）。
+    assert "viewer.center({model: id}, " not in viewer_assets.JS
 
 
 def test_a_csv_with_no_rows_still_gets_a_page(tmp_path: Path, ligand_sdf: Path) -> None:
@@ -1415,3 +1434,278 @@ def test_a_csv_with_no_rows_still_gets_a_page(tmp_path: Path, ligand_sdf: Path) 
     # **「見つからない」と書かない**（探したわけではない）。
     assert any("記録されていない" in note["reason"] for note in record["notes"])
     assert "記録なし" in page.read_text(encoding="utf-8")
+
+
+def test_two_atoms_of_one_ring_get_their_own_frame_counts(ligand_sdf: Path) -> None:
+    """**[P1] 同じ環の 2 原子を 1 本の辺に潰さないこと。**
+
+    レビューの再現条件: 同じ芳香環の C1 と C2 が同じ残基に 3/12 回と 9/12 回
+    接触する。**両者の `point_atoms` は環全体**なので、座標定義で桶を分けると
+    同じ桶に入り、C1 に 100% の辺が 1 本だけ付いた（ProLIF 付属の
+    5-HT1B–エルゴタミン軌道でも 35/84 が 65/84 相当になった）。
+
+    端点は**各観測の接触原子**で決まるので、そちらで数える。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = read_ligand(ligand_sdf)
+    ring = "C4+C5+C6+C7+C8+C9"
+    group = {**_GROUP, "interaction_type": "Hydrophobic", "ligand_feature_id": "c4"}
+    # **接触原子は別、座標定義は共通**（環の重心）。これが反例の形。
+    records: list[dict[str, Any]] = []
+    for frame in range(12):
+        present = []
+        if frame < 3:
+            present.append("C4")
+        if frame < 9:
+            present.append("C5")
+        if not present:
+            records.append(
+                {
+                    **group,
+                    "run_id": "rep0",
+                    "frame": frame,
+                    "present": False,
+                    "ligand_atoms": "",
+                    "point_atoms": "",
+                }
+            )
+            continue
+        for atom in present:
+            records.append(
+                {
+                    **group,
+                    "run_id": "rep0",
+                    "frame": frame,
+                    "present": True,
+                    "ligand_atoms": atom,
+                    "point_atoms": ring,
+                }
+            )
+
+    row = _row(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction_type="Hydrophobic",
+        pharmacophore_type="LumpedHydrophobe",
+        ligand_feature_id="c4",
+        ligand_atom_names="C4;C5",
+        point_atoms=ring,
+        occupancy=1.0,
+    )
+    drawn = records_for([row], molecule, frame_records=records, min_occupancy=0.0)
+
+    weights = sorted(round(edge["weight"], 4) for edge in drawn.edges)
+    assert len(drawn.edges) == 2, "同じ環の 2 原子が 1 本の辺に潰れている"
+    assert weights == [pytest.approx(3 / 12), pytest.approx(9 / 12)], weights
+    assert drawn.estimated_occupancy is False
+
+
+def test_a_csv_boolean_is_not_counted_as_present(ligand_sdf: Path) -> None:
+    """**[P2] `frames.csv` の `False` を成立扱いしないこと。**
+
+    レビューの再現条件: 12 フレーム中 3 回成立する接触が、Parquet から読むと
+    25%、`frames.csv`（`DictReader`）から読むと **100%** になった。
+    `bool("False")` が真だからである。既にある `_is_true` を通す。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    group = {**_GROUP, "interaction_type": "HBAcceptor", "ligand_feature_id": "n0"}
+    # **CSV から読んだ形**（真偽値が文字列）。
+    records = [
+        {
+            **group,
+            "run_id": "rep0",
+            "frame": str(frame),
+            "present": "True" if frame < 3 else "False",
+            "ligand_atoms": "N1" if frame < 3 else "",
+            "point_atoms": "N1" if frame < 3 else "",
+        }
+        for frame in range(12)
+    ]
+    row = _row(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction_type="HBAcceptor",
+        ligand_feature_id="n0",
+        ligand_atom_names="N1",
+        point_atoms="N1",
+        occupancy=0.25,
+    )
+    drawn = records_for([row], read_ligand(ligand_sdf), frame_records=records, min_occupancy=0.0)
+    assert drawn.edges[0]["weight"] == pytest.approx(3 / 12), "文字列の False を成立と数えている"
+
+
+def test_an_old_record_without_the_definition_column_falls_back_to_an_estimate(
+    ligand_sdf: Path,
+) -> None:
+    """**[P2] 列が無いことを「0 フレーム成立」と読まないこと。**
+
+    レビューの再現条件: 形式 7 の記録には `point_atoms` 列が無い。CSV 上は
+    12/12 フレーム接触した π の行でも、旧形式の記録を添えると**辺が消えて
+    `estimated_occupancy=False`**（実測値のつもり）になった。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    ring = "C4+C5+C6+C7+C8+C9"
+    group = {**_GROUP, "interaction_type": "PiStacking", "ligand_feature_id": "c4"}
+    # 形式 7: `point_atoms` が無い。
+    records = [
+        {**group, "run_id": "rep0", "frame": frame, "present": True, "ligand_atoms": "C4;C5"}
+        for frame in range(12)
+    ]
+    row = _row(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction_type="PiStacking",
+        pharmacophore_type="Aromatic",
+        ligand_feature_id="c4",
+        ligand_atom_names="C4;C5",
+        point_atoms=ring,
+        occupancy=1.0,
+    )
+    drawn = records_for([row], read_ligand(ligand_sdf), frame_records=records, min_occupancy=0.0)
+
+    assert drawn.edges, "旧形式の記録で辺が消えている"
+    assert drawn.edges[0]["weight"] == pytest.approx(1.0)
+    assert drawn.estimated_occupancy is True, "復元できないのに実測値と言っている"
+
+
+def test_records_without_a_mode_are_not_shared_across_poses() -> None:
+    """**[P2] モードを持たない旧記録を全ポーズで使わないこと。**
+
+    レビューの再現条件: `pose_0` が 25%、`pose_1` が 75% の入力で、記録から
+    `binding_mode_id` を外すと**両方の図が 50%**（混ざった値）になった。
+    """
+    from kagigata.exports.edge_occupancy import usable_modes
+
+    records = [{"binding_mode_id": ""}]
+    # モードが 1 つなら曖昧さが無いので使う。
+    assert usable_modes(records, {"pose_0"}) == {"pose_0"}
+    # 2 つ以上あるなら使わない（CSV から推定する）。
+    assert usable_modes(records, {"pose_0", "pose_1"}) == set()
+    # モードを持つ記録はそのモードで使う。
+    assert usable_modes([{"binding_mode_id": "pose_1"}], {"pose_0", "pose_1"}) == {"pose_1"}
+
+
+def test_the_estimate_shows_on_the_standalone_figure(tmp_path: Path, ligand_sdf: Path) -> None:
+    """**[P2] 推定値であることを単体の 2D HTML にも出すこと。**
+
+    レビュー指摘: JSON には `estimated_occupancy=true` が入るのに図には何も
+    出ていなかった。**HTML だけ受け取った人には実測値に見える。**
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import write_lignetwork
+
+    path, payload = write_lignetwork(
+        tmp_path / "lignetwork.pose_0.html", _two_subsite_rows(), ligand_sdf
+    )
+    assert path is not None and payload["estimated_occupancy"] is True
+    assert "推定値" in path.read_text(encoding="utf-8"), "単体の図に注記が無い"
+
+
+def test_a_measured_figure_has_no_estimate_banner(tmp_path: Path, ligand_sdf: Path) -> None:
+    """記録から数えた図に推定の帯を出さない（出すと狼少年になる）。"""
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import write_lignetwork
+
+    records = _frames(_GROUP, {"N1": list(range(0, 6)), "N3": list(range(6, 12))}, 12)
+    path, payload = write_lignetwork(
+        tmp_path / "lignetwork.pose_0.html",
+        _two_subsite_rows(),
+        ligand_sdf,
+        frame_records=records,
+    )
+    assert payload["estimated_occupancy"] is False
+    assert "推定値" not in path.read_text(encoding="utf-8")
+
+
+def test_the_estimate_shows_on_the_embedded_figure(tmp_path: Path, ligand_sdf: Path) -> None:
+    """**埋め込み版（3D ページの 2D タブ）にも出すこと。**"""
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    diagram = tmp_path / "exports" / "lignetwork.pose_0.html"
+    diagram.parent.mkdir(parents=True, exist_ok=True)
+    diagram.write_text("<html><body>2D</body></html>", encoding="utf-8")
+
+    page, _ = _write_page(
+        tmp_path,
+        [_row(x=1.0, y=2.0, z=3.0)],
+        ligand_sdfs={"pose_0": ligand_sdf},
+        lignetwork={"pose_0": {"path": str(diagram), "estimated_occupancy": True}},
+    )
+    text = page.read_text(encoding="utf-8")
+    assert "推定値を含む図です" in text
+    assert "太さが占有率" not in text, "推定なのに実測のように書いている"
+
+
+def test_an_undecided_chain_is_not_also_called_missing(tmp_path: Path) -> None:
+    """**鎖が決まらない残基を「参照 PDB に無い」に入れないこと。**
+
+    レビュー指摘: 候補の両鎖を警告したあと同じ残基を
+    `residues_not_in_reference` にも入れていたので、ページ上で「複数の鎖に存在」と
+    「参照 PDB に無い」が同時に出た。**参照には在る**ので矛盾して見える。
+    """
+    (tmp_path / "reference.pdb").write_text(
+        "ATOM      1  N   ASP A 113      0.000   0.000   0.000  1.00  0.00           N\n"
+        "ATOM      2  N   ASP B 113     10.000   0.000   0.000  1.00  0.00           N\nEND\n",
+        encoding="utf-8",
+    )
+    _page, record = _write_page(
+        tmp_path,
+        [_row(protein_chain="", protein_resname="ASP", protein_resseq=113, x=1.0, y=2.0, z=3.0)],
+    )
+    assert record["residues_with_undecided_chain"] == ["ASP113"]
+    assert record["residues_not_in_reference"] == [], "参照に在るのに「無い」と言っている"
+
+
+def test_the_frame_records_are_not_read_for_a_3d_only_report(tmp_path: Path) -> None:
+    """**[P2] 2D 図を出さないなら Parquet を読まないこと。**
+
+    レビュー指摘: `report --viewer` や PPI の `--viewer --lignetwork` でも
+    `_frame_records_of()` が Parquet 全体を観測ごとの辞書に展開していた。
+    使うのは低分子の 2D 図だけである。
+    """
+    from kagigata.exports.csv_out import write_csv
+    from kagigata.runner import postrun
+
+    reference = tmp_path / "reference.pdb"
+    reference.write_text(_PDB_WITH_ICODES, encoding="utf-8")
+    run_dir = tmp_path / "out"
+    exports = run_dir / "rows" / "r1" / "exports"
+    exports.mkdir(parents=True)
+    write_csv(
+        exports / "pharmacophores.csv",
+        [
+            _row(
+                ID="r1",
+                protein_chain="A",
+                protein_resname="ASP",
+                protein_resseq=113,
+                reference_pdb=str(reference),
+                x=1.0,
+                y=2.0,
+                z=3.0,
+            )
+        ],
+    )
+
+    reads: list[str] = []
+    original = postrun._frame_records_of
+
+    def spy(directory: Any) -> Any:
+        reads.append(str(directory))
+        return original(directory)
+
+    postrun._frame_records_of = spy  # type: ignore[assignment]
+    try:
+        # PPI（配位子の SDF が無い）で 2D も頼んでも読まない。
+        postrun.report(run_dir, viewer=True, lignetwork=True)
+        assert reads == [], f"使わない記録を読んでいる: {reads}"
+    finally:
+        postrun._frame_records_of = original  # type: ignore[assignment]

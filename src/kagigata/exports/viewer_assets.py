@@ -42,6 +42,7 @@ DATA_KEYS: Final[tuple[str, ...]] = (
     "ligand_chains",
     "residues",
     "residues_not_in_reference",
+    "residues_with_undecided_chain",
     "points",
     "poses",
     "colours",
@@ -288,13 +289,19 @@ function focusOn(point) {
   //
   // **`center()` だけを呼ぶ。** `zoomTo()` と `zoom()` のアニメーションを同時に
   // 始めると遠ざかる（同指摘）。倍率は変えず、中心だけを動かす。
+  //
+  // **アニメーションを付けない。** 移動中に別の行を選ぶと 2 つの 300 ms
+  // アニメーションが重なり、最終位置が目標からずれた（実測で
+  // `(-22.75, -9.50, -7.00)` の目標に対し `(-22.20, -11.08, -7.33)`。
+  // リセットでも同じずれが出た。レビュー指摘 [P2]）。即座に中心を更新すれば
+  // 重なりようがない。
   if (!viewer) { return; }
   var xyz = "1\\n\\nC " + point.x + " " + point.y + " " + point.z + "\\n";
   var model = viewer.addModel(xyz, "xyz");
   if (!model || typeof model.getID !== "function") { return; }
   var id = model.getID();
   viewer.setStyle({model: id}, {});  // 何も描かない（中心にするためだけの原子）
-  viewer.center({model: id}, 300);
+  viewer.center({model: id});
 }
 
 function resetView() {

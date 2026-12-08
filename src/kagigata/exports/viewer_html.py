@@ -39,17 +39,15 @@ PDB の 7-11 桁をそのまま読む（実測で 3Dmol のパーサを確認）
 
 from __future__ import annotations
 
-import html
-import json
 from pathlib import Path
 from typing import Any
 
 from ..files import atomic_write, sha256_of
 from ..io.schema import CLAIMS, COORD_FRAME
-from ..io.vocabulary import PHARMACOPHORE_TYPES, TIERS
-from . import viewer_assets as assets
-from .colours import COLOURS, FALLBACK, colour_of, opacity_of
+from ..io.vocabulary import TIERS
+from .colours import COLOURS, FALLBACK, opacity_of
 from .ligand_atoms import normalise_pdb_chain, residue_label, text_of
+from .viewer_page import render_page
 
 #: 成果物の名前。
 VIEWER_NAME = "pharmacophores.html"
@@ -335,6 +333,8 @@ def build_data(
 
     points: list[dict[str, Any]] = []
     residues: dict[str, dict[str, Any]] = {}
+    #: 参照 PDB には在るが鎖が決まらなかった残基（「参照に無い」とは別の事実）。
+    undecided: set[str] = set()
     skipped = 0
     for index, row in enumerate(rows):
         label = residue_label(
@@ -352,6 +352,9 @@ def build_data(
             found, ambiguous = _serials_for(label, row, serials)
             residues[label] = {"serials": found, "n_atoms": len(found)}
             if ambiguous:
+                # **「参照に無い」とは別に扱う**（レビュー指摘）。参照 PDB には
+                # 在るのに鎖が決まらないので、両方を並べると矛盾して見える。
+                undecided.add(label)
                 notes.append(
                     {
                         "reason": "出力 CSV に鎖の帰属が無く、参照 PDB の複数の鎖に"
@@ -364,7 +367,13 @@ def build_data(
         notes.append(
             {"reason": "座標の無い行（点を定義できなかった接触）", "what": f"{skipped} 行"}
         )
-    missing = sorted(label for label, entry in residues.items() if not entry["serials"])
+    # **鎖が決まらなかった残基は「参照に無い」に入れない。** ページ上で
+    # 「複数の鎖に存在」と「参照 PDB に無い」が同時に出ていた（レビュー指摘）。
+    missing = sorted(
+        label
+        for label, entry in residues.items()
+        if not entry["serials"] and label not in undecided
+    )
     if missing and pdb_text:
         notes.append(
             {
@@ -413,6 +422,7 @@ def build_data(
         "ligand_chains": _chains_of(rows, "ligand_chain"),
         "residues": residues,
         "residues_not_in_reference": missing,
+        "residues_with_undecided_chain": sorted(undecided),
         "points": points,
         "poses": poses,
         "colours": {name: entry.css for name, entry in COLOURS.items()},
@@ -420,107 +430,6 @@ def build_data(
         "opacity": {tier: opacity_of(tier) for tier in TIERS},
         "notes": notes,
         "lignetwork": lignetwork or {},
-    }
-
-
-def _checkbox(group: str, value: str, *, checked: bool, swatch: str = "") -> str:
-    mark = " checked" if checked else ""
-    dot = f'<span class="swatch" style="background:{swatch}"></span>' if swatch else ""
-    return (
-        f'        <label><input type="checkbox" data-group="{group}" '
-        f'value="{html.escape(value)}"{mark}> {dot}{html.escape(value)}</label>'
-    )
-
-
-def _network_section(data: dict[str, Any], exports_dir: Path) -> str:
-    """2D 図の節。**HTML をページの中に埋め込む**（`iframe srcdoc`）。"""
-    frames: list[str] = []
-    for mode in sorted(data["lignetwork"]):
-        record = data["lignetwork"][mode]
-        path = str(record.get("path") or "")
-        if not path:
-            frames.append(
-                f"<p>{html.escape(mode)}: 図を書いていない — "
-                f"{html.escape(str(record.get('note') or ''))}</p>"
-            )
-            continue
-        source = Path(path)
-        if not source.is_file():
-            source = exports_dir / Path(path).name
-        if not source.is_file():
-            frames.append(f"<p>{html.escape(mode)}: {html.escape(path)} が読めない</p>")
-            continue
-        text = source.read_text(encoding="utf-8", errors="replace")
-        frames.append(
-            f"<h2>{html.escape(mode)}</h2>"
-            f'<p class="meta">辺 1 本が出力 CSV の主の行 1 行で、<strong>太さが占有率</strong>。'
-            f"図を右クリックすると画像として保存できる。"
-            f"元のファイル: <code>{html.escape(Path(path).name)}</code></p>"
-            f'<iframe class="net" srcdoc="{html.escape(text, quote=True)}"></iframe>'
-        )
-    if not frames:
-        return (
-            "<p>2D 相互作用図は低分子だけ。PPI ではリガンドの分子"
-            "（<code>ligand.sdf</code>）が無く、ProLIF の LigNetwork は"
-            "それを要求する。</p>"
-        )
-    return "\n".join(frames)
-
-
-def _notes_section(data: dict[str, Any]) -> str:
-    if not data["notes"]:
-        return "<p>落としたものは無い。</p>"
-    items = "".join(
-        f"<li>{html.escape(str(note['reason']))} — "
-        f"<code>{html.escape(str(note['what']))}</code></li>"
-        for note in data["notes"]
-    )
-    return f'<ul class="notes">{items}</ul>'
-
-
-def render_page(data: dict[str, Any], exports_dir: Path) -> str:
-    """埋め込むデータからページの文字列を作る。"""
-    present_types = {point["type"] for point in data["points"]}
-    # **語彙の順に並べる**（出た種だけを出す。全部出すと押せない箱が並ぶ）。
-    type_boxes = (
-        "\n".join(
-            _checkbox("type", name, checked=True, swatch=colour_of(name).css)
-            for name in PHARMACOPHORE_TYPES
-            if name in present_types
-        )
-        or '        <p class="meta">点が無い。</p>'
-    )
-    tier_boxes = "\n".join(_checkbox("tier", tier, checked=True) for tier in TIERS)
-    pose_options = "".join(
-        f'<option value="{html.escape(pose)}">{html.escape(pose)}</option>'
-        for pose in data["poses"]
-    )
-    return assets.PAGE % {
-        "title": f"kagigata — {data['row_id']}",
-        "heading": html.escape(f"kagigata — {data['row_id']} のファーマコフォア"),
-        "row_id": html.escape(data["row_id"]),
-        "source_mode": html.escape(data["source_mode"] or "（不明）"),
-        "coord_frame": html.escape(data["coord_frame"]),
-        "analysis_version": html.escape(str(data["analysis_version"])),
-        "ranking_version": html.escape(str(data["ranking_version"])),
-        "reference_source": html.escape(data["reference"]["source"] or "（記録なし）"),
-        "frame_verdict": html.escape(data["frame_verdict"]),
-        "verdict_note": html.escape(data["verdict_note"]),
-        "pose_options": pose_options,
-        "tier_boxes": tier_boxes,
-        "type_boxes": type_boxes,
-        "threedmol_url": assets.THREEDMOL_URL,
-        "network": _network_section(data, exports_dir),
-        "notes": _notes_section(data),
-        "claims": html.escape(data["claims"]),
-        "css": assets.CSS,
-        "js": assets.JS,
-        # **スクリプトを閉じ得る綴りを逃がす。** `</script>` はページを途中で
-        # 終わらせ、`<!--` は HTML のスクリプトデータの状態遷移を起こす。
-        # PDB にも SDF にも出ない綴りだが、出たらページ全体が壊れる。
-        "data": json.dumps(data, ensure_ascii=False)
-        .replace("</", "<\\/")
-        .replace("<!--", "<\\!--"),
     }
 
 
@@ -560,6 +469,7 @@ def write_viewer_html(
         "n_points": len(data["points"]),
         "n_residues": len(data["residues"]),
         "residues_not_in_reference": data["residues_not_in_reference"],
+        "residues_with_undecided_chain": data["residues_with_undecided_chain"],
         "poses": data["poses"],
         "analysis_version": data["analysis_version"],
         "ranking_version": data["ranking_version"],

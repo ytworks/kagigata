@@ -81,7 +81,13 @@ def report(
     for row_output in find_rows(run_dir):
         rows = read_rows(row_output.csv_path)
         entry: dict[str, Any] = {"row_id": row_output.row_id, "n_interactions": len(rows)}
+        # **フレーム記録は要るときに 1 回だけ読む**（レビュー指摘 [P2]）。
+        # Parquet 全体を観測ごとの辞書に展開するので、`--viewer` だけや PPI の
+        # ように使わない経路で読むとメモリを無駄にする。`--query` と共有する。
+        loaded_records: list[dict[str, Any]] | None = None
+
         if query:
+            loaded_records = _frame_records_of(row_output.exports_dir) or []
             # **`run` と同じ選択処理を通す。** レビュー指摘 [P1]: `run` は
             # 結合モードごとに出すのに、`report --query` は全ポーズの行を
             # 1 つの `write_query` に渡していた。順位はポーズごとに 1 から
@@ -97,7 +103,7 @@ def report(
                 row_output.exports_dir,
                 _rows_by_mode(rows),
                 top_k=top_k,
-                records=_frame_records_of(row_output.exports_dir),
+                records=loaded_records,
                 # **成果物の解析版を渡す。** 帰属を直した版より古い成果物から
                 # 「検証済みの必須点」を作ってはいけない（レビュー指摘 [P1]）。
                 analysis_version=read_analysis_version(row_output.csv_path),
@@ -136,6 +142,10 @@ def report(
             # から作ったページが新しい版を自称する（レビュー指摘 [P2]）。
             versions = read_versions(row_output.csv_path)
             row_dir = row_output.exports_dir.parent
+            ligand_sdfs = discover_ligand_sdfs(row_dir)
+            # 2D 図を出す対象が無ければ記録は要らない（PPI はここで止まる）。
+            if lignetwork and ligand_sdfs and loaded_records is None:
+                loaded_records = _frame_records_of(row_output.exports_dir) or []
             entry.update(
                 write_viewer_outputs(
                     row_output.exports_dir,
@@ -144,7 +154,7 @@ def report(
                     reference_pdb=reference,
                     # **ポーズの仕様を読まない。** CSV だけで動ける経路にして
                     # あるので、系の記録が掃除されていても SDF を拾える。
-                    ligand_sdfs=discover_ligand_sdfs(row_dir),
+                    ligand_sdfs=ligand_sdfs,
                     source_mode=str(rows[0].get("source_mode", "")) if rows else "",
                     row_id=row_output.row_id,
                     viewer=viewer,
@@ -154,8 +164,9 @@ def report(
                     ranking_version=versions.get("ranking_version", ""),
                     # **解析時の参照 PDB と同じ中身かを照合する**（レビュー指摘 [P1]）。
                     expected_sha256=recorded_reference_shas(row_dir),
-                    # **原子ごとの占有率はフレーム記録から数える**（レビュー指摘 [P1]）。
-                    frame_records=_frame_records_of(row_output.exports_dir),
+                    # **辺ごとの占有率はフレーム記録から数える**（レビュー指摘 [P1]）。
+                    # **2D 図を出すときだけ読む** — 3D だけ・PPI では使わない。
+                    frame_records=loaded_records,
                 )
             )
         written.append(entry)

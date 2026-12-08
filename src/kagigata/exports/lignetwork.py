@@ -30,11 +30,13 @@ protein ノードの `label` に**渡した文字列をそのまま**使い、`R
 
 from __future__ import annotations
 
+import io
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ..files import atomic_write
+from . import edge_occupancy
 from .ligand_atoms import (
     DONOR_INTERACTIONS,
     MIN_RING_ATOMS,
@@ -107,86 +109,6 @@ def ligand_label(molecule: Any) -> str:
     for label in labels:
         counts[label] = counts.get(label, 0) + 1
     return max(sorted(counts), key=lambda label: counts[label])
-
-
-def _group_key(row: dict[str, Any]) -> tuple[str, str, str]:
-    """フレーム記録と出力 CSV の行を突き合わせる鍵（束の同定）。"""
-    return (
-        protein_label(row),
-        text_of(row.get("interaction_type")),
-        text_of(row.get("ligand_feature_id")),
-    )
-
-
-def _record_key(record: dict[str, Any]) -> tuple[str, str, str]:
-    return (
-        residue_label(
-            record.get("protein_resname"),
-            record.get("protein_resseq"),
-            record.get("protein_icode"),
-            record.get("protein_chain"),
-        ),
-        text_of(record.get("interaction_type")),
-        text_of(record.get("ligand_feature_id")),
-    )
-
-
-def occupancy_index(records: list[dict[str, Any]]) -> dict[tuple[str, str, str], dict[str, Any]]:
-    """フレーム記録を束ごとに畳む。**原子ごとの占有率を出すための索引。**
-
-    束ごとに `{run: {"n": 解析フレーム数, "hits": {定義原子の集合: フレーム集合}}}`。
-    記録は**成立しなかったフレームも書いてある**（`io/frames.frame_rows`）ので、
-    分母はこの記録だけで決まる（別のファイルを読まなくてよい）。
-    """
-    index: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for record in records:
-        key = _record_key(record)
-        runs = index.setdefault(key, {})
-        run = runs.setdefault(str(record.get("run_id") or ""), {"frames": set(), "hits": {}})
-        frame = int(float_of(record.get("frame")) or 0)
-        run["frames"].add(frame)
-        if not bool(record.get("present")):
-            continue
-        atoms = frozenset(names_of(record.get("point_atoms"), ";"))
-        run["hits"].setdefault(atoms, set()).add(frame)
-    return index
-
-
-def _measured_occupancy(
-    row: dict[str, Any],
-    index: dict[tuple[str, str, str], dict[str, Any]],
-) -> float | None:
-    """**その行の定義原子が成立したフレーム**から占有率を出す。無ければ `None`。
-
-    レビュー指摘 [P1] 2 巡。1 巡目は `occupancy × subsite_occupancy` にしたが、
-    **`subsite_occupancy` は観測点数の割合**で、同じフレームから複数の点が出る。
-    実測の反例 — O1 と O6 が **12/12 フレームで同時に**接触する入力では各点が
-    半分の割合になり、どちらの辺も 50% と表示された（正しくは各 100%）。
-    だから**フレームを原子ごとに重複除去して数える**。
-
-    **run 等重みにする**（計画 §4.1）。CSV の `occupancy` と同じ重み付けで
-    なければ、同じ成果物の中に 2 つの占有率の定義ができる。
-    """
-    runs = index.get(_group_key(row))
-    if not runs:
-        return None
-    definition = frozenset(definition_atoms(row))
-    per_run: list[float] = []
-    for run in runs.values():
-        total = len(run["frames"])
-        if not total:
-            continue
-        if definition:
-            frames = run["hits"].get(definition, set())
-        else:
-            # 定義原子が無い行（fdef 由来でない点）は束として数える。
-            frames = set()
-            for hit in run["hits"].values():
-                frames |= hit
-        per_run.append(len(frames) / total)
-    if not per_run:
-        return None
-    return sum(per_run) / len(per_run)
 
 
 def _ligand_atoms_for(
@@ -292,6 +214,27 @@ def _without_colliding_centroids(edges: list[dict[str, Any]], drawn: Drawn) -> l
     return sorted(kept, key=lambda edge: (str(edge["protein"]), str(edge["interaction"])))
 
 
+def _endpoint_for(
+    atoms: list[str], interaction: str, molecule: Any, by_name: dict[str, int]
+) -> tuple[int, ...] | None:
+    """接触原子の名前から**辺の端点**（原子番号の並び）を決める。駄目なら `None`。"""
+    indices: list[int] = []
+    for name in atoms:
+        index = by_name.get(name.upper())
+        if index is None:
+            return None
+        if index not in indices:
+            indices.append(index)
+    if not indices:
+        return None
+    matched = key_atoms(interaction, indices, set(), molecule)
+    if matched is not None:
+        return matched
+    if interaction in DONOR_INTERACTIONS and len(indices) < 2:
+        return None
+    return tuple(indices)
+
+
 def records_for(
     rows: list[dict[str, Any]],
     molecule: Any,
@@ -305,16 +248,26 @@ def records_for(
     定義で、2D 図では同じ辺になるので重ねる意味が無い（実測で、低分子の run は
     80 行中 70 行が候補）。
 
-    `frame_records` を渡すと**原子ごとに成立フレームを数えて**占有率を出す。
-    渡さないと群の占有率をそのまま使い、`estimated_occupancy` を立てる
-    （図にその旨を出す。レビュー指摘 [P1]）。
+    `frame_records` を渡すと**辺の端点ごとに**成立フレームを数え、**端点ごとに
+    1 本の辺**を出す（レビュー指摘 [P1]: 絵の中で区別されている単位で数えないと
+    絵と数が食い違う。同じ環の C1 と C2 が 3/12 と 9/12 なのに C1 に 100% の辺が
+    1 本だけ付いた）。渡さない・帰属できないときは群の占有率を使い、
+    `estimated_occupancy` を立てる。
     """
     by_name = atom_indices_by_name(molecule)
     ligand = ligand_label(molecule)
-    index = occupancy_index(frame_records or [])
     drawn = Drawn()
-    seen: dict[tuple[str, str, tuple[int, ...], str], dict[str, Any]] = {}
+    seen: dict[tuple[str, str, tuple[int, ...]], dict[str, Any]] = {}
     n_candidates = 0
+
+    def endpoint_of(record: dict[str, Any], interaction: str) -> Any:
+        if edge_occupancy.is_pi(interaction):
+            return edge_occupancy.pi_endpoint(record)
+        return _endpoint_for(
+            names_of(record.get("ligand_atoms"), ";"), interaction, molecule, by_name
+        )
+
+    index = edge_occupancy.build(frame_records or [], endpoint_of=endpoint_of)
 
     for row in rows:
         if text_of(row.get("candidate_of")):
@@ -322,56 +275,55 @@ def records_for(
             continue
         interaction = text_of(row.get("interaction_type"))
         label = protein_label(row)
-        occupancy = _measured_occupancy(row, index)
-        if occupancy is None:
-            # **記録が無いので原子ごとに分けられない。** 群の値を使い、
-            # 推定であることを記録と図に出す。
-            occupancy = float_of(row.get("occupancy"))
-            if occupancy is not None:
+        group = index.get(edge_occupancy.group_key_of_row(row, label))
+        fallback = float_of(row.get("occupancy"))
+        distance = float_of(row.get("mean_distance_a")) or 0.0
+
+        measured = _measured_edges(row, group, interaction, molecule, by_name)
+        if measured is None:
+            # **記録から端点ごとに分けられない。** 群の値で 1 本引き、推定と言う。
+            if fallback is not None:
                 drawn.estimated_occupancy = True
-        if occupancy is None or occupancy < min_occupancy:
+            indices, problem = _ligand_atoms_for(row, interaction, molecule, by_name)
+            measured = [] if problem is not None else [(indices, fallback)]
+            if problem is not None:
+                drawn.dropped.append(
+                    {"reason": problem, "what": f"{label} {interaction}", "occupancy": fallback}
+                )
+
+        for indices, occupancy in measured:
+            if occupancy is None or occupancy < min_occupancy:
+                drawn.dropped.append(
+                    {
+                        "reason": f"占有率が {min_occupancy} 未満（または未測定）",
+                        "what": f"{label} {interaction} 原子 {indices}",
+                        "occupancy": occupancy,
+                    }
+                )
+                continue
+            key = (label, interaction, indices)
+            entry = {
+                "ligand": ligand,
+                "protein": label,
+                "interaction": interaction,
+                "components": "ligand_protein",
+                "atoms": indices,
+                "distance": distance,
+                "weight": occupancy,
+            }
+            existing = seen.get(key)
+            if existing is None:
+                seen[key] = entry
+                continue
             drawn.dropped.append(
                 {
-                    "reason": f"占有率が {min_occupancy} 未満（または未測定）",
+                    "reason": "同じ (残基, 種, 原子) の 2 本目（1 本の辺に畳んだ）",
                     "what": f"{label} {interaction}",
                     "occupancy": occupancy,
                 }
             )
-            continue
-        indices, problem = _ligand_atoms_for(row, interaction, molecule, by_name)
-        if problem is not None:
-            drawn.dropped.append(
-                {"reason": problem, "what": f"{label} {interaction}", "occupancy": occupancy}
-            )
-            continue
-
-        # **鍵に定義原子も入れる。** 接触原子が同じでもサブサイトが違えば
-        # 別の辺である（定義原子が接触原子に無い場合はここだけが区別する）。
-        key = (label, interaction, indices, "+".join(sorted(definition_atoms(row))))
-        entry = {
-            "ligand": ligand,
-            "protein": label,
-            "interaction": interaction,
-            "components": "ligand_protein",
-            "atoms": indices,
-            "distance": float_of(row.get("mean_distance_a")) or 0.0,
-            "weight": occupancy,
-        }
-        existing = seen.get(key)
-        if existing is None:
-            seen[key] = entry
-            continue
-        # 同じ (残基, 種, 原子) の行が複数。**1 本の辺に畳み、占有率の大きい方を
-        # 残す**（別の座標定義が同じ原子に落ちたとき）。
-        drawn.dropped.append(
-            {
-                "reason": "同じ (残基, 種, 原子) の 2 行目（1 本の辺に畳んだ）",
-                "what": f"{label} {interaction}",
-                "occupancy": occupancy,
-            }
-        )
-        if occupancy > float(existing["weight"]):
-            seen[key] = entry
+            if occupancy > float(existing["weight"]):
+                seen[key] = entry
 
     if n_candidates:
         drawn.dropped.append(
@@ -385,6 +337,40 @@ def records_for(
     # 辺の順序が経路（`run` と `report`）で変わり得る。
     drawn.edges = _without_colliding_centroids([seen[key] for key in sorted(seen)], drawn)
     return drawn
+
+
+def _measured_edges(
+    row: dict[str, Any],
+    group: edge_occupancy.GroupFrames | None,
+    interaction: str,
+    molecule: Any,
+    by_name: dict[str, int],
+) -> list[tuple[tuple[int, ...], float | None]] | None:
+    """記録から出した `(端点, 占有率)` の並び。**帰属できなければ `None`。**
+
+    `None` を返す条件（どれも「記録に根拠が無い」）:
+
+    - その群の記録が無い
+    - 端点を決められなかった成立記録がある（形式 7 以前の `point_atoms` 欠落など。
+      レビュー指摘 [P2]: 列が無いことを 0 フレームと読んで、12/12 の辺が消えた）
+    - 成立した端点が 1 つも無い
+    """
+    if group is None or group.unattributable or not group.hits:
+        return None
+    found: list[tuple[tuple[int, ...], float | None]] = []
+    for endpoint in sorted(group.hits, key=str):
+        occupancy = group.occupancy_of(endpoint)
+        if isinstance(endpoint, str):
+            # π の端点は環のラベル。描くには原子番号が要るので引き直す。
+            indices = tuple(
+                by_name[name.upper()] for name in endpoint.split("+") if name.upper() in by_name
+            )
+            if len(indices) < MIN_RING_ATOMS:
+                return None
+        else:
+            indices = endpoint
+        found.append((indices, occupancy))
+    return found or None
 
 
 def build_network(drawn: Drawn, molecule: Any) -> Any:
@@ -438,6 +424,34 @@ def remove_stale(path: str | Path, payload: dict[str, Any], why: str) -> None:
     payload["removed_stale"] = str(target)
 
 
+#: 推定値であることを単体の 2D HTML に差し込む帯。
+#:
+#: レビュー指摘 [P2]: JSON には `estimated_occupancy=true` が入るのに、図には
+#: 何も出ていなかった。**HTML だけ受け取った人には実測値に見える。**
+_ESTIMATE_BANNER = (
+    '<div style="padding:10px 14px;background:#fffaf0;color:#b7791f;'
+    'font:13px sans-serif;border-bottom:1px solid #e2d8c3">'
+    "<strong>辺の太さは推定値です。</strong>"
+    "フレーム単位の記録から原子ごとに分けられなかったので、"
+    "その接触の群全体の占有率を使っています。"
+    "</div>"
+)
+
+
+def _with_estimate_banner(html: str, estimated: bool) -> str:
+    """推定なら帯を差し込む。**自分が書いた HTML の文字列操作**に留める。
+
+    prolif の内部には触らない（版が動いた日に壊れる）。`<body>` の直後に
+    足すだけなので、あちらの描画には関係しない。
+    """
+    if not estimated:
+        return html
+    marker = "<body>"
+    if marker not in html:
+        return _ESTIMATE_BANNER + html
+    return html.replace(marker, marker + "\n" + _ESTIMATE_BANNER, 1)
+
+
 def write_lignetwork(
     path: str | Path,
     rows: list[dict[str, Any]],
@@ -462,10 +476,11 @@ def write_lignetwork(
         return None, payload
 
     network = build_network(drawn, molecule)
-    # **`save` に書き込みハンドルを渡す**（file-like を受ける）。公開 API を
-    # 使いながら、書き込みは `atomic_write` に通す。
+    # **`save` に書かせてから文字列を触る**（`_get_html` は非公開）。
+    sink = io.StringIO()
+    network.save(sink)
     with atomic_write(target) as handle:
-        network.save(handle)
+        handle.write(_with_estimate_banner(sink.getvalue(), drawn.estimated_occupancy))
     payload = drawn.payload()
     payload["path"] = str(target)
     payload["note"] = (
@@ -487,7 +502,6 @@ __all__ = [
     "atom_indices_by_name",
     "build_network",
     "ligand_label",
-    "occupancy_index",
     "protein_label",
     "read_ligand",
     "records_for",

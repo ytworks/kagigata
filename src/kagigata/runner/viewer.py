@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import jsonio
+from ..exports.edge_occupancy import usable_modes
 from ..exports.lignetwork import remove_stale, write_lignetwork
 from ..exports.viewer_html import write_viewer_html
 
@@ -68,6 +69,17 @@ def discover_ligand_sdfs(row_dir: str | Path) -> dict[str, Path]:
     return found
 
 
+def _records_for_mode(
+    records: list[dict[str, Any]] | None, mode: str, allowed: set[str]
+) -> list[dict[str, Any]]:
+    """そのモードに使えるフレーム記録。**モードを復元できない記録は渡さない。**"""
+    if mode not in allowed:
+        return []
+    return [
+        item for item in (records or []) if str(item.get("binding_mode_id") or "") in ("", mode)
+    ]
+
+
 def write_viewer_outputs(
     exports_dir: str | Path,
     rows: list[dict[str, Any]],
@@ -94,6 +106,12 @@ def write_viewer_outputs(
     exports = Path(exports_dir)
     written: dict[str, Any] = {}
 
+    # **モードを持たない旧記録を全ポーズで使わない**（レビュー指摘 [P2]）。
+    # 空文字を全モードで採用していたので、`pose_0` が 25%・`pose_1` が 75% の
+    # 入力で両方の図が 50%（混ざった値）になった。
+    modes = set(rows_by_mode) | set(ligand_sdfs)
+    allowed = usable_modes(frame_records or [], modes)
+
     if lignetwork and ligand_sdfs:
         for mode, sdf in sorted(ligand_sdfs.items()):
             target = exports / LIGNETWORK_NAME.format(mode=mode)
@@ -115,12 +133,9 @@ def write_viewer_outputs(
                     mode_rows,
                     sdf,
                     min_occupancy=min_occupancy,
-                    # **原子ごとの占有率を記録から数えるために渡す**（レビュー指摘 [P1]）。
-                    frame_records=[
-                        item
-                        for item in (frame_records or [])
-                        if str(item.get("binding_mode_id") or "") in ("", mode)
-                    ],
+                    # **辺ごとの占有率を記録から数えるために渡す**（レビュー指摘 [P1]）。
+                    # モードが復元できない記録は渡さない（上の `allowed`）。
+                    frame_records=_records_for_mode(frame_records, mode, allowed),
                 )
             except (OSError, ValueError) as error:
                 # **落ちても成果物を道連れにしない。** 2D 図は副産物で、
@@ -129,6 +144,22 @@ def write_viewer_outputs(
                 jsonio.progress("lignetwork_failed", mode=mode, error=str(error))
                 continue
             record["path"] = str(path) if path is not None else ""
+            written[mode] = record
+
+    if lignetwork:
+        # **出力できないモードの古い図も片付ける**（レビュー指摘 [P2]）。
+        # `pose_0` の SDF ごと無くなるとループに入らず、前回の
+        # `lignetwork.pose_0.html` が残って開けた。明示的な再出力では、
+        # 以前の図と今回出せるモードを照合する。
+        for stale in sorted(exports.glob("lignetwork.*.html")):
+            mode = stale.name[len("lignetwork.") : -len(".html")]
+            if mode in written:
+                continue
+            record = {
+                "path": "",
+                "note": f"{mode} は今回出力できない（行も配位子の SDF も無い）",
+            }
+            remove_stale(stale, record, "いまは出力できないモード")
             written[mode] = record
 
     payload: dict[str, Any] = {"lignetwork": written}
