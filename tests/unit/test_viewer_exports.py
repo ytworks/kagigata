@@ -2165,3 +2165,140 @@ def test_another_poses_runs_do_not_enter_the_denominator() -> None:
     # 宣言が無ければ従来どおりタグで決める（候補が 1 つのときだけ空を許す）。
     kept = _records_for_mode(records, "pose_1", accept_untagged=True, declared_runs=None)
     assert len(kept) == 2
+
+
+def test_a_gap_in_one_feature_group_is_not_hidden_by_another(tmp_path: Path) -> None:
+    """**[P2] ある特徴群の欠損を別の群の不成立行で隠さないこと。**
+
+    レビューの再現条件: メトキシエタンの O3–`SER10.A` は `c1-2` と `c2-3` が各
+    6 フレームを受け持つ。`c2-3` のフレーム 6〜11 の行だけを除くと、**`c1-2` の
+    不成立行がその番号を埋めるので照合が素通り**し、12/12 の辺が 50%
+    （推定注記なし）になって閾値 60% で消えた。
+
+    **統合するのは成立フレーム、照合するのは元の群。** 単位が違う。
+    """
+    pytest.importorskip("prolif")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CCOC"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=1) == 0
+    path = tmp_path / "methoxyethane.sdf"
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+    ligand = read_ligand(path)
+
+    base = {
+        "binding_mode_id": "pose_0",
+        "protein_chain": "A",
+        "protein_resseq": 10,
+        "protein_icode": "",
+        "protein_resname": "SER",
+        "interaction_type": "XBAcceptor",
+    }
+    records = []
+    for frame in range(12):
+        first = frame < 6
+        # 成立側。
+        records.append(
+            {
+                **base,
+                "ligand_feature_id": "c1-2" if first else "c2-3",
+                "run_id": "rep0",
+                "frame": frame,
+                "present": True,
+                "ligand_atoms": "C2;O3" if first else "C4;O3",
+                "point_atoms": "O3",
+                "distance_a": 3.00,
+            }
+        )
+        # **`c2-3` のフレーム 6〜11 を落とす**（これが再現条件）。
+        other = "c2-3" if first else "c1-2"
+        if other == "c1-2":
+            records.append(
+                {
+                    **base,
+                    "ligand_feature_id": other,
+                    "run_id": "rep0",
+                    "frame": frame,
+                    "present": False,
+                    "ligand_atoms": "",
+                    "point_atoms": "",
+                }
+            )
+
+    rows = [
+        _row(
+            interaction_id=f"x{index}",
+            protein_chain="A",
+            protein_resseq=10,
+            protein_resname="SER",
+            interaction_type="XBAcceptor",
+            ligand_feature_id=feature,
+            ligand_atom_names="C2;O3",
+            point_atoms="O3",
+            occupancy=1.0,
+        )
+        for index, feature in enumerate(("c1-2", "c2-3"))
+    ]
+    drawn = records_for(
+        rows, ligand, frame_records=records, expected_frames={"rep0": 12}, min_occupancy=0.6
+    )
+
+    assert drawn.estimated_occupancy is True, "欠損を見逃して実測と言っている"
+    assert drawn.edges, "閾値で図が消えている"
+    assert drawn.edges[0]["weight"] == pytest.approx(1.0), "CSV の値に戻していない"
+    assert any("一致しない" in item["reason"] for item in drawn.dropped)
+
+
+def test_frames_outside_the_declaration_fall_back_to_an_estimate(ligand_sdf: Path) -> None:
+    """**[P2] 宣言の範囲外のフレームで占有率が 100% を超えないこと。**
+
+    レビューの再現条件: 12 フレームの宣言のまま、同じ run の成立記録を
+    フレーム番号 12・13・14 として追加すると、辺の幅が 7.5（**15/12 = 125%**）に
+    なり推定注記も付かなかった。`len(frames) < total` では多い側が通る。
+
+    **フレーム番号の集合が `{0, …, total-1}` と厳密に一致することを見る**
+    （多い・少ない・番号違いを 1 つの比較で捕まえる）。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    group = {**_GROUP, "interaction_type": "HBAcceptor", "ligand_feature_id": "n0"}
+    records = [
+        {
+            **group,
+            "run_id": "rep0",
+            "frame": frame,
+            "present": True,
+            "ligand_atoms": "N1",
+            "point_atoms": "N1",
+        }
+        for frame in range(15)  # 宣言は 12。12・13・14 は範囲外。
+    ]
+    row = _row(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction_type="HBAcceptor",
+        ligand_feature_id="n0",
+        ligand_atom_names="N1",
+        point_atoms="N1",
+        occupancy=1.0,
+    )
+    drawn = records_for(
+        [row],
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 12},
+        min_occupancy=0.0,
+    )
+    assert drawn.edges[0]["weight"] == pytest.approx(1.0), "100% を超えている"
+    assert drawn.edges[0]["weight"] <= 1.0
+    assert drawn.estimated_occupancy is True
+    assert any("範囲外" in item["reason"] for item in drawn.dropped)

@@ -91,8 +91,23 @@ class Index:
     reason: str = ""
 
 
+def _coverage_of(record: dict[str, Any]) -> tuple[str, str, str]:
+    """網羅性を見る単位。**`ligand_feature_id` まで入れる。**
+
+    レビュー指摘 [P2]: 辺の鍵（`ligand_feature_id` を畳んだもの）で網羅性も見て
+    いたので、**ある特徴群の欠損が別の特徴群の不成立行に隠れた**。実測 —
+    メトキシエタンで `c2-3` のフレーム 6〜11 を抜いても、`c1-2` の不成立行が
+    その番号を埋めるので照合が素通りし、12/12 の辺が 50%（推定注記なし）に
+    なって閾値 60% で消えた。
+
+    **統合するのは成立フレーム、照合するのは元の群。** 単位が違う。
+    """
+    residue, interaction = _group_of(record)
+    return (residue, interaction, text_of(record.get("ligand_feature_id")))
+
+
 def _group_of(record: dict[str, Any]) -> tuple[str, str]:
-    """(残基ラベル, 相互作用種)。**`ligand_feature_id` は入らない。**"""
+    """(残基ラベル, 相互作用種)。**`ligand_feature_id` は入らない**（辺の鍵）。"""
     return (
         residue_label(
             record.get("protein_resname"),
@@ -133,24 +148,40 @@ def pi_endpoint(record: dict[str, Any]) -> str | None:
 
 
 def _coverage_problem(
-    seen: dict[tuple[str, str], dict[str, set[int]]], declared: dict[str, int]
+    seen: dict[tuple[str, str, str], dict[str, set[int]]], declared: dict[str, int]
 ) -> str:
     """宣言と記録を照合する。問題が無ければ空文字。
 
-    **run の集合とフレーム数の両方を見る**（レビュー指摘 [P2]）。片方だけだと、
-    レプリカが丸ごと欠けたときに素通りした（rep1 の記録を全件抜くと 50% が
-    100% になり、推定の注記も付かなかった）。
+    **フレーム番号の集合が宣言と厳密に一致することを見る**（レビュー指摘 [P2]
+    3 巡）。
+
+    | 巡 | 見ていたもの | 素通りした反例 |
+    |---|---|---|
+    | 1 | 記録の中のフレーム数を分母にする | 不成立の末尾 6 件が欠けて 3/12 が 3/6 |
+    | 2 | `len(frames) < total` | レプリカが**丸ごと**欠けると `None` を素通り |
+    | 3 | 同上 | **宣言の範囲外**のフレーム 12・13・14 を足すと 15/12 = **125%**（幅 7.5）|
+
+    だから `frames == {0, …, total-1}` を要求する。多い・少ない・番号が違う、の
+    3 通りを 1 つの比較で捕まえる（実測で、本番の記録はこの形になっている）。
     """
     for group, by_run in seen.items():
+        where = f"{group[0]} {group[1]} {group[2]}".rstrip()
         for run, total in declared.items():
             frames = by_run.get(run)
             if frames is None:
-                return f"宣言された run {run} の記録が無い（{group[0]} {group[1]}）"
-            if len(frames) < total:
-                return (
-                    f"run {run} の記録が宣言より短い（{len(frames)} < {total}、"
-                    f"{group[0]} {group[1]}）"
-                )
+                return f"宣言された run {run} の記録が無い（{where}）"
+            expected = set(range(total))
+            if frames == expected:
+                continue
+            extra = sorted(frames - expected)[:3]
+            missing = sorted(expected - frames)[:3]
+            return (
+                f"run {run} の記録が宣言（{total} フレーム）と一致しない"
+                f"（記録 {len(frames)} 件"
+                + (f"、範囲外 {extra}" if extra else "")
+                + (f"、欠け {missing}" if missing else "")
+                + f"、{where}）"
+            )
     return ""
 
 
@@ -176,7 +207,10 @@ def build(
         index.reason = "フレーム記録が無い"
         return index
 
-    seen: dict[tuple[str, str], dict[str, set[int]]] = {}
+    # **網羅性は元の特徴群ごとに、成立フレームは辺ごとに。** 単位が違う
+    # （レビュー指摘 [P2]: 辺の鍵で網羅性を見ると、ある群の欠損が別の群の
+    # 不成立行に隠れた）。
+    seen: dict[tuple[str, str, str], dict[str, set[int]]] = {}
     unattributable = ""
     for record in records:
         group = _group_of(record)
@@ -185,7 +219,7 @@ def build(
             frame = int(float(str(record.get("frame"))))
         except (TypeError, ValueError):
             continue
-        seen.setdefault(group, {}).setdefault(run, set()).add(frame)
+        seen.setdefault(_coverage_of(record), {}).setdefault(run, set()).add(frame)
         # **`_is_true` を通す。** CSV から読み直すと `present` は文字列になり、
         # `bool("False")` は真である（実測: Parquet で 25% が CSV 経由で 100%）。
         if not _is_true(record.get("present")):
