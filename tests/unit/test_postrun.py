@@ -493,7 +493,7 @@ def test_inspect_refuses_an_unknown_row(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # analyze --reanalyze（MD をやり直さない解析のやり直し）
 # --------------------------------------------------------------------------
-def _synthetic_run(out: Path) -> tuple[Any, str]:
+def _synthetic_run(out: Path, *, output: dict[str, Any] | None = None) -> tuple[Any, str]:
     """合成フィクスチャから、解析をやり直せる run ディレクトリを組む。
 
     **GPU も MD も使わない。** `run` が残すはずのものを手で置くので、
@@ -525,7 +525,7 @@ def _synthetic_run(out: Path) -> tuple[Any, str]:
 
     directory = RunDir.create(out)
     directory.prepare()
-    config = Config(md={"replicas": 1})  # type: ignore[arg-type]
+    config = Config(md={"replicas": 1}, output=output or {})  # type: ignore[arg-type]
     directory.write_resolved_config(config)
 
     row_id = "r1"
@@ -589,6 +589,29 @@ def test_reanalysis_produces_the_outputs_without_running_md(tmp_path: Path) -> N
         "provenance.json",
     } <= written, written
     assert read_rows(exports / "pharmacophores.csv"), "行が 1 つも出ていない"
+
+
+def test_pymol_script_false_actually_stops_writing_it(tmp_path: Path) -> None:
+    """**`output.pymol_script: false` が効くこと。**
+
+    この設定は定義も文書化もされていたのに `src/` のどこからも読まれておらず、
+    解析は無条件に `.pml` を書いていた。修正前のコードでこのテストは落ちる。
+    設定にあるのに効かないのは、このリポジトリが [P1] として何度も直してきた
+    壊れ方である。
+
+    **出力 CSV は書かれる**（止めるのは副産物だけ）ことも一緒に見る。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.runner.postrun import reanalyze
+
+    directory, row_id = _synthetic_run(tmp_path / "out", output={"pymol_script": False})
+    result = reanalyze(tmp_path / "out")
+
+    exports = directory.row_dir(row_id) / "exports"
+    assert (exports / "pharmacophores.csv").exists(), "出力 CSV まで止めてはいけない"
+    assert not (exports / "pharmacophores.pml").exists()
+    # **書いていないパスを返さない。** 返すと呼び出し側が無いファイルを開く。
+    assert result["reanalyzed"][0]["outputs"]["pymol"] == ""
 
 
 def test_reanalysis_does_not_touch_the_job_records(tmp_path: Path) -> None:
@@ -1895,3 +1918,144 @@ def test_an_old_artifact_with_an_ambiguous_parent_is_left_alone(tmp_path: Path) 
     skipped = report["skipped_rows"]
     assert skipped and skipped[0]["reason"] == "candidate_parent_unknown", skipped
     assert "reanalyze" in skipped[0]["hint"], skipped
+
+
+# --------------------------------------------------------------------------
+# 視覚出力を既存の run に後付けする（`report --viewer` / `--lignetwork`）
+# --------------------------------------------------------------------------
+def test_report_adds_the_viewer_to_an_existing_run(tmp_path: Path) -> None:
+    """**既存の run に後から足せること。** 軌道も解析もやり直さない。
+
+    映す構造を「入力座標系に既にあるファイル」に限ってあるのはこのためで、
+    MD の代表フレームを使う設計にすると、ここで軌道を読み直すことになっていた。
+    """
+    from kagigata.runner.postrun import report
+
+    reference = tmp_path / "reference.pdb"
+    reference.write_text(
+        "ATOM      1  N   LEU A  57      0.000   0.000   0.000  1.00  0.00           N\n"
+        "ATOM      2  CA  LEU A  57      1.000   0.000   0.000  1.00  0.00           C\nEND\n",
+        encoding="utf-8",
+    )
+    # **鎖を入れる。** 本番の行は必ず埋まっている（`rows_for` が束から取る）。
+    # 鎖の無い行を参照 PDB の鎖つき残基に当てるのは推測なので、こちらは
+    # 「参照に無い残基」として記録する（下のテストがその側を見る）。
+    rows = [
+        _row(
+            ID="r1",
+            protein_chain="A",
+            protein_resseq="57",
+            protein_resname="LEU",
+            reference_pdb=str(reference),
+            # **座標を入れる。** ビューアは描ける点の相手残基だけを棒にする
+            # （見えない点の残基に棒を出すと、何の棒か分からない）。
+            x="1.0",
+            y="0.0",
+            z="0.0",
+        )
+    ]
+    run_dir = _run_dir(tmp_path, rows, with_frames=False)
+
+    result = report(run_dir, viewer=True)
+
+    exports = run_dir / "rows" / "r1" / "exports"
+    # **ファイル 1 つで完結する。** 複製したディレクトリも隣のファイルも作らない。
+    assert (exports / "pharmacophores.html").exists()
+    assert not (exports / "viewer").exists()
+    entry = result["rows"][0]
+    assert entry["viewer"]["path"].endswith("pharmacophores.html")
+    assert entry["viewer"]["reference"]["embedded"] is True
+    # 残基が参照 PDB の原子番号に解けている（3D で棒を出す選択に使う）。
+    assert entry["viewer"]["n_residues"] == 1
+    assert not entry["viewer"]["residues_not_in_reference"]
+    assert result["csv_only"] is False
+
+
+def test_report_without_the_flags_writes_nothing_new(tmp_path: Path) -> None:
+    """フラグが無ければ視覚出力は書かない（既存の `--pymol` / `--query` と同じ形）。"""
+    from kagigata.runner.postrun import report
+
+    run_dir = _run_dir(tmp_path, SAMPLE, with_frames=False)
+    result = report(run_dir)
+
+    exports = run_dir / "rows" / "r1" / "exports"
+    assert not (exports / "pharmacophores.html").exists()
+    assert result["csv_only"] is True
+
+
+def test_report_says_why_ppi_has_no_2d_diagram(tmp_path: Path) -> None:
+    """**PPI で 2D 図を頼まれたら、出ない理由を返す。** 黙って無視しない。"""
+    from kagigata.runner.postrun import report
+
+    rows = [_row(ID="r1", source_mode="ppi")]
+    run_dir = _run_dir(tmp_path, rows, with_frames=False)
+    result = report(run_dir, lignetwork=True)
+
+    entry = result["rows"][0]
+    assert entry["lignetwork"] == {}
+    assert "低分子だけ" in entry["lignetwork_note"]
+    assert not list((run_dir / "rows" / "r1" / "exports").glob("lignetwork.*.html"))
+
+
+def test_report_finds_the_ligand_sdf_without_the_pose_spec(tmp_path: Path) -> None:
+    """**`pose.json` を読まずに `ligand.sdf` を見つける。**
+
+    `report` は出力 CSV だけで動ける経路にしてある（系の記録が掃除されていても
+    視覚出力は書ける）。だから SDF はディレクトリの形から拾う。
+    """
+    pytest.importorskip("rdkit")
+    from kagigata.runner.viewer import discover_ligand_sdfs
+
+    row_dir = tmp_path / "rows" / "r1"
+    for pose in (0, 2):
+        system = row_dir / "md" / f"pose_{pose}" / "system"
+        system.mkdir(parents=True)
+        (system / "ligand.sdf").write_text("placeholder", encoding="utf-8")
+    # ポーズでないディレクトリは拾わない。
+    (row_dir / "md" / "receptor.pdbqt").write_text("x", encoding="utf-8")
+
+    found = discover_ligand_sdfs(row_dir)
+    assert sorted(found) == ["pose_0", "pose_2"]
+    assert found["pose_0"].name == "ligand.sdf"
+
+
+def test_a_blank_chain_uses_the_same_rule_as_the_analysis(tmp_path: Path) -> None:
+    """**空の鎖 ID は解析と同じ規則で `A` にする。**
+
+    レビュー指摘 [P2]: `frame/inputframe.atom_identities_of_pdb` は
+    `line[21:22].strip() or "A"` で空欄を `A` にする。ビューア側が生の桁を使って
+    いたので、鎖欄が空の単鎖 PDB では**解析側が `ASP113.A`、ビューアが `ASP113`**
+    になり、同じファイルを渡したのに「参照 PDB に無い残基」として棒が出なかった。
+
+    **これは推測ではなく、解析が既に採っている規則の共有である。**（以前この
+    テストは「鎖の無い行を当てない」と書いていたが、当てないことで食い違いが
+    起きていた。規則を 1 つにするほうが正しい。）
+    """
+    from kagigata.runner.postrun import report
+
+    reference = tmp_path / "reference.pdb"
+    # **22 桁目（鎖）を空にする。** これがレビューの再現条件（単鎖 PDB）。
+    reference.write_text(
+        "ATOM      1  N   LEU    57      0.000   0.000   0.000  1.00  0.00           N\nEND\n",
+        encoding="utf-8",
+    )
+    assert reference.read_text(encoding="utf-8").splitlines()[0][21] == " "
+    rows = [
+        _row(
+            ID="r1",
+            # 解析はここに `A` を入れる（空欄を `A` に正規化しているので）。
+            protein_chain="A",
+            protein_resseq="57",
+            protein_resname="LEU",
+            reference_pdb=str(reference),
+            x="1.0",
+            y="0.0",
+            z="0.0",
+        )
+    ]
+    run_dir = _run_dir(tmp_path, rows, with_frames=False)
+
+    entry = report(run_dir, viewer=True)["rows"][0]
+    # 鎖欄が空の PDB も、行の `A` と同じ `LEU57.A` に揃う（棒が出る）。
+    assert entry["viewer"]["residues_not_in_reference"] == []
+    assert entry["viewer"]["n_residues"] == 1

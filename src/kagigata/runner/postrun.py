@@ -63,17 +63,31 @@ def report(
     pymol: bool = False,
     query: bool = False,
     top_k: int = 4,
+    viewer: bool = False,
+    lignetwork: bool = False,
+    min_occupancy: float = 0.1,
 ) -> dict[str, Any]:
     """出力 CSV から副産物を書き直す。**解析も MD もやり直さない。**
 
     `--top-k` を変えて kagiana のクエリを作り直すのが主な用途。あちらは
     **全点一致を要求する**ので、点が多いと何もヒットしなくなる。
+
+    `viewer` / `lignetwork` は視覚出力を後から足す口である。**既存の run に
+    後付けできる**ことが要点で、そのために映す構造を「入力座標系に既にある
+    ファイル」（入力 PDB と `ligand.sdf`）に限ってある。MD の代表フレームを
+    使う設計にすると、ここでは軌道を読み直すことになっていた。
     """
     written: list[dict[str, Any]] = []
     for row_output in find_rows(run_dir):
         rows = read_rows(row_output.csv_path)
         entry: dict[str, Any] = {"row_id": row_output.row_id, "n_interactions": len(rows)}
+        # **フレーム記録は要るときに 1 回だけ読む**（レビュー指摘 [P2]）。
+        # Parquet 全体を観測ごとの辞書に展開するので、`--viewer` だけや PPI の
+        # ように使わない経路で読むとメモリを無駄にする。`--query` と共有する。
+        loaded_records: list[dict[str, Any]] | None = None
+
         if query:
+            loaded_records = _frame_records_of(row_output.exports_dir) or []
             # **`run` と同じ選択処理を通す。** レビュー指摘 [P1]: `run` は
             # 結合モードごとに出すのに、`report --query` は全ポーズの行を
             # 1 つの `write_query` に渡していた。順位はポーズごとに 1 から
@@ -89,7 +103,7 @@ def report(
                 row_output.exports_dir,
                 _rows_by_mode(rows),
                 top_k=top_k,
-                records=_frame_records_of(row_output.exports_dir),
+                records=loaded_records,
                 # **成果物の解析版を渡す。** 帰属を直した版より古い成果物から
                 # 「検証済みの必須点」を作ってはいけない（レビュー指摘 [P1]）。
                 analysis_version=read_analysis_version(row_output.csv_path),
@@ -107,12 +121,62 @@ def report(
                 "top_k": top_k,
                 "per_mode": written_queries,
             }
+        reference = str(rows[0].get("reference_pdb", "")) if rows else ""
         if pymol:
-            reference = rows[0].get("reference_pdb", "") if rows else ""
             path = write_pymol(row_output.exports_dir / PYMOL_NAME, rows, reference)
             entry["pymol"] = {"path": str(path), "reference_pdb": reference}
+        # **行が 0 でもビューアは作る**（レビュー指摘 [P2]）。ヘッダだけの CSV と
+        # 2 ポーズの SDF を置くと `n_interactions=0` だけで HTML が出なかった。
+        # リガンド構造が残っている run ならポーズは見せられるし、復元できない
+        # 項目（参照・判定・版）は「不明」と出せばよい。
+        if viewer or lignetwork:
+            from .rows import read_versions
+            from .viewer import (
+                discover_ligand_sdfs,
+                recorded_reference_shas,
+                rows_by_mode_of,
+                write_viewer_outputs,
+            )
+
+            # **版は成果物のヘッダから引き継ぐ。** 現在の定数を書くと、古い CSV
+            # から作ったページが新しい版を自称する（レビュー指摘 [P2]）。
+            versions = read_versions(row_output.csv_path)
+            row_dir = row_output.exports_dir.parent
+            ligand_sdfs = discover_ligand_sdfs(row_dir)
+            # 2D 図を出す対象が無ければ記録は要らない（PPI はここで止まる）。
+            if lignetwork and ligand_sdfs and loaded_records is None:
+                loaded_records = _frame_records_of(row_output.exports_dir) or []
+            entry.update(
+                write_viewer_outputs(
+                    row_output.exports_dir,
+                    rows,
+                    rows_by_mode_of(rows),
+                    reference_pdb=reference,
+                    # **ポーズの仕様を読まない。** CSV だけで動ける経路にして
+                    # あるので、系の記録が掃除されていても SDF を拾える。
+                    ligand_sdfs=ligand_sdfs,
+                    source_mode=str(rows[0].get("source_mode", "")) if rows else "",
+                    row_id=row_output.row_id,
+                    viewer=viewer,
+                    lignetwork=lignetwork,
+                    min_occupancy=min_occupancy,
+                    analysis_version=versions.get("analysis_version", ""),
+                    ranking_version=versions.get("ranking_version", ""),
+                    # **解析時の参照 PDB と同じ中身かを照合する**（レビュー指摘 [P1]）。
+                    expected_sha256=recorded_reference_shas(row_dir),
+                    # **辺ごとの占有率はフレーム記録から数える**（レビュー指摘 [P1]）。
+                    # **2D 図を出すときだけ読む** — 3D だけ・PPI では使わない。
+                    frame_records=loaded_records,
+                    # **分母を宣言と照合する**（レビュー指摘 [P2]: 記録から
+                    # 不成立の末尾フレームが欠けると 3/12 が 3/6 になった）。
+                    expected_frames=_declared_frames_of(row_output.exports_dir),
+                )
+            )
         written.append(entry)
-    return {"rows": written, "csv_only": not (pymol or query)}
+    return {
+        "rows": written,
+        "csv_only": not (pymol or query or viewer or lignetwork),
+    }
 
 
 @dataclass(frozen=True)

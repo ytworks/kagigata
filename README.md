@@ -58,7 +58,7 @@ kagigata status --output runs/tryp     # side-effect free; progress and ETA
 ```
 
 Results land **per row** in `runs/tryp/rows/<ID>/exports/`: `pharmacophores.csv` (one row per
-interaction), `pharmacophores.pml`, `kagiana_query.csv` and
+interaction), `pharmacophores.pml`, `pharmacophores.html`, `kagiana_query.csv` and
 `query_map.csv` (maps each query point back to its contact, residue and atoms).
 **Coordinates are in the input PDB's
 frame**, so loading the `.pml` over the input PDB confirms them visually in ten seconds.
@@ -97,6 +97,38 @@ Alongside it: `provenance.json` (versions, seeds, every cutoff, the score formul
 `pharmacophores.pml` (a PyMOL script that drops the features onto the input PDB — the fastest way
 to see that the coordinates landed in the pocket), `kagiana_query.csv`, and `frames.parquet`,
 from which every statistic can be recomputed without re-running MD.
+
+### Looking at it
+
+**`pharmacophores.html` is one file you double-click.** It overlays the target, the ligand and
+**every extracted pharmacophore** in 3D, coloured by feature family, and it is the only output in
+which a small molecule's ligand is visible at all: a docked ligand is not in the input PDB, so
+the `.pml` shows the receptor alone. The structures and the points are embedded in the page, so
+it keeps working when you move or send the `exports/` directory — the `reference_pdb` column is a
+relative path and depends on the working directory. Nothing to install: only 3Dmol.js is fetched
+from a CDN when you open it, and if that fails the page says so instead of showing an empty box.
+
+The page is built to be driven rather than read: pick the binding mode, switch tiers and feature
+families off and on, drag the occupancy threshold, show or hide the alternative point definitions
+and the candidates that were never observed. The table below the viewer sorts by any column, and
+clicking a row flies to that point and labels it. `frame_verdict` is a banner across the top, so
+a RED run tells you not to trust the coordinates before you read anything else. There is a
+**PNG で保存** button for the 3D view.
+
+For small molecules the page also carries a LigPlot-style 2D interaction diagram built with
+ProLIF's `LigNetwork`, **one edge per primary CSV row, its width the occupancy**; it is also
+written beside the page as `lignetwork.pose_<n>.html`. Note what it is and is not: `LigNetwork`
+produces interactive HTML, not an image, and pulls vis-network from a CDN. ProLIF's `save_png()`
+only works inside a notebook, so to get that diagram as a file you right-click it. Residue labels
+are built by kagigata rather than ProLIF, because its own path reads them from the subset
+topology, where insertion codes are dropped and negative residue numbers become 9999.
+
+Both are written by `run` and can be added to an existing run afterwards, without re-reading any
+trajectory:
+
+```bash
+kagigata report --output runs/tryp --viewer --lignetwork
+```
 
 ### What the ranking does and does not claim
 

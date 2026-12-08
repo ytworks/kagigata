@@ -67,7 +67,10 @@ membrane:
 output:
   kagiana_top_k: 4
   keep: analysis
+  lignetwork: true
+  lignetwork_min_occupancy: 0.1
   pymol_script: true
+  viewer_html: true
 prep:
   cap_breaks_within_a: 10.0
   chain_break_a: 2.0
@@ -204,3 +207,7 @@ seed: 0
 | `min_free_gb` | 20 | **各 MD ジョブの前に**検査する。4 ユーザ共有のファイルシステムでは書き込み中にディスクが消え得る |
 | `keep` | analysis | 再開用の全系状態を捨てる。`results` なら軌道も捨てて約 5 MB/行 |
 | `kagiana_top_k` | 4 | kagiana は**全点一致**を要求するので、クエリは上位 K 点のみ |
+| `pymol_script` | true | 行数あたりの QC 価値が最も高い出力。座標系の取り違えを 10 秒で目視判定できる |
+| `viewer_html` | true | 自己完結の 3D ビューア（1 枚の HTML）。**低分子のリガンドが映る唯一の出力** — 入力 PDB に低分子は存在しないので、PyMOL スクリプトには受容体しか出ない。構造も点も埋め込むので**ブラウザで開くだけ**（成果物を移しても動く）。3Dmol.js だけは表示時に CDN から読む |
+| `lignetwork` | true | 低分子の 2D 相互作用図。**辺の太さが占有率**。PPI では出ない（LigNetwork はリガンドの分子を要求する）。**画像ではなく HTML** で、PNG はノートブックの `save_png()` セルからしか出ない（ProLIF のあの関数はブラウザにダウンロードさせる JavaScript で、CLI からは使えない） |
+| `lignetwork_min_occupancy` | 0.1 | `n_runs_observed` の観測判定と同じ値で、「その run で見えた」と言える下限。下げると一過性の接触で図が埋まる。落とした行の数と理由は `report` の JSON 出力の `rows[].lignetwork[<ポーズ>].dropped` に残る。**閾値を上げて辺が 0 本になったら前回の図は消す**（古い条件の答えを `exports/` に残さない） |

@@ -289,7 +289,9 @@ def analyse_and_export(
         write_coverage,
         write_frames,
     )
+    from ..io.versions import ANALYSIS_VERSION, RANKING_VERSION
     from ..stages.analyze import analyze
+    from .viewer import rows_by_mode_of, write_viewer_outputs
 
     target_ns = row.md_ns or config.md.ns
     exports = run_dir.row_dir(row.row_id) / "exports"
@@ -349,7 +351,18 @@ def analyse_and_export(
             ]
     analysis_versions = versions
     csv_path = write_csv(exports / "pharmacophores.csv", rows)
-    pml_path = write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
+    # **`output.pymol_script` を実際に読む。** この設定は定義も文書化もされて
+    # いたのに `src/` のどこからも読まれておらず、無条件に書いていた。設定に
+    # あるのに効かないのは、このリポジトリが [P1] として何度も直してきた
+    # 壊れ方である（「設定にあるのに効かない」）。
+    #
+    # **`report --pymol` はこの設定で止めない。** あちらは利用者が明示的に
+    # 「書き直せ」と言う口なので、フラグが設定に勝つ。
+    pml_path = (
+        write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
+        if config.output.pymol_script
+        else None
+    )
 
     # **フレーム単位の生記録を書く。** 書いていなかったので、`gc --level results`
     # が「parquet があるから軌道を捨ててよい」という前提のまま軌道を消していた
@@ -381,6 +394,41 @@ def analyse_and_export(
     )
     query_path = queries[0]["path"] if queries else ""
     n_points = sum(int(entry["n_points"]) for entry in queries)
+
+    # **視覚出力。** 自己完結の 3D ビューアと、低分子の 2D 相互作用図。
+    # `report` と同じ関数を通すので、どの入口から来ても同じものが出る。
+    # **低分子のリガンドが映る唯一の出力**（`.pml` は入力 PDB だけを読むので、
+    # 入力 PDB に存在しない低分子は受容体しか出ない）。
+    viewer = write_viewer_outputs(
+        exports,
+        rows,
+        rows_by_mode_of(rows),
+        reference_pdb=reference_pdb,
+        ligand_sdfs={
+            f"pose_{pose.pose_index}": sdf
+            for pose in poses
+            if (sdf := _ligand_sdf_for(pose)) is not None
+        },
+        source_mode=row.mode,
+        row_id=row.row_id,
+        viewer=config.output.viewer_html,
+        lignetwork=config.output.lignetwork,
+        min_occupancy=config.output.lignetwork_min_occupancy,
+        # **いま書いた版をそのまま渡す**（`write_csv` と同じ値）。
+        analysis_version=str(ANALYSIS_VERSION),
+        ranking_version=str(RANKING_VERSION),
+        # 解析時の参照 PDB の sha。`report` でページを作り直すときの照合に使う。
+        # **ポーズごとに集める**（矛盾していたら照合できないので、畳まない）。
+        expected_sha256=frozenset(
+            sha
+            for pose in poses
+            if (sha := str((pose.provenance or {}).get("input_pdb_sha256") or ""))
+        ),
+        # 辺ごとの占有率をフレーム記録から数える。
+        frame_records=frame_records,
+        # 分母を宣言と照合する（記録が短い群は推定に倒す）。
+        expected_frames=coverage_by_mode,
+    )
     # **調製で構造に手を入れたことを provenance に出す。** 記録は系と一緒に
     # （`system/system.json`）残っているが、利用者が読むのは行の
     # `exports/provenance.json` である。鎖の切断・置換した非標準残基・落とした
@@ -430,7 +478,9 @@ def analyse_and_export(
         "md": md_summary,
         "outputs": {
             "pharmacophores_csv": str(csv_path),
-            "pymol": str(pml_path),
+            # **書かなかったときは空文字にする。** 書いていないパスを返すと
+            # 呼び出し側が存在しないファイルを開く。
+            "pymol": str(pml_path) if pml_path is not None else "",
             "kagiana_query": str(query_path),
             # **結合モードごとのクエリを全部返す。** ポーズが複数あるときは
             # どれを使うかを利用者が決める（こちらが「正しいポーズ」を選んで
@@ -440,6 +490,8 @@ def analyse_and_export(
             "frames": str(frames_path),
             "provenance": str(provenance_path),
             "n_query_points": n_points,
+            # 視覚出力（3D ビューアと低分子の 2D 図）。
+            **viewer,
         },
     }
 

@@ -70,6 +70,29 @@ def read_rows(csv_path: str | Path) -> list[dict[str, Any]]:
     return list(csv.DictReader(lines))
 
 
+def read_versions(csv_path: str | Path) -> dict[str, str]:
+    """出力 CSV のヘッダが名乗る版（`analysis_version` / `ranking_version`）。
+
+    無い鍵は入らない。**現在の定数で埋めない** — レビュー指摘 [P2]: 3D ビューアが
+    現在の定数を書いていたので、解析版 18 の CSV から作ったページが「解析版 42」と
+    自称した。旧版とは残基帰属の扱いが違うので、どの版で測ったかを後から
+    確かめられなくなる。
+    """
+    found: dict[str, str] = {}
+    try:
+        with Path(csv_path).open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.startswith("#"):
+                    break
+                for field in line.lstrip("#").split():
+                    name, _, value = field.partition("=")
+                    if name in ("analysis_version", "ranking_version") and value:
+                        found[name] = value
+    except OSError:
+        return {}
+    return found
+
+
 def read_analysis_version(csv_path: str | Path) -> str:
     """出力 CSV が**どの解析版で作られたか**（ヘッダコメントから）。無ければ空。
 
@@ -104,4 +127,5 @@ __all__ = [
     "find_rows",
     "read_analysis_version",
     "read_rows",
+    "read_versions",
 ]
