@@ -807,7 +807,12 @@ def test_alternating_contacts_each_get_half(ligand_sdf: Path) -> None:
     from kagigata.exports.lignetwork import read_ligand, records_for
 
     records = _frames(_GROUP, {"N1": list(range(0, 6)), "N3": list(range(6, 12))}, 12)
-    drawn = records_for(_two_subsite_rows(), read_ligand(ligand_sdf), frame_records=records)
+    drawn = records_for(
+        _two_subsite_rows(),
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 12},
+    )
 
     assert len(drawn.edges) == 2, "2 つの原子が 1 本の辺に潰れている"
     assert [edge["weight"] for edge in drawn.edges] == [pytest.approx(0.5)] * 2
@@ -826,7 +831,12 @@ def test_simultaneous_contacts_each_get_full(ligand_sdf: Path) -> None:
 
     both = list(range(12))
     records = _frames(_GROUP, {"N1": both, "N3": both}, 12)
-    drawn = records_for(_two_subsite_rows(), read_ligand(ligand_sdf), frame_records=records)
+    drawn = records_for(
+        _two_subsite_rows(),
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 12},
+    )
 
     assert len(drawn.edges) == 2
     assert [edge["weight"] for edge in drawn.edges] == [pytest.approx(1.0)] * 2, (
@@ -1495,7 +1505,9 @@ def test_two_atoms_of_one_ring_get_their_own_frame_counts(ligand_sdf: Path) -> N
         point_atoms=ring,
         occupancy=1.0,
     )
-    drawn = records_for([row], molecule, frame_records=records, min_occupancy=0.0)
+    drawn = records_for(
+        [row], molecule, frame_records=records, expected_frames={"rep0": 12}, min_occupancy=0.0
+    )
 
     weights = sorted(round(edge["weight"], 4) for edge in drawn.edges)
     assert len(drawn.edges) == 2, "同じ環の 2 原子が 1 本の辺に潰れている"
@@ -1536,7 +1548,13 @@ def test_a_csv_boolean_is_not_counted_as_present(ligand_sdf: Path) -> None:
         point_atoms="N1",
         occupancy=0.25,
     )
-    drawn = records_for([row], read_ligand(ligand_sdf), frame_records=records, min_occupancy=0.0)
+    drawn = records_for(
+        [row],
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 12},
+        min_occupancy=0.0,
+    )
     assert drawn.edges[0]["weight"] == pytest.approx(3 / 12), "文字列の False を成立と数えている"
 
 
@@ -1570,7 +1588,13 @@ def test_an_old_record_without_the_definition_column_falls_back_to_an_estimate(
         point_atoms=ring,
         occupancy=1.0,
     )
-    drawn = records_for([row], read_ligand(ligand_sdf), frame_records=records, min_occupancy=0.0)
+    drawn = records_for(
+        [row],
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 12},
+        min_occupancy=0.0,
+    )
 
     assert drawn.edges, "旧形式の記録で辺が消えている"
     assert drawn.edges[0]["weight"] == pytest.approx(1.0)
@@ -1633,6 +1657,7 @@ def test_a_measured_figure_has_no_estimate_banner(tmp_path: Path, ligand_sdf: Pa
         _two_subsite_rows(),
         ligand_sdf,
         frame_records=records,
+        expected_frames={"rep0": 12},
     )
     assert payload["estimated_occupancy"] is False
     assert "推定値" not in path.read_text(encoding="utf-8")
@@ -1783,7 +1808,9 @@ def test_one_acceptor_keeps_one_edge_when_the_neighbour_changes(tmp_path: Path) 
         point_atoms="O2",
         occupancy=1.0,
     )
-    drawn = records_for([row], ligand, frame_records=records, min_occupancy=0.6)
+    drawn = records_for(
+        [row], ligand, frame_records=records, expected_frames={"rep0": 12}, min_occupancy=0.6
+    )
 
     assert len(drawn.edges) == 1, "同じ酸素への辺が分裂している"
     assert drawn.edges[0]["weight"] == pytest.approx(1.0), "閾値で消える値になっている"
@@ -1850,7 +1877,13 @@ def test_each_edge_carries_its_own_distance(ligand_sdf: Path) -> None:
         occupancy=1.0,
         mean_distance_a=4.25,
     )
-    drawn = records_for([row], read_ligand(ligand_sdf), frame_records=records, min_occupancy=0.0)
+    drawn = records_for(
+        [row],
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 12},
+        min_occupancy=0.0,
+    )
 
     pairs = sorted((round(edge["weight"], 4), edge["distance"]) for edge in drawn.edges)
     assert pairs == [
@@ -1923,3 +1956,212 @@ def test_only_generated_diagram_names_are_removed(tmp_path: Path) -> None:
         "my-lignetwork.pose_0.html",
     ):
         assert _GENERATED_DIAGRAM.fullmatch(name) is None, name
+
+
+def test_the_same_acceptor_merges_across_feature_ids(tmp_path: Path) -> None:
+    """**[P1] `ligand_feature_id` が分かれても同じ辺にまとめること。**
+
+    レビューの再現条件: メトキシエタン（CCOC）で隣の炭素だけを 6 フレームずつ
+    交替させると、ProLIF は同じ O3–`SER10.A` のハロゲン結合を 12/12 フレーム
+    検出するが `ligand_feature_id` が `c1-2` と `c2-3` に分かれる。**図が描くのは
+    同じ O3 なのに** 50% の辺が 2 本でき、閾値 60% で図自体が出なかった。
+
+    **図は `ligand_feature_id` を区別しない。** (残基, 種, 描かれる原子) で
+    和集合を取り、閾値はその統合後の値に当てる。
+    """
+    pytest.importorskip("prolif")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CCOC"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=1) == 0
+    path = tmp_path / "methoxyethane.sdf"
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+    ligand = read_ligand(path)
+    oxygen = next(
+        i for i in range(ligand.GetNumAtoms()) if ligand.GetAtomWithIdx(i).GetSymbol() == "O"
+    )
+
+    base = {
+        "binding_mode_id": "pose_0",
+        "protein_chain": "A",
+        "protein_resseq": 10,
+        "protein_icode": "",
+        "protein_resname": "SER",
+        "interaction_type": "XBAcceptor",
+    }
+    # **特徴 ID が分かれる**（隣の炭素が替わるため）。酸素は同じ。
+    records = []
+    for frame in range(12):
+        first = frame < 6
+        records.append(
+            {
+                **base,
+                "ligand_feature_id": "c1-2" if first else "c2-3",
+                "run_id": "rep0",
+                "frame": frame,
+                "present": True,
+                "ligand_atoms": "C2;O3" if first else "C4;O3",
+                "point_atoms": "O3",
+                "distance_a": 3.00,
+            }
+        )
+        # 反対側の群は同じフレームで不成立（本番と同じく両群の行が揃う）。
+        records.append(
+            {
+                **base,
+                "ligand_feature_id": "c2-3" if first else "c1-2",
+                "run_id": "rep0",
+                "frame": frame,
+                "present": False,
+                "ligand_atoms": "",
+                "point_atoms": "",
+            }
+        )
+
+    rows = [
+        _row(
+            interaction_id=f"x{index}",
+            protein_chain="A",
+            protein_resseq=10,
+            protein_resname="SER",
+            interaction_type="XBAcceptor",
+            ligand_feature_id=feature,
+            ligand_atom_names="C2;O3",
+            point_atoms="O3",
+            occupancy=0.5,
+        )
+        for index, feature in enumerate(("c1-2", "c2-3"))
+    ]
+    drawn = records_for(
+        rows,
+        ligand,
+        frame_records=records,
+        expected_frames={"rep0": 12},
+        min_occupancy=0.6,
+    )
+
+    assert len(drawn.edges) == 1, "同じ酸素への辺が特徴 ID で分裂している"
+    assert drawn.edges[0]["weight"] == pytest.approx(1.0), "閾値で消える値になっている"
+    assert drawn.edges[0]["atoms"][0] == oxygen
+
+
+def test_a_missing_replica_falls_back_to_an_estimate(ligand_sdf: Path) -> None:
+    """**[P2] 宣言されたレプリカが丸ごと欠けたら実測と言わないこと。**
+
+    レビューの再現条件: rep0 は 12/12 成立、rep1 は 0/12 で、完全な記録からの図は
+    50%。**rep1 の記録だけを全件除く**と、`frames is None` を素通りして同じ図が
+    **100%（推定注記なし）**になった。run の集合とフレーム数の両方を見る。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    group = {**_GROUP, "interaction_type": "HBAcceptor", "ligand_feature_id": "n0"}
+    # rep1 の記録が 1 件も無い（宣言には在る）。
+    records = [
+        {
+            **group,
+            "run_id": "rep0",
+            "frame": frame,
+            "present": True,
+            "ligand_atoms": "N1",
+            "point_atoms": "N1",
+        }
+        for frame in range(12)
+    ]
+    row = _row(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction_type="HBAcceptor",
+        ligand_feature_id="n0",
+        ligand_atom_names="N1",
+        point_atoms="N1",
+        occupancy=0.5,
+    )
+    drawn = records_for(
+        [row],
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 12, "rep1": 12},
+        min_occupancy=0.0,
+    )
+    assert drawn.edges[0]["weight"] == pytest.approx(0.5), "欠けた run を無視して数えている"
+    assert drawn.estimated_occupancy is True
+    assert any("記録が無い" in item["reason"] for item in drawn.dropped)
+
+
+def test_an_unattributable_declaration_falls_back_to_an_estimate(ligand_sdf: Path) -> None:
+    """**[P2] 宣言をポーズに帰属できないときも推定にすること。**
+
+    レビューの再現条件: 旧形式の `runs` だけの宣言で、4 フレームのうち不成立の
+    2 フレームが欠けると CSV の 25% が**実測 50%** になった。ポーズごとの宣言が
+    無いなら照合できないので、記録を実測として使わない。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    group = {**_GROUP, "interaction_type": "HBAcceptor", "ligand_feature_id": "n0"}
+    records = [
+        {
+            **group,
+            "run_id": "rep0",
+            "frame": frame,
+            "present": True,
+            "ligand_atoms": "N1",
+            "point_atoms": "N1",
+        }
+        for frame in range(1)
+    ]
+    row = _row(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction_type="HBAcceptor",
+        ligand_feature_id="n0",
+        ligand_atom_names="N1",
+        point_atoms="N1",
+        occupancy=0.25,
+    )
+    # 宣言が無い（`None`）= ポーズに帰属できない旧形式。
+    drawn = records_for(
+        [row],
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames=None,
+        min_occupancy=0.0,
+    )
+    assert drawn.edges[0]["weight"] == pytest.approx(0.25), "CSV の値に戻していない"
+    assert drawn.estimated_occupancy is True
+    assert any("宣言が無い" in item["reason"] for item in drawn.dropped)
+
+
+def test_another_poses_runs_do_not_enter_the_denominator() -> None:
+    """**[P2] 別ポーズの run を実測の分母に入れないこと。**
+
+    レビューの再現条件: `pose_0` は 1/4 成立でタグなし、`pose_1` は 3/4 でタグ付き。
+    **`pose_0` の CSV 行と SDF を消すと候補が 1 つになり**、残った全タグなし行を
+    `pose_1` が取り込んで 75% が 50%（実測扱い）になった。
+
+    run ID はポーズを含む（`ben1/pose_0/rep_0`）ので、**宣言された所属で濾す**。
+    """
+    from kagigata.runner.viewer import _records_for_mode
+
+    records = [
+        {"run_id": "r/pose_0/rep_0", "binding_mode_id": ""},
+        {"run_id": "r/pose_1/rep_0", "binding_mode_id": "pose_1"},
+    ]
+    # 候補が 1 つでも、宣言の所属で濾せば別ポーズの run は入らない。
+    kept = _records_for_mode(
+        records, "pose_1", accept_untagged=True, declared_runs={"r/pose_1/rep_0"}
+    )
+    assert [item["run_id"] for item in kept] == ["r/pose_1/rep_0"]
+    # 宣言が無ければ従来どおりタグで決める（候補が 1 つのときだけ空を許す）。
+    kept = _records_for_mode(records, "pose_1", accept_untagged=True, declared_runs=None)
+    assert len(kept) == 2

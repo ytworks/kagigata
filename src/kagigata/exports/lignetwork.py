@@ -260,6 +260,8 @@ def records_for(
     ligand = ligand_label(molecule)
     drawn = Drawn()
     seen: dict[tuple[str, str, tuple[int, ...]], dict[str, Any]] = {}
+    #: 記録から辺を出した (残基, 種)。同じ組を 2 回出さないため。
+    emitted: set[tuple[str, str]] = set()
     n_candidates = 0
 
     def endpoint_of(record: dict[str, Any], interaction: str) -> Any:
@@ -287,8 +289,19 @@ def records_for(
         return None if drawn_atom is None else (drawn_atom, atoms)
 
     index = edge_occupancy.build(
-        frame_records or [], endpoint_of=endpoint_of, expected_frames=expected_frames
+        frame_records or [], endpoint_of=endpoint_of, declared=expected_frames
     )
+    # **記録を渡されたのに使えなかったときだけ理由を残す。** 渡されていない
+    # ときは何も落ちていない（推定であることは `estimated_occupancy` が言う）。
+    if frame_records and not index.trustworthy and index.reason:
+        drawn.dropped.append(
+            {
+                "reason": f"記録を実測として使えない（{index.reason}）。"
+                "出力 CSV の群の占有率を使った（推定）",
+                "what": "",
+                "occupancy": None,
+            }
+        )
 
     for row in rows:
         if text_of(row.get("candidate_of")):
@@ -296,13 +309,20 @@ def records_for(
             continue
         interaction = text_of(row.get("interaction_type"))
         label = protein_label(row)
-        group = index.get(edge_occupancy.group_key_of_row(row, label))
         fallback = float_of(row.get("occupancy"))
         distance = float_of(row.get("mean_distance_a")) or 0.0
 
-        measured = _measured_edges(group)
+        measured = _measured_edges(index, label, interaction, expected_frames)
+        if measured is not None:
+            # **記録から出す辺は (残基, 種) ごとに 1 回だけ。** 記録は
+            # `ligand_feature_id` を畳んであるので、同じ (残基, 種) の行が複数
+            # あっても同じ辺の集合が返る。行ごとに出すと「畳んだ」記録が
+            # 無意味に積もる（実測で 24 件）。
+            if (label, interaction) in emitted:
+                continue
+            emitted.add((label, interaction))
         if measured is None:
-            # **記録から端点ごとに分けられない。** 群の値で 1 本引き、推定と言う。
+            # **記録から辺ごとに分けられない。** 群の値で 1 本引き、推定と言う。
             if fallback is not None:
                 drawn.estimated_occupancy = True
             indices, problem = _ligand_atoms_for(row, interaction, molecule, by_name)
@@ -363,30 +383,35 @@ def records_for(
 
 
 def _measured_edges(
-    group: edge_occupancy.GroupFrames | None,
+    index: edge_occupancy.Index,
+    label: str,
+    interaction: str,
+    declared: dict[str, int] | None,
 ) -> list[tuple[tuple[int, ...], float | None, float]] | None:
-    """記録から出した `(原子の組, 占有率, 距離)` の並び。**駄目なら `None`。**
+    """その (残基, 種) の辺を記録から出す。**駄目なら `None`（推定に倒す）。**
 
     `None` を返す条件（どれも「記録に根拠が無い」）:
 
-    - その群の記録が無い
-    - 端点を決められなかった成立記録がある（形式 7 以前の `point_atoms` 欠落など。
-      レビュー指摘 [P2]: 列が無いことを 0 フレームと読んで、12/12 の辺が消えた）
-    - 宣言されたフレーム数より記録が短い（同指摘: 3/12 が 3/6 になった）
-    - 成立した端点が 1 つも無い
+    - 照合に通らなかった（宣言が無い・run が欠けた・記録が短い・端点が決まらない）
+    - その (残基, 種) に成立した辺が 1 つも無い
 
-    **鍵は描かれる原子 1 つ、prolif に渡す組は記録から選ぶ**（レビュー指摘 [P1]）。
+    **`ligand_feature_id` は見ない**（レビュー指摘 [P1] 4 巡目）。図は区別しない
+    ので、同じ (残基, 種, 描かれる原子) に入った記録は `edge_occupancy` が
+    和集合にしてある。**閾値はその統合後の値に当たる。**
     """
-    if group is None or group.unattributable or not group.hits:
+    if not index.trustworthy or not declared:
         return None
     found: list[tuple[tuple[int, ...], float | None, float]] = []
-    for endpoint in sorted(group.hits, key=str):
-        indices = group.atoms_for(endpoint)
+    for key in sorted(index.edges, key=str):
+        if key[0] != label or key[1] != interaction:
+            continue
+        edge = index.edges[key]
+        indices = edge.atoms()
         if indices is None:
             return None
-        if isinstance(endpoint, str) and len(indices) < MIN_RING_ATOMS:
+        if isinstance(key[2], str) and len(indices) < MIN_RING_ATOMS:
             return None
-        found.append((indices, group.occupancy_of(endpoint), group.distance_of(endpoint) or 0.0))
+        found.append((indices, edge.occupancy(declared), edge.distance() or 0.0))
     return found or None
 
 

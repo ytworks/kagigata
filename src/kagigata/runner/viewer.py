@@ -78,16 +78,30 @@ def discover_ligand_sdfs(row_dir: str | Path) -> dict[str, Path]:
 
 
 def _records_for_mode(
-    records: list[dict[str, Any]] | None, mode: str, accept_untagged: bool
+    records: list[dict[str, Any]] | None,
+    mode: str,
+    accept_untagged: bool,
+    declared_runs: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """そのモードに使えるフレーム記録。**帰属を特定できた記録だけ。**
 
-    タグなし（`binding_mode_id` が空）を混ぜてよいのは、候補のモードが 1 つで
-    曖昧さが無いときだけ（`accept_untagged`）。混在する成果物では、タグ付きの
-    記録だけを渡す。
+    絞り方は 2 段:
+
+    1. **run の所属**（`declared_runs`、`frames_coverage.json` 由来）。実測の
+       run ID はポーズを含む（`ben1/pose_0/rep_0`）ので、これが最も確かな帰属で
+       ある。宣言があるときは**ここで落ちた記録は渡さない**。
+    2. タグ（`binding_mode_id`）。タグなしを混ぜてよいのは候補のモードが 1 つで
+       曖昧さが無いときだけ（`accept_untagged`）。
     """
-    allowed = {mode, ""} if accept_untagged else {mode}
-    return [item for item in (records or []) if str(item.get("binding_mode_id") or "") in allowed]
+    allowed_tags = {mode, ""} if accept_untagged else {mode}
+    found: list[dict[str, Any]] = []
+    for item in records or []:
+        if declared_runs is not None and str(item.get("run_id") or "") not in declared_runs:
+            continue
+        if str(item.get("binding_mode_id") or "") not in allowed_tags:
+            continue
+        found.append(item)
+    return found
 
 
 def write_viewer_outputs(
@@ -117,11 +131,19 @@ def write_viewer_outputs(
     exports = Path(exports_dir)
     written: dict[str, Any] = {}
 
-    # **モードを持たない旧記録を全ポーズで使わない**（レビュー指摘 [P2] 2 巡）。
-    # 空文字を全モードで採用していたので、`pose_0` 25%・`pose_1` 75% の入力で
-    # 両方 50%（混ざった値）になり、**タグ付きとタグなしが混在する**場合でも
-    # `pose_0` の 25% が 50% になった。候補が複数ならタグなしは使わない。
-    modes = set(rows_by_mode) | set(ligand_sdfs)
+    # **run の所属は宣言（`frames_coverage.json`）が決める**（レビュー指摘 [P2] 3 巡）。
+    #
+    # 1 巡目: 空タグを全モードで採用し、`pose_0` 25%・`pose_1` 75% が両方 50%。
+    # 2 巡目: タグ付きと混在する成果物で `pose_0` の 25% が 50%（実測扱い）。
+    # 3 巡目: **候補を `rows_by_mode` と `ligand_sdfs` だけから絞っていた**ので、
+    #   `pose_0` の行と SDF を消すと候補が `pose_1` 1 つになり、
+    #   **`pose_0` に属するタグなしの記録を全部 `pose_1` が取り込んだ**
+    #   （75% が 50% になった）。
+    #
+    # 宣言は全ポーズの run の所属を持っているので、**候補はそこから数え、
+    # 記録は run の所属で濾す**。
+    declared_modes = set(expected_frames or {})
+    modes = set(rows_by_mode) | set(ligand_sdfs) | declared_modes
     accept_untagged = untagged_records_are_usable(modes)
 
     if lignetwork and ligand_sdfs:
@@ -147,7 +169,12 @@ def write_viewer_outputs(
                     min_occupancy=min_occupancy,
                     # **辺ごとの占有率を記録から数えるために渡す**（レビュー指摘 [P1]）。
                     # モードが復元できない記録は渡さない（上の `allowed`）。
-                    frame_records=_records_for_mode(frame_records, mode, accept_untagged),
+                    frame_records=_records_for_mode(
+                        frame_records,
+                        mode,
+                        accept_untagged,
+                        set((expected_frames or {}).get(mode) or {}) or None,
+                    ),
                     expected_frames=(expected_frames or {}).get(mode),
                 )
             except (OSError, ValueError) as error:
