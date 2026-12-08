@@ -185,11 +185,34 @@ def _coverage_problem(
     return ""
 
 
+def coverage_keys_of_rows(rows: list[dict[str, Any]], protein_of: Any) -> set[tuple[str, str, str]]:
+    """出力 CSV の**主の行**が名乗る特徴群。照合の対象はこれである。
+
+    レビュー指摘 [P2]: 照合を記録の側から回していたので、**ある特徴群の記録が
+    丸ごと無いと、その群が `seen` に現れず照合が空振りした**（実測: メトキシエタンの
+    `c2-3` の記録を全件消すと 50% が実測扱いで出た）。
+    **「有るものを検める」のではなく「有るべきものが有るか」を検める**必要がある。
+    """
+    found: set[tuple[str, str, str]] = set()
+    for row in rows:
+        if text_of(row.get("candidate_of")):
+            continue
+        found.add(
+            (
+                protein_of(row),
+                text_of(row.get("interaction_type")),
+                text_of(row.get("ligand_feature_id")),
+            )
+        )
+    return found
+
+
 def build(
     records: list[dict[str, Any]],
     *,
     endpoint_of: Any,
     declared: dict[str, int] | None,
+    expected_groups: set[tuple[str, str, str]] | None = None,
 ) -> Index:
     """フレーム記録を**辺ごと**に畳む。
 
@@ -198,6 +221,9 @@ def build(
 
     `declared` は `frames_coverage.json` が宣言する run → フレーム数。
     **`None` なら照合できないので実測として使わない。**
+
+    `expected_groups` は出力 CSV の主の行が名乗る特徴群。**記録が丸ごと無い群を
+    捕まえるのに要る**（`coverage_keys_of_rows`）。
     """
     index = Index()
     if not declared:
@@ -237,7 +263,17 @@ def build(
         if distance is not None:
             edge.distances.append(distance)
 
-    problem = unattributable or _coverage_problem(seen, declared)
+    # **CSV が名乗る群が記録に 1 件も無い**のを先に捕まえる（記録の側から
+    # 回すだけでは、丸ごと無い群が現れないので空振りする）。
+    missing_group = ""
+    for key in sorted(expected_groups or ()):
+        if key not in seen:
+            missing_group = (
+                f"出力 CSV が名乗る特徴群の記録が無い（{key[0]} {key[1]} {key[2]})".rstrip()
+            )
+            break
+
+    problem = unattributable or missing_group or _coverage_problem(seen, declared)
     if problem:
         index.reason = problem
         return index
@@ -262,6 +298,7 @@ __all__ = [
     "EndpointKey",
     "Index",
     "build",
+    "coverage_keys_of_rows",
     "edge_key_of_row",
     "is_pi",
     "pi_endpoint",

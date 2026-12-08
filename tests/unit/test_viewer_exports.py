@@ -2302,3 +2302,86 @@ def test_frames_outside_the_declaration_fall_back_to_an_estimate(ligand_sdf: Pat
     assert drawn.edges[0]["weight"] <= 1.0
     assert drawn.estimated_occupancy is True
     assert any("範囲外" in item["reason"] for item in drawn.dropped)
+
+
+def test_a_feature_group_with_no_records_at_all_is_caught(tmp_path: Path) -> None:
+    """**[P2] 記録が丸ごと無い特徴群を見逃さないこと。**
+
+    レビューの再現条件: メトキシエタンの `c2-3` の記録を**全件**消すと、その群が
+    `seen` に現れないので照合が空振りし、50% が実測扱いで表示された。
+    **「有るものを検める」のではなく「有るべきものが有るか」を検める。**
+    """
+    pytest.importorskip("prolif")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("CCOC"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=1) == 0
+    path = tmp_path / "methoxyethane.sdf"
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+    ligand = read_ligand(path)
+
+    base = {
+        "binding_mode_id": "pose_0",
+        "protein_chain": "A",
+        "protein_resseq": 10,
+        "protein_icode": "",
+        "protein_resname": "SER",
+        "interaction_type": "XBAcceptor",
+    }
+    # **`c1-2` の記録だけ**（`c2-3` は 1 件も無い。CSV には行がある）。
+    records = [
+        {
+            **base,
+            "ligand_feature_id": "c1-2",
+            "run_id": "rep0",
+            "frame": frame,
+            "present": frame < 6,
+            "ligand_atoms": "C2;O3" if frame < 6 else "",
+            "point_atoms": "O3" if frame < 6 else "",
+            "distance_a": 3.00 if frame < 6 else None,
+        }
+        for frame in range(12)
+    ]
+    rows = [
+        _row(
+            interaction_id=f"x{index}",
+            protein_chain="A",
+            protein_resseq=10,
+            protein_resname="SER",
+            interaction_type="XBAcceptor",
+            ligand_feature_id=feature,
+            ligand_atom_names="C2;O3",
+            point_atoms="O3",
+            occupancy=0.5,
+        )
+        for index, feature in enumerate(("c1-2", "c2-3"))
+    ]
+    drawn = records_for(
+        rows, ligand, frame_records=records, expected_frames={"rep0": 12}, min_occupancy=0.0
+    )
+
+    assert drawn.estimated_occupancy is True, "記録が無い群を見逃して実測と言っている"
+    assert any("特徴群の記録が無い" in item["reason"] for item in drawn.dropped)
+
+
+def test_all_groups_present_is_still_measured(ligand_sdf: Path) -> None:
+    """照合を足して実測の経路を壊していないこと（狼少年にしない）。"""
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    records = _frames(_GROUP, {"N1": list(range(0, 6)), "N3": list(range(6, 12))}, 12)
+    drawn = records_for(
+        _two_subsite_rows(),
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 12},
+    )
+    assert drawn.estimated_occupancy is False
+    assert [edge["weight"] for edge in drawn.edges] == [pytest.approx(0.5)] * 2

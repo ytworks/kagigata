@@ -289,7 +289,12 @@ def records_for(
         return None if drawn_atom is None else (drawn_atom, atoms)
 
     index = edge_occupancy.build(
-        frame_records or [], endpoint_of=endpoint_of, declared=expected_frames
+        frame_records or [],
+        endpoint_of=endpoint_of,
+        declared=expected_frames,
+        # **「有るべき群が有るか」を検める**（レビュー指摘 [P2]: 記録の側から
+        # 回すだけでは、丸ごと無い群が現れず照合が空振りした）。
+        expected_groups=edge_occupancy.coverage_keys_of_rows(rows, protein_label),
     )
     # **記録を渡されたのに使えなかったときだけ理由を残す。** 渡されていない
     # ときは何も落ちていない（推定であることは `estimated_occupancy` が言う）。
