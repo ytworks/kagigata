@@ -2385,3 +2385,102 @@ def test_all_groups_present_is_still_measured(ligand_sdf: Path) -> None:
     )
     assert drawn.estimated_occupancy is False
     assert [edge["weight"] for edge in drawn.edges] == [pytest.approx(0.5)] * 2
+
+
+def test_a_non_integer_frame_number_is_not_rounded(ligand_sdf: Path) -> None:
+    """**[P3] 不正なフレーム番号を整数に丸めないこと。**
+
+    レビューの再現条件: 番号を `[0, 1, 2, 3.5]` にして 0 と 3.5 に成立記録を
+    置くと、`int(float(...))` が **3.5 を 3 に変え**、4 フレームの宣言と一致した
+    扱いになって CSV の 25% が**実測 50%** になった。
+
+    **丸めない。落としもしない**（落とすと数が変わる）。記録そのものを
+    信用せず、推定に倒す。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    group = {**_GROUP, "interaction_type": "HBAcceptor", "ligand_feature_id": "n0"}
+    records = []
+    for index, frame in enumerate([0, 1, 2, 3.5]):
+        present = index in (0, 3)
+        records.append(
+            {
+                **group,
+                "run_id": "rep0",
+                "frame": frame,
+                "present": present,
+                "ligand_atoms": "N1" if present else "",
+                "point_atoms": "N1" if present else "",
+            }
+        )
+    row = _row(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction_type="HBAcceptor",
+        ligand_feature_id="n0",
+        ligand_atom_names="N1",
+        point_atoms="N1",
+        occupancy=0.25,
+    )
+    drawn = records_for(
+        [row],
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 4},
+        min_occupancy=0.0,
+    )
+    assert drawn.edges[0]["weight"] == pytest.approx(0.25), "丸めた番号で数えている"
+    assert drawn.estimated_occupancy is True
+    assert any("整数でない" in item["reason"] for item in drawn.dropped)
+
+
+def test_an_infinite_frame_number_does_not_crash(ligand_sdf: Path) -> None:
+    """**[P3] `inf` で `report` ごと停止しないこと。**
+
+    レビューの実測: `OverflowError: cannot convert float infinity to integer` で
+    止まり、単体 2D 図もビューアも出力されなかった。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.exports.edge_occupancy import frame_number
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    # 受け付けるのは有限かつ整数を表す値だけ。
+    assert frame_number(0) == 0
+    assert frame_number("7") == 7
+    assert frame_number(3.0) == 3
+    for bad in (3.5, float("inf"), float("-inf"), float("nan"), "", None, "x"):
+        assert frame_number(bad) is None, bad
+
+    group = {**_GROUP, "interaction_type": "HBAcceptor", "ligand_feature_id": "n0"}
+    records = [
+        {
+            **group,
+            "run_id": "rep0",
+            "frame": float("inf"),
+            "present": True,
+            "ligand_atoms": "N1",
+            "point_atoms": "N1",
+        }
+    ]
+    row = _row(
+        protein_chain="A",
+        protein_resseq=189,
+        protein_resname="ASP",
+        interaction_type="HBAcceptor",
+        ligand_feature_id="n0",
+        ligand_atom_names="N1",
+        point_atoms="N1",
+        occupancy=0.25,
+    )
+    # 落ちずに推定へ倒れる。
+    drawn = records_for(
+        [row],
+        read_ligand(ligand_sdf),
+        frame_records=records,
+        expected_frames={"rep0": 4},
+        min_occupancy=0.0,
+    )
+    assert drawn.edges[0]["weight"] == pytest.approx(0.25)
+    assert drawn.estimated_occupancy is True

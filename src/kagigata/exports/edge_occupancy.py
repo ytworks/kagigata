@@ -35,6 +35,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Any
 
 from .cooccurrence import _is_true
@@ -238,12 +239,15 @@ def build(
     # 不成立行に隠れた）。
     seen: dict[tuple[str, str, str], dict[str, set[int]]] = {}
     unattributable = ""
+    bad_frame = ""
     for record in records:
         group = _group_of(record)
         run = text_of(record.get("run_id"))
-        try:
-            frame = int(float(str(record.get("frame"))))
-        except (TypeError, ValueError):
+        frame = frame_number(record.get("frame"))
+        if frame is None:
+            # **丸めない・落とさない。** 落としても数が変わるので、
+            # 記録そのものを信用しないほうが正しい。
+            bad_frame = f"フレーム番号が整数でない（{record.get('frame')!r}、run {run}）"
             continue
         seen.setdefault(_coverage_of(record), {}).setdefault(run, set()).add(frame)
         # **`_is_true` を通す。** CSV から読み直すと `present` は文字列になり、
@@ -273,12 +277,30 @@ def build(
             )
             break
 
-    problem = unattributable or missing_group or _coverage_problem(seen, declared)
+    problem = bad_frame or unattributable or missing_group or _coverage_problem(seen, declared)
     if problem:
         index.reason = problem
         return index
     index.trustworthy = True
     return index
+
+
+def frame_number(value: Any) -> int | None:
+    """フレーム番号。**有限で整数を表す値だけを受ける。** それ以外は `None`。
+
+    レビュー指摘 [P3]: `int(float(...))` で丸めていたので、番号を
+    `[0, 1, 2, 3.5]` にして 0 と 3.5 に成立記録を置くと **3.5 が 3 に変わり**、
+    4 フレームの宣言と一致した扱いになって CSV の 25% が実測 50% になった。
+    `inf` を混ぜると `OverflowError: cannot convert float infinity to integer` で
+    `report` ごと停止した。
+
+    **丸めない。落としもしない。** 落とすと数が変わるので、呼び出し側は
+    「記録を信用しない」（推定に倒す）という扱いにする。
+    """
+    number = _float_of(value)
+    if number is None or not isfinite(number) or not float(number).is_integer():
+        return None
+    return int(number)
 
 
 def _float_of(value: Any) -> float | None:
@@ -300,6 +322,7 @@ __all__ = [
     "build",
     "coverage_keys_of_rows",
     "edge_key_of_row",
+    "frame_number",
     "is_pi",
     "pi_endpoint",
     "untagged_records_are_usable",
