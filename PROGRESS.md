@@ -17,12 +17,20 @@
 `exports/lignetwork.py` が 612 行で `harness` が失敗した。3 巡目では同じ検査を
 コミット前に流し、`viewer_html.py` の 611 行を**押す前に**捕まえた。
 
+**配位子の力場の既定を cuFEP と同じ OpenFF 2.2.1 に戻した（2026-12-10、オーナーの
+要求）。** cuFEP の既定 `forcefield.ligand: openff-2.2.1` と**同じ生成器
+（`SMIRNOFFTemplateGenerator`）・同じ版の文字列**になる。`gaff2` は選択肢として残り、
+版の固定（`gaff-2.2.20`）も動かしていない。**電荷はどちらも AM1-BCC だが、出発配座
+だけは cuFEP と違う**（下の節）。解析・順位付けの版は上げない。**拒否されるのは
+gaff2 で組んだ開発用の 2 件だけ**（`runs/ff-verify`・`runs/gaff2-check`）。
+
 **配位子の力場の既定を OpenFF から GAFF2 に変えた（2026-12-07、オーナー判断）。
 併せて、効いていなかったフォールバックを外し、力場の版をコードで固定し、「電荷は
-openff-nagl」という誤りを実測に合わせた**（下の節）。**保存済みの系は 1 件も
-拒否されない**（`runs/` の 5 件はすべて PPI で `ligand_forcefield: "なし"`）。
-解析・順位付けの版は上げない（配位子力場は「フレームから指標を作る過程」でも
-「スコア式」でもない）。
+openff-nagl」という誤りを実測に合わせた**（下の節）。**既定は 2026-12-10 に
+OpenFF へ戻した**（上）が、フォールバックの撤去・版の固定・電荷の訂正はそのまま効いて
+いる。**保存済みの系は 1 件も拒否されない**（`runs/` の 5 件はすべて PPI で
+`ligand_forcefield: "なし"`）。解析・順位付けの版は上げない（配位子力場は
+「フレームから指標を作る過程」でも「スコア式」でもない）。
 
 **新しい標的 3 系（7JQD・GLP-1R / GIPR + チルゼパチド）を通そうとして、調製と
 平衡化に 6 つの欠陥が出た。6 つとも直した**（2026-12-01）。加えて**膜系でも
@@ -89,6 +97,65 @@ Dockerfile があれば十分」** — 成果物は `docker/Dockerfile` ＋
 cuPotential（NVIDIA 独自バイナリ）の再配布という論点も消える
 （`docs/LICENSING.md`）。代わりに**ビルドが通ること自体が検査対象**になるので、
 CI の `image` ジョブ（`WITH_CUPOTENTIAL=0`）がその番をする。
+
+### 配位子の力場の既定を cuFEP と同じにした（2026-12-10、オーナーの要求）
+
+| 設定 | 旧 | 新 | 理由 |
+|---|---|---|---|
+| `prep.ligand_forcefield` | gaff2 | **openff** | オーナーの要求: cuFEP と同じにする。cuFEP の既定は `forcefield.ligand: openff-2.2.1`（`src/cufep/config/schema.py`）で、組み立ても同じ `SMIRNOFFTemplateGenerator`（`src/cufep/prep/forcefield.py`）。kagigata の `openff` は `OPENFF_FORCEFIELD = "openff-2.2.1"` なので、**生成器も版の文字列も一致する** |
+
+**コードの経路は既にあった。** 2026-12-07 に既定を gaff2 にしたときも `openff` 側は
+残してあったので、変えたのは既定値 1 か所（`config/blocks.py`）と、それに依存する
+文書・テスト・コメントだけ。`gaff2` は選択肢として残り、版の固定（`gaff-2.2.20`）と
+その理由の記述も動かしていない。**解析・順位付けの版は上げない**（配位子力場は
+「フレームから指標を作る過程」でも「スコア式」でもない。2026-12-07 と同じ判断）。
+
+**電荷は変えていない。どちらも AmberTools の `sqm` の AM1-BCC だが、出発配座が
+cuFEP と違う。** cuFEP は入力の配座を渡し（`use_conformers=mol.conformers`）、
+kagigata は渡さない。kagigata の入力は SMILES でポーズはドッキング由来なので
+**配座がポーズごとに違い、「入力の配座」が 1 つに決まらない**。渡さなければ 1 つの
+run の中で電荷が 1 組に決まる（2026-12-07 のポーズ間共有がこれに乗っている）。
+**そろえるのは別の判断**なので、差は `docs/configuration.md` に明記した。
+
+**先に付けた電荷は OpenFF 経路でも採用される**（実測、openmmforcefields 0.15.1）。
+`_molecule_has_user_charges` で見て `create_openmm_system(charge_from_molecules=[molecule])`
+に渡すので、ポーズ間の電荷共有（AM1-BCC をポーズ数だけ走らせない）は既定の経路でも
+効く。コメントが「旧 OpenFF 経路は Interchange のキャッシュが効いていた」と
+**生成器をまたいでキャッシュが効くかのように**書いていたので、実測に合わせて直した
+（キャッシュは生成器ごとで、`prepare_poses` はポーズごとに生成器を作る）。
+
+**移行の影響は開発用の 2 件だけ。** `report` は記録済みの設定（`resolved_config.yaml`）を
+読むので影響なし。`run` で既存 run を再開すると `prep/reference.py` が保存済みの系と
+照合するので、gaff2 で組んだ `runs/ff-verify` と `runs/gaff2-check` は
+`prep.ligand_forcefield: gaff2` の明示が要る（**名指しの拒否**で、黙っては混ざらない）。
+本番 5 系はすべて PPI で `ligand_forcefield: "なし"` なので `SKIP_WHEN_STORED` が飛ばす。
+
+#### 既定を変えたら、既定を固定値で書いたフィクスチャが照合の順序を隠した
+
+`test_the_system_physics_must_match_before_a_system_is_reused` の保存済み系が
+`ligand_forcefield: "gaff2"` を**固定値で**名乗っていたので、既定が openff になった
+途端、**脂質力場と配向の反例が配位子力場の照合で先に落ちた**。`pytest.raises` は
+通るので緑にもできたが、それは「見たい条件を検めないまま拒否された」状態である
+（実測のメッセージは `prep.ligand_forcefield=gaff2`）。保存済み系を**既定で組んだもの**に
+し、配位子力場の反例だけ `gaff2` を明示するようにした。**反例が 1 つの条件だけを
+動かしていることは、既定を変えた日に初めて検められる。**
+
+#### 最小構成で 1 本通した（実測）
+
+`runs/ff-default-check`（クランビン表面 ＋ ベンザミジン、**1 ポーズ・1 レプリカ・
+0.05 ns**）。`--dry-run` で 1 ジョブを確かめてから流した。
+
+| 見たこと | 実測 |
+|---|---|
+| 調製が新しい既定で通る | `provenance.ligand_forcefield = openff`（`rows/ben1/md/pose_0/pose.json`）。調製 25 秒、7832 原子・配位子 17 原子 |
+| 端から端まで通る | `ok: true` / `n_failed: 0`。MD 28.3 秒、行全体 54.7 秒、解析 67 行、クエリ 2 点、`frame_verdict` GREEN |
+
+**確認したい事実は調製で取れるので MD を増やさなかった**（メモリ
+`verify-with-the-minimum-case`）。既定の経路が本当に OpenFF でパラメータ化している
+ことは単体テストが見ている（`test_the_ligand_really_is_parameterised[default-openff]`
+が `SMIRNOFFTemplateGenerator` で `createSystem` まで通し、系に入った電荷が
+AM1-BCC の実測値と一致することまで照合する。**skip されていない** — CPU 929 件は
+skip 0）。
 
 ### レビューの行コメントを取りこぼした（2026-12-08）
 

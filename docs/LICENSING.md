@@ -27,9 +27,9 @@ GPL は「止める」理由にはならないが、義務としては AmberTool
 | Meeko | 0.8.0 | LGPL-2.1 | 言及なし |
 | gemmi | 0.7.5 | MPL-2.0 | 言及なし |
 | **cuPotential**（nv-openmm-plugin） | 0.3.5 | **NVIDIA 独自（proprietary）** | 「NVIDIA Software License Agreement」→ 正しい |
-| **AmberTools**（`antechamber` / `sqm` / `parmchk2`） | 24.8 | **GPL-3.0-or-later AND LGPL-3.0-or-later AND BSD-3-Clause AND MIT**（conda の申告） | 言及なし → **足した**。配位子の AM1-BCC 電荷を計算するのはこれで、**既定が OpenFF だった時代から常用経路に入っていた** |
+| **AmberTools**（`antechamber` / `sqm` / `parmchk2`） | 24.8 | **GPL-3.0-or-later AND LGPL-3.0-or-later AND BSD-3-Clause AND MIT**（conda の申告） | 言及なし → **足した**。配位子の AM1-BCC 電荷を計算するのはこれで、**配位子の力場が OpenFF でも GAFF2 でも常用経路に入っている** |
 | openmmforcefields（GAFF の ffxml を同梱） | 0.15.1 | MIT | 言及なし → **足した**。`gaff-2.2.20` のパラメータの出所 |
-| openff-forcefields（OpenFF の offxml） | 2026.11.0 | **CC-BY-4.0** | 言及なし → **足した**。表示義務のある唯一の依存 |
+| openff-forcefields（OpenFF の offxml） | 2026.11.0 | **CC-BY-4.0** | 言及なし → **足した**。表示義務のある唯一の依存。既定の配位子力場 `openff-2.2.1` の出所 |
 | RDKit / Vina / OpenMM / pdbfixer / openff-toolkit | — | BSD-3 / Apache-2.0 / MIT 系 | — |
 
 **AmberTools の行が抜けていたのは、既定の力場とは無関係の見落ちである。** 電荷は
