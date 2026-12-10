@@ -56,8 +56,7 @@ scripts/in_docker.sh --gpus 6,7 kagigata doctor --require-cuda
   そのあと `doctor` と `schema` が壊れていない報告を出せること、既定値が
   `docs/configuration.md` と byte 一致することを見る。
 - **`image`** — 公式イメージが `--build-arg WITH_CUPOTENTIAL=0` でビルドでき、その中で
-  `doctor` が動くこと。レジストリには push しない。cuPotential のバイナリは NVIDIA 独自
-  なので CI では取らない。
+  `doctor` が動くこと。レジストリには push しない。
 
 GitHub のランナーに GPU は無いので、`doctor --require-cuda` と `tests/gpu` は手で回す。
 

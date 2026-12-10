@@ -72,7 +72,7 @@ scripts/in_docker.sh --gpus 6,7 kagigata doctor --require-cuda --gpu-ids 0,1
 `--gpus` に渡すのは**ホストの** GPU 番号で、`--gpus '"device=6,7"'` で起動したコンテナの中では
 その2枚は 0 と 1 に振り直される。`--gpu-ids` に渡すのは後者である。番号が内と外で別の意味を
 持つので、kagigata は GPU の同一性を常に UUID で記録する。**イメージは公開していない** —
-自分でビルドする（[ライセンス](#ライセンス)）。
+自分でビルドする。
 
 ## クイックスタート
 
@@ -230,7 +230,7 @@ kagigata [--format json|text] [--progress none|jsonl|text] [--debug] [--no-color
   コードと byte 一致させる単体テストが付いている
 - [`docs/validation.md`](docs/validation.md) — 検証系、その期待値、そして各系が見つけた
   バグ
-- [`docs/LICENSING.md`](docs/LICENSING.md) — 全依存の**実測した**ライセンス
+- [`docs/LICENSING.md`](docs/LICENSING.md) — 依存のライセンス
 - `PROGRESS.md` — 何をどう変えたかの記録
 
 ## 開発
@@ -248,14 +248,3 @@ scripts/lint.sh
 ## ライセンス
 
 Apache-2.0。[LICENSE](LICENSE) を参照。
-
-**コンテナイメージは配布しない**: 成果物は `docker/` のビルド定義であり、利用者が自分で
-ビルドする。これで再配布の論点が消える — 効く制約は **cuPotential** で、`libcupo*.so` が
-NVIDIA 独自であり再配布できない。`--build-arg WITH_CUPOTENTIAL=0` でそれを含まないイメージが
-作れる。CI がビルドしているのはこちらである。
-
-イメージを配布する前に [`docs/LICENSING.md`](docs/LICENSING.md) を読むこと。そこには各依存の
-ライセンスが、思い込みではなく**実測した**ものとして書いてある: ProLIF 2.2.3 は
-**Apache-2.0**、MDAnalysis 2.11 は **LGPL-3.0+** でどちらも GPL ではない。一方、両方の力場
-経路で AM1-BCC 電荷を計算する AmberTools は **GPL-3.0-or-later** で、cuPotential を外しても
-残る。

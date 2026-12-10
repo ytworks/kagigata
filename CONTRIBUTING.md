@@ -58,8 +58,7 @@ scripts/in_docker.sh --gpus 6,7 kagigata doctor --require-cuda
   `tests/unit`, then checks that `doctor` and `schema` still emit well-formed reports and that the
   defaults match `docs/configuration.md` byte for byte.
 - **`image`** — the official image builds with `--build-arg WITH_CUPOTENTIAL=0` and `doctor` runs
-  inside it. Nothing is pushed to a registry; cuPotential's binaries are NVIDIA proprietary and
-  are never fetched in CI.
+  inside it. Nothing is pushed to a registry.
 
 GitHub's runners have no GPU, so `doctor --require-cuda` and `tests/gpu` are run by hand.
 

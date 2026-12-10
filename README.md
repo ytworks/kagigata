@@ -72,7 +72,7 @@ scripts/in_docker.sh --gpus 6,7 kagigata doctor --require-cuda --gpu-ids 0,1
 `--gpus` takes **host** GPU numbers; inside a container started with `--gpus '"device=6,7"'` those
 two cards are renumbered 0 and 1, which is what `--gpu-ids` must use. Because an index means
 different things on each side, kagigata records GPU identity as a UUID everywhere. No image is
-published — you build it yourself ([License](#license)).
+published — you build it yourself.
 
 ## Quickstart
 
@@ -234,7 +234,7 @@ points.
   keeps the defaults block byte-identical to the code
 - [`docs/validation.md`](docs/validation.md) — the validation systems, their expected values, and
   the bugs each one found
-- [`docs/LICENSING.md`](docs/LICENSING.md) — the measured license of every dependency
+- [`docs/LICENSING.md`](docs/LICENSING.md) — dependency licenses
 - `PROGRESS.md` — the running record of what changed and why
 
 ## Development
@@ -252,15 +252,3 @@ scripts/lint.sh
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
-
-**No container image is distributed**: the deliverable is the build definition under `docker/`,
-which you build yourself. That removes the redistribution question entirely — the binding
-constraint is **cuPotential**, whose `libcupo*.so` are NVIDIA proprietary and cannot be
-redistributed. `--build-arg WITH_CUPOTENTIAL=0` builds an image without them, which is what CI
-builds.
-
-Before distributing an image, read [`docs/LICENSING.md`](docs/LICENSING.md), where every
-dependency's license is the measured one rather than the assumed one: ProLIF 2.2.3 is
-**Apache-2.0** and MDAnalysis 2.11 is **LGPL-3.0+**, not GPL, while AmberTools — which computes
-the AM1-BCC ligand charges on both force-field paths — is **GPL-3.0-or-later** and stays even
-without cuPotential.
