@@ -1,8 +1,9 @@
 """配位子の力場の選択と電荷（`prep/system.py` と `stages/prep_smallmol.py`）。
 
 **`_ligand_generator` には単体テストが 1 件も無かった。** `SMIRNOFF` / `GAFFTemplate` /
-`openmmforcefields` の語がテストのどこにも出てこなかった。既定を GAFF2 に変えるのは
-「テストされていない分岐を本番の既定経路に昇格させる」ことなので、ここで押さえる。
+`openmmforcefields` の語がテストのどこにも出てこなかった。既定を GAFF2 に変えたとき
+（2026-12-07）にここで押さえた。既定は cuFEP にそろえて OpenFF 2.2.1 に戻した
+（2026-12-10）ので、**既定の経路（openff）と選べる経路（gaff2）の両方**を見る。
 
 **電荷は値で検査する。** 「合計が 0」「どれかが非ゼロ」では足りない — レビュー指摘
 [P2]: 水素付きエタノールの Gasteiger 電荷は合計 7.98e-17・最大 0.3967 なので**両方を
@@ -77,14 +78,17 @@ def test_the_configured_forcefield_is_the_one_that_is_used() -> None:
     **版は生成器に訊く。** 設定の文字列（`gaff2` / `openff`）は版を指定しないので、
     固定しなければ `GAFFTemplateGenerator` は `INSTALLED_FORCEFIELDS` の末尾を使う。
     あの一覧は手書きのリテラルなので、`openmmforcefields` の更新で動き得る。
+
+    **既定は cuFEP と同じ**（`forcefield.ligand: openff-2.2.1` を同じ
+    `SMIRNOFFTemplateGenerator` で使う）。版の文字列まで一致させる。
     """
-    gaff = _ligand_generator(Config(), _ethanol())
+    default = _ligand_generator(Config(), _ethanol())
+    assert type(default).__name__ == "SMIRNOFFTemplateGenerator"
+    assert default.forcefield == OPENFF_FORCEFIELD == "openff-2.2.1"
+
+    gaff = _ligand_generator(Config(prep={"ligand_forcefield": "gaff2"}), _ethanol())
     assert type(gaff).__name__ == "GAFFTemplateGenerator"
     assert gaff.forcefield == GAFF2_FORCEFIELD
-
-    openff = _ligand_generator(Config(prep={"ligand_forcefield": "openff"}), _ethanol())
-    assert type(openff).__name__ == "SMIRNOFFTemplateGenerator"
-    assert openff.forcefield == OPENFF_FORCEFIELD
 
 
 def test_a_forcefield_that_cannot_be_initialised_is_named_not_reported(monkeypatch: Any) -> None:
@@ -102,18 +106,18 @@ def test_a_forcefield_that_cannot_be_initialised_is_named_not_reported(monkeypat
     import openmmforcefields.generators as generators
 
     def refuse(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError("offxml が読めない")
+        raise RuntimeError("gaff.dat が読めない")
 
-    monkeypatch.setattr(generators, "SMIRNOFFTemplateGenerator", refuse)
-    config = Config(prep={"ligand_forcefield": "openff"})
+    monkeypatch.setattr(generators, "GAFFTemplateGenerator", refuse)
+    config = Config(prep={"ligand_forcefield": "gaff2"})
 
     with pytest.raises(SystemBuildError) as caught:
         register_ligand(config, _ethanol())
 
     assert caught.value.code == ErrorCode.SYSTEM_BUILD_FAILED
     # **原因が本文に残ること。** これが無いと利用者は何を直せばよいか分からない。
-    assert "offxml が読めない" in caught.value.message
-    assert "openff" in caught.value.message
+    assert "gaff.dat が読めない" in caught.value.message
+    assert "gaff2" in caught.value.message
     # hint は残基ではなく設定を名指しする（溶媒化の hint を使い回さない理由）。
     assert "ligand_forcefield" in (caught.value.hint or "")
 
@@ -130,9 +134,10 @@ def test_the_pipeline_entrance_classifies_a_forcefield_failure(monkeypatch: Any)
     from kagigata.engines.backend import get_backend
 
     def refuse(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError("gaff.dat が読めない")
+        raise RuntimeError("offxml が読めない")
 
-    monkeypatch.setattr(generators, "GAFFTemplateGenerator", refuse)
+    # **既定の経路（openff）で落とす。** 入口の包みを見たいのは利用者が最も通る道。
+    monkeypatch.setattr(generators, "SMIRNOFFTemplateGenerator", refuse)
     molecule = _ethanol()
     config = Config(md={"backend": "openmm"})
 
@@ -146,7 +151,7 @@ def test_the_pipeline_entrance_classifies_a_forcefield_failure(monkeypatch: Any)
         )
 
     assert caught.value.code == ErrorCode.SYSTEM_BUILD_FAILED
-    assert "gaff.dat が読めない" in caught.value.message
+    assert "offxml が読めない" in caught.value.message
 
 
 def test_a_failed_charge_assignment_is_named_not_reported(monkeypatch: Any) -> None:
@@ -200,9 +205,8 @@ def test_the_charges_are_am1bcc_not_whatever_came_with_the_pose() -> None:
 def test_the_charges_are_computed_once_and_shared_between_poses(monkeypatch: Any) -> None:
     """**同じ配位子の AM1-BCC をポーズごとに計算し直さないこと**（[P2]）。
 
-    `prepare_poses` は採用ポーズごとに新しい分子と生成器を作る。旧 OpenFF 経路は
-    Interchange のキャッシュが効いていたが、GAFF2 経路は生成器ごとに
-    `assign_partial_charges` を直接呼ぶので、使い回さないと**ポーズの数だけ**走る
+    `prepare_poses` は採用ポーズごとに新しい分子と生成器を作る。生成器のキャッシュは
+    生成器ごとなのでまたがらず、使い回さないと**ポーズの数だけ**走る
     （実測でイマチニブ 1 回 104 秒 — 4 ポーズで 7 分が消える）。
 
     鍵は写像付き SMILES なので、**原子の並びまで一致して初めて**移す。
@@ -232,11 +236,20 @@ def test_the_charges_are_computed_once_and_shared_between_poses(monkeypatch: Any
 
 
 @_NEEDS_AMBERTOOLS
-def test_gaff2_really_parameterises_a_small_ligand(monkeypatch: Any, tmp_path: Any) -> None:
-    """**既定の GAFF2 経路が系の組み立てまで通ること。**
+@pytest.mark.parametrize(
+    "prep",
+    [
+        pytest.param({}, id="default-openff"),
+        pytest.param({"ligand_forcefield": "gaff2"}, id="gaff2"),
+    ],
+)
+def test_the_ligand_really_is_parameterised(
+    prep: dict[str, Any], monkeypatch: Any, tmp_path: Any
+) -> None:
+    """**既定（openff）と gaff2 の両方の経路が系の組み立てまで通ること。**
 
-    生成器を作るだけでは何も確かめられない（コンストラクタは `gaff.dat` を読むだけ）。
-    パラメータ化は `addSolvent` / `createSystem` 中のコールバックで走る。
+    生成器を作るだけでは何も確かめられない（コンストラクタは offxml や `gaff.dat` を
+    読むだけ）。パラメータ化は `addSolvent` / `createSystem` 中のコールバックで走る。
     """
     import openmm as mm
     from openmm import app, unit
@@ -248,7 +261,7 @@ def test_gaff2_really_parameterises_a_small_ligand(monkeypatch: Any, tmp_path: A
     molecule = _ethanol(charge_cache={})
     with ligand_tempdir():
         forcefield = app.ForceField()
-        forcefield.registerTemplateGenerator(register_ligand(Config(), molecule))
+        forcefield.registerTemplateGenerator(register_ligand(Config(prep=prep), molecule))
         system = forcefield.createSystem(molecule.to_topology().to_openmm())
 
     names = {type(force).__name__ for force in system.getForces()}
@@ -291,9 +304,13 @@ def test_the_parameterisation_leaves_no_temporary_files(monkeypatch: Any, tmp_pa
     monkeypatch.setattr(tempfile, "tempdir", str(holding))
 
     molecule = _ethanol(charge_cache={})
+    # **gaff2 を明示する。** 残骸は GAFF の生成器が書くもので、既定（openff）のまま
+    # では何も書かれず、この検査が素通りになる。
     with ligand_tempdir():
         forcefield = app.ForceField()
-        forcefield.registerTemplateGenerator(register_ligand(Config(), molecule))
+        forcefield.registerTemplateGenerator(
+            register_ligand(Config(prep={"ligand_forcefield": "gaff2"}), molecule)
+        )
         forcefield.createSystem(molecule.to_topology().to_openmm())
 
     # **「空であること」では検査しない。** 無関係なものが `TMPDIR` に現れる（実測で

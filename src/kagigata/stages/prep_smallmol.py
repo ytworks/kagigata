@@ -427,10 +427,15 @@ def _openff_molecule(posed: Any, charge_cache: dict[str, Any] | None = None) -> 
     `sqm.in` は「Run semi-empirical minimization」で `maxcyc` を指定しないため、
     **AM1 で構造最適化してから電荷を付ける**（`grms_tol=0.0005`）。
 
-    **電荷はポーズ間で使い回す**（レビュー指摘 [P2]）。使い回さないと、同じ配位子の
-    AM1-BCC が採用ポーズの数だけ走る（旧 OpenFF 経路は Interchange のキャッシュが
-    効いていたが、GAFF2 経路は生成器ごとに `assign_partial_charges` を直接呼ぶ）。
+    **電荷はポーズ間で使い回す**（レビュー指摘 [P2]）。`prepare_poses` は採用ポーズ
+    ごとに新しい分子と生成器を作るので、使い回さないと同じ配位子の AM1-BCC が
+    **ポーズの数だけ**走る（生成器のキャッシュは生成器ごとで、またがらない）。
     実測でイマチニブ 1 回 104 秒なので、4 ポーズで 7 分が消える。
+
+    **先に付けた電荷はどちらの力場でも採用される。** 生成器は
+    `_molecule_has_user_charges` で見て、GAFF2 経路はその電荷をそのまま使い、
+    OpenFF 経路は `create_openmm_system(charge_from_molecules=[molecule])` に渡す
+    （実測、openmmforcefields 0.15.1）。どちらも AM1-BCC を省く。
 
     **鍵は写像付き SMILES にする。** 化学だけでなく**原子の並び**まで一致して初めて
     電荷を移せる。Meeko の往復で並びが変わり得るので、並びが違えば鍵も違い、
