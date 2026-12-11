@@ -20,6 +20,10 @@ from typing import Any
 
 import numpy as np
 
+#: **鎖の指定は `StructureInfo.heavy_atoms` と同じ意味にする。**
+#: `None` が「全鎖」、`()` が「どの鎖も選ばない」（空集合）。ここを取り違えると、
+#: `RECEPTOR_CHAINS` が空の行で受容体が空集合になり、界面の検査が**常に失敗する**。
+#:
 #: この距離以内を「接触」と数える（Å）。
 #:
 #: `checks_ppi` の界面判定と**同じ値を共有する**。別々に持つと、PPI では界面と
@@ -70,8 +74,8 @@ def _closest(left: np.ndarray, right: np.ndarray) -> float:
 
 def count_interface_contacts(
     info: Any,
-    left: tuple[str, ...],
-    right: tuple[str, ...],
+    left: tuple[str, ...] | None,
+    right: tuple[str, ...] | None,
     cutoff_a: float = DEFAULT_CONTACT_CUTOFF_A,
 ) -> int:
     """2つの鎖集合のあいだの重原子接触の数。
@@ -84,7 +88,7 @@ def count_interface_contacts(
 
 def count_contacts_near(
     info: Any,
-    chains: tuple[str, ...],
+    chains: tuple[str, ...] | None,
     points: np.ndarray,
     cutoff_a: float = DEFAULT_CONTACT_CUTOFF_A,
 ) -> int:
@@ -96,7 +100,7 @@ def count_contacts_near(
     return _pairs_within(np.asarray(points, dtype=float), info.heavy_atoms(chains), cutoff_a)
 
 
-def min_distance_to(info: Any, chains: tuple[str, ...], points: np.ndarray) -> float:
+def min_distance_to(info: Any, chains: tuple[str, ...] | None, points: np.ndarray) -> float:
     """点の集合と鎖集合の重原子のあいだの最短距離（Å）。どちらかが空なら `inf`。
 
     **化学的にあり得ない近さを捕まえる。** 重原子どうしの H 結合が約 2.6 Å、

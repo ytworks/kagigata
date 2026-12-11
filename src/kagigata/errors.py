@@ -83,6 +83,10 @@ class ErrorCode:
     MODE_MISMATCH: Final = "mode_mismatch"
     INVALID_RECEPTOR: Final = "invalid_receptor"
     INVALID_SMILES: Final = "invalid_smiles"
+    #: 配置済み配位子の SDF が読めない・分子が 1 つでない・3D でない・座標が壊れている。
+    #: **`INVALID_SMILES` と分けてある** — SDF には名前が合わず、AI エージェントは
+    #: このコードで分岐するので、直し方が違うものを同じ名前にしてはいけない。
+    INVALID_LIGAND_SDF: Final = "invalid_ligand_sdf"
     INVALID_BOX: Final = "invalid_box"
     INVALID_CHAINS: Final = "invalid_chains"
     NO_INTERFACE: Final = "no_interface"
