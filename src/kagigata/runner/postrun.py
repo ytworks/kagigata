@@ -458,6 +458,23 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
     return {"reanalyzed": analysed, "n_rows": len(analysed)}
 
 
+def _histogram(rows: list[dict[str, Any]], column: str) -> dict[str, int]:
+    """列の値の内訳。**空の値は数えない。**
+
+    空文字を鍵にすると、投入構造 1 つの成果物で `{"": 48}` が出る（実測）。
+    あれは読んだ側にはデータの壊れに見えるし、情報を 1 つも運ばない
+    （「全行でこの列が空である」は `empty_columns` が既に言っている）。
+    内訳が空になったことは `notes` で言う。
+    """
+    found: dict[str, int] = {}
+    for row in rows:
+        key = str(row.get(column) or "").strip()
+        if not key:
+            continue
+        found[key] = found.get(key, 0) + 1
+    return found
+
+
 def collect(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]:
     """run の中身を読み取って返す。**何も書かない。**
 
@@ -469,15 +486,18 @@ def collect(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]
         if row_id is not None and row_output.row_id != row_id:
             continue
         rows = read_rows(row_output.csv_path)
-        tiers: dict[str, int] = {}
-        types: dict[str, int] = {}
-        verdicts: dict[str, int] = {}
-        for row in rows:
-            tiers[row.get("tier", "")] = tiers.get(row.get("tier", ""), 0) + 1
-            key = row.get("interaction_type", "")
-            types[key] = types.get(key, 0) + 1
-            verdict = row.get("frame_verdict", "")
-            verdicts[verdict] = verdicts.get(verdict, 0) + 1
+        tiers = _histogram(rows, "tier")
+        types = _histogram(rows, "interaction_type")
+        verdicts = _histogram(rows, "frame_verdict")
+        notes = [
+            f"{name} は空（この成果物では出していない）"
+            for name, found in (
+                ("tier", tiers),
+                ("interaction_type", types),
+                ("frame_verdict", verdicts),
+            )
+            if not found and rows
+        ]
         # **空の列を数えて出す。** 「列はあるが中身が無い」を見えるようにする。
         empty = sorted(
             name
@@ -492,6 +512,7 @@ def collect(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]
                 "interaction_types": types,
                 "frame_verdicts": verdicts,
                 "empty_columns": empty,
+                "notes": notes,
                 "csv": str(row_output.csv_path),
             }
         )

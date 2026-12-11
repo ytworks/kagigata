@@ -37,6 +37,8 @@ DATA_KEYS: Final[tuple[str, ...]] = (
     # **点の半径の予備値（Å）。** 点群が無い成果物では `r68` が空なので、
     # 検索クエリが使う宣言値をページが持って描く。
     "default_radius_a",
+    # **投入構造 1 つか。** 表の列と帯の文言がこれで変わる。
+    "single_frame",
     "coord_frame",
     "analysis_version",
     "ranking_version",
@@ -265,7 +267,11 @@ function resetView() {
 var sortKey = "rank";
 var sortAsc = true;
 
-var COLUMNS = [
+// **空の列を表に出さない。** 投入構造 1 つでは占有率・寿命・ティア・r68 が
+// すべて空なので、そのまま出すと 4 列が空欄の表になる（読み手は壊れたと思う）。
+// 代わりに測った列を出す。**どちらの並びも `DATA.points` の鍵だけを使う**
+// （新しい測定を増やさない）。
+var MD_COLUMNS = [
   {key: "rank", title: "順位", num: true},
   {key: "tier", title: "ティア"},
   {key: "type", title: "種"},
@@ -277,6 +283,20 @@ var COLUMNS = [
   {key: "lifetime", title: "寿命 (ns)", num: true, digits: 2},
   {key: "atoms", title: "リガンド原子"}
 ];
+
+var SNAPSHOT_COLUMNS = [
+  {key: "rank", title: "選択順", num: true},
+  {key: "type", title: "種"},
+  {key: "residue", title: "相手残基"},
+  {key: "interaction", title: "相互作用"},
+  {key: "score", title: "幾何スコア", num: true, digits: 3},
+  {key: "strict", title: "strict 充足", num: true, digits: 2},
+  {key: "buried", title: "覆った面積 (Å²)", num: true, digits: 1},
+  {key: "distance", title: "距離 (Å)", num: true, digits: 2},
+  {key: "atoms", title: "リガンド原子"}
+];
+
+var COLUMNS = DATA.single_frame ? SNAPSHOT_COLUMNS : MD_COLUMNS;
 
 function renderTable(points) {
   var sorted = points.slice().sort(function (a, b) {

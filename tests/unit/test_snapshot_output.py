@@ -579,3 +579,41 @@ def test_the_pymol_header_still_describes_the_md_encoding(tmp_path: Path) -> Non
 
     assert "球の半径は r68" in text
     assert "半径は測定ではない" not in text
+
+
+def test_the_viewer_table_does_not_show_columns_it_cannot_fill() -> None:
+    """**空の列を表に出さない。** 4 列が空欄の表は壊れて見える。
+
+    投入構造 1 つでは占有率・寿命・ティア・`r68` がすべて空なので、測った列
+    （幾何スコア・strict 充足・覆った面積）に差し替える。**新しい測定は増やさない** —
+    どちらの並びも `DATA.points` に既に在る鍵だけを使う。
+    """
+    from kagigata.exports import viewer_assets
+
+    js = viewer_assets.JS
+    assert "var COLUMNS = DATA.single_frame ? SNAPSHOT_COLUMNS : MD_COLUMNS;" in js
+    # MD の並びは変えない。
+    for title in ("占有率", "寿命 (ns)", "ティア"):
+        assert title in js, title
+    # スナップショットの並びは測った列を出す。
+    for title in ("幾何スコア", "strict 充足", "覆った面積"):
+        assert title in js, title
+
+
+def test_the_viewer_point_carries_the_measured_columns(tmp_path: Path) -> None:
+    """表に出す値が点に入っていること（`DATA_KEYS` の双方向照合と同じ趣旨）。"""
+    row = snapshot_row(snapshot_score="0.7", Q_strict="1.0", contact_buried_a2="6.8")
+    redact_row(row)
+    point = _viewer_data([row], tmp_path, SNAPSHOT_MODE)["points"][0]
+
+    assert point["score"] == 0.7
+    assert point["strict"] == 1.0
+    assert point["buried"] == 6.8
+
+
+def test_the_viewer_rank_falls_back_to_the_selection_order(tmp_path: Path) -> None:
+    """**`rank` が空なら `snapshot_rank`。** 0 のまま並べると表の既定が崩れる。"""
+    row = snapshot_row(snapshot_rank="3")
+    redact_row(row)
+    assert row["rank"] == ""
+    assert _viewer_data([row], tmp_path, SNAPSHOT_MODE)["points"][0]["rank"] == 3

@@ -105,6 +105,9 @@ _POINT_COLUMNS = (
     "point_definition",
     "mean_distance_a",
     "mean_lifetime_ns",
+    "snapshot_score",
+    "Q_strict",
+    "contact_buried_a2",
     "ligand_atom_names",
     "binding_mode_id",
     "candidate_of",
@@ -182,7 +185,11 @@ def _point_of(index: int, row: dict[str, Any], label: str) -> dict[str, Any] | N
     if any(value is None for value in centre):
         return None
     occupancy = _float_or_none(row.get("occupancy"))
+    # **順位は `rank` か `snapshot_rank`。** 投入構造 1 つでは前者が空で、
+    # 0 のまま並べると表の既定の並びが崩れる。
     rank = _float_or_none(row.get("rank"))
+    if rank is None:
+        rank = _float_or_none(row.get("snapshot_rank"))
     return {
         "id": index,
         "x": centre[0],
@@ -199,6 +206,10 @@ def _point_of(index: int, row: dict[str, Any], label: str) -> dict[str, Any] | N
         "occupancy": occupancy,
         "distance": _float_or_none(row.get("mean_distance_a")),
         "lifetime": _float_or_none(row.get("mean_lifetime_ns")),
+        # **投入構造 1 つで測った列。** MD の行では空になる（表には出ない）。
+        "score": _float_or_none(row.get("snapshot_score")),
+        "strict": _float_or_none(row.get("Q_strict")),
+        "buried": _float_or_none(row.get("contact_buried_a2")),
         "atoms": text_of(row.get("ligand_atom_names")),
         # **空は `None`（「多峰性を検めていない」）。** `False` に畳むと、
         # 1 点しか無い成果物の全点が「平均点に意味が無い」として小さく薄く描かれ、
@@ -435,6 +446,7 @@ def build_data(
         # **点群が無い成果物では、検索クエリが使う宣言値で球を描く。**
         # 0.5 Å の予備値だと「許容半径はこれ」という読みと食い違う。
         "default_radius_a": DEFAULT_COORD_TOLERANCE_A if single_frame else 0.5,
+        "single_frame": single_frame,
         "frame_verdict": verdict,
         "verdict_note": note,
         "local_frame_rmsd": fit_rmsd,

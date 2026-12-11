@@ -433,3 +433,24 @@ def test_the_header_names_the_score_version(finished_smallmol: dict[str, Any]) -
     assert "snapshot_score_version=" in version_line
     assert "mode=snapshot" in version_line
     assert "ranking_version" not in version_line
+
+
+def test_inspect_does_not_report_a_histogram_keyed_by_nothing(
+    finished: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**空文字を鍵にしたヒストグラムを出さない。**
+
+    実測で `tiers: {"": 31}` が出ていた。読んだ側にはデータの壊れに見えるし、
+    情報を 1 つも運ばない（「全行でこの列が空」は `empty_columns` が既に言う）。
+    内訳が空になったことは `notes` で言う。
+    """
+    code, payload = cli(capsys, "inspect", "--output", str(finished["run_dir"]))
+
+    assert code == ExitCode.OK
+    row = payload["rows"][0]
+    assert row["tiers"] == {}
+    assert row["frame_verdicts"] == {}
+    assert "" not in row["tiers"]
+    # 測った内訳は出る。
+    assert row["interaction_types"], "相互作用の種が 1 つも出ていない"
+    assert any("tier は空" in note for note in row["notes"]), row["notes"]
