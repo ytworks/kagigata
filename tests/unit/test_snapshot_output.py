@@ -420,3 +420,162 @@ def test_the_snapshot_row_still_has_its_coordinates(tmp_path: Path) -> None:
     assert written["pharmacophore_type"] == "LumpedHydrophobe"
     assert written["point_atoms"] == "C4+C5+C6"
     assert written["snapshot_detected"] == "True"
+
+
+# --------------------------------------------------------------------------
+# 絵が嘘をつかないこと
+#
+# **2 件は空ページになる破損だった**（実測）。絵は数値より強く信じられるので、
+# 何が測定で何が骨組みかを間違えると最も高くつく（`docs/protocol.md` §7）。
+# --------------------------------------------------------------------------
+def _viewer_data(rows: list[dict[str, Any]], tmp_path: Path, mode: str) -> dict[str, Any]:
+    from kagigata.exports.viewer_html import build_data
+
+    reference = tmp_path / "ref.pdb"
+    reference.write_text(
+        "ATOM      1  N   ALA A   1      11.000   9.000   7.000  1.00  0.00           N\nEND\n",
+        encoding="utf-8",
+    )
+    return build_data(
+        rows,
+        reference_pdb=reference,
+        ligand_sdfs={},
+        source_mode=mode,
+        row_id="r1",
+        analysis_version="42",
+    )
+
+
+def test_the_viewer_shows_every_point_when_there_is_no_tier(tmp_path: Path) -> None:
+    """**本命の退行。** ティアが空だと全点が濾されて空ページになっていた。
+
+    JS の濾過をここで再現する: `point.tier` が空なら濾さない、
+    `point.occupancy` が `null` なら濾さない。
+    """
+    row = snapshot_row()
+    redact_row(row)
+    data = _viewer_data([row], tmp_path, SNAPSHOT_MODE)
+
+    points = data["points"]
+    assert len(points) == 1
+    point = points[0]
+    assert point["tier"] == "", "ティアは空のまま（偽のティアを作らない）"
+    assert point["occupancy"] is None, "占有率は null（0 ではない）"
+    # 濾過の規則（`viewer_assets.JS`）をそのまま当てる。
+    assert not point["tier"] or point["tier"] in ("core", "supporting", "marginal")
+    assert point["occupancy"] is None or point["occupancy"] > 0
+
+
+def test_the_viewer_filter_does_not_drop_unmeasured_values() -> None:
+    """**JS の規則そのものを固定する。** 空のティアと `null` の占有率で濾さない。"""
+    from kagigata.exports import viewer_assets
+
+    js = viewer_assets.JS
+    assert "if (point.tier && tiers.indexOf(point.tier) < 0)" in js, (
+        "空のティアで濾すと、投入構造 1 つの成果物が空ページになる"
+    )
+    assert "if (point.occupancy !== null) {" in js, "null を 0 に畳むと点が隠れる"
+
+
+def test_the_viewer_does_not_claim_a_verdict_for_a_snapshot(tmp_path: Path) -> None:
+    """**`UNKNOWN` を出さない。** あの注記は循環する（「空の列を見ろ」と言う）。"""
+    row = snapshot_row()
+    redact_row(row)
+    data = _viewer_data([row], tmp_path, SNAPSHOT_MODE)
+
+    assert data["frame_verdict"] == "SINGLE_FRAME"
+    assert data["local_frame_rmsd"] is None
+    assert "local_frame_rmsd 列を見ること" not in data["verdict_note"]
+    assert "重ね合わせをしていない" in data["verdict_note"]
+    # **GREEN を名乗らないこと。** 本文は「0 でも GREEN でもない」と否定するので、
+    # 文字列の有無ではなく**主張しているか**を見る。
+    assert "GREEN でもない" in data["verdict_note"]
+    assert "frame_verdict は GREEN" not in data["verdict_note"]
+
+
+def test_the_viewer_carries_the_snapshot_claims_and_the_declared_radius(
+    tmp_path: Path,
+) -> None:
+    row = snapshot_row()
+    redact_row(row)
+    data = _viewer_data([row], tmp_path, SNAPSHOT_MODE)
+
+    assert data["claims"] == SNAPSHOT_CLAIMS
+    assert data["ranking_version"] == "なし", "順位を出していないのに版を名乗らない"
+    assert data["default_radius_a"] == 1.5, "点群が無いので検索クエリの宣言値で描く"
+
+
+def test_the_viewer_keeps_its_md_behaviour(tmp_path: Path) -> None:
+    """**MD の成果物では何も変わらない。**"""
+    data = _viewer_data([md_row()], tmp_path, "ppi")
+
+    assert data["frame_verdict"] == "GREEN"
+    assert data["claims"] == CLAIMS
+    assert data["default_radius_a"] == 0.5
+    assert data["points"][0]["tier"] == "supporting"
+
+
+def test_localized_is_three_valued(tmp_path: Path) -> None:
+    """**空は「検めていない」。** `False` に畳むと全点が小さく薄く描かれる。"""
+    blank = snapshot_row()
+    redact_row(blank)
+    assert _viewer_data([blank], tmp_path, SNAPSHOT_MODE)["points"][0]["localized"] is None
+
+    spread = md_row(localized="False")
+    assert _viewer_data([spread], tmp_path, "ppi")["points"][0]["localized"] is False
+
+
+def test_the_pymol_script_gives_every_point_its_own_name(tmp_path: Path) -> None:
+    """**実測した欠陥。** 順位が空だと名前が衝突し、48 点が数個に潰れた。
+
+    PyMOL は同名の疑似原子を上書きするので、絵から点が消える。
+    """
+    from kagigata.exports.pymol_out import write_pymol
+
+    rows = []
+    for index in range(4):
+        row = snapshot_row(x=str(10.0 + index), protein_resname="ARG", protein_resseq="17")
+        redact_row(row)
+        rows.append(row)
+    text = write_pymol(tmp_path / "out.pml", rows, "ref.pdb", single_frame=True).read_text(
+        encoding="utf-8"
+    )
+
+    names = [
+        line.split(",")[0].removeprefix("pseudoatom ").strip()
+        for line in text.splitlines()
+        if line.startswith("pseudoatom ") and "_dir" not in line
+    ]
+    assert len(names) == len(set(names)) == 4, names
+
+
+def test_the_pymol_script_does_not_draw_everything_as_marginal(tmp_path: Path) -> None:
+    """**絵が「ここには core が無い」と言ってはいけない。**
+
+    ティアが空のとき `transparency_of` の既定は `marginal` 相当（0.7）なので、
+    全点がいちばん弱い段の符号化で描かれていた。
+    """
+    from kagigata.exports.colours import TRANSPARENCY
+    from kagigata.exports.pymol_out import write_pymol
+
+    row = snapshot_row()
+    redact_row(row)
+    text = write_pymol(tmp_path / "out.pml", [row], "ref.pdb", single_frame=True).read_text(
+        encoding="utf-8"
+    )
+
+    assert f"sphere_transparency, {TRANSPARENCY['marginal']}," not in text
+    assert "group tier_," not in text, "`tier_` という名前の群を作らない"
+    assert "group pharmacophores," in text
+    # 半径は宣言値（0.5 の予備値ではない）。
+    assert "sphere_scale, 1.500," in text
+    assert "半径は測定ではない" in text
+
+
+def test_the_pymol_header_still_describes_the_md_encoding(tmp_path: Path) -> None:
+    from kagigata.exports.pymol_out import write_pymol
+
+    text = write_pymol(tmp_path / "out.pml", [md_row()], "ref.pdb").read_text(encoding="utf-8")
+
+    assert "球の半径は r68" in text
+    assert "半径は測定ではない" not in text

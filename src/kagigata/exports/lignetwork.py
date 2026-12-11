@@ -52,6 +52,7 @@ from .ligand_atoms import (
     residue_label,
     text_of,
 )
+from .lignetwork_banner import ESTIMATE_BANNER, SINGLE_FRAME_BANNER, with_banner
 
 
 @dataclass
@@ -473,32 +474,6 @@ def remove_stale(path: str | Path, payload: dict[str, Any], why: str) -> None:
 
 #: 推定値であることを単体の 2D HTML に差し込む帯。
 #:
-#: レビュー指摘 [P2]: JSON には `estimated_occupancy=true` が入るのに、図には
-#: 何も出ていなかった。**HTML だけ受け取った人には実測値に見える。**
-_ESTIMATE_BANNER = (
-    '<div style="padding:10px 14px;background:#fffaf0;color:#b7791f;'
-    'font:13px sans-serif;border-bottom:1px solid #e2d8c3">'
-    "<strong>辺の太さは推定値です。</strong>"
-    "フレーム単位の記録から原子ごとに分けられなかったので、"
-    "その接触の群全体の占有率を使っています。"
-    "</div>"
-)
-
-
-def _with_estimate_banner(html: str, estimated: bool) -> str:
-    """推定なら帯を差し込む。**自分が書いた HTML の文字列操作**に留める。
-
-    prolif の内部には触らない（版が動いた日に壊れる）。`<body>` の直後に
-    足すだけなので、あちらの描画には関係しない。
-    """
-    if not estimated:
-        return html
-    marker = "<body>"
-    if marker not in html:
-        return _ESTIMATE_BANNER + html
-    return html.replace(marker, marker + "\n" + _ESTIMATE_BANNER, 1)
-
-
 def write_lignetwork(
     path: str | Path,
     rows: list[dict[str, Any]],
@@ -507,13 +482,23 @@ def write_lignetwork(
     min_occupancy: float = 0.1,
     frame_records: list[dict[str, Any]] | None = None,
     expected_frames: dict[str, int] | None = None,
+    single_frame: bool = False,
 ) -> tuple[Path | None, dict[str, Any]]:
     """2D 相互作用図の HTML を書く。**出す辺が無ければ書かず、古い図を消す。**
 
     返すのは `(書いたパス or None, 記録)`。空の図を書かないのは、
     「相互作用が無い」と「閾値で全部落ちた」を見分けられなくするため —
     記録には落とした理由が残る。
+
+    `single_frame=True`（投入構造 1 つ）では 2 つ変える:
+
+    - **占有率の閾値を当てない。** あの閾値の仕事は一過性の接触を落とすことで、
+      一過性はここに存在しない。落ちるのは presence の境界付近の実在の接触だけで、
+      それは「黙って消えた残基」そのものである。
+    - **太さを占有率と呼ばない。** 帯と説明文で言う。
     """
+    if single_frame:
+        min_occupancy = 0.0
     molecule = read_ligand(ligand_sdf)
     drawn = records_for(
         rows,
@@ -534,15 +519,27 @@ def write_lignetwork(
     sink = io.StringIO()
     network.save(sink)
     with atomic_write(target) as handle:
-        handle.write(_with_estimate_banner(sink.getvalue(), drawn.estimated_occupancy))
+        banner = SINGLE_FRAME_BANNER if single_frame else ""
+        if not single_frame and drawn.estimated_occupancy:
+            banner = ESTIMATE_BANNER
+        handle.write(with_banner(sink.getvalue(), banner))
     payload = drawn.payload()
     payload["path"] = str(target)
+    payload["weight_meaning"] = "constant" if single_frame else "occupancy"
     payload["note"] = (
-        "辺の太さは占有率。**表示時に unpkg から vis-network を読む**ので"
+        (
+            "**辺の太さは一定で、占有率ではない**（MD を流していないので測っていない）。"
+            "辺が在ることは presence のカットオフを満たす接触が投入構造にあったこと"
+            "だけを意味する。"
+        )
+        if single_frame
+        else "辺の太さは占有率。"
+    ) + (
+        "**表示時に unpkg から vis-network を読む**ので"
         "ネットワークが要る（3D のページとは依存先が別）。画像で要るときは"
         "図を右クリックして保存する"
     )
-    if drawn.estimated_occupancy:
+    if drawn.estimated_occupancy and not single_frame:
         payload["note"] += (
             "。**占有率は推定値**（フレーム記録が無いので原子ごとに分けられず、群の値を使った）"
         )

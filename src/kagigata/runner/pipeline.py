@@ -29,6 +29,7 @@ from ..config.schema import Config
 from ..errors import ExitCode
 from ..files import atomic_write_json, read_json
 from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow, SnapshotRow
+from ..io.vocabulary import SNAPSHOT_MODE
 from ..seeds import seed_for
 from ..specs import PoseSpec
 from .failure import PipelineError, _no_inputs_error
@@ -387,7 +388,12 @@ def analyse_and_export(
     # **`report --pymol` はこの設定で止めない。** あちらは利用者が明示的に
     # 「書き直せ」と言う口なので、フラグが設定に勝つ。
     pml_path = (
-        write_pymol(exports / "pharmacophores.pml", rows, reference_pdb)
+        write_pymol(
+            exports / "pharmacophores.pml",
+            rows,
+            reference_pdb,
+            single_frame=row.mode == SNAPSHOT_MODE,
+        )
         if config.output.pymol_script
         else None
     )

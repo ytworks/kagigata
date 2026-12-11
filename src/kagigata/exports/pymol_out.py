@@ -14,6 +14,7 @@ from ..files import atomic_write
 from .colours import COLOURS as COLOUR_TABLE
 from .colours import TRANSPARENCY as TRANSPARENCY_TABLE
 from .colours import colour_of, transparency_of
+from .cooccurrence import DEFAULT_COORD_TOLERANCE_A
 
 #: ファーマコフォア種ごとの PyMOL の色名。**表そのものは `colours.py` が持つ**
 #: （ノートブックの py3Dmol が別の色で同じ点を描くと、どちらが正しいか読み手に
@@ -23,20 +24,62 @@ COLOURS = {name: entry.pymol for name, entry in COLOUR_TABLE.items()}
 #: ティアごとの透明度。core をはっきり見せる。**表は `colours.py`。**
 TRANSPARENCY = dict(TRANSPARENCY_TABLE)
 
+#: 点群が無い成果物で球を描く半径（Å）。**検索クエリが使う宣言値と同じ。**
+#: 0.5 Å の予備値だと「許容半径はこれ」という読みと食い違う。
+DECLARED_RADIUS_A = DEFAULT_COORD_TOLERANCE_A
 
-def write_pymol(path: str | Path, rows: list[dict[str, Any]], reference_pdb: str) -> Path:
-    """ファーマコフォアを入力 PDB に重ねるスクリプトを書く。"""
+#: ティアを出していない成果物の透明度。**`marginal` と同じにしない。**
+_UNRANKED_TRANSPARENCY = 0.35
+
+
+def _radius_of(row: dict[str, Any], default: float) -> float:
+    """球の半径。`r68` が空なら宣言値。"""
+    try:
+        measured = float(row.get("r68") or 0.0)
+    except (TypeError, ValueError):  # pragma: no cover - 数値で入る
+        measured = 0.0
+    return measured if measured > 0.0 else default
+
+
+def write_pymol(
+    path: str | Path,
+    rows: list[dict[str, Any]],
+    reference_pdb: str,
+    *,
+    single_frame: bool = False,
+) -> Path:
+    """ファーマコフォアを入力 PDB に重ねるスクリプトを書く。
+
+    `single_frame=True`（投入構造 1 つ）では、**見出しが嘘をつかないようにする**。
+    `r68` もティアも空なので、「半径は r68」「透明度はティア」と書いたままでは
+    どちらも成り立たない。
+    """
     target = Path(path)
+    default_radius = DECLARED_RADIUS_A if single_frame else 0.5
     lines: list[str] = [
         "# kagigata が出したファーマコフォア。入力 PDB に重ねて目視で確かめる。",
         "#",
         "#   pymol " + target.name,
         "#",
-        "# 球の半径は r68（点群の 68 パーセンタイル）。透明度はティア",
-        "# （core がはっきり、marginal が薄い）。色はファーマコフォアの種。",
+        *(
+            [
+                "# **半径は測定ではない。** 投入構造 1 つなので点群が無く r68 は空で、",
+                f"# 全ての球を宣言値 {DECLARED_RADIUS_A} Å（検索クエリが使う許容半径）で",
+                "# 描いてある。ティアも無いので透明度は一定。色だけがファーマコフォアの種。",
+            ]
+            if single_frame
+            else [
+                "# 球の半径は r68（点群の 68 パーセンタイル）。透明度はティア",
+                "# （core がはっきり、marginal が薄い）。色はファーマコフォアの種。",
+            ]
+        ),
         "#",
         "# **座標がポケットの中にあるか**を見ること。外に飛んでいれば参照座標系の",
-        "# 復元が壊れている（出力の local_frame_rmsd と frame_verdict も見る）。",
+        *(
+            ["# 復元が壊れている（ただし投入構造 1 つでは重ね合わせをしていない）。"]
+            if single_frame
+            else ["# 復元が壊れている（出力の local_frame_rmsd と frame_verdict も見る）。"]
+        ),
         "",
         f"load {reference_pdb}, receptor",
         "hide everything",
@@ -48,15 +91,20 @@ def write_pymol(path: str | Path, rows: list[dict[str, Any]], reference_pdb: str
     ]
 
     selections: dict[str, list[str]] = {}
-    for row in rows:
+    for index, row in enumerate(rows):
         if row.get("x") in ("", None):
             continue
-        name = _object_name(row)
+        name = _object_name(row, index)
         # **知らない種は白にしない。** 実測で `LumpedHydrophobe` が表に無く、
         # 疎水接触の主役が背景に溶ける白い球で描かれていた（`colours.py`）。
         colour = colour_of(str(row.get("pharmacophore_type", ""))).pymol
-        radius = float(row.get("r68") or 0.5) or 0.5
-        transparency = transparency_of(str(row.get("tier", "marginal")))
+        radius = _radius_of(row, default_radius)
+        # **ティアが空なら「薄い」で描かない。** `transparency_of` の既定は
+        # `marginal` 相当（0.7）なので、順位を出さない成果物では全点が
+        # 「いちばん弱い」の符号化で描かれ、**絵が「ここには core が無い」と
+        # 言う**ことになる。測っていないものは中間の濃さにする。
+        tier = str(row.get("tier") or "").strip()
+        transparency = transparency_of(tier) if tier else _UNRANKED_TRANSPARENCY
 
         lines.extend(
             [
@@ -81,7 +129,7 @@ def write_pymol(path: str | Path, rows: list[dict[str, Any]], reference_pdb: str
                     f"hide labels, {name}_axis",
                 ]
             )
-        selections.setdefault(str(row.get("tier", "marginal")), []).append(name)
+        selections.setdefault(tier, []).append(name)
 
         # 相手の残基を選択しておく。どの残基と話しているかが分かる。
         resseq = row.get("protein_resseq")
@@ -96,8 +144,11 @@ def write_pymol(path: str | Path, rows: list[dict[str, Any]], reference_pdb: str
             lines.append(f"show sticks, {name}_partner")
 
     for tier, names in selections.items():
-        if names:
-            lines.append(f"group tier_{tier}, {' '.join(names)}")
+        if not names:
+            continue
+        # **ティアが無いなら `tier_` という名前の群を作らない。**
+        label = f"tier_{tier}" if tier else "pharmacophores"
+        lines.append(f"group {label}, {' '.join(names)}")
 
     lines.extend(
         [
@@ -114,11 +165,17 @@ def write_pymol(path: str | Path, rows: list[dict[str, Any]], reference_pdb: str
     return target
 
 
-def _object_name(row: dict[str, Any]) -> str:
-    """PyMOL のオブジェクト名。記号を含められないので削る。"""
+def _object_name(row: dict[str, Any], index: int) -> str:
+    """PyMOL のオブジェクト名。記号を含められないので削る。
+
+    **行の通し番号を入れる。** 順位は空になり得る（順位を出さない成果物では
+    全行が空）ので、順位だけだと名前が衝突して**PyMOL が後の点で前の点を
+    上書きする**。実測（投入構造 1 つのベンザミジン 48 行）— `ph__Hydrophobe_ARG17`
+    が 24 回出て、24 点が 1 つに潰れていた。絵から点が消える形の欠陥である。
+    """
     # 挿入コードも入れる（`LEU113` と `LEU113A` で名前が衝突しないように）。
     base = (
-        f"ph_{row.get('rank', 0)}_"
+        f"ph{index}_{row.get('rank') or 0}_"
         f"{row.get('pharmacophore_type', 'X')}_"
         f"{row.get('protein_resname', '')}{row.get('protein_resseq', '')}"
         f"{str(row.get('protein_icode') or '').strip()}"
