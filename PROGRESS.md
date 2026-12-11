@@ -190,6 +190,35 @@ PHE13 はクランビン自身の中で既にほぼ埋没していたので、�
 | `receptor_burial_a2` が原子の番号で残基のリストを引いていた | `IndexError` |
 | `analyze --reanalyze` が「軌道が捨てられている」と嘘を言う | 軌道が無いのは正常。`status` も MD の見積りを出していた |
 
+#### 自分の手順の失敗: CI を落とした（`spikes` に ruff が掛かることを忘れた）
+
+スパイクを 3 本足したが、`scripts/lint.sh` は `src tests scripts` しか見ないのに
+**CI は `spikes` と `docker` にも ruff を掛ける**。手元の lint が通ったので気付かず
+押し、`harness` が整形の差分で落ちた。
+
+差は CONTRIBUTING に「手元が通っても harness が落ちることがある」と**書いてあった**。
+**書いてあってなお踏む罠は道具の問題**なので、`scripts/lint.sh` の対象を CI と同じ
+`src tests scripts spikes docker` に揃えた（CONTRIBUTING の EN / JA も「差がある」から
+「揃えること」に直した）。2026-12-08 に `check_module_size.py` をコミット前に流し直さず
+CI に捕まえさせた失敗と同じ形で、**押す前に CI と同じものを流していなかった**のが根。
+
+#### ブランチを古い `main` から切った
+
+session の冒頭の git status が `main = fcbc034` だったのをそのまま信じ、fetch せずに
+切った。`origin/main` には既に PR #6（`readme-oss`）が入っていた（a639f99）ので、
+README の衝突は**私が作ったもの**である。しかも「`readme-oss` は未マージ」と報告した
+のも同じ古い参照を見ていたせいで誤りだった。**ブランチを切る前に fetch する。**
+
+#### 後付けの口が空の列を見せていた（実測で 2 件）
+
+| 口 | 欠陥 |
+|---|---|
+| `inspect` | `tiers: {"": 48}` / `frame_verdicts: {"": 48}`。空文字を鍵にしたヒストグラムは読み手にはデータの壊れに見えるし、情報を 1 つも運ばない（「全行で空」は `empty_columns` が既に言う）。空の値を数えず、内訳が空になったことは `notes` で言う |
+| 3D の表 | 占有率・寿命・ティア・`r68` の 4 列を空欄で出していた。測った列（幾何スコア・strict 充足・覆った面積）に差し替えた。**新しい測定は増やさない** — どちらの並びも `DATA.points` に既に在る鍵だけを使う |
+
+`rank` / `gc` は手を入れずに正しかった（`rank` は `score_not_computable` で CSV を
+触らずに拒否、`gc --level results` は 0 件で問題なし）。
+
 #### 行数の上限で 5 つ切り出した
 
 `prep/ligand_topology.py`・`prep/chains.py`・`inputs/contacts.py`・
