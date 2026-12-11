@@ -293,3 +293,78 @@ def test_summary_reports_the_net_charge() -> None:
     assert summary["net_formal_charge"] == -1
     assert summary["n_negative_atoms"] == 1
     assert summary["note"]
+
+
+# --------------------------------------------------------------------------
+# 鎖をまたぐ共有結合（レビュー指摘 [P1]）
+# --------------------------------------------------------------------------
+def test_an_inter_chain_disulfide_is_not_read_as_a_thiolate() -> None:
+    """**鎖で切り分けた結合を、電荷として読まないこと。**
+
+    解析は鎖ごとに分子を切り出す。鎖をまたぐ共有結合はそこで失われるので、
+    残った側の SG は結合相手を 1 つ失った形になり、上の規則が「プロトンが
+    無い酸」として −1 を付けていた。−1 の SG は `Anionic` を名乗るので、
+    **在りもしない塩橋が出る。**
+
+    実測（`tests/data/complex_touching.pdb` = インスリン A+B）— 鎖間ジスルフィド
+    2 本の **SG 4 本すべてが −1**。鎖内の A:CYS6–A:CYS11 は結合が切られないので
+    正しく無電荷だった。つまり**鎖をまたぐかどうかだけで結果が変わっていた。**
+    """
+    from pathlib import Path
+
+    from kagigata.analysis.molecules import load_templates
+
+    templates = load_templates(
+        Path(__file__).resolve().parents[1] / "data" / "complex_touching.pdb"
+    )
+
+    severed = {
+        entry["atom"]: entry["partner"]
+        for record in templates.charges.values()
+        for entry in record["severed_bonds"]
+    }
+    assert severed == {
+        "CYS7.A:SG": "CYS7.B:SG",
+        "CYS20.A:SG": "CYS19.B:SG",
+        "CYS7.B:SG": "CYS7.A:SG",
+        "CYS19.B:SG": "CYS20.A:SG",
+    }
+
+    charged = [
+        atom for record in templates.charges.values() for atom in record["atoms"] if ":SG" in atom
+    ]
+    assert charged == [], f"ジスルフィドの硫黄に電荷が付いた: {charged}"
+
+    # **水素も足さない。** 足せば在りもしない供与体ができる。
+    for chain, template in templates.by_chain.items():
+        for atom in template.molecule.GetAtoms():
+            info = atom.GetPDBResidueInfo()
+            if info is None or info.GetName().strip() != "SG":
+                continue
+            label = f"{info.GetResidueName().strip()}{info.GetResidueNumber()}.{chain}:SG"
+            if label not in severed:
+                continue
+            assert atom.GetFormalCharge() == 0, label
+            assert atom.GetTotalNumHs(includeNeighbors=True) == 0, label
+
+
+def test_an_intra_chain_disulfide_needs_no_special_case() -> None:
+    """鎖内のジスルフィドは結合が残るので、前からも今も無電荷（対照）。
+
+    これが落ちるなら、上の仕掛けが「ジスルフィドだから」で動いていることになる。
+    正しい理由は「鎖をまたぐ結合が切られたから」である。
+    """
+    from pathlib import Path
+
+    from kagigata.analysis.molecules import load_templates
+
+    templates = load_templates(
+        Path(__file__).resolve().parents[1] / "data" / "complex_touching.pdb"
+    )
+
+    labels = {
+        entry["atom"] for record in templates.charges.values() for entry in record["severed_bonds"]
+    }
+    # A:CYS6 — A:CYS11 は同じ鎖の中なので、切られた結合には出てこない。
+    assert "CYS6.A:SG" not in labels
+    assert "CYS11.A:SG" not in labels

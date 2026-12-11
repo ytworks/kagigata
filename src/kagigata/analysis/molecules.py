@@ -167,6 +167,10 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
         if info is not None:
             resnames.setdefault(chain, set()).add(str(info.GetResidueName()).strip().upper())
 
+    # **鎖をまたぐ共有結合は、切り分ける前に数えておかなければ分からない。**
+    # 下の `_submol` が鎖ごとに切るので、そこでは失われている（下記）。
+    cross_chain = _cross_chain_partners(whole)
+
     templates: dict[str, ChainTemplate] = {}
     charges: dict[str, dict[str, int]] = {}
     for chain, atom_indices in by_chain_atoms.items():
@@ -175,7 +179,16 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
         # RDKit が暗黙の水素を足して中性の酸にしてしまう。そのままでは
         # ProLIF の `Anionic` / `Cationic` が成立せず、**塩橋が検出されない**
         # （`analysis/charges.py` に実測の経緯）。
-        charges[chain] = fix_formal_charges(molecule)
+        #
+        # 鎖をまたぐ結合で切られた原子は、その規則から外す。切り分けで
+        # 結合相手を失っただけなのに「プロトンが無い酸」として読まれる
+        # （実測: インスリンの鎖間ジスルフィド 4 本の SG が全部 −1 になった）。
+        severed = {
+            position: cross_chain[parent]
+            for position, parent in enumerate(atom_indices)
+            if parent in cross_chain
+        }
+        charges[chain] = fix_formal_charges(molecule, severed=severed)
         templates[chain] = ChainTemplate(
             chain=chain,
             molecule=molecule,
@@ -194,6 +207,40 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
         charges=charges,
         resnames_by_chain={chain: frozenset(found) for chain, found in sorted(resnames.items())},
     )
+
+
+def _chain_of(atom: Any) -> str:
+    info = atom.GetPDBResidueInfo()
+    return (info.GetChainId() if info else "") or "A"
+
+
+def _atom_label(atom: Any) -> str:
+    """`CYS7.B:SG` のような人が読める名前。"""
+    info = atom.GetPDBResidueInfo()
+    if info is None:
+        return f"atom{atom.GetIdx()}"
+    return (
+        f"{info.GetResidueName().strip()}{info.GetResidueNumber()}"
+        f".{_chain_of(atom)}:{info.GetName().strip()}"
+    )
+
+
+def _cross_chain_partners(whole: Any) -> dict[int, str]:
+    """別の鎖と共有結合している原子 → 相手の名前。
+
+    **鎖ごとに切り分けると、この結合は失われる。** 残った側の原子は結合相手を
+    1 つ失った形になるので、電荷の規則がそれを「プロトンが無い酸」と読む。
+    インスリンのように鎖間ジスルフィドを持つ系では実際に誤り、この一覧が
+    それを止める唯一の情報である（切ったあとの分子からは分からない）。
+    """
+    partners: dict[int, str] = {}
+    for bond in whole.GetBonds():
+        begin, end = bond.GetBeginAtom(), bond.GetEndAtom()
+        if _chain_of(begin) == _chain_of(end):
+            continue
+        partners[begin.GetIdx()] = _atom_label(end)
+        partners[end.GetIdx()] = _atom_label(begin)
+    return partners
 
 
 def _submol(whole: Any, atom_indices: list[int]) -> Any:

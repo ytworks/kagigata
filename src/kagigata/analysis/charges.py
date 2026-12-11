@@ -188,10 +188,21 @@ def _unperceived_residues(molecule: Any) -> tuple[set[int], list[str]]:
     return blocked, names
 
 
-def fix_formal_charges(molecule: Any) -> dict[str, Any]:
+def fix_formal_charges(molecule: Any, *, severed: dict[int, str] | None = None) -> dict[str, Any]:
     """脱プロトン化した酸に形式電荷を付ける。付けた数と疑った基を返す。
 
     **その場で書き換える。** 返すのは記録用の集計で、provenance に入れる。
+
+    `severed` は「価が、切り落とされた結合で満たされている原子」の
+    index → 相手の名前。鎖ごとに分子を切り出すと**鎖をまたぐ共有結合が失われる**
+    ので、残った側の原子は結合相手を 1 つ失ったように見える。そのままでは
+    上の規則が「プロトンが無い酸」と読んで電荷を付けてしまう
+    （実測: インスリン A+B の鎖間ジスルフィド 4 本の SG が全部 −1 になり、
+    鎖内の A:CYS6–A:CYS11 だけが正しく無電荷だった）。
+
+    そういう原子は**電荷 0 のまま、暗黙の水素を禁じる**。水素を足せば
+    在りもしない供与体ができ、電荷を付ければ在りもしないチオラートになる。
+    価が足りないのは事実であり、それが「切った結合がそこにある」の表現である。
     """
     from rdkit import Chem
 
@@ -203,7 +214,18 @@ def fix_formal_charges(molecule: Any) -> dict[str, Any]:
         # 黙って間違えるより、間違えないで見えるようにする。
         "unperceived_residues": unperceived,
         "atoms": [],
+        # 鎖をまたぐ結合で切られた原子。**来歴に出す** — 価が足りない原子が
+        # 居ることは、読み手が知っておくべき構造の状態である。
+        "severed_bonds": [],
     }
+
+    severed_atoms = dict(severed or {})
+    for index, partner in sorted(severed_atoms.items()):
+        atom = molecule.GetAtomWithIdx(index)
+        atom.SetNoImplicit(True)
+        atom.SetNumExplicitHs(0)
+        blocked.add(index)
+        assigned["severed_bonds"].append({"atom": _label(atom), "partner": partner})
 
     for atom in molecule.GetAtoms():
         if atom.GetSymbol() not in ANIONIC_ELEMENTS:
@@ -230,7 +252,7 @@ def fix_formal_charges(molecule: Any) -> dict[str, Any]:
         assigned["anionic"] += 1
         assigned["atoms"].append(_label(atom))
 
-    if assigned["anionic"]:
+    if assigned["anionic"] or assigned["severed_bonds"]:
         Chem.SanitizeMol(molecule)
     return assigned
 
