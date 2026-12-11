@@ -39,7 +39,7 @@ scripts/in_docker.sh python scripts/check_layering.py           # import の向�
 
 **コマンド自身の終了コードを読む。** `pytest | tail` のようなパイプは最後の段の状態を報告し、
 失敗を隠す。また `scripts/lint.sh` が見るのは `src tests scripts` だが、CI はこれに加えて
-`spikes` と `docker` にも ruff を当てる。手元の lint が通っても `harness` が落ちることがある。
+`scripts/lint.sh` は CI と同じ範囲（`src tests scripts spikes docker`）を見る。片方を変えたらもう片方も揃えること。
 
 GPU のテストは GPU のある機だけで走らせる。CI では回さない:
 

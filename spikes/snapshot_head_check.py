@@ -42,8 +42,10 @@ def main() -> int:
     print(f"kind {spec.ligand.kind} / is_protein {spec.ligand.is_protein}")
     print(f"ligand_chains {spec.ligand_chains} / receptor {spec.receptor_chains}")
     print(f"net_charge {spec.ligand.net_charge} / smiles {spec.ligand.smiles}")
-    print(f"anchor_from {spec.provenance['anchor_from']} "
-          f"/ n_anchor {spec.provenance['n_anchor_atoms']}")
+    print(
+        f"anchor_from {spec.provenance['anchor_from']} "
+        f"/ n_anchor {spec.provenance['n_anchor_atoms']}"
+    )
     show("低分子", sm_dir)
 
     print("\n2 回目（再利用されるか）")

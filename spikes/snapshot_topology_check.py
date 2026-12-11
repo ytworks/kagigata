@@ -84,16 +84,15 @@ def main() -> int:
 
     print("1. 配位子を置く")
     posed = read_posed_ligand(place_ligand(OUT / "spike_ligand.sdf"))
-    print(f"  原子 {posed.record['n_atoms']}（重原子 {posed.record['n_heavy_atoms']}）"
-          f" / 電荷 {posed.record['net_charge']} / {posed.record['canonical_smiles']}")
+    print(
+        f"  原子 {posed.record['n_atoms']}（重原子 {posed.record['n_heavy_atoms']}）"
+        f" / 電荷 {posed.record['net_charge']} / {posed.record['canonical_smiles']}"
+    )
 
     print("2. 受容体に水素を付ける（build_system は呼ばない）")
     centroid = tuple(float(v) for v in posed.heavy_coordinates.mean(axis=0))
-    topology, positions, prep_info = prepare_protein(
-        RECEPTOR, config, site_points=(centroid,)
-    )
-    print(f"  調製後 {topology.getNumAtoms()} 原子 / 鎖 "
-          f"{[c.id for c in topology.chains()]}")
+    topology, positions, prep_info = prepare_protein(RECEPTOR, config, site_points=(centroid,))
+    print(f"  調製後 {topology.getNumAtoms()} 原子 / 鎖 {[c.id for c in topology.chains()]}")
 
     print("3. 入力 PDB との原子対応（配位子を足す前）")
     frame = build_input_frame(topology, RECEPTOR)
@@ -112,13 +111,17 @@ def main() -> int:
     write_frame_pdb(frame_pdb, combined_topology, combined_positions)
     text = frame_pdb.read_text(encoding="utf-8")
     ligand_lines = [
-        line for line in text.splitlines()
+        line
+        for line in text.splitlines()
         if line.startswith(("ATOM", "HETATM")) and line[17:20].strip() == LIGAND_RESNAME
     ]
-    written_chains = sorted({line[21] for line in text.splitlines()
-                             if line.startswith(("ATOM", "HETATM"))})
-    print(f"  {frame_pdb.stat().st_size} バイト / 鎖欄 {written_chains} / "
-          f"{LIGAND_RESNAME} の行 {len(ligand_lines)}")
+    written_chains = sorted(
+        {line[21] for line in text.splitlines() if line.startswith(("ATOM", "HETATM"))}
+    )
+    print(
+        f"  {frame_pdb.stat().st_size} バイト / 鎖欄 {written_chains} / "
+        f"{LIGAND_RESNAME} の行 {len(ligand_lines)}"
+    )
     print(f"  CONECT 行 {sum(1 for line in text.splitlines() if line.startswith('CONECT'))}")
 
     print("6. 解析がその PDB を読み戻せるか（ここが本題）")
@@ -132,8 +135,10 @@ def main() -> int:
     else:
         template = by_chain[LIGAND_CHAIN_ID]
         n_template = len(template.parent_indices)
-        print(f"  鎖 {LIGAND_CHAIN_ID} のテンプレート原子数 {n_template} / "
-              f"SDF の原子数 {posed.molecule.GetNumAtoms()}")
+        print(
+            f"  鎖 {LIGAND_CHAIN_ID} のテンプレート原子数 {n_template} / "
+            f"SDF の原子数 {posed.molecule.GetNumAtoms()}"
+        )
         if n_template != posed.molecule.GetNumAtoms():
             print("  ✗ 原子数が合わない（analyze._with_known_chemistry が落ちる）")
             ok = False

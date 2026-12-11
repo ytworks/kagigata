@@ -83,8 +83,10 @@ def main() -> int:
         residue = list(md_top.residues)[complex_index]
         a, c = float(alone_sasa[alone_index]), float(complex_sasa[complex_index])
         if a - c > 0.001:
-            print(f"  {residue.name}{residue.resSeq:<4d} 単独 {a:.4f} 複合体 {c:.4f} "
-                  f"Δ {a - c:.4f} nm^2 = {(a - c) * 100:.2f} A^2")
+            print(
+                f"  {residue.name}{residue.resSeq:<4d} 単独 {a:.4f} 複合体 {c:.4f} "
+                f"Δ {a - c:.4f} nm^2 = {(a - c) * 100:.2f} A^2"
+            )
 
     covered = {k: v for k, v in buried.items() if v > 0.001}
     print(f"\n覆われた残基 {len(covered)} / 全 {len(buried)}")

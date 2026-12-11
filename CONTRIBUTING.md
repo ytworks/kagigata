@@ -39,9 +39,8 @@ scripts/in_docker.sh python scripts/check_layering.py           # import directi
 ```
 
 **Read each command's own exit code.** A pipe such as `pytest | tail` reports the status of the
-last stage and hides the failure. Note also that `scripts/lint.sh` checks `src tests scripts`
-while CI additionally runs ruff over `spikes` and `docker`, so a clean local lint can still fail
-the `harness` job.
+last stage and hides the failure. `scripts/lint.sh` now covers the same files as CI
+(`src tests scripts spikes docker`); if you change one, change the other.
 
 GPU tests run only where there are GPUs, and never in CI:
 
