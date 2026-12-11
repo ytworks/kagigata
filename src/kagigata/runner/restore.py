@@ -163,7 +163,7 @@ def _input_conformer_for(pose: PoseSpec) -> Any:
     ポーズ品質管理の基準に使う。`anchor_positions.npy` は重原子＋極性水素
     （PDBQT 由来）なので原子数が系と合わないことがある。系と同じ順序・
     同じ原子数を持つのは `ligand.sdf` の配座である
-    （`stages/prep_smallmol.py` が `_add_ligand` と同じ分子から書いている）。
+    （頭部が `prep/ligand_topology.add_ligand` と同じ分子から書いている）。
     """
     if pose.ligand.is_protein:
         return None  # PPI はリガンド鎖が入力 PDB にあるので参照座標から取れる
