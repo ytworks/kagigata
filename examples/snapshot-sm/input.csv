@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_SDF,NOTES
+ben1,tests/data/receptor.pdb,tests/data/ligand_posed.sdf,クランビン表面 + ベンザミジンの実ドッキングポーズを MD なしで解析する。**ポケットではないので科学的な意味は無い** — 仕組みの確認用（examples/smallmol と同じ系で、同じ受容体・同じ配位子の MD 経路の結果と並べられる）

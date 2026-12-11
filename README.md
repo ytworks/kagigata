@@ -34,6 +34,14 @@ interactions it sees.
 (`ID,PDB,LIGAND_CHAINS`). There is one pose, so the pipeline starts at MD. Everything from MD
 onward is shared with the small-molecule path.
 
+**Snapshot (no MD).** A CSV gives a complex and no simulation is run: kagigata analyses the one
+structure you hand it (`ID,PDB,LIGAND_CHAINS` for a complex, or `ID,PDB,LIGAND_SDF` for a receptor
+plus an already-posed ligand). It adds hydrogens, moves no heavy atom, and reads the single frame
+with the same tail. **No GPU, seconds per row.** What it cannot do is the point: occupancy,
+confidence intervals, lifetimes, reproducibility, tiers and `score` are all **blank, and blank
+means "not measured", not zero**. Importance comes from a separate geometric score with its own
+version constant, and the output CSV carries a different claims paragraph in its header.
+
 ## Running one
 
 **One CSV row is one ligand.** That is the usual case; extra rows are for batches.

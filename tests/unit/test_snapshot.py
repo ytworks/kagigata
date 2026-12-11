@@ -337,3 +337,99 @@ def test_a_dry_run_reports_no_md_and_writes_only_the_plan(
     assert "plan.json" in written
     assert "manifest.json" not in written
     assert "rows" not in written
+
+
+# --------------------------------------------------------------------------
+# 低分子の形（配置済みの SDF）
+#
+# フィクスチャは `runs/ff-verify` の**本物の Vina ポーズ**で、入力 PDB と同じ
+# 座標系にある（`tests/data/FIXTURES.md`）。合成した配置より確かなのは、原子の
+# 順序・水素・結合次数・形式電荷が本番経路が書いたものそのままだから。
+# --------------------------------------------------------------------------
+RECEPTOR = DATA / "receptor.pdb"
+POSED_LIGAND = DATA / "ligand_posed.sdf"
+
+
+@pytest.fixture(scope="module")
+def finished_smallmol(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    pytest.importorskip("prolif")
+    work = tmp_path_factory.mktemp("snapshot_sm")
+    csv_path = work / "in.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["ID", "PDB", "LIGAND_SDF"])
+        writer.writeheader()
+        writer.writerow({"ID": "ben1", "PDB": str(RECEPTOR), "LIGAND_SDF": str(POSED_LIGAND)})
+    out = work / "run"
+    code = main(["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)])
+    assert code == ExitCode.OK, f"終了コード {code}"
+    return {"run_dir": out, "exports": out / "rows" / "ben1" / "exports"}
+
+
+def test_the_smallmol_form_writes_the_2d_diagram(finished_smallmol: dict[str, Any]) -> None:
+    """**低分子だけが 2D 図を持つ**（LigNetwork はリガンド分子を要求する）。"""
+    exports: Path = finished_smallmol["exports"]
+    for name in (*PPI_ARTIFACTS, "lignetwork.pose_0.html"):
+        assert (exports / name).exists(), name
+        assert (exports / name).stat().st_size > 0, name
+
+
+def test_the_2d_diagram_does_not_call_the_width_an_occupancy(
+    finished_smallmol: dict[str, Any],
+) -> None:
+    """**太さは一定である**（占有率を測っていない）。図だけ受け取った人に言う。"""
+    text = (finished_smallmol["exports"] / "lignetwork.pose_0.html").read_text(encoding="utf-8")
+    assert "MD を流していない 1 構造の図です" in text
+    assert "辺の太さは推定値です" not in text, "推定ではない（1 フレームを測っている）"
+
+
+def test_the_smallmol_form_keeps_the_ligand_chemistry(
+    finished_smallmol: dict[str, Any],
+) -> None:
+    """**SDF が結合次数と形式電荷を決める。** PDB 経由だと芳香環が失われる。"""
+    saved = finished_smallmol["run_dir"] / "rows" / "ben1" / "md" / "pose_0" / "system"
+    assert (saved / "ligand.sdf").exists(), "解析が読む化学を残していない"
+    assert (saved / "anchor_positions.npy").exists(), "配位子が入力 PDB に無いので要る"
+
+    pose = json.loads((saved.parent / "pose.json").read_text(encoding="utf-8"))
+    assert pose["ligand"]["kind"] == "small_molecule"
+    assert pose["provenance"]["anchor_from"] == "input_sdf"
+
+
+def test_the_geometric_score_orders_the_rows(finished_smallmol: dict[str, Any]) -> None:
+    """**順位が出ること。** 空だとクエリの上位 K が CSV の順序に静かに変わる。"""
+    rows = read_rows(finished_smallmol["exports"] / "pharmacophores.csv")
+    primaries = [row for row in rows if not row["candidate_of"]]
+    assert primaries
+
+    ranks = sorted(int(row["snapshot_rank"]) for row in primaries)
+    assert ranks == sorted(set(ranks)), "順位が重複している"
+    assert min(ranks) == 1
+
+    scored = [row for row in primaries if row["snapshot_score"]]
+    assert scored, "幾何スコアが 1 行も出ていない"
+    for row in scored:
+        assert 0.0 <= float(row["snapshot_score"]) <= 1.0
+        assert row["Q_geom"] or row["Q_strict"] or row["Q_burial"], "素の値が無い"
+
+
+def test_the_burial_is_the_absolute_area(finished_smallmol: dict[str, Any]) -> None:
+    """**覆った面積が行ごとに変わること。** 相対値は順位を反転させる。"""
+    rows = read_rows(finished_smallmol["exports"] / "pharmacophores.csv")
+    areas = {row["contact_buried_a2"] for row in rows if row["contact_buried_a2"]}
+    assert len(areas) > 1, "全行で同じ値なら順位付けに効かない"
+
+
+def test_the_header_names_the_score_version(finished_smallmol: dict[str, Any]) -> None:
+    """**`ranking_version` を出さない**（`score` が空のファイルで版を名乗らない）。"""
+    header = [
+        line
+        for line in (finished_smallmol["exports"] / "pharmacophores.csv")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.startswith("#")
+    ]
+    version_line = next(line for line in header if "analysis_version" in line)
+
+    assert "snapshot_score_version=" in version_line
+    assert "mode=snapshot" in version_line
+    assert "ranking_version" not in version_line
