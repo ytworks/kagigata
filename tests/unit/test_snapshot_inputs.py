@@ -95,6 +95,95 @@ def test_hydrogens_can_be_left_alone(tmp_path: Path) -> None:
     assert not any(atom.GetAtomicNum() == 1 for atom in posed.molecule.GetAtoms())
 
 
+def _write_partially_hydrogenated_sdf(path: Path) -> Path:
+    """環の水素だけを明示し、アミジンの N–H を暗黙のままにした SDF。
+
+    描画ソフトから出てくる現実の形である。**窒素の水素だけが原子として
+    存在しない**ので、供与体を見る相互作用がそこだけ落ちる。
+    """
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    full = Chem.AddHs(Chem.MolFromSmiles("NC(=[NH2+])c1ccccc1"))
+    assert AllChem.EmbedMolecule(full, randomSeed=20261207) == 0
+    partial = Chem.RWMol(full)
+    drop = [
+        atom.GetIdx()
+        for atom in full.GetAtoms()
+        if atom.GetAtomicNum() == 1 and atom.GetNeighbors()[0].GetAtomicNum() == 7
+    ]
+    assert drop, "窒素に付いた水素が無い"
+    for index in sorted(drop, reverse=True):
+        partial.RemoveAtom(index)
+    # **窒素の valence を固定しない。** `RemoveAtom` だけだと `AddHs` が立てた
+    # `NoImplicit` が残り、SDWriter が valence 欄を書いて「水素は 0 本」と
+    # 言い切る分子になる。本物の SDF にその概念は無いので、描画ソフトが出すのは
+    # こちらの形である（実測: 固定すると暗黙 2、外すと暗黙 4）。
+    for atom in partial.GetAtoms():
+        if atom.GetAtomicNum() == 7:
+            atom.SetNoImplicit(False)
+            atom.SetNumExplicitHs(0)
+    molecule = partial.GetMol()
+    Chem.SanitizeMol(molecule)
+
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+    return path
+
+
+def test_partially_explicit_hydrogens_are_completed(tmp_path: Path) -> None:
+    """**水素が 1 つでもあれば足さない、では駄目。**
+
+    環の水素だけが明示で供与体の N–H が暗黙の SDF では、窒素の水素が原子として
+    存在しないまま下流に行く。ProLIF は原子としての水素を見るので、**その
+    H 結合は原理的に検出されない**（実測で Pro36 との 2.80 Å が消えた）。
+
+    判定は「暗黙の水素が残っているか」でなければならない。
+    """
+    from rdkit import Chem
+
+    sdf = _write_partially_hydrogenated_sdf(tmp_path / "partial.sdf")
+    before = Chem.SDMolSupplier(str(sdf), removeHs=False, sanitize=True)[0]
+    assert before is not None
+    n_before = before.GetNumAtoms()
+    kept = np.array(before.GetConformer().GetPositions(), dtype=float)
+    assert any(atom.GetAtomicNum() == 1 for atom in before.GetAtoms()), (
+        "このフィクスチャは水素を部分的に持っていなければ意味が無い"
+    )
+
+    posed = read_posed_ligand(sdf)
+
+    donors = [
+        atom
+        for atom in posed.molecule.GetAtoms()
+        if atom.GetAtomicNum() == 7 and any(n.GetAtomicNum() == 1 for n in atom.GetNeighbors())
+    ]
+    assert len(donors) == 2, "アミジンの両方の窒素に水素が付いていること"
+    assert posed.record["hydrogens_were_partial"] is True
+    assert posed.record["n_hydrogens_added"] == 4
+    assert posed.record["n_hydrogens_in_file"] == 5
+    # 形式電荷は SDF のものが生きていること（足した水素が電荷を変えない）。
+    assert posed.record["net_charge"] == 1
+
+    # **SDF にあった座標はそのまま。** 足したのは足りない分だけである。
+    after = np.array(posed.molecule.GetConformer().GetPositions(), dtype=float)
+    assert np.allclose(after[:n_before], kept, atol=0.0)
+
+
+def test_fully_explicit_hydrogens_are_not_reported_as_partial(tmp_path: Path) -> None:
+    """全部明示されていれば「部分的だった」とは言わない（上の裏返し）。"""
+    sdf = _write_sdf(tmp_path / "lig.sdf", "NC(=[NH2+])c1ccccc1", with_hydrogens=True)
+
+    posed = read_posed_ligand(sdf)
+
+    assert posed.record["hydrogens_were_partial"] is False
+    assert posed.record["n_hydrogens_added"] == 0
+    assert posed.record["n_hydrogens_in_file"] == 9
+
+
 # --------------------------------------------------------------------------
 # 拒否
 # --------------------------------------------------------------------------
@@ -129,8 +218,44 @@ def test_two_molecules_are_refused_not_silently_truncated(tmp_path: Path) -> Non
     with pytest.raises(LigandFileError) as caught:
         read_posed_ligand(path)
 
-    assert "2 個" in caught.value.message
+    assert "2 件" in caught.value.message
     assert caught.value.code == ErrorCode.INVALID_LIGAND_SDF
+
+
+def test_a_second_record_that_fails_to_parse_is_refused(tmp_path: Path) -> None:
+    """**読めた数ではなくレコードの数を見る。**
+
+    末尾のレコードが sanitize で落ちると、読めた分子は 1 個になる。「1 個より
+    多いか」だけを見ていると**先頭を黙って採る**ことになり、2 つ目のポーズが
+    在ったことが成果物のどこにも残らない。
+
+    実測で、5 価の炭素を足した SDF は `len(supplier)=2` / 読めたのは 1 件になる。
+    """
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    good = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+    assert AllChem.EmbedMolecule(good, randomSeed=20261207) == 0
+    bad = (
+        "bad\n     manual\n\n"
+        "  6  5  0  0  0  0  0  0  0  0999 V2000\n"
+        + "".join(
+            f"    0.0000    0.0000    {index:.4f} {symbol}   0  0\n"
+            for index, symbol in enumerate(["C", "H", "H", "H", "H", "H"])
+        )
+        + "".join(f"  1  {index}  1  0\n" for index in range(2, 7))
+        + "M  END\n"
+    )
+    path = tmp_path / "good_then_bad.sdf"
+    path.write_text(Chem.MolToMolBlock(good) + "$$$$\n" + bad + "$$$$\n", encoding="utf-8")
+
+    with pytest.raises(LigandFileError) as caught:
+        read_posed_ligand(path)
+
+    assert caught.value.code == ErrorCode.INVALID_LIGAND_SDF
+    # **両方の数を名乗ること。** 「2 件あって 1 件だけ読めた」が診断の中身である。
+    assert "2 件" in caught.value.message
+    assert "1 件" in caught.value.message
 
 
 def test_an_empty_sdf_is_refused(tmp_path: Path) -> None:

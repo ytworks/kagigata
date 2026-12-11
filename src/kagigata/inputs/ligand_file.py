@@ -15,10 +15,19 @@
 
 ## 水素は足すが、プロトン化状態は直さない
 
-明示的な水素が無ければ `AddHs(addCoords=True)` で足す。**位置は結合の幾何から
-理想化したもの**で、測ったものではない。そして**プロトン化状態は SDF の形式電荷が
-決める** — 受容体は `prep.ph` で PDBFixer が決めるのに対し、配位子はこのファイルが
-決めるという非対称があるので、記録に残して利用者に見せる。
+**暗黙の水素が残っていれば** `AddHs(addCoords=True)` で足す。「水素が 1 つでも
+あるなら足さない」ではない — 環の水素だけを明示して供与体の N–H を暗黙のまま
+残す SDF は現実にあり、そのとき**供与体の水素だけが原子として存在しない**まま
+下流に行って H 結合が検出されなくなる。
+
+足した**位置は結合の幾何から理想化したもの**で、測ったものではない。だから
+記録は数で持つ（`n_hydrogens_in_file` / `n_hydrogens_added` /
+`hydrogens_were_partial`）。真偽値 1 つだと「ファイルに水素が在った」と
+「全ての水素が在った」が同じに見える。
+
+そして**プロトン化状態は SDF の形式電荷が決める** — 受容体は `prep.ph` で
+PDBFixer が決めるのに対し、配位子はこのファイルが決めるという非対称があるので、
+記録に残して利用者に見せる。
 """
 
 from __future__ import annotations
@@ -51,6 +60,15 @@ class PosedLigand:
     molecule: Any
     heavy_coordinates: np.ndarray
     record: dict[str, Any]
+
+
+def _implicit_hydrogens(molecule: Any) -> int:
+    """原子として存在しない水素の数（暗黙 ＋ 明示個数プロパティ）。
+
+    `includeNeighbors=False` が要点で、**既に原子として在る水素は数えない**。
+    これが 0 なら足すものは無い。
+    """
+    return sum(atom.GetTotalNumHs(includeNeighbors=False) for atom in molecule.GetAtoms())
 
 
 def _coordinates(molecule: Any) -> np.ndarray:
@@ -89,16 +107,24 @@ def read_posed_ligand(path: str | Path, *, add_hydrogens: bool = True) -> PosedL
             "パスとファイルの中身を確かめること",
         ) from error
 
+    # **読めた数ではなくレコードの数を見る。** 読めた数だけを見ていると、
+    # 末尾に sanitize で落ちるレコードがある SDF（実測で 5 価の炭素を足すと
+    # `len(supplier)=2` / 読めたのは 1 件）が `len(molecules) > 1` を通り抜け、
+    # **先頭を黙って採る**ことになる。家の規則は「黙って解決せず拒否」である。
+    #
+    # 限界を正直に: RDKit は `$$$$` と counts 行を持つものをレコードと数えるので、
+    # 途中で切れたファイルや molblock ですらない文字列は**数に現れない**
+    # （実測で `len(supplier)=1`）。そこはこの検査では捕まらない。
+    if n_entries > 1:
+        raise LigandFileError(
+            f"{resolved} に {n_entries} 件のレコードがある（RDKit が読めたのは {len(molecules)} 件）",
+            "1 レコードだけを含む SDF に分けること。複数のポーズを 1 ファイルに入れると、"
+            "どのポーズを解析したのかが成果物から分からない",
+        )
     if not molecules:
         raise LigandFileError(
-            f"{resolved} から分子を 1 つも読めない（エントリ {n_entries} 件）",
+            f"{resolved} から分子を 1 つも読めない（レコード {n_entries} 件）",
             "RDKit が読める SDF か確かめること。sanitize に失敗する価数や芳香環はここで落ちる",
-        )
-    if len(molecules) > 1:
-        raise LigandFileError(
-            f"{resolved} に分子が {len(molecules)} 個ある",
-            "1 分子だけを含む SDF に分けること。複数のポーズを 1 ファイルに入れると、"
-            "どのポーズを解析したのかが成果物から分からない",
         )
 
     molecule = molecules[0]
@@ -120,11 +146,25 @@ def read_posed_ligand(path: str | Path, *, add_hydrogens: bool = True) -> PosedL
             "SDF の座標欄を確かめること（NaN や inf は位置を表さない）",
         )
 
-    hydrogens_added = False
-    if add_hydrogens and not any(atom.GetAtomicNum() == 1 for atom in molecule.GetAtoms()):
+    # **「水素が 1 つでもあるか」ではなく「暗黙の水素が残っているか」を見る。**
+    #
+    # 部分的に明示された SDF は現実にある（描画ソフトが環の水素だけを書き、
+    # アミジンやヒドロキシルの N–H / O–H を暗黙のまま残す）。「1 つでもあれば
+    # 足さない」という条件だと、**供与体の水素だけが原子として存在しないまま
+    # 下流に行く**。ProLIF は原子としての水素を見るので、その H 結合は
+    # 原理的に検出されない（実測で Pro36 との 2.80 Å の H 結合が消えた）。
+    #
+    # `AddHs(addCoords=True)` は既存の原子を動かさない（実測で最大移動 0 Å）。
+    # 足りない分だけを足すので、明示された水素の座標は SDF のものが残る。
+    n_hydrogens_in_file = sum(1 for atom in molecule.GetAtoms() if atom.GetAtomicNum() == 1)
+    implicit_before = _implicit_hydrogens(molecule)
+    n_hydrogens_added = 0
+    if add_hydrogens and implicit_before > 0:
         molecule = Chem.AddHs(molecule, addCoords=True)
-        hydrogens_added = True
         coordinates = _coordinates(molecule)
+        n_hydrogens_added = (
+            sum(1 for atom in molecule.GetAtoms() if atom.GetAtomicNum() == 1) - n_hydrogens_in_file
+        )
 
     heavy = np.array(
         [coordinates[atom.GetIdx()] for atom in molecule.GetAtoms() if atom.GetAtomicNum() != 1],
@@ -144,7 +184,14 @@ def read_posed_ligand(path: str | Path, *, add_hydrogens: bool = True) -> PosedL
         # **水素を足したかを記録する。** 足した位置は結合の幾何から理想化したもので、
         # 測ったものではない。そしてプロトン化状態は SDF の形式電荷が決めている
         # （受容体は prep.ph で決まるので、ここに非対称がある）。
-        "hydrogens_added": hydrogens_added,
+        #
+        # 数で持つのは、**部分的に明示された SDF を区別できるようにする**ため。
+        # 真偽値 1 つだと「ファイルに水素が在った」と「全ての水素が在った」が
+        # 同じに見え、理想化した供与体の水素が測った座標のふりをする。
+        "n_hydrogens_in_file": n_hydrogens_in_file,
+        "n_hydrogens_added": int(n_hydrogens_added),
+        "hydrogens_added": n_hydrogens_added > 0,
+        "hydrogens_were_partial": n_hydrogens_in_file > 0 and n_hydrogens_added > 0,
         "net_charge": int(Chem.GetFormalCharge(molecule)),
         "formula": rdMolDescriptors.CalcMolFormula(molecule),
         "canonical_smiles": Chem.MolToSmiles(Chem.RemoveHs(molecule)),
