@@ -258,14 +258,28 @@ _INPUT_COLUMN_NOTES: Final[dict[str, str]] = {
     "LIGAND_CHAINS": "**リガンドとして見る**鎖（例 B、複数なら B,C）",
     "RECEPTOR_CHAINS": "受容体側の鎖。省略すると LIGAND_CHAINS 以外の全ポリマー鎖",
     "LIGAND_RESID_RANGE": "リガンド側をペプチド断片に限る場合の残基範囲（例 19-26）",
+    "LIGAND_SDF": (
+        "既に配置された配位子の SDF。**入力 PDB と同じ座標系**で、分子は 1 つ、"
+        "3D 配座を持つこと。結合次数と形式電荷はこのファイルが決める"
+        "（PDB はどちらも持たない）。snapshot モードでのみ使い、"
+        "LIGAND_CHAINS とは**どちらか一方だけ**を書く"
+    ),
 }
 
 
 def _input_schema(mode: str) -> dict[str, Any]:
-    """入力 CSV の列。`io.schema` と同じ方針で、定義から生成する。"""
-    from .inputs.rows import COLUMNS_BY_MODE
+    """入力 CSV の列。`io.schema` と同じ方針で、定義から生成する。
+
+    **「ちょうど 1 つ」と「拒否する列」も定義から出す。** 表を手で書き写すと、
+    コードが拒否する列を自己記述が任意列として案内する状態になり得る。
+    """
+    from .inputs.rows import COLUMNS_BY_MODE, EXACTLY_ONE_BY_MODE, REFUSED_BY_MODE
 
     required, optional = COLUMNS_BY_MODE[mode]
+    exactly_one = EXACTLY_ONE_BY_MODE.get(mode, ())
+    refused = REFUSED_BY_MODE.get(mode, {})
+    # **「ちょうど 1 つ」の列を任意列として二重に案内しない。**
+    optional_only = tuple(name for name in optional if name not in set(exactly_one))
 
     def describe(names: tuple[str, ...], is_required: bool) -> list[dict[str, Any]]:
         return [
@@ -277,7 +291,7 @@ def _input_schema(mode: str) -> dict[str, Any]:
             for name in names
         ]
 
-    return {
+    payload: dict[str, Any] = {
         "title": f"kagigata input CSV ({mode})",
         "mode": mode,
         "note": (
@@ -286,9 +300,23 @@ def _input_schema(mode: str) -> dict[str, Any]:
             "2つのプロダクト間で無変換に行き来させられる"
         ),
         "required_columns": list(required),
-        "optional_columns": list(optional),
-        "columns": describe(required, True) + describe(optional, False),
+        "optional_columns": list(optional_only),
+        "columns": describe(required, True)
+        + describe(exactly_one, True)
+        + describe(optional_only, False),
     }
+    if exactly_one:
+        payload["exactly_one_of"] = list(exactly_one)
+        payload["exactly_one_note"] = (
+            "この組のうち**ちょうど 1 つ**を書く。どちらを書いたかが行の形を決める。"
+            "両方ある・どちらも無いは拒否する（黙ってどちらかを選ばない）"
+        )
+    if refused:
+        payload["refused_columns"] = [
+            {"name": name, "reason": reason, "hint": hint}
+            for name, (reason, hint) in sorted(refused.items())
+        ]
+    return payload
 
 
 #: 名前 → スキーマを作る関数。`available()` はこれの鍵を返す。
@@ -300,6 +328,7 @@ _BUILDERS: dict[str, Callable[[click.Group | None], dict[str, Any]]] = {
     "doctor": lambda _root: _doctor_schema(),
     "input-smallmol": lambda _root: _input_schema("small-molecule"),
     "input-ppi": lambda _root: _input_schema("ppi"),
+    "input-snapshot": lambda _root: _input_schema("snapshot"),
     "output-csv": _output_csv_schema,
 }
 

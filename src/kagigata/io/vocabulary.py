@@ -62,5 +62,10 @@ INTERACTION_TYPES: Final[tuple[str, ...]] = (
     "MetalAcceptor",
 )
 
-#: 入力のモード。1つのスキーマで両モードを賄い、PPI 専用列は低分子では空にする。
-SOURCE_MODES: Final[tuple[str, ...]] = ("small-molecule", "ppi")
+#: 入力のモード。1つのスキーマで全モードを賄い、PPI 専用列は低分子では空にする。
+#:
+#: **`snapshot` は MD を流していない。** 他の 2 つとは「どれだけ軌道を積んだか」の
+#: 違いではなく、**時間の情報が 1 つも無い**という違いである。したがって占有率・
+#: 信頼区間・寿命・再現性・ティア・`score` の列は空になり、何を主張できるかは
+#: 出力 CSV のヘッダに入る但し書きが別の本文を名乗る。
+SOURCE_MODES: Final[tuple[str, ...]] = ("small-molecule", "ppi", "snapshot")

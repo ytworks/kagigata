@@ -17,7 +17,7 @@ from typing import Any, Final
 
 from ..config.schema import Config
 from ..errors import UsageError
-from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow
+from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow, SnapshotRow
 from ..seeds import seed_for
 
 #: **実測値**。RTX PRO 6000 Blackwell 1枚、TIP3P 水箱、PME 1.0 nm、HBonds 拘束、
@@ -131,6 +131,11 @@ PER_RUN_OVERHEAD_GB = 0.005
 
 #: 平衡化の長さ（ns 相当）。プロダクションに比べて小さいが無視はしない。
 EQUILIBRATION_NS = 1.1
+
+#: スナップショット 1 行が書く成果物の見積り（GB）。CSV・PyMOL・3D ビューア・
+#: 2D 図・kagiana クエリ・`frames.parquet`・`provenance.json` の合計。
+#: 本番で出た 3D ビューアの実測が 114–460 KB、CSV が数百 KB なので余裕側に 2 MB。
+SNAPSHOT_EXPORTS_GB = 0.002
 
 
 def ns_per_day_for(n_atoms: int = DEFAULT_SYSTEM_ATOMS, backend: str = "cupotential") -> float:
@@ -337,13 +342,59 @@ def disk_gb_for(
     return total
 
 
+def _snapshot_disk_gb(rows: list[Any]) -> float:
+    """スナップショット 1 行あたりのディスク所要（GB）。
+
+    **軌道が無いので `disk_gb_for` では 0.0 になる。** この数字は
+    `check_disk` の拒否ゲートに効くので、**小さく出すほうが危ない**（受け付けた
+    バッチが書いている最中にディスクを使い切る）。書くのは調製後トポロジの PDB、
+    解析が読むフレーム PDB、座標の npy、それと成果物である。
+
+    PDB 1 行は約 80 バイト。原子数は入力の重原子から見積る
+    （`subset_atoms_for` が水素を含めた数に膨らませたもの）。
+    """
+    atoms = subset_atoms_for(rows, keep_lipids=False)
+    total = 0.0
+    for row in rows:
+        n_atoms = atoms.get(row.row_id, FALLBACK_SUBSET_ATOMS)
+        # PDB 2 枚（system/topology.pdb と rep_0/subset_topology.pdb）＋ 座標の npy。
+        structures = n_atoms * (2 * 80 + 24) / 1024**3
+        total += structures + SNAPSHOT_EXPORTS_GB
+    return total
+
+
 def build_plan(
-    rows: list[SmallMoleculeRow | PpiRow],
+    rows: list[SmallMoleculeRow | PpiRow | SnapshotRow],
     config: Config,
     mode: Mode,
     gpu_uuids: list[str] | None = None,
 ) -> RunPlan:
-    """行から MD ジョブの計画を作り、実時間とディスクを見積る。"""
+    """行から MD ジョブの計画を作り、実時間とディスクを見積る。
+
+    **スナップショットは MD ジョブを 1 つも作らない。** 時間 0・GPU 0 枚で、
+    見積るのはディスクだけである。
+    """
+    if mode == "snapshot":
+        plan = RunPlan(
+            mode=mode,
+            n_rows=len(rows),
+            jobs=[],
+            gpu_uuids=[],
+            slots=0,
+            disk_gb=_snapshot_disk_gb(rows),
+            hours=0.0,
+            waves=0,
+            backend="",
+            ns_per_day_per_gpu=0.0,
+            assumed_system_atoms=0,
+        )
+        plan.advice = [
+            "snapshot モードは MD を走らせない。投入した構造 1 つを 1 フレームとして"
+            "解析するので、GPU を使わず、占有率・寿命・再現性・信頼区間・ティアの列は"
+            "空になる（空は「測っていない」であって 0 ではない）"
+        ]
+        return plan
+
     jobs: list[MDJobPlan] = []
     for row in rows:
         n_poses = 1 if mode == "ppi" else (row.n_poses or config.docking.top_n)

@@ -28,7 +28,7 @@ from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, ExitCode, KagigataError
 from ..files import atomic_write_json, read_json
-from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow
+from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow, SnapshotRow
 from ..seeds import seed_for
 from ..specs import PoseSpec
 from .failure import PipelineError, _no_inputs_error
@@ -43,7 +43,7 @@ from .restore import (
 from .rundir import RunDir
 from .supervisor import JobState, MDJob, Supervisor
 
-Row = SmallMoleculeRow | PpiRow
+Row = SmallMoleculeRow | PpiRow | SnapshotRow
 
 
 #: ポーズの仕様を置くファイル名。`pose_<n>/` に入る。

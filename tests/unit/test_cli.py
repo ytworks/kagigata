@@ -321,6 +321,51 @@ def test_input_schema_matches_the_parser(capsys: pytest.CaptureFixture[str]) -> 
     assert schema["optional_columns"] == list(optional)
 
 
+def test_the_snapshot_schema_declares_the_exclusive_pair(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """**「ちょうど 1 つ」を自己記述が言うこと。**
+
+    スナップショットは `LIGAND_SDF`（低分子の形）と `LIGAND_CHAINS`（PPI の形）の
+    どちらか一方を要求する。これを任意列として案内すると、どちらも書かない CSV が
+    通ると読めてしまう。
+    """
+    from kagigata.inputs.rows import SNAPSHOT_EXACTLY_ONE
+
+    code, out, _ = run(capsys, "schema", "input-snapshot")
+    assert code == ExitCode.OK
+    schema = single_json(out)["schema"]
+
+    assert schema["exactly_one_of"] == list(SNAPSHOT_EXACTLY_ONE)
+    # **任意列として二重に案内しない。**
+    assert not set(SNAPSHOT_EXACTLY_ONE) & set(schema["optional_columns"])
+    # 説明が付いていること（列名だけでは何を書くか決まらない）。
+    described = {c["name"]: c["description"] for c in schema["columns"]}
+    for name in SNAPSHOT_EXACTLY_ONE:
+        assert described[name], name
+
+
+def test_the_snapshot_schema_names_the_columns_it_refuses(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """**拒否する列を自己記述が名指しすること。**
+
+    `MD_NS` を書いた人は MD が走ると思っている。黙って無視するのが最悪で、
+    自己記述が「任意列」として案内するのはその一歩手前である。
+    """
+    code, out, _ = run(capsys, "schema", "input-snapshot")
+    assert code == ExitCode.OK
+    schema = single_json(out)["schema"]
+
+    refused = {entry["name"]: entry for entry in schema["refused_columns"]}
+    assert {"MD_NS", "REPLICAS", "N_POSES", "CHAIN", "SMILES"} <= set(refused)
+    for entry in refused.values():
+        assert entry["reason"] and entry["hint"], entry
+    # 拒否する列が必須・任意のどちらにも現れないこと。
+    listed = set(schema["required_columns"]) | set(schema["optional_columns"])
+    assert not listed & set(refused)
+
+
 # --------------------------------------------------------------------------
 # run
 #
