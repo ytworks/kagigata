@@ -466,10 +466,25 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
             )
 
         if manifest.mode == SNAPSHOT_MODE:
-            # **軌道が無いのは正常である。** `trajectory_inputs` は完了した MD
-            # ジョブを探すので、スナップショットでは必ず空になり
-            # 「軌道が捨てられている」という嘘の診断が出る（実測）。
+            # **整形条件も検める**（レビュー指摘 [P1]）。
+            #
+            # ここは `resolved_config.yaml` を読んで解析をやり直す口なので、
+            # 設定と保存した構造が食い違っていたら、**成果物に書く来歴が
+            # 構造と合わなくなる**（pH 7.4 で作られた構造の provenance に
+            # 「pH 5.0」と書く）。参照構造の照合（上の (a)(b)）はファイルの
+            # 中身しか見ないので、整形条件の違いは素通りする。
+            #
+            # `run` 側は書く前に同じ門を通すようにしたが、設定ファイルは
+            # 人が手で直せるので、読む側でも検める。
+            from ..files import read_json
+            from ..prep.reference import check_snapshot_conditions_unchanged
             from .snapshot_run import SNAPSHOT_MD_SUMMARY, snapshot_inputs
+
+            for pose in poses:
+                meta_path = pose.system_dir / "system.json"
+                if not meta_path.is_file():
+                    continue
+                check_snapshot_conditions_unchanged(read_json(meta_path), config, row_id=row.row_id)
 
             inputs = snapshot_inputs(poses, row)
             summary: dict[str, Any] = {

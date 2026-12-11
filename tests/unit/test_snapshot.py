@@ -275,6 +275,121 @@ def test_md_flags_are_refused_and_nothing_is_written(
     assert sorted(path.name for path in out.iterdir()) == [], "拒否なのに書いている"
 
 
+def _run(tmp_path: Path, out: Path, *extra: str) -> int:
+    """この行をスナップショットとして流す。拒否と再開のテストで使う。
+
+    **`jsonio` の「1 プロセス 1 回」を毎回解除する。** 1 つのテストで CLI を
+    何度も走らせるのがここの眼目なので（1 回目 → 再開 → `--force-rerun`）、
+    解除しないと 2 回目が `unexpected` で落ちて、検めたい挙動に届かない。
+    conftest が用意している口をそのまま使う（本番経路は呼ばない）。
+    """
+    from kagigata import jsonio
+
+    jsonio.reset_for_tests()
+    csv_path = write_input(tmp_path / "in.csv", LIGAND_CHAINS="B", RECEPTOR_CHAINS="A")
+    return main(
+        ["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out), *extra]
+    )
+
+
+def test_a_refused_resume_leaves_the_directory_alone(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**拒否は何も書かずに終わる**（レビュー指摘 [P1]）。
+
+    設定を書いてから頭部が条件の違いに気付いていたので、`prep.ph` を変えて
+    再開すると `manifest_mismatch` で落ちるのに、**`resolved_config.yaml` と
+    manifest は新しい値に書き換わっていた**。そのあと `analyze --reanalyze` は
+    記録された新しい値を読んで成功し、古い pH で作られた構造の成果物に
+    新しい pH と書いた。**失敗した run が、嘘を言うディレクトリを残していた。**
+    """
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+
+    config_before = (out / "resolved_config.yaml").read_bytes()
+    manifest_before = (out / "manifest.json").read_bytes()
+    assert b"ph: 7.4" in config_before, "前提（既定の pH）が変わっている"
+
+    other = tmp_path / "ph.yaml"
+    other.write_text("prep:\n  ph: 5.0\n", encoding="utf-8")
+    code = _run(tmp_path, out, "--config", str(other))
+    captured = capsys.readouterr()
+
+    assert code != ExitCode.OK
+    error = json.loads(captured.err.strip().splitlines()[-1])
+    assert error["code"] == "manifest_mismatch"
+    assert error["details"] == {"setting": "prep.ph", "stored": 7.4, "requested": 5.0}
+
+    assert (out / "resolved_config.yaml").read_bytes() == config_before, (
+        "拒否なのに設定を書き換えている"
+    )
+    assert (out / "manifest.json").read_bytes() == manifest_before, (
+        "拒否なのに manifest を書き換えている"
+    )
+
+
+def test_reanalyze_refuses_a_config_that_does_not_match_the_structure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**読む側でも整形条件を検める**（レビュー指摘 [P1] の後半）。
+
+    `resolved_config.yaml` は人が手で直せる。参照構造の照合はファイルの中身
+    しか見ないので、整形条件の違いは素通りして、**成果物の来歴が構造と
+    合わなくなる**。
+    """
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+
+    # **修正前の拒否が残した状態をそのまま作る。** 設定だけを直すと manifest と
+    # 食い違い、別の既存の門（設定と manifest の整合）が先に当たるので、この
+    # 経路を検められない。レビューが踏んだのは**両方が新しい値になっていて、
+    # 構造だけが古い**状態である。
+    config = out / "resolved_config.yaml"
+    config.write_text(config.read_text(encoding="utf-8").replace("ph: 7.4", "ph: 5.0"), "utf-8")
+    manifest = out / "manifest.json"
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload["config"]["prep"]["ph"] = 5.0
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+
+    code = main(["analyze", "--reanalyze", "--output", str(out)])
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+
+    assert code != ExitCode.OK
+    assert error["code"] == "manifest_mismatch"
+    assert error["details"]["setting"] == "prep.ph"
+
+
+def test_force_rerun_rebuilds_the_structure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**作り直せと言われたら作り直す**（レビュー指摘 [P2]）。
+
+    `--force-rerun prep_snapshot` は既知のステージとして受け取られるのに、
+    その先で何にも使われていなかった — 構造は再利用され、`prep_snapshot_reuse`
+    が stderr に出た。作り直せと言った人は作り直されると思っている。
+    """
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+
+    system = next(out.glob("rows/*/md/pose_0/system/system.json"))
+    before = system.stat().st_mtime_ns
+
+    # 既定の再開では作り直さない（対照）。
+    assert _run(tmp_path, out) == ExitCode.OK
+    assert "prep_snapshot_reuse" in capsys.readouterr().err
+    assert system.stat().st_mtime_ns == before
+
+    assert _run(tmp_path, out, "--force-rerun", "prep_snapshot") == ExitCode.OK
+    stderr = capsys.readouterr().err
+
+    assert "prep_snapshot_reuse" not in stderr, "作り直せと言われたのに再利用している"
+    assert "prep_snapshot_done" in stderr
+    assert system.stat().st_mtime_ns != before, "構造が書き直されていない"
+
+
 def test_a_stage_that_does_not_exist_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

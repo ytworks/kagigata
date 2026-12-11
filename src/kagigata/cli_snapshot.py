@@ -25,6 +25,7 @@ from . import jsonio
 from .cli_support import Settings
 from .config.schema import Config
 from .errors import ErrorCode, ExitCode, UsageError
+from .files import read_json
 from .inputs.report import ValidationReport
 from .inputs.rows import SnapshotRow
 
@@ -100,6 +101,44 @@ def refuse_md_stages(force_rerun: str | None) -> None:
         )
 
 
+#: 構造を作り直すステージの名前（`--force-rerun` で指定される）。
+PREP_STAGE: Final = "prep_snapshot"
+
+
+def _forcing_prep(force_rerun: str | None) -> bool:
+    """`--force-rerun prep_snapshot` が来ているか。
+
+    レビュー指摘 [P2]: `refuse_md_stages` が既知のステージとして受け取るのに、
+    **その先で何にも使っていなかった** — 構造は再利用され、`prep_snapshot_reuse`
+    が stderr に出た。作り直せと言った人は作り直されると思っている。
+    """
+    if not force_rerun:
+        return False
+    return PREP_STAGE in {name.strip() for name in force_rerun.split(",")}
+
+
+def check_stored_conditions(rows: list[SnapshotRow], config: Config, directory: Any) -> None:
+    """保存済みの構造が、いまの設定で作られたものか確かめる。**何も書かない。**
+
+    頭部（`stages/snapshot`）が持つ門と**同じ関数**を使う。別に書くと、通る
+    条件と通らない条件が 2 か所で食い違う。ここは「書く前に落とす」ための
+    先出しであって、新しい判定ではない。
+    """
+    from .prep.reference import check_snapshot_conditions_unchanged
+    from .prep.store import META_JSON, SYSTEM_DIRNAME
+    from .stages.snapshot import pose_dir_of
+
+    for row in rows:
+        meta_path = pose_dir_of(directory.row_dir(row.row_id)) / SYSTEM_DIRNAME / META_JSON
+        if not meta_path.is_file():
+            continue  # まだ作っていない行。頭部が作る。
+        try:
+            stored = read_json(meta_path)
+        except (OSError, ValueError):
+            continue  # 読めない記録は頭部が名指しで落とす（ここでは判定しない）
+        check_snapshot_conditions_unchanged(stored, config, row_id=row.row_id)
+
+
 def snapshot_run(
     settings: Settings,
     config: Config,
@@ -156,14 +195,34 @@ def snapshot_run(
             return
 
         directory.prepare()
+
+        # **保存した構造を書く前に検める。** 拒否は何も書かずに終わる（家の方針）。
+        #
+        # レビュー指摘 [P1]: 設定を書いてから頭部が条件の違いに気付いていたので、
+        # `prep.ph` を 7.4 から 5.0 に変えて再開すると `manifest_mismatch` で
+        # 落ちるのに、**`resolved_config.yaml` と manifest は 5.0 に書き換わって
+        # いた**。そのあと `analyze --reanalyze` は記録された 5.0 を読んで成功し、
+        # pH 7.4 で作られた構造の成果物に「pH 5.0」と書いた。
+        # 失敗した run が、嘘を言うディレクトリを残していた。
+        reuse = resume and not _forcing_prep(params.get("force_rerun"))
+        if reuse:
+            check_stored_conditions(rows, config, directory)
+
         directory.write_resolved_config(config)
         atomic_write_json(directory.plan_path, plan.to_payload())
         write_manifest(directory, "snapshot", Path(input_path), config, plan)
 
-        payload, code = run_snapshot_pipeline(rows, config, directory, reuse=resume)
+        payload, code = run_snapshot_pipeline(rows, config, directory, reuse=reuse)
     jsonio.emit(jsonio.ok(payload), fmt=settings.fmt)
     if code != ExitCode.OK:
         raise SystemExit(code)
 
 
-__all__ = ["REFUSED_FLAGS", "refuse_md_flags", "refuse_md_stages", "snapshot_run"]
+__all__ = [
+    "PREP_STAGE",
+    "REFUSED_FLAGS",
+    "check_stored_conditions",
+    "refuse_md_flags",
+    "refuse_md_stages",
+    "snapshot_run",
+]
