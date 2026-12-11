@@ -142,6 +142,7 @@ def prepare_snapshot(
     frame = build_input_frame(topology, row.pdb_path, sha256=frame.input_pdb_sha256)
     frame.save(system_dir)
 
+    burial = receptor_burial_a2(topology, positions, ligand_indices)
     meta = _write_structure(
         system_dir,
         topology,
@@ -152,6 +153,7 @@ def prepare_snapshot(
         row=row,
         receptor_chains=receptor_chains,
         ligand_chains=ligand_chains,
+        burial=burial,
     )
     _write_frame(rep_dir, topology, positions, row_id=row.row_id)
     _verify_readable(rep_dir / FRAME_PDB, posed, receptor_chains, ligand_chains, row.row_id)
@@ -164,6 +166,68 @@ def prepare_snapshot(
         n_ligand_atoms=len(ligand_indices),
     )
     return _pose_for(row, receptor_chains, ligand_chains, system_dir, frame, posed, meta, anchor)
+
+
+def receptor_burial_a2(
+    topology: Any, positions: Any, ligand_indices: np.ndarray
+) -> dict[str, float]:
+    """リガンドが覆った受容体残基の面積（Å²）。鍵は `residue_key`。
+
+    **絶対面積で返す。** 相対値（その残基の露出のうち何割を覆ったか）は実測で
+    順位を反転させた — クランビン ＋ ベンザミジンで、元の露出が 6.4 Å² しかない
+    PHE13 が相対 1.0000 になり、**7 倍の 43.6 Å²** を覆われた ARG17 が 0.4265 に
+    なった。相対値が測っているのは**その残基の事前の埋没度**であって接触の
+    広がりではない。
+
+    受容体のみと複合体の Shrake–Rupley の差を取る。読めなければ空を返す
+    （スコアの項が 1 つ欠けるだけで、残りで再正規化される）。
+    """
+    try:
+        import mdtraj
+    except Exception:  # pragma: no cover - mdtraj はロックに入っている
+        return {}
+
+    from ..analysis.residue_metrics import residue_key
+    from ..frame.subset import _nanometres
+
+    ligand = {int(index) for index in ligand_indices}
+    try:
+        md_top = mdtraj.Topology.from_openmm(topology)
+        frame = mdtraj.Trajectory(_nanometres(positions)[None, :, :], md_top)
+        receptor = [atom.index for atom in md_top.atoms if atom.index not in ligand]
+        if not receptor or len(receptor) == md_top.n_atoms:
+            return {}
+        complex_sasa = mdtraj.shrake_rupley(frame, mode="residue")[0]
+        alone_sasa = mdtraj.shrake_rupley(frame.atom_slice(receptor), mode="residue")[0]
+    except Exception:  # pragma: no cover - 読めない構造は頭部が先に落ちる
+        return {}
+
+    residues = list(md_top.residues)
+    # **`ligand` は原子の番号である。** 残基のリストを原子番号で引くと範囲外になる
+    # （実測で `IndexError`）。原子から残基へ辿る。
+    ligand_residues = {md_top.atom(index).residue.index for index in ligand}
+    # **受容体残基は出現順で対応する**（`atom_slice` が並びを保つ）。
+    order = [
+        position
+        for position, residue in enumerate(residues)
+        if residue.index not in ligand_residues
+    ]
+    out: dict[str, float] = {}
+    for alone_index, complex_index in enumerate(order):
+        if alone_index >= len(alone_sasa) or complex_index >= len(complex_sasa):
+            continue
+        covered = float(alone_sasa[alone_index]) - float(complex_sasa[complex_index])
+        if covered <= 0.0:
+            continue
+        residue = residues[complex_index]
+        key = residue_key(
+            str(getattr(residue.chain, "chain_id", "") or "A").strip() or "A",
+            int(residue.resSeq),
+            str(getattr(residue, "insertionCode", "") or "").strip(),
+        )
+        # mdtraj は nm^2 を返す。出力の単位は Å^2。
+        out[key] = round(covered * 100.0, 4)
+    return out
 
 
 def _posed_ligand(row: SnapshotRow) -> PosedLigand | None:
@@ -222,6 +286,7 @@ def _write_structure(
     row: SnapshotRow,
     receptor_chains: tuple[str, ...],
     ligand_chains: tuple[str, ...],
+    burial: dict[str, float],
 ) -> dict[str, Any]:
     """構造と記録を置く。**`prep/store.save_built` は使えない。**
 
@@ -247,6 +312,10 @@ def _write_structure(
             # 頼らず、この記録だけから `PoseSpec` を組み直せるようにする。
             "receptor_chains": list(receptor_chains),
             "ligand_chains": list(ligand_chains),
+            # **リガンドが覆った受容体残基の面積（Å²）。** 幾何スコアの項に使う。
+            # ここで計算するのは、トポロジと座標とリガンドの原子番号が揃っている
+            # 唯一の場所だからである（解析は部分集合しか持たない）。
+            "receptor_burial_a2": burial,
             "n_frames": 1,
             "solvated": False,
             "minimised": False,
@@ -478,5 +547,6 @@ __all__ = [
     "SnapshotPrepError",
     "pose_dir_of",
     "prepare_snapshot",
+    "receptor_burial_a2",
     "run_id_of",
 ]

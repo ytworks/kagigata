@@ -22,6 +22,7 @@ from ..io.schema import (
     COORD_FRAME,
     RANKING_VERSION,
     SNAPSHOT_CLAIMS,
+    SNAPSHOT_SCORE_VERSION,
 )
 from ..io.vocabulary import SNAPSHOT_MODE
 from ..pharm.mapping import mapping_for
@@ -301,7 +302,11 @@ def _header_for(rows: list[dict[str, Any]], source_mode: str, version: str) -> t
         # 書くのは「この順位付けの版を当てた」と主張することになる。
         # `analysis_version` は残す — 検出と帰属のコードは実際に使っているし、
         # 再出力の経路が「この成果物の帰属を信用してよいか」の判定に読む。
-        return SNAPSHOT_CLAIMS, f"analysis_version={version} mode={SNAPSHOT_MODE}"
+        return (
+            SNAPSHOT_CLAIMS,
+            f"analysis_version={version} "
+            f"snapshot_score_version={SNAPSHOT_SCORE_VERSION} mode={SNAPSHOT_MODE}",
+        )
     if SNAPSHOT_MODE in modes:
         raise ValueError(
             "スナップショットと MD の行を同じ CSV に混ぜられない"

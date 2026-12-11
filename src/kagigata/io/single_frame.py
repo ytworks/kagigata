@@ -104,9 +104,18 @@ MEASURED: Final[frozenset[str]] = frozenset(
         # 文脈
         "reference_pdb",
         # **スナップショット専用の列。** 1 構造で測った値そのものなので
-        # `measured` である。差集合で `BLANK` に落ちると、検出の事実を運ぶ列が
-        # 自分で消えることになる（一度そうなった）。
+        # `measured` である。差集合で `BLANK` に落ちると、検出の事実や幾何スコアを
+        # 運ぶ列が自分で消えることになる（一度そうなった）。
         "snapshot_detected",
+        "snapshot_score",
+        "snapshot_score_profile",
+        "snapshot_rank",
+        "snapshot_rank_within_type",
+        "Q_geom",
+        "Q_strict",
+        "Q_burial",
+        "contact_buried_a2",
+        "n_pair_observations",
     }
 )
 

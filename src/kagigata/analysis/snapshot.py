@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Final
 
 from ..io.single_frame import BLANK
@@ -125,15 +126,122 @@ def strip_md_flags(flags: Any) -> str:
     return ";".join(kept)
 
 
-def finalise(rows: list[dict[str, Any]], ranked: list[Any]) -> None:
+def finalise(
+    rows: list[dict[str, Any]],
+    ranked: list[Any],
+    *,
+    config: Any = None,
+    burial_a2: dict[str, float] | None = None,
+) -> None:
     """ポーズ 1 つぶんの行を仕上げる。本線の絞り口。
 
-    順位と幾何スコアは別の版定数を持つので、ここには入れない（`docs/protocol.md`
-    の「スナップショットモードで主張できないこと」）。
+    順に 3 つやる。**順序が意味を持つ**:
+
+    1. 測っていない数値を落とす（`redact_row`）。検出の事実はその中で先に取り出す。
+    2. 幾何スコアの `Q_*` を入れる（`config` が渡されたときだけ）。
+    3. **選択順を振る。** これが無いと kagiana のクエリの上位 K が「CSV の先頭
+       K 行」に静かに変わる（`query_points._rank_of` が空を `10**9` に落とすため）。
+
+    `config` を渡さない呼び手（旧いテストなど）では 1 だけを行う。
     """
-    del ranked  # いまは行だけで足りる（スコアが入ると ranked から読む）
     for row in rows:
         redact_row(row)
+    if config is None:
+        return
+
+    # **行と `ranked` の対応は `rows_for` の入れ子をそのまま再現する。**
+    # あちらは `for item in ranked: for subsite in (subsites or [None])` で
+    # 行を出すので、同じ数だけ item を並べれば 1 対 1 になる。添字や鍵で
+    # 突き合わせようとすると、サブサイトが 2 つある接触でずれる。
+    paired: list[Any] = []
+    for item in ranked:
+        paired.extend([item] * max(1, len(getattr(item.cluster, "subsites", None) or [])))
+    for row, item in zip(rows, paired, strict=False):
+        if is_snapshot_row(row):
+            _apply_score(row, item, config, burial_a2 or {})
+    _assign_snapshot_ranks(rows)
+
+
+def _apply_score(row: dict[str, Any], item: Any, config: Any, burial_a2: dict[str, float]) -> None:
+    """1 行に `Q_*` と `snapshot_score` を入れる。"""
+    from .snapshot_score import burial_of, group_metrics, score_of
+
+    metrics: dict[str, Any] = {}
+    group = getattr(item, "group", None)
+    if group is not None:
+        metrics.update(group_metrics(group))
+    quality, area = burial_of(row, burial_a2, config.snapshot.burial_saturate_a2)
+    if quality is not None:
+        metrics["Q_burial"] = round(quality, 6)
+        metrics["contact_buried_a2"] = area
+
+    score = score_of(metrics, config)
+    for name, value in metrics.items():
+        if name in row:
+            row[name] = value
+    if "snapshot_score" in row:
+        row["snapshot_score"] = "" if score is None else score
+    if "snapshot_score_profile" in row:
+        row["snapshot_score_profile"] = config.snapshot.profile
+
+
+def _assign_snapshot_ranks(rows: list[dict[str, Any]]) -> None:
+    """選択順と種内順位。**候補の行は主の行から受け継ぐ。**
+
+    主の行だけを採番するのは MD 経路と同じ規則である（`analysis/rank.py`）。
+    候補が独立に並ぶと、1 つの部位が上位を占める。
+    """
+
+    def sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
+        score = row.get("snapshot_score")
+        value = float(score) if isinstance(score, int | float) else None
+        return (
+            value is None,
+            -(value or 0.0),
+            str(row.get("interaction_type") or ""),
+            int(float(row.get("protein_resseq") or 0)),
+            str(row.get("interaction_id") or ""),
+        )
+
+    snapshot_rows = [row for row in rows if is_snapshot_row(row)]
+    primaries = [row for row in snapshot_rows if not str(row.get("candidate_of") or "").strip()]
+    ordered = sorted(primaries, key=sort_key)
+
+    ranks: dict[str, int] = {}
+    within: dict[str, int] = {}
+    by_type: dict[str, int] = {}
+    # **採番の単位は「相互作用」で、行ではない。** `rows_for` はサブサイトごとに
+    # 行を出すので、同じ接触の 2 行は同じ順位を持つ（MD 経路と同じ規則）。
+    for row in ordered:
+        key = _primary_key_of(row)
+        if key in ranks:
+            row["snapshot_rank"] = ranks[key]
+            row["snapshot_rank_within_type"] = within[key]
+            continue
+        interaction = str(row.get("interaction_type") or "")
+        by_type[interaction] = by_type.get(interaction, 0) + 1
+        ranks[key] = len(ranks) + 1
+        within[key] = by_type[interaction]
+        row["snapshot_rank"] = ranks[key]
+        row["snapshot_rank_within_type"] = within[key]
+
+    for row in snapshot_rows:
+        parent = str(row.get("candidate_of") or "").strip()
+        if not parent:
+            continue
+        # **親の順位を受け継ぐ。** 親が引けないときは空のまま（推測しない）。
+        for source, name in ((ranks, "snapshot_rank"), (within, "snapshot_rank_within_type")):
+            value = source.get(parent)
+            if value is not None:
+                row[name] = value
+
+
+def _primary_key_of(row: dict[str, Any]) -> str:
+    """主の行の識別子。**サブサイトの接尾辞を落とす。**
+
+    `candidate_of` 列が指すのがこの形である（`exports/csv_out._candidate_of`）。
+    """
+    return re.sub(r"-s\d+$", "", str(row.get("interaction_id") or ""))
 
 
 __all__ = [

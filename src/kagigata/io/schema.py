@@ -28,7 +28,7 @@ from typing import Final
 
 from .claims import CLAIMS, SNAPSHOT_CLAIMS
 from .columns import CONTEXT, HONESTY, SNAPSHOT, Column, _c
-from .versions import ANALYSIS_VERSION, RANKING_VERSION
+from .versions import ANALYSIS_VERSION, RANKING_VERSION, SNAPSHOT_SCORE_VERSION
 from .vocabulary import (
     DIRECTION_KINDS,
     FRAME_VERDICTS,
@@ -515,6 +515,7 @@ __all__ = [
     "PHARMACOPHORE_TYPES",
     "RANKING_VERSION",
     "SNAPSHOT_CLAIMS",
+    "SNAPSHOT_SCORE_VERSION",
     "SOURCE_MODES",
     "TIERS",
     "Column",

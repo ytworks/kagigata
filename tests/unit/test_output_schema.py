@@ -160,6 +160,15 @@ FROZEN: tuple[str, ...] = (
     # （`io/single_frame.py` が各列の扱いを持つ）。末尾に足すことで
     # 既存の 110 列の位置が動かない。
     "snapshot_detected",
+    "snapshot_score",
+    "snapshot_score_profile",
+    "snapshot_rank",
+    "snapshot_rank_within_type",
+    "Q_geom",
+    "Q_strict",
+    "Q_burial",
+    "contact_buried_a2",
+    "n_pair_observations",
 )
 
 

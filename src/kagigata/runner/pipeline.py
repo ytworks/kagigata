@@ -279,6 +279,19 @@ def run_row(
     return result
 
 
+def _snapshot_burial(poses: list[PoseSpec], pose_index: int) -> dict[str, float]:
+    """頭部が測った「リガンドが覆った受容体残基の面積」を読む。無ければ空。"""
+    for pose in poses:
+        if pose.pose_index != pose_index:
+            continue
+        system = (pose.provenance or {}).get("system") or {}
+        snapshot = system.get("snapshot") or {}
+        found = snapshot.get("receptor_burial_a2")
+        if isinstance(found, dict):
+            return {str(key): float(value) for key, value in found.items()}
+    return {}
+
+
 def analyse_and_export(
     row: Row,
     poses: list[PoseSpec],
@@ -361,7 +374,14 @@ def analyse_and_export(
         # **測っていない数値を落とす。** スナップショットの行だけに効く
         # （`analysis/snapshot.py`）。`analyze` をモード無知のまま保つために、
         # 分岐はここに置いてある。
-        snapshot_finalise(pose_rows, analysis.ranked)
+        snapshot_finalise(
+            pose_rows,
+            analysis.ranked,
+            config=config,
+            # **覆った面積は頭部が測って `system.json` に残している**
+            # （トポロジと座標とリガンドの原子番号が揃っている唯一の場所）。
+            burial_a2=_snapshot_burial(poses, pose_index),
+        )
         rows_by_pose[pose_index] = pose_rows
         rows.extend(pose_rows)
         frame_records.extend(

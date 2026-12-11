@@ -162,8 +162,8 @@ def test_the_counts_are_frozen() -> None:
     選ぶかを決めなければならない。**既定が `blank`** なので、判断を忘れた列は
     未獲得の数値を漏らすのではなく消える（倒れる方向を固定してある）。
     """
-    assert (len(MEASURED), len(REDEFINED), len(BLANK)) == (38, 13, 60)
-    assert len(COLUMN_NAMES) == 111
+    assert (len(MEASURED), len(REDEFINED), len(BLANK)) == (47, 13, 60)
+    assert len(COLUMN_NAMES) == 120
 
 
 def test_a_new_column_defaults_to_blank() -> None:
