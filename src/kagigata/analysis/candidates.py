@@ -362,6 +362,16 @@ def _make_candidate(
         group.distances = list(observed.distances)
         group.angles = list(observed.angles)
         group.strict_frames = set(observed.strict_frames)
+        # **原子対の記録もその接触のもの。** これを複写し忘れていたので、
+        # 投入構造 1 つの幾何スコアが候補の行で**埋没度だけから**作られていた
+        # （`Q_geom` と `Q_strict` が空、`n_pair_observations` が 0 なのに
+        # `snapshot_score` が出る）。実測で、別の座標定義の候補が 1.0 になり、
+        # **その候補が属する主の行の 0.576792 を上回った** — 代替の点が、
+        # 代替元より良い点として並ぶ。
+        #
+        # `records` を読むのは `analysis/snapshot_score` だけなので、MD 経路の
+        # 数値は動かない（`ANALYSIS_VERSION` は据え置き）。
+        group.records = list(observed.records)
     else:
         # **観測されていない族。** 占有率 0。接触を 1 件も数えない。
         group.series_by_run = {run_id: np.zeros(int(n_frames), dtype=bool)}

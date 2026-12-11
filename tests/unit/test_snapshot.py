@@ -412,6 +412,63 @@ def test_the_geometric_score_orders_the_rows(finished_smallmol: dict[str, Any]) 
         assert row["Q_geom"] or row["Q_strict"] or row["Q_burial"], "素の値が無い"
 
 
+def test_an_unobserved_candidate_has_no_score(finished: dict[str, Any]) -> None:
+    """**観測されていない候補に合成値を出さない**（レビュー指摘 [P1]）。
+
+    未観測の候補には接触の幾何が無いので、計算できる項は相手残基の埋没度だけで
+    ある。`score_of` は計算できた項で再正規化するので、**埋没度 1 つが満点の
+    スコアになっていた**。実測（インスリン A+B）— A:7 の `MetalDonor` が
+    `snapshot_detected=False` / `n_pair_observations=0` のまま `snapshot_score=1.0`
+    を出し、観測された接触の 0.576792 を上回って選択順の 1 位に座っていた。
+    """
+    rows = read_rows(finished["exports"] / "pharmacophores.csv")
+    unobserved = [row for row in rows if row["snapshot_detected"] == "False"]
+    assert unobserved, "このフィクスチャに未観測の候補が無いと、何も検めていない"
+
+    for row in unobserved:
+        assert row["snapshot_score"] == "", (
+            f"{row['interaction_id']} は観測されていないのにスコアが出ている"
+            f"（{row['snapshot_score']}）"
+        )
+        # 埋没度は残基について測った値なので残す。**合成値だけを止める。**
+        assert row["n_pair_observations"] == "0"
+
+
+def test_an_observed_candidate_carries_the_contacts_geometry(
+    finished: dict[str, Any],
+) -> None:
+    """**同じ接触の別の座標定義は、その接触の幾何を持つ**（レビュー指摘 [P1]）。
+
+    候補の束に原子対の記録を複写し忘れていたので、観測された候補の `Q_geom` と
+    `Q_strict` が空・`n_pair_observations` が 0 のまま、埋没度だけから
+    `snapshot_score=1.0` が出ていた。実測で**代替の点が、代替元の主の行
+    （0.576792）を上回って**並んだ。
+    """
+    import re
+
+    rows = read_rows(finished["exports"] / "pharmacophores.csv")
+    # **`candidate_of` はサブサイトの接尾辞を落とした形で主の行を指す**
+    # （`analysis/snapshot._primary_key_of`）。付けたまま引くと 1 件も当たらない。
+    primaries = {
+        re.sub(r"-s\d+$", "", row["interaction_id"]): row for row in rows if not row["candidate_of"]
+    }
+    observed = [row for row in rows if row["candidate_of"] and row["snapshot_detected"] == "True"]
+    assert observed, "このフィクスチャに観測された候補が無いと、何も検めていない"
+
+    checked = 0
+    for row in observed:
+        primary = primaries.get(row["candidate_of"])
+        if primary is None:
+            continue
+        checked += 1
+        for column in ("snapshot_score", "Q_geom", "Q_strict", "n_pair_observations"):
+            assert row[column] == primary[column], (
+                f"{row['interaction_id']} の {column} が主の行と違う"
+                f"（候補 {row[column]!r} / 主 {primary[column]!r}）"
+            )
+    assert checked, "主の行を引けた候補が 1 件も無い"
+
+
 def test_the_burial_is_the_absolute_area(finished_smallmol: dict[str, Any]) -> None:
     """**覆った面積が行ごとに変わること。** 相対値は順位を反転させる。"""
     rows = read_rows(finished_smallmol["exports"] / "pharmacophores.csv")

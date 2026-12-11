@@ -175,7 +175,18 @@ def _apply_score(row: dict[str, Any], item: Any, config: Any, burial_a2: dict[st
         metrics["Q_burial"] = round(quality, 6)
         metrics["contact_buried_a2"] = area
 
-    score = score_of(metrics, config)
+    # **観測されていない行には合成値を出さない。**
+    #
+    # 未観測の候補（`candidate_not_observed`）には接触の幾何が無いので、
+    # 計算できる項は相手残基の埋没度だけである。`score_of` は計算できた項で
+    # 再正規化するので、**埋没度 1 つが満点のスコアになる**（実測: A:7 の
+    # `MetalDonor` が `snapshot_detected=False` / `n_pair_observations=0` のまま
+    # `snapshot_score=1.0` を出し、観測された接触の 0.576792 を上回って
+    # 選択順の 1 位に座った）。
+    #
+    # `Q_burial` と `contact_buried_a2` は残基について測った値なので残す。
+    # **合成値だけを止める** — 止めるべきは「接触の質」を名乗ることである。
+    score = score_of(metrics, config) if was_detected(row) else None
     for name, value in metrics.items():
         if name in row:
             row[name] = value
