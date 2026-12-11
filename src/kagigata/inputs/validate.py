@@ -10,7 +10,7 @@
 3. **全ての問題に対処法を付ける。** `Issue` が空の hint を受け付けない。
 
 このモジュールは組み立て役で、検査そのものは `checks*.py` にある
-（`checks_smallmol` と `checks_ppi` は互いを import しない）。
+（`checks_smallmol` / `checks_ppi` / `checks_snapshot` は互いを import しない）。
 """
 
 from __future__ import annotations
@@ -20,9 +20,17 @@ from pathlib import Path
 
 from ..config.schema import Config
 from ..errors import ErrorCode
-from . import checks, checks_ppi, checks_smallmol
+from . import checks, checks_ppi, checks_smallmol, checks_snapshot
 from .report import Issue, ValidationReport
-from .rows import COLUMNS_BY_MODE, Mode, PpiRow, SmallMoleculeRow
+from .rows import (
+    COLUMNS_BY_MODE,
+    EXACTLY_ONE_BY_MODE,
+    REFUSED_BY_MODE,
+    Mode,
+    PpiRow,
+    SmallMoleculeRow,
+    SnapshotRow,
+)
 
 
 def validate_file(
@@ -115,9 +123,21 @@ def _read_table(
     return header, records
 
 
+def _signature(mode: str) -> tuple[str, ...]:
+    """そのモードを名乗る列。必須列と「ちょうど 1 つ」の組を合わせたもの。
+
+    モードの取り違えを名指しするのに使う。`LIGAND_SDF` は snapshot の必須列では
+    なく「ちょうど 1 つ」の片方なので、必須列だけを見ると
+    **`--mode ppi` に SDF の CSV を渡した人に何も言えない**。
+    """
+    required, _ = COLUMNS_BY_MODE[mode]
+    return required + EXACTLY_ONE_BY_MODE.get(mode, ())
+
+
 def _check_header(header: list[str], mode: Mode, report: ValidationReport) -> None:
     """必須列の有無と、モードの取り違えを見る。"""
     required, optional = COLUMNS_BY_MODE[mode]
+    exactly_one = EXACTLY_ONE_BY_MODE.get(mode, ())
     present = set(header)
 
     missing = [name for name in required if name not in present]
@@ -131,23 +151,53 @@ def _check_header(header: list[str], mode: Mode, report: ValidationReport) -> No
             )
         )
 
-    # **モードの取り違えを名指しで報告する。** `--mode` を必須にしているのは、
-    # ヘッダからの自動判定が惜しい間違いに対して不可解なエラーを出すから。
-    # ただし明らかな不整合はそうと言ってやる。
-    other_mode: Mode = "ppi" if mode == "small-molecule" else "small-molecule"
-    other_required, _ = COLUMNS_BY_MODE[other_mode]
-    foreign = [name for name in other_required if name in present and name not in required]
-    if foreign and missing:
+    # **「ちょうど 1 つ」はヘッダで 1 回見る。** 行ごとの検査でも見るが、どちらの列も
+    # ヘッダに無いのは行の問題ではなくファイルの問題なので、行数ぶん繰り返さない。
+    if exactly_one and not (present & set(exactly_one)):
         report.add(
             Issue(
-                ErrorCode.MODE_MISMATCH,
-                f"--mode {mode} なのに {other_mode} の列がある: {', '.join(foreign)}",
-                f"`--mode {other_mode}` を指定するか、列を {mode} のものに直すこと",
+                ErrorCode.INVALID_INPUT_CSV,
+                f"{' か '.join(exactly_one)} のどちらかが要る（どちらも無い）",
+                f"{exactly_one[0]} に配置済み配位子の SDF を、"
+                f"または {exactly_one[1]} にリガンドとして見る鎖を書くこと",
                 row=1,
             )
         )
 
-    unknown = sorted(present - set(required) - set(optional))
+    # **満たせない列は黙って解決せず拒否する。** 汎用の「未知の列」警告では弱い —
+    # `MD_NS` を書いた人は MD が走ると思っているし、`CHAIN` を書いた人は受容体鎖を
+    # 指定したと思っている。どちらも黙って無視されるのが最悪である。
+    refused = REFUSED_BY_MODE.get(mode, {})
+    for name in header:
+        if name in refused:
+            reason, hint = refused[name]
+            report.add(Issue(ErrorCode.INVALID_INPUT_CSV, reason, hint, row=1, column=name))
+
+    # **モードの取り違えを名指しで報告する。** `--mode` を必須にしているのは、
+    # ヘッダからの自動判定が惜しい間違いに対して不可解なエラーを出すから。
+    # ただし明らかな不整合はそうと言ってやる。
+    mine = set(_signature(mode))
+    candidates = [
+        (other, [name for name in _signature(other) if name in present and name not in mine])
+        for other in COLUMNS_BY_MODE
+        if other != mode
+    ]
+    foreign = sorted({name for _other, names in candidates for name in names})
+    if foreign and missing:
+        # **候補が複数なら全部挙げる。** 1 つに絞ると推測になる（`LIGAND_CHAINS` は
+        # ppi と snapshot の両方が名乗る列である）。
+        named = [other for other, names in candidates if names]
+        report.add(
+            Issue(
+                ErrorCode.MODE_MISMATCH,
+                f"--mode {mode} なのに他のモードの列がある: {', '.join(foreign)}"
+                f"（{' / '.join(named)} の列）",
+                f"`--mode {named[0]}` などを指定するか、列を {mode} のものに直すこと",
+                row=1,
+            )
+        )
+
+    unknown = sorted(present - set(required) - set(optional) - set(refused))
     if unknown:
         report.add(
             Issue(
@@ -168,7 +218,7 @@ def _validate_row(
     config: Config,
     seen_ids: dict[str, int],
     report: ValidationReport,
-) -> SmallMoleculeRow | PpiRow | None:
+) -> SmallMoleculeRow | PpiRow | SnapshotRow | None:
     """1行を検査する。**途中で返らず全部の検査を通す**（問題をまとめて返すため）。"""
     row_id = (record.get("ID") or "").strip()
     ok = checks.check_id(row_id, row_number, seen_ids, report)
@@ -182,12 +232,17 @@ def _validate_row(
         ok = False
         overrides = {}
 
+    built: SmallMoleculeRow | PpiRow | SnapshotRow | None
     if mode == "small-molecule":
-        built: SmallMoleculeRow | PpiRow | None = checks_smallmol.build_row(
+        built = checks_smallmol.build_row(
+            record, row_number, row_id, structure, overrides, config, report
+        )
+    elif mode == "ppi":
+        built = checks_ppi.build_row(
             record, row_number, row_id, structure, overrides, config, report
         )
     else:
-        built = checks_ppi.build_row(
+        built = checks_snapshot.build_row(
             record, row_number, row_id, structure, overrides, config, report
         )
 

@@ -136,9 +136,10 @@ def doctor(
 @cli.command()
 @click.option(
     "--mode",
-    type=click.Choice(["small-molecule", "ppi"]),
+    type=click.Choice(["small-molecule", "ppi", "snapshot"]),
     required=True,
-    help="入力の種類。必須。ヘッダからの自動判定はしない（惜しい間違いに不可解なエラーを出すため）。",
+    help="入力の種類。必須。ヘッダからの自動判定はしない（惜しい間違いに不可解なエラーを出すため）。"
+    "snapshot は MD を流さず、投入した構造 1 つを解析する。",
 )
 @click.option("--input", "input_path", required=True, help="入力 CSV。")
 @click.option("--config", "config_path", default=None, help="設定 YAML。省くと既定値。")

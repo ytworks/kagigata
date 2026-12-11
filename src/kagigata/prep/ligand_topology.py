@@ -26,12 +26,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-#: 配位子の鎖 ID。**受容体と衝突しない値にする。** 解析は鎖で切り出すので、
-#: 受容体のどれかと同じだと配位子が受容体に混ざる。
-LIGAND_CHAIN_ID = "X"
-
-#: 配位子の残基名。
-LIGAND_RESNAME = "LIG"
+# **鎖 ID と残基名は `specs.py` が持つ。** 入力検証（`inputs/`）も衝突を見るので、
+# `inputs` から `prep` を import できない層の順序の下で 3 者が共有できる置き場は
+# あそこだけである。ここからは再公開する（この規約の実装がここに在るので）。
+from ..specs import LIGAND_CHAIN_ID, LIGAND_RESNAME
 
 #: ポーズの座標（入力 PDB の座標系）。剛直コアの選択に要る。
 ANCHOR_NPY = "anchor_positions.npy"

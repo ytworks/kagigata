@@ -23,6 +23,20 @@ from typing import Any, Literal
 
 LigandKind = Literal["small_molecule", "chain"]
 
+#: 低分子の配位子を置く鎖 ID。**受容体と衝突しない値にする。**
+#:
+#: 解析は鎖で分子を切り出すので（`analysis/molecules.py`）、受容体のどれかと同じだと
+#: 配位子が受容体に混ざる。したがって入力 PDB にこの鎖 ID が既にあったら、頭部が
+#: 配位子を足す前に**入力検証が拒否する**。
+#:
+#: **ここに在るのは層の都合である。** 頭部（`prep`）が足し、解析が切り出し、
+#: 入力検証が衝突を見るので、`inputs` から `prep` を import できない層の順序の下で
+#: 3 者が共有できる置き場はここだけ（`specs.py` は層の表に無い接合型）。
+LIGAND_CHAIN_ID = "X"
+
+#: 低分子の配位子の残基名。組み立てた系から配位子の原子を引くのに使う。
+LIGAND_RESNAME = "LIG"
+
 
 @dataclass(frozen=True)
 class LigandSpec:
@@ -137,4 +151,10 @@ class PoseSpec:
         )
 
 
-__all__ = ["LigandKind", "LigandSpec", "PoseSpec"]
+__all__ = [
+    "LIGAND_CHAIN_ID",
+    "LIGAND_RESNAME",
+    "LigandKind",
+    "LigandSpec",
+    "PoseSpec",
+]

@@ -14,11 +14,12 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from kagigata.config.schema import Config
 from kagigata.inputs import validate_file
-from kagigata.inputs.checks_ppi import MIN_INTERFACE_CONTACTS
+from kagigata.inputs.contacts import MIN_INTERFACE_CONTACTS
 
 DATA = Path(__file__).parent.parent / "data"
 RECEPTOR = DATA / "receptor.pdb"
@@ -479,3 +480,276 @@ def test_hint_cannot_be_empty() -> None:
 
     with pytest.raises(ValueError, match="hint は必須"):
         Issue("some_code", "何か", "")
+
+
+# --------------------------------------------------------------------------
+# snapshot モード — 1 つのモードで 2 形を受ける
+#
+# **このモードで最も高くつく誤りは「座標系の不一致」である。** MD を流さないので
+# 速く終わり、意味のない成果物がすぐ出る。不一致は 2 通りに現れるので、
+# 片方だけ見るともう片方を素通りする（遠い / めり込んでいる）。
+# --------------------------------------------------------------------------
+def _snapshot_sdf(path: Path, *, offset: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> Path:
+    """クランビンの表面に載せたフェノールの SDF。
+
+    **置き場は探索して決め、条件を満たしたことを assert する**（固定値を書かない。
+    分子の向きで原子レベルの距離が変わるので、重心の位置だけでは決まらない）。
+    採るのは:
+
+    - 受容体の重原子との最短距離が 2.6 Å 以上（H 結合より近くしない）
+    - 5.0 Å 以内の接触が `MIN_INTERFACE_CONTACTS` 以上（ポケットに載っている）
+
+    `offset` を足すと、座標系の不一致（遠くに落ちる側）を再現できる。
+    """
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from kagigata.inputs.contacts import count_contacts_near, min_distance_to
+    from kagigata.inputs.structure import read_structure
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1O"))
+    assert AllChem.EmbedMolecule(molecule, randomSeed=20261207) == 0
+    conformer = molecule.GetConformer()
+    coordinates = np.array(
+        [list(conformer.GetAtomPosition(i)) for i in range(molecule.GetNumAtoms())]
+    )
+    heavy = [i for i, atom in enumerate(molecule.GetAtoms()) if atom.GetAtomicNum() != 1]
+
+    info = read_structure(RECEPTOR)
+    atoms = info.heavy_atoms(None)
+    centre = atoms.mean(axis=0)
+    # いちばん外に出ている原子の外側に置く（ポケットではなく表面でよい。
+    # ここで見たいのは検証が通ることだけである）。
+    surface = atoms[int(np.argmax(np.linalg.norm(atoms - centre, axis=1)))]
+    outward = (surface - centre) / np.linalg.norm(surface - centre)
+
+    for step in np.arange(2.0, 9.0, 0.25):
+        moved = coordinates - coordinates.mean(axis=0) + surface + outward * float(step)
+        points = moved[heavy]
+        if (
+            min_distance_to(info, None, points) >= 2.6
+            and count_contacts_near(info, None, points) >= MIN_INTERFACE_CONTACTS
+        ):
+            break
+    else:  # pragma: no cover - 届かないなら前提が崩れている
+        raise AssertionError("条件を満たす置き場が見つからない")
+
+    moved = moved + np.array(offset)
+    for index in range(molecule.GetNumAtoms()):
+        conformer.SetAtomPosition(index, moved[index].tolist())
+    writer = Chem.SDWriter(str(path))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+    return path
+
+
+def test_a_snapshot_row_with_chains_is_accepted(tmp_path: Path) -> None:
+    """**PPI の形。** 既存の PPI 入力と同じ列で、MD の列が無いだけ。"""
+    csv_path = write_csv(
+        tmp_path / "in.csv",
+        [{"ID": "s1", "PDB": str(TOUCHING), "LIGAND_CHAINS": "B", "RECEPTOR_CHAINS": "A"}],
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert report.ok, [issue.message for issue in report.issues]
+    assert len(report.rows) == 1
+    row = report.rows[0]
+    assert row.mode == "snapshot"
+    assert row.ligand_is_chains is True
+    assert row.ligand_sdf is None
+
+
+def test_a_snapshot_row_with_a_posed_sdf_is_accepted(tmp_path: Path) -> None:
+    """**低分子の形。** 配位子は入力 PDB の外にあり、SDF が化学と座標を決める。"""
+    sdf = _snapshot_sdf(tmp_path / "lig.sdf")
+    csv_path = write_csv(
+        tmp_path / "in.csv", [{"ID": "s1", "PDB": str(RECEPTOR), "LIGAND_SDF": str(sdf)}]
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert report.ok, [issue.message for issue in report.issues]
+    row = report.rows[0]
+    assert row.ligand_is_chains is False
+    assert row.ligand_sdf == sdf
+    # 受容体鎖は空のままにせず、全ポリマー鎖に解決すること。
+    assert row.receptor_chains, "空だと近さの計算で受容体が空集合になる"
+
+
+def test_both_ligand_columns_is_refused(tmp_path: Path) -> None:
+    """**どちらを解析したか分からなくなるので拒否する。** 片方を黙って採らない。"""
+    sdf = _snapshot_sdf(tmp_path / "lig.sdf")
+    csv_path = write_csv(
+        tmp_path / "in.csv",
+        [
+            {
+                "ID": "s1",
+                "PDB": str(TOUCHING),
+                "LIGAND_SDF": str(sdf),
+                "LIGAND_CHAINS": "B",
+            }
+        ],
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    assert any("両方が埋まっている" in issue.message for issue in report.issues)
+
+
+def test_neither_ligand_column_is_refused(tmp_path: Path) -> None:
+    csv_path = write_csv(
+        tmp_path / "in.csv", [{"ID": "s1", "PDB": str(TOUCHING), "LIGAND_CHAINS": ""}]
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    assert any("どちらも空" in issue.message for issue in report.issues)
+
+
+def test_a_header_without_either_ligand_column_is_refused_once(tmp_path: Path) -> None:
+    """**ファイル全体の問題は行数ぶん繰り返さない。** ヘッダで 1 回言う。"""
+    csv_path = write_csv(
+        tmp_path / "in.csv",
+        [{"ID": f"s{i}", "PDB": str(TOUCHING)} for i in range(3)],
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    header_issues = [issue for issue in report.issues if "どちらかが要る" in issue.message]
+    assert len(header_issues) == 1, [issue.message for issue in report.issues]
+
+
+@pytest.mark.parametrize("column", ["MD_NS", "REPLICAS", "N_POSES", "CHAIN", "SMILES"])
+def test_columns_that_cannot_be_honoured_are_refused(tmp_path: Path, column: str) -> None:
+    """**満たせない列は黙って無視せず拒否する。**
+
+    `MD_NS` を書いた人は MD が走ると思っているし、`CHAIN` を書いた人は受容体鎖を
+    指定したと思っている。どちらも黙って無視されるのが最悪である。
+    """
+    csv_path = write_csv(
+        tmp_path / "in.csv",
+        [{"ID": "s1", "PDB": str(TOUCHING), "LIGAND_CHAINS": "B", column: "1"}],
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    named = [issue for issue in report.issues if issue.column == column]
+    assert named, [issue.message for issue in report.issues]
+    assert named[0].severity == "error"
+    assert named[0].hint
+
+
+def test_a_ligand_in_another_coordinate_frame_is_refused(tmp_path: Path) -> None:
+    """**座標系の不一致: 遠くに落ちる側。** 接触が 0 件になる。"""
+    sdf = _snapshot_sdf(tmp_path / "lig.sdf", offset=(500.0, 0.0, 0.0))
+    csv_path = write_csv(
+        tmp_path / "in.csv", [{"ID": "s1", "PDB": str(RECEPTOR), "LIGAND_SDF": str(sdf)}]
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    codes = {issue.code for issue in report.issues}
+    assert "no_interface" in codes, [issue.message for issue in report.issues]
+
+
+def test_a_ligand_buried_in_the_receptor_is_refused(tmp_path: Path) -> None:
+    """**座標系の不一致: めり込む側。** 最短距離が化学的にあり得ない。
+
+    `offset` を 0 にすると重心が受容体の重原子に重なるので、必ず 1.2 Å を下回る。
+    接触数は多いので、この反例は**距離の床だけが捕まえられる**。
+    """
+    sdf = _snapshot_sdf(tmp_path / "lig.sdf")
+    # 重心ではなく全原子を受容体の原子に寄せて、確実にめり込ませる。
+    from rdkit import Chem
+
+    from kagigata.inputs.structure import read_structure
+
+    molecule = next(iter(Chem.SDMolSupplier(str(sdf), removeHs=False)))
+    conformer = molecule.GetConformer()
+    target = read_structure(RECEPTOR).heavy_atoms(None)[0]
+    for index in range(molecule.GetNumAtoms()):
+        conformer.SetAtomPosition(index, target.tolist())
+    writer = Chem.SDWriter(str(sdf))
+    try:
+        writer.write(molecule)
+    finally:
+        writer.close()
+
+    csv_path = write_csv(
+        tmp_path / "in.csv", [{"ID": "s1", "PDB": str(RECEPTOR), "LIGAND_SDF": str(sdf)}]
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    assert any("めり込んでいる" in issue.message for issue in report.issues)
+
+
+def test_snapshot_chains_that_do_not_touch_are_refused(tmp_path: Path) -> None:
+    """**接触していない 2 鎖。** PPI と同じ関数・同じ閾値で判定する。"""
+    csv_path = write_csv(
+        tmp_path / "in.csv",
+        [{"ID": "s1", "PDB": str(APART), "LIGAND_CHAINS": "B", "RECEPTOR_CHAINS": "A"}],
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    assert any(issue.code == "no_interface" for issue in report.issues)
+    assert any(str(MIN_INTERFACE_CONTACTS) in issue.message for issue in report.issues)
+
+
+def test_a_resid_range_with_a_posed_sdf_is_refused(tmp_path: Path) -> None:
+    """`LIGAND_RESID_RANGE` は鎖の形だけの列。SDF の配位子に残基範囲は無い。"""
+    sdf = _snapshot_sdf(tmp_path / "lig.sdf")
+    csv_path = write_csv(
+        tmp_path / "in.csv",
+        [
+            {
+                "ID": "s1",
+                "PDB": str(RECEPTOR),
+                "LIGAND_SDF": str(sdf),
+                "LIGAND_RESID_RANGE": "1-5",
+            }
+        ],
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    assert any(issue.code == "conflicting_arguments" for issue in report.issues)
+
+
+def test_a_broken_sdf_is_named(tmp_path: Path) -> None:
+    sdf = tmp_path / "lig.sdf"
+    sdf.write_text("これは分子ではない\n", encoding="utf-8")
+    csv_path = write_csv(
+        tmp_path / "in.csv", [{"ID": "s1", "PDB": str(RECEPTOR), "LIGAND_SDF": str(sdf)}]
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    assert any(issue.code == "invalid_ligand_sdf" for issue in report.issues)
+
+
+def test_validate_writes_nothing_for_snapshot(tmp_path: Path) -> None:
+    """**拒否で終わってもディレクトリは無傷。** 計算に入る前の門である。"""
+    work = tmp_path / "work"
+    work.mkdir()
+    csv_path = write_csv(work / "in.csv", [{"ID": "s1", "PDB": str(APART), "LIGAND_CHAINS": "B"}])
+    before = sorted(p.name for p in work.iterdir())
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    assert sorted(p.name for p in work.iterdir()) == before
+    assert csv_path.read_text(encoding="utf-8").startswith("ID,PDB,LIGAND_CHAINS")
