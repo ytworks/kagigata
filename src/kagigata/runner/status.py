@@ -23,6 +23,7 @@ from typing import Any
 
 from ..config.schema import Config
 from ..files import free_disk_gb, read_json
+from ..io.vocabulary import SNAPSHOT_MODE
 from .control import cancel_request_age_seconds, is_running
 from .manifest import Manifest
 from .plan import DEFAULT_SYSTEM_ATOMS, EQUILIBRATION_NS, ns_per_day_for
@@ -193,8 +194,21 @@ def status_report(output_dir: str | Path) -> dict[str, Any]:
         )
 
     if config is not None:
-        report["eta"] = estimate_remaining(rows, config, len(gpu_uuids))
         report["disk_min_free_gb"] = config.retention.min_free_gb
+        if manifest is not None and manifest.mode == SNAPSHOT_MODE:
+            # **MD の見積りを出さない。** 数値は 0 でも、`assumed` の中身
+            # （バックエンド・ns/day・仮定した原子数）は MD の前提である。
+            # それを出すと、ポーリングした側が「MD を待っている run」と読む。
+            report["md"] = {
+                "applicable": False,
+                "note": (
+                    "snapshot モードに MD ジョブは無い。投入した構造 1 つを"
+                    "1 フレームとして解析するので、jobs が空なのは「まだ無い」の"
+                    "ではなく「永遠に無い」である"
+                ),
+            }
+        else:
+            report["eta"] = estimate_remaining(rows, config, len(gpu_uuids))
     return report
 
 

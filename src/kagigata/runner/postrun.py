@@ -330,6 +330,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
     """
     from ..config.load import load_recorded_config
     from ..inputs import validate_file
+    from ..io.vocabulary import SNAPSHOT_MODE
     from .manifest import Manifest
     from .pipeline import (
         POSE_SPEC_NAME,
@@ -425,10 +426,24 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 what="保存した軌道と原子対応（CSV の参照先が指す構造）",
             )
 
-        # **ジョブの状態は読むだけ。** `md_jobs_for` は書く側なので呼ばない
-        # （再解析がジョブ記録を触るのは筋が違う）。
-        jobs = md_jobs_of(poses, row, config, directory)
-        inputs = trajectory_inputs(poses, jobs, config)
+        if manifest.mode == SNAPSHOT_MODE:
+            # **軌道が無いのは正常である。** `trajectory_inputs` は完了した MD
+            # ジョブを探すので、スナップショットでは必ず空になり
+            # 「軌道が捨てられている」という嘘の診断が出る（実測）。
+            from .snapshot_run import SNAPSHOT_MD_SUMMARY, snapshot_inputs
+
+            inputs = snapshot_inputs(poses, row)
+            summary: dict[str, Any] = {
+                **SNAPSHOT_MD_SUMMARY,
+                "reanalyzed": True,
+                "note": "投入構造 1 つをもう一度解析しただけ（MD は元から無い）",
+            }
+        else:
+            # **ジョブの状態は読むだけ。** `md_jobs_for` は書く側なので呼ばない
+            # （再解析がジョブ記録を触るのは筋が違う）。
+            jobs = md_jobs_of(poses, row, config, directory)
+            inputs = trajectory_inputs(poses, jobs, config)
+            summary = {"reanalyzed": True, "note": "既にある軌道から解析だけをやり直した"}
         if not inputs:
             raise PostRunError(
                 "no_trajectories",
@@ -437,15 +452,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 "`kagigata status --output DIR` でジョブの状態を見る。"
                 "`gc --level results` で軌道を捨てていないか確かめること",
             )
-        result = analyse_and_export(
-            row,
-            poses,
-            inputs,
-            config,
-            directory,
-            # **MD はやり直していない**ことを記録に残す。
-            {"reanalyzed": True, "note": "既にある軌道から解析だけをやり直した"},
-        )
+        result = analyse_and_export(row, poses, inputs, config, directory, summary)
         analysed.append({"row_id": row.row_id, "n_poses": len(poses), **result})
 
     return {"reanalyzed": analysed, "n_rows": len(analysed)}
