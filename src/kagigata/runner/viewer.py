@@ -122,6 +122,8 @@ def write_viewer_outputs(
     expected_sha256: frozenset[str] = frozenset(),
     frame_records: list[dict[str, Any]] | None = None,
     expected_frames: dict[str, dict[str, int]] | None = None,
+    #: 点群が無い成果物で球を描く宣言半径（`snapshot.coord_tolerance_a`）。
+    coord_tolerance_a: float | None = None,
 ) -> dict[str, Any]:
     """3D ビューアと 2D 図を書く。返すのは `outputs` に入れる記録。
 
@@ -231,6 +233,7 @@ def write_viewer_outputs(
             analysis_version=analysis_version,
             ranking_version=ranking_version,
             expected_sha256=expected_sha256,
+            coord_tolerance_a=coord_tolerance_a,
         )
         payload["viewer"] = record
     else:

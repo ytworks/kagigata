@@ -516,13 +516,31 @@ def titratable_near(
     return tuple(sorted(found))
 
 
+# **接触の数え方は `inputs/contacts` に移したが、ここからも引けるようにしておく。**
+# `count_interface_contacts` は長くこのモジュールの入口だったので、移したことを
+# 外から `ImportError` で知らされるのは筋が悪い（計画が他の 2 件の移動で
+# 「再公開して既存の入口を壊さない」と決めている規約でもある）。
+# 新しく書くものは `inputs/contacts` から直接引くこと。
+from .contacts import (  # noqa: E402  (末尾に置くのは再公開であることを示すため)
+    DEFAULT_CONTACT_CUTOFF_A,
+    MIN_INTERFACE_CONTACTS,
+    count_contacts_near,
+    count_interface_contacts,
+    min_distance_to,
+)
+
 __all__ = [
+    "DEFAULT_CONTACT_CUTOFF_A",
     "METAL_ELEMENTS",
+    "MIN_INTERFACE_CONTACTS",
     "TITRATABLE_RESIDUES",
     "ChainInfo",
     "StructureInfo",
     "StructureReadError",
     "count_atoms_in_box",
+    "count_contacts_near",
+    "count_interface_contacts",
+    "min_distance_to",
     "modres_parents",
     "read_structure",
     "terminated_residue_indices",

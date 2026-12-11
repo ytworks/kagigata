@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +41,7 @@ from .restore import (
     _ligand_sdf_for,
 )
 from .rundir import RunDir
+from .seeds_record import seeds_of
 from .supervisor import JobState, MDJob, Supervisor
 
 Row = SmallMoleculeRow | PpiRow | SnapshotRow
@@ -226,35 +226,6 @@ def trajectory_inputs(
     return inputs
 
 
-def _seeds_of(row: Row, poses: list[PoseSpec], config: Config) -> list[tuple[Any, int]]:
-    """導出した種を (run_id, 種) で列挙する。**全部 provenance に記録する**
-    （種無しの RNG をどこにも置かない、が設計判断。計画 §10）。
-
-    **スナップショットは空を返す。** 乱数を 1 つも使わない（ドッキングも MD も
-    最小化も無く、解析は同じ構造に対して決定的である）ので、導出した種を
-    記録すると**存在しない run の種**が provenance に並ぶ。種の記録は
-    「この run はこの種で走った」という主張なので、走っていない run の行は嘘になる。
-    """
-    if row.mode == "snapshot":
-        return []
-    replicas = row.replicas or config.md.replicas
-    out: list[tuple[Any, int]] = []
-    for pose in poses:
-        for replica in range(replicas):
-            run_id = f"{row.row_id}/pose_{pose.pose_index}/rep_{replica}"
-            out.append(
-                (_NamedRun(run_id), seed_for(config.seed, row.row_id, pose.pose_index, replica))
-            )
-    return out
-
-
-@dataclass(frozen=True)
-class _NamedRun:
-    """`run_id` だけを持つ入れ物（種の記録に使う）。"""
-
-    run_id: str
-
-
 def run_row(
     row: Row,
     config: Config,
@@ -413,6 +384,7 @@ def analyse_and_export(
             rows,
             reference_pdb,
             single_frame=row.mode == SNAPSHOT_MODE,
+            coord_tolerance_a=config.snapshot.coord_tolerance_a,
         )
         if config.output.pymol_script
         else None
@@ -445,6 +417,8 @@ def analyse_and_export(
         # （レビュー指摘 [P2]: `rep1` の 1 フレームを抜くと 23/23 になった）。
         # **ポーズごとに渡す。** 全 run を渡すと別ポーズの run が分母に入る。
         frames_by_mode=coverage_by_mode,
+        # 点群が無い成果物で共起の照合に使う許容幅（`r68` が空の行にだけ効く）。
+        coord_tolerance_a=config.snapshot.coord_tolerance_a,
     )
     query_path = queries[0]["path"] if queries else ""
     n_points = sum(int(entry["n_points"]) for entry in queries)
@@ -482,6 +456,8 @@ def analyse_and_export(
         frame_records=frame_records,
         # 分母を宣言と照合する（記録が短い群は推定に倒す）。
         expected_frames=coverage_by_mode,
+        # **設定の宣言半径を渡す**（点群が無い成果物の球の大きさ）。
+        coord_tolerance_a=config.snapshot.coord_tolerance_a,
     )
     # **調製で構造に手を入れたことを provenance に出す。** 記録は系と一緒に
     # （`system/system.json`）残っているが、利用者が読むのは行の
@@ -501,7 +477,7 @@ def analyse_and_export(
         preparation=preparation,
         inputs={"pdb": reference_pdb, "row_id": row.row_id},
         versions=analysis_versions,
-        seeds={job.run_id: int(job_seed) for job, job_seed in _seeds_of(row, poses, config)},
+        seeds={job.run_id: int(job_seed) for job, job_seed in seeds_of(row, poses, config)},
         gpu_uuids=sorted({str(x) for x in md_summary.get("gpu_uuids", []) if x}),
         frame_diagnostics=diagnostics,
         qc={

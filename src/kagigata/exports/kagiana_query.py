@@ -419,6 +419,9 @@ def write_queries_per_mode(
     analysis_version: str = "",
     frames_by_mode: dict[str, dict[str, int]] | None = None,
     frames_by_run: dict[str, int] | None = None,
+    #: 点群が無い成果物で共起の照合に使う許容幅（`snapshot.coord_tolerance_a`）。
+    #: `r68` が空の行にだけ効く。
+    coord_tolerance_a: float | None = None,
 ) -> list[dict[str, Any]]:
     """**結合モードごとに** kagiana のクエリを出す。
 
@@ -563,6 +566,7 @@ def write_queries_per_mode(
                         cooccurrence,
                         chosen_points,
                         frames_per_point=frames_per_point,
+                        coord_tolerance_a=coord_tolerance_a,
                     ),
                     missing,
                     [str(run) for run in (support.get("missing_runs") or ())],

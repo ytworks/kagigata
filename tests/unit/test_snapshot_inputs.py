@@ -351,3 +351,24 @@ def test_an_empty_selection_is_infinitely_far_not_zero(tmp_path: Path) -> None:
 
     assert min_distance_to(info, ("ZZ",), np.zeros((1, 3))) == float("inf")
     assert count_contacts_near(info, ("ZZ",), np.zeros((1, 3))) == 0
+
+
+def test_the_old_import_path_still_works() -> None:
+    """**移した関数は元の入口からも引けること**（レビュー指摘 [P2]）。
+
+    `count_interface_contacts` は長く `inputs/structure` の入口だった。
+    `inputs/contacts` に移したことを外から `ImportError` で知らされるのは
+    筋が悪い（計画が他の 2 件の移動で「再公開して既存の入口を壊さない」と
+    決めている規約でもある）。
+    """
+    from kagigata.inputs import contacts, structure
+
+    for name in (
+        "count_interface_contacts",
+        "count_contacts_near",
+        "min_distance_to",
+        "MIN_INTERFACE_CONTACTS",
+        "DEFAULT_CONTACT_CUTOFF_A",
+    ):
+        assert getattr(structure, name) is getattr(contacts, name), name
+        assert name in structure.__all__, f"{name} が __all__ に無い"

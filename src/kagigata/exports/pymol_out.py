@@ -47,6 +47,7 @@ def write_pymol(
     reference_pdb: str,
     *,
     single_frame: bool = False,
+    coord_tolerance_a: float | None = None,
 ) -> Path:
     """ファーマコフォアを入力 PDB に重ねるスクリプトを書く。
 
@@ -55,7 +56,10 @@ def write_pymol(
     どちらも成り立たない。
     """
     target = Path(path)
-    default_radius = DECLARED_RADIUS_A if single_frame else 0.5
+    # **設定の許容半径を使う**（レビュー指摘 [P2]: `snapshot.coord_tolerance_a` を
+    # 3.0 にしても球は 1.5 のままだった）。見出しも同じ値を名乗る。
+    declared = DECLARED_RADIUS_A if coord_tolerance_a is None else float(coord_tolerance_a)
+    default_radius = declared if single_frame else 0.5
     lines: list[str] = [
         "# kagigata が出したファーマコフォア。入力 PDB に重ねて目視で確かめる。",
         "#",
@@ -64,7 +68,7 @@ def write_pymol(
         *(
             [
                 "# **半径は測定ではない。** 投入構造 1 つなので点群が無く r68 は空で、",
-                f"# 全ての球を宣言値 {DECLARED_RADIUS_A} Å（検索クエリが使う許容半径）で",
+                f"# 全ての球を宣言値 {declared} Å（検索クエリが使う許容半径）で",
                 "# 描いてある。ティアも無いので透明度は一定。色だけがファーマコフォアの種。",
             ]
             if single_frame

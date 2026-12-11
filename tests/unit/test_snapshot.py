@@ -138,9 +138,16 @@ def test_the_run_payload_has_the_same_shape_as_an_md_run(finished: dict[str, Any
 def test_report_rewrites_the_by_products(
     finished: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """**どの入口から来ても同じディレクトリ状態**（家の方針）。"""
+    """**どの入口から来ても同じディレクトリ状態**（家の方針）。
+
+    `.pml` は byte 一致まで見る。レビュー指摘 [P2]: `report --pymol` が
+    `single_frame` を渡していなかったので、**絵が静かに MD の約束に戻って
+    いた** — 球の半径が宣言値 1.500 Å から予備値 0.500 Å になり、見出しが
+    「半径は r68」「透明度はティア」と言い直した。どちらも空の列である。
+    """
     exports: Path = finished["exports"]
     before = {name: (exports / name).stat().st_size for name in PPI_ARTIFACTS}
+    pml_before = (exports / "pharmacophores.pml").read_bytes()
 
     code, payload = cli(
         capsys, "report", "--output", str(finished["run_dir"]), "--pymol", "--query", "--viewer"
@@ -151,6 +158,13 @@ def test_report_rewrites_the_by_products(
     for name in PPI_ARTIFACTS:
         assert (exports / name).exists(), name
     assert before, "比較の前提が崩れている"
+
+    assert (exports / "pharmacophores.pml").read_bytes() == pml_before, (
+        "report で書き直した .pml が run 直後と違う"
+    )
+    pml = (exports / "pharmacophores.pml").read_text(encoding="utf-8")
+    assert "半径は測定ではない" in pml
+    assert "球の半径は r68" not in pml, "点群が無いのに r68 を名乗っている"
 
 
 def test_reanalyze_reproduces_the_same_rows(

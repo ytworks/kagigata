@@ -428,7 +428,13 @@ def test_the_snapshot_row_still_has_its_coordinates(tmp_path: Path) -> None:
 # **2 件は空ページになる破損だった**（実測）。絵は数値より強く信じられるので、
 # 何が測定で何が骨組みかを間違えると最も高くつく（`docs/protocol.md` §7）。
 # --------------------------------------------------------------------------
-def _viewer_data(rows: list[dict[str, Any]], tmp_path: Path, mode: str) -> dict[str, Any]:
+def _viewer_data(
+    rows: list[dict[str, Any]],
+    tmp_path: Path,
+    mode: str,
+    *,
+    coord_tolerance_a: float | None = None,
+) -> dict[str, Any]:
     from kagigata.exports.viewer_html import build_data
 
     reference = tmp_path / "ref.pdb"
@@ -443,7 +449,49 @@ def _viewer_data(rows: list[dict[str, Any]], tmp_path: Path, mode: str) -> dict[
         source_mode=mode,
         row_id="r1",
         analysis_version="42",
+        coord_tolerance_a=coord_tolerance_a,
     )
+
+
+# --------------------------------------------------------------------------
+# 宣言した許容半径が絵に届くこと（レビュー指摘 [P2]）
+# --------------------------------------------------------------------------
+def test_the_declared_radius_comes_from_the_setting(tmp_path: Path) -> None:
+    """**`snapshot.coord_tolerance_a` が絵に届くこと。**
+
+    レビュー指摘 [P2]: 設定を 3.0 にしても球は既定の 1.5 Å のままだった。
+    **効かない設定は、効くと読まれるぶん無いより悪い。**
+    """
+    from kagigata.exports.pymol_out import write_pymol
+
+    row = snapshot_row()
+    data = _viewer_data([row], tmp_path, SNAPSHOT_MODE, coord_tolerance_a=3.0)
+    assert data["default_radius_a"] == 3.0
+
+    path = write_pymol(
+        tmp_path / "p.pml", [row], "ref.pdb", single_frame=True, coord_tolerance_a=3.0
+    )
+    text = path.read_text(encoding="utf-8")
+    assert "宣言値 3.0 Å" in text, "見出しが設定と違う半径を名乗っている"
+    assert "1.5" not in text.split("pseudoatom")[0], "既定値が見出しに残っている"
+
+
+def test_the_declared_radius_falls_back_to_the_default(tmp_path: Path) -> None:
+    """渡されなければこのモジュールの既定（対照）。
+
+    **現在の既定で埋めてはいけない場所がある** — `report` は設定を持たない
+    古い run では `None` を渡すので、受け手側が既定を決める。
+    """
+    from kagigata.exports.cooccurrence import DEFAULT_COORD_TOLERANCE_A
+
+    data = _viewer_data([snapshot_row()], tmp_path, SNAPSHOT_MODE)
+    assert data["default_radius_a"] == DEFAULT_COORD_TOLERANCE_A
+
+
+def test_md_keeps_its_own_radius(tmp_path: Path) -> None:
+    """**MD の絵は変わらない。** あちらは `r68` を測っているので宣言値を使わない。"""
+    data = _viewer_data([md_row()], tmp_path, "ppi", coord_tolerance_a=3.0)
+    assert data["default_radius_a"] == 0.5
 
 
 def test_the_viewer_shows_every_point_when_there_is_no_tier(tmp_path: Path) -> None:

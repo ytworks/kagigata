@@ -379,6 +379,7 @@ def _cooccurrence_report(
     cooccurrence: Occupancy,
     chosen: list[dict[str, Any]],
     frames_per_point: list[set[tuple[str, int]]] | None = None,
+    coord_tolerance_a: float | None = None,
 ) -> dict[str, Any]:
     """選んだ点が**どれだけ一緒に出たか**。run 別の共起率と支持 run 数。
 
@@ -398,7 +399,7 @@ def _cooccurrence_report(
                 cooccurrence.near(
                     _row_key(row),
                     (float(row["x"]), float(row["y"]), float(row["z"])),
-                    _tolerance_of(row),
+                    _tolerance_of(row, coord_tolerance_a),
                 )
             )
             for row in chosen
@@ -503,8 +504,13 @@ def _records_have_modes(records: list[dict[str, Any]]) -> bool:
     )
 
 
-def _tolerance_of(row: dict[str, Any]) -> float:
-    """その点の座標の許容幅。`r68` があれば使う（出力が宣言している半径）。"""
+def _tolerance_of(row: dict[str, Any], default: float | None = None) -> float:
+    """その点の座標の許容幅。`r68` があれば使う（出力が宣言している半径）。
+
+    `r68` も `r90` も空なのは投入構造 1 つの成果物である（点群が無い）。その
+    ときは**設定の宣言値**を使う（`snapshot.coord_tolerance_a`）。渡されなければ
+    このモジュールの既定。
+    """
     for name in ("r68", "r90"):
         value = row.get(name)
         try:
@@ -513,7 +519,7 @@ def _tolerance_of(row: dict[str, Any]) -> float:
             continue
         if radius > 0.0:
             return radius
-    return DEFAULT_COORD_TOLERANCE_A
+    return DEFAULT_COORD_TOLERANCE_A if default is None else float(default)
 
 
 #: 共起の照合キー。**鎖を含める。**

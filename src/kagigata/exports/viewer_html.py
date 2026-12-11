@@ -289,6 +289,7 @@ def build_data(
     analysis_version: str = "",
     ranking_version: str = "",
     expected_sha256: frozenset[str] = frozenset(),
+    coord_tolerance_a: float | None = None,
 ) -> dict[str, Any]:
     """ページに埋め込む JSON。**鍵は `viewer_assets.DATA_KEYS` と 1 対 1。**
 
@@ -445,7 +446,14 @@ def build_data(
         "ranking_version": ("なし" if single_frame else (ranking_version or "不明")),
         # **点群が無い成果物では、検索クエリが使う宣言値で球を描く。**
         # 0.5 Å の予備値だと「許容半径はこれ」という読みと食い違う。
-        "default_radius_a": DEFAULT_COORD_TOLERANCE_A if single_frame else 0.5,
+        # **設定の許容半径を使う**（レビュー指摘 [P2]: `snapshot.coord_tolerance_a`
+        # を 3.0 にしても絵は 1.5 のままだった。設定が効かない設定は、
+        # 効くと読まれるぶん無いより悪い）。
+        "default_radius_a": (
+            (DEFAULT_COORD_TOLERANCE_A if coord_tolerance_a is None else float(coord_tolerance_a))
+            if single_frame
+            else 0.5
+        ),
         "single_frame": single_frame,
         "frame_verdict": verdict,
         "verdict_note": note,
@@ -485,6 +493,7 @@ def write_viewer_html(
     analysis_version: str = "",
     ranking_version: str = "",
     expected_sha256: frozenset[str] = frozenset(),
+    coord_tolerance_a: float | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """自己完結の HTML を書く。返すのは `(パス, 記録)`。"""
     directory = Path(exports_dir)
@@ -498,6 +507,7 @@ def write_viewer_html(
         analysis_version=analysis_version,
         ranking_version=ranking_version,
         expected_sha256=expected_sha256,
+        coord_tolerance_a=coord_tolerance_a,
     )
     target = directory / VIEWER_NAME
     with atomic_write(target) as handle:

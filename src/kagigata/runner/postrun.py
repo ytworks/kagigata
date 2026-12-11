@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..analysis.snapshot import is_snapshot_row
 from ..exports import write_pymol
 from ..exports.kagiana_query import write_queries_per_mode
 from ..prep.reference import check_reference_unchanged
@@ -57,6 +58,23 @@ from .rows import (
 )
 
 
+def _recorded_coord_tolerance(root: Path) -> float | None:
+    """その run の `resolved_config.yaml` が宣言した許容半径。無ければ `None`。
+
+    **現在の既定で埋めない。** 別の設定で作られた成果物に今の値を書き込むと、
+    絵が「この run はこの半径で作られた」と嘘を言う。
+    """
+    from ..config.load import load_recorded_config
+
+    path = root / "resolved_config.yaml"
+    if not path.is_file():
+        return None
+    try:
+        return float(load_recorded_config(str(path), {}).snapshot.coord_tolerance_a)
+    except Exception:  # pragma: no cover - 読めない設定は再解析が名指しで落とす
+        return None
+
+
 def report(
     run_dir: str | Path,
     *,
@@ -78,6 +96,12 @@ def report(
     使う設計にすると、ここでは軌道を読み直すことになっていた。
     """
     written: list[dict[str, Any]] = []
+    # **記録された設定から宣言半径を読む。** 読まないと `report` が書き直した
+    # 絵だけ設定と違う半径になる（レビュー指摘 [P2]）。設定が無い（この仕組みより
+    # 前の）run では `None` にして、受け手側の既定に委ねる — ここで現在の既定を
+    # 埋めると、別の設定で作られた成果物に今の値を書き込むことになる。
+    coord_tolerance_a = _recorded_coord_tolerance(Path(run_dir))
+
     for row_output in find_rows(run_dir):
         rows = read_rows(row_output.csv_path)
         entry: dict[str, Any] = {"row_id": row_output.row_id, "n_interactions": len(rows)}
@@ -114,6 +138,7 @@ def report(
                 # **旧形式の宣言も渡す。** ポーズの対応が無くても、各ポーズの
                 # 行が名指す run に当てれば分母を失わない（レビュー指摘 [P2]）。
                 frames_by_run=_declared_runs_of(row_output.exports_dir),
+                coord_tolerance_a=coord_tolerance_a,
             )
             entry["query"] = {
                 "path": written_queries[0]["path"] if written_queries else "",
@@ -123,7 +148,18 @@ def report(
             }
         reference = str(rows[0].get("reference_pdb", "")) if rows else ""
         if pymol:
-            path = write_pymol(row_output.exports_dir / PYMOL_NAME, rows, reference)
+            # **行が名乗るモードから `single_frame` を決める。** 渡し忘れると
+            # `report --pymol` で絵が静かに MD の約束に戻る（レビュー指摘 [P2]:
+            # 球の半径が宣言値 1.500 Å から予備値 0.500 Å に変わり、見出しが
+            # 「半径は r68」「透明度はティア」と言い直した。どちらも空の列である）。
+            # ビューアが同じ行から `source_mode` を取っているのと同じ決め方。
+            path = write_pymol(
+                row_output.exports_dir / PYMOL_NAME,
+                rows,
+                reference,
+                single_frame=bool(rows) and is_snapshot_row(rows[0]),
+                coord_tolerance_a=coord_tolerance_a,
+            )
             entry["pymol"] = {"path": str(path), "reference_pdb": reference}
         # **行が 0 でもビューアは作る**（レビュー指摘 [P2]）。ヘッダだけの CSV と
         # 2 ポーズの SDF を置くと `n_interactions=0` だけで HTML が出なかった。
@@ -170,6 +206,9 @@ def report(
                     # **分母を宣言と照合する**（レビュー指摘 [P2]: 記録から
                     # 不成立の末尾フレームが欠けると 3/12 が 3/6 になった）。
                     expected_frames=_declared_frames_of(row_output.exports_dir),
+                    # **設定の宣言半径を渡す。** 渡さないと `report --viewer` で
+                    # 書き直した絵だけが既定の 1.5 Å に戻る（実測）。
+                    coord_tolerance_a=coord_tolerance_a,
                 )
             )
         written.append(entry)
