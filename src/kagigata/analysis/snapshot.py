@@ -179,6 +179,18 @@ def _apply_score(row: dict[str, Any], item: Any, config: Any, burial_a2: dict[st
     for name, value in metrics.items():
         if name in row:
             row[name] = value
+
+    # **観測が 1 つなら、ばらつきを出さない。**
+    #
+    # `sd_distance_a` / `sd_angle_deg` は原子対の組み合わせの標準偏差なので、
+    # 観測が 1 つだと必ず 0.0 になる。あれは「ばらつきが無い」ではなく
+    # 「ばらつきを測る 2 点目が無い」である（`sigma_within_run` が 1 点では
+    # 空になるのと同じ理屈。`analysis/rank.py` の `position_spread`）。
+    # 実測で 48 行のうち 8 行が 0.0 を出していた。
+    if int(metrics.get("n_pair_observations") or 0) < 2:
+        for name in ("sd_distance_a", "sd_angle_deg"):
+            if name in row:
+                row[name] = ""
     if "snapshot_score" in row:
         row["snapshot_score"] = "" if score is None else score
     if "snapshot_score_profile" in row:

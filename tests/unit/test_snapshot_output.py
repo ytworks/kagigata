@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -617,3 +617,68 @@ def test_the_viewer_rank_falls_back_to_the_selection_order(tmp_path: Path) -> No
     redact_row(row)
     assert row["rank"] == ""
     assert _viewer_data([row], tmp_path, SNAPSHOT_MODE)["points"][0]["rank"] == 3
+
+
+def test_a_single_observation_has_no_spread(tmp_path: Path) -> None:
+    """**観測が 1 つなら `sd_distance_a` を出さない。**
+
+    原子対の組み合わせの標準偏差なので、観測が 1 つだと必ず 0.0 になる。あれは
+    「ばらつきが無い」ではなく「ばらつきを測る 2 点目が無い」である
+    （`sigma_within_run` が 1 点では空になるのと同じ理屈）。
+    実測で 48 行のうち 8 行が 0.0 を出していた。
+    """
+    from kagigata.analysis.snapshot import finalise
+    from kagigata.config.schema import Config
+
+    config = Config(resources={"gpu_ids": "6,7"})  # type: ignore[arg-type]
+
+    class _Cluster:
+        subsites: ClassVar[list[Any]] = []
+
+    class _Record:
+        strict = True
+        distance_a = 4.0
+        angle_deg = float("nan")
+
+    class _Group:
+        interaction = "Hydrophobic"
+        records: ClassVar[list[Any]] = [_Record()]
+
+    class _Item:
+        group = _Group()
+        cluster = _Cluster()
+
+    row = snapshot_row(sd_distance_a="0.0", sd_angle_deg="0.0")
+    finalise([row], [_Item()], config=config)
+
+    assert row["n_pair_observations"] == 1
+    assert row["sd_distance_a"] == "", "1 観測で「ばらつき 0」を出してはいけない"
+    assert row["sd_angle_deg"] == ""
+
+
+def test_two_observations_keep_their_spread(tmp_path: Path) -> None:
+    """**逆向きも守る。** 2 つ以上あれば測った値である。"""
+    from kagigata.analysis.snapshot import finalise
+    from kagigata.config.schema import Config
+
+    class _Cluster:
+        subsites: ClassVar[list[Any]] = []
+
+    class _Record:
+        strict = True
+        distance_a = 4.0
+        angle_deg = float("nan")
+
+    class _Group:
+        interaction = "Hydrophobic"
+        records: ClassVar[list[Any]] = [_Record(), _Record()]
+
+    class _Item:
+        group = _Group()
+        cluster = _Cluster()
+
+    row = snapshot_row(sd_distance_a="0.2")
+    finalise([row], [_Item()], config=Config(resources={"gpu_ids": "6,7"}))  # type: ignore[arg-type]
+
+    assert row["n_pair_observations"] == 2
+    assert row["sd_distance_a"] == "0.2"
