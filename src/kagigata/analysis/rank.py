@@ -216,32 +216,61 @@ def position_spread(
     return out
 
 
-def score_of(metrics: dict[str, Any], config: Config) -> tuple[float, dict[str, float]]:
+def _trajectory_length_ns(value: Any) -> float | None:
+    """軌道長として使える値だけを返す。使えなければ `None`（「計算できない」）。
+
+    **有限かつ正**を要求する。欠落・非数・0・負・inf・NaN はどれも
+    「持続性を 0-1 に正規化する分母が無い」という同じ事実であって、
+    別の数で埋めてよいものではない。
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(number) or number <= 0.0:
+        return None
+    return number
+
+
+def score_of(metrics: dict[str, Any], config: Config) -> tuple[float | None, dict[str, Any]]:
     """複合スコアと、その成分。
 
     成分を返すのは**全部を列として出す**ため。複合値だけでは、なぜその順位なのかが
     追えない。
+
+    **持続性が計算できない入力では、`S_pers` も複合値も出さない**（どちらも
+    `None` を返し、`csv_out` が空欄にする）。`md_ns_per_run` は平均寿命を 0-1 に
+    正規化する分母で、以前はここを `or 1.0` で埋めていた。軌道長が無い入力では
+    **架空の 1 ns が分母になり**、保存間隔 1 つぶんの寿命（既定 0.01 ns）から
+    `S_pers = 0.01` という、**走っていない MD の設定だけから作られた数**が出ていた。
+    不完全な入力から合成値を作るより、出さないほうがよい。
+
+    **計算できた項での再正規化はしない**（重み和の形を変えると、同じ列が
+    run によって違う式の値になる）。MD の経路では `md_ns_per_run` は常に正なので、
+    この分岐には到達しない — したがって `RANKING_VERSION` は動かない。
     """
     ranking = config.ranking
     occupancy = float(metrics.get("occupancy") or 0.0)
     repro = float(metrics.get("reproducibility") or 0.0)
 
     # 持続性は、平均寿命を軌道長で割って 0-1 にする。
-    md_ns = float(metrics.get("md_ns_per_run") or 1.0)
+    md_ns = _trajectory_length_ns(metrics.get("md_ns_per_run"))
     lifetime = float(metrics.get("mean_lifetime_ns") or 0.0)
-    persistence = float(min(1.0, lifetime / md_ns)) if md_ns > 0 else 0.0
+    persistence = None if md_ns is None else float(min(1.0, lifetime / md_ns))
 
     geometry = float(metrics.get("geom_quality") or 0.0)
     rmsf = float(metrics.get("rmsf") or 0.0)
     precision = 1.0 / (1.0 + (rmsf / 1.5) ** 2)
 
-    components = {
+    components: dict[str, Any] = {
         "S_occ": round(occupancy, 6),
         "S_rep": round(repro, 6),
-        "S_pers": round(persistence, 6),
+        "S_pers": None if persistence is None else round(persistence, 6),
         "S_geom": round(geometry, 6),
         "S_prec": round(precision, 6),
     }
+    if persistence is None:
+        return None, components
     raw = (
         ranking.w_occupancy * occupancy
         + ranking.w_reproducibility * repro
@@ -446,9 +475,13 @@ def _assign_ranks(ranked: list[RankedInteraction]) -> None:
 
     def sort_key(item: RankedInteraction) -> tuple[Any, ...]:
         ci_lo = item.metrics.get("occupancy_ci95_lo")
+        # **複合値を出せなかった行は末尾へ。** `score_of` が `None` を返すのは
+        # 「持続性の分母が無い」ときで、そういう行を 0 点として他と混ぜると
+        # 「最下位と同点」という測っていない主張になる。残りの鍵で決定的に並べる。
         return (
             TIER_ORDER.get(item.tier, 9),
-            -item.score,
+            item.score is None,
+            -(item.score or 0.0),
             -(float(ci_lo) if ci_lo is not None else -1.0),
             item.group.protein_resseq,
             item.group.interaction,

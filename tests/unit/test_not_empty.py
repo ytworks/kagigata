@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from kagigata.analysis.rank import tier_of
+from kagigata.analysis.rank import score_of, tier_of
 from kagigata.config.schema import Config
 from kagigata.exports.kagiana_query import select_points
 from kagigata.io.vocabulary import TIERS
@@ -298,3 +298,71 @@ def test_one_ligand_group_is_not_asked_to_sit_in_two_places() -> None:
     ]
     chosen = select_points(rows, 4, _cooccurrence_for(rows, dict.fromkeys(range(1, 4), 0)))
     assert [row["ligand_feature_id"] for row in chosen] == ["c0", "c1"], chosen
+
+
+# --------------------------------------------------------------------------
+# 複合スコアは「出せないなら出さない」
+#
+# 「空にしない」というこのファイルの方針の**例外ではない**。行は出るし、
+# 測れた成分（`S_occ` / `S_rep` / `S_geom` / `S_prec`）も出る。出さないのは
+# **分母が無い量**だけである。以前はここを `or 1.0` で埋めていたので、
+# 軌道長を持たない入力に架空の 1 ns が入り、保存間隔 1 つぶんの寿命から
+# `S_pers = 0.01` が出ていた（走っていない MD の設定だけから作られた数）。
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "md_ns",
+    [
+        pytest.param(None, id="列が無い"),
+        pytest.param(0.0, id="0"),
+        pytest.param(-1.0, id="負"),
+        pytest.param(float("nan"), id="NaN"),
+        pytest.param(float("inf"), id="inf"),
+        pytest.param("", id="空欄"),
+    ],
+)
+def test_the_persistence_term_is_not_invented_without_a_trajectory_length(md_ns: Any) -> None:
+    """**軌道長が無ければ `S_pers` も複合値も空。** 0 でも 1 でもない。
+
+    修正前はどの入力でも `S_pers = 0.01`（= 寿命 0.01 ns ÷ 架空の 1 ns）と
+    `score` が出ていた。
+    """
+    metrics: dict[str, Any] = {
+        "occupancy": 1.0,
+        "reproducibility": 1.0,
+        "mean_lifetime_ns": 0.01,
+        "geom_quality": 1.0,
+        "rmsf": 0.0,
+    }
+    if md_ns is not None:
+        metrics["md_ns_per_run"] = md_ns
+
+    score, components = score_of(metrics, _config())
+
+    assert components["S_pers"] is None, components
+    assert score is None, score
+    # **測れた成分は出る。** 分母が無いのは持続性だけである。
+    assert components["S_occ"] == 1.0, components
+    assert components["S_rep"] == 1.0, components
+    assert components["S_geom"] == 1.0, components
+
+
+def test_a_real_trajectory_length_still_scores_exactly_as_before() -> None:
+    """**MD の経路の数値は動かない。** だから `RANKING_VERSION` を上げない。
+
+    既定の重み（0.40 / 0.25 / 0.15 / 0.10 / 0.10）で手計算した値と照合する。
+    """
+    score, components = score_of(
+        {
+            "occupancy": 1.0,
+            "reproducibility": 1.0,
+            "mean_lifetime_ns": 50.0,
+            "md_ns_per_run": 100.0,
+            "geom_quality": 1.0,
+            "rmsf": 0.0,
+        },
+        _config(),
+    )
+
+    assert components["S_pers"] == 0.5, components
+    assert components["S_prec"] == 1.0, components
+    assert score == pytest.approx(0.40 + 0.25 + 0.15 * 0.5 + 0.10 + 0.10), score
