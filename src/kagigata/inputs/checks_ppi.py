@@ -14,20 +14,17 @@ import numpy as np
 from ..config.schema import Config
 from ..errors import ErrorCode
 from .checks import check_chains_exist, warn_about_metals
+from .contacts import MIN_INTERFACE_CONTACTS, count_interface_contacts
 from .report import Issue, ValidationReport
 from .rows import PpiRow, split_chains
 from .structure import (
     AMINO_ACID_NAMES,
     StructureInfo,
-    count_interface_contacts,
     find_chain_breaks,
     keepable_residue_names,
     read_source_residues,
     substitutable_residue_names,
 )
-
-#: 「界面を作っている」とみなす重原子接触の最小数。
-MIN_INTERFACE_CONTACTS = 10
 
 
 def build_row(
