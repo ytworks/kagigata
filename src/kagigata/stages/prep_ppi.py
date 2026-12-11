@@ -23,12 +23,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, KagigataError
 from ..inputs.rows import PpiRow
+from ..prep.chains import chain_atom_indices, resolve_complex_chains
 from ..specs import LigandSpec, PoseSpec
 
 #: PPI はポーズが 1 種類しかない。
@@ -39,57 +38,13 @@ class PpiPrepError(KagigataError):
     """PPI の複合体を準備できない。"""
 
 
-def chain_atom_indices(topology: Any, chains: tuple[str, ...]) -> np.ndarray:
-    """指定した鎖の原子番号（調製後トポロジでの番号）。"""
-    wanted = {chain.strip() for chain in chains}
-    return np.array(
-        [
-            atom.index
-            for atom in topology.atoms()
-            if str(atom.residue.chain.id or "A").strip() in wanted
-        ],
-        dtype=int,
-    )
-
-
 def resolve_chains(topology: Any, row: PpiRow) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """(リガンド鎖, 受容体鎖) を決める。
+    """(リガンド鎖, 受容体鎖) を決める。規約は `prep/chains.py` が持つ。
 
-    `receptor_chains` が空なら「リガンド以外の全鎖」。**水と脂質は入らない**
-    （調製で水は落としており、脂質は膜オプションのときだけ現れる）。
+    MD を流さないスナップショットの PPI 形も同じ規約で鎖を決めるので、
+    判定は 1 か所に置いてある（`stages/*` は互いを import しない）。
     """
-    present = tuple(dict.fromkeys(str(chain.id or "A").strip() for chain in topology.chains()))
-    ligand = tuple(chain.strip() for chain in row.ligand_chains)
-
-    missing = [chain for chain in ligand if chain not in present]
-    if missing:
-        raise PpiPrepError(
-            ErrorCode.INVALID_CHAINS,
-            f"LIGAND_CHAINS の鎖 {', '.join(missing)} が調製後の構造に無い"
-            f"（ある鎖: {', '.join(present)}）",
-            "入力 PDB の鎖 ID を確かめること。調製で水や補因子が落ちている場合、"
-            "その鎖はここに現れない",
-        )
-
-    receptor = (
-        tuple(chain.strip() for chain in row.receptor_chains)
-        if row.receptor_chains
-        else tuple(chain for chain in present if chain not in set(ligand))
-    )
-    if not receptor:
-        raise PpiPrepError(
-            ErrorCode.INVALID_CHAINS,
-            f"受容体側の鎖が無い（リガンド {', '.join(ligand)}、ある鎖 {', '.join(present)}）",
-            "LIGAND_CHAINS が全鎖を指していないか確かめること。PPI には相互作用する相手が要る",
-        )
-    overlap = set(ligand) & set(receptor)
-    if overlap:
-        raise PpiPrepError(
-            ErrorCode.INVALID_CHAINS,
-            f"鎖 {', '.join(sorted(overlap))} がリガンドと受容体の両方に入っている",
-            "LIGAND_CHAINS と RECEPTOR_CHAINS が重ならないようにすること",
-        )
-    return ligand, receptor
+    return resolve_complex_chains(topology, row.ligand_chains, row.receptor_chains)
 
 
 def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpec:

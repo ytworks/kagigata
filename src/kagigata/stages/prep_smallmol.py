@@ -30,13 +30,13 @@ from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, KagigataError
 from ..inputs.rows import SmallMoleculeRow
+from ..prep.chains import receptor_chains_of
 from ..prep.ligand_topology import (
     ANCHOR_NPY,
     LIGAND_CHAIN_ID,
     LIGAND_RESNAME,
     LIGAND_SDF,
     add_ligand,
-    receptor_chains_of,
     save_ligand_sdf,
 )
 from ..prep.store import SYSTEM_DIRNAME
@@ -280,8 +280,8 @@ def _build_pose(
 
 
 def _receptor_chains(row: SmallMoleculeRow, topology: Any) -> tuple[str, ...]:
-    """受容体側の鎖。規約は `prep/ligand_topology.py` が持つ（両頭部で共有）。"""
-    return receptor_chains_of(row.receptor_chains, topology)
+    """受容体側の鎖。規約は `prep/chains.py` が持つ（4 つの頭部で共有）。"""
+    return receptor_chains_of(row.receptor_chains, topology, ligand_chain_id=LIGAND_CHAIN_ID)
 
 
 def _spec(

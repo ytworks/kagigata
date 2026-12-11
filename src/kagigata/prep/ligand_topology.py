@@ -26,8 +26,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ..errors import ErrorCode, KagigataError
-
 #: 配位子の鎖 ID。**受容体と衝突しない値にする。** 解析は鎖で切り出すので、
 #: 受容体のどれかと同じだと配位子が受容体に混ざる。
 LIGAND_CHAIN_ID = "X"
@@ -40,10 +38,6 @@ ANCHOR_NPY = "anchor_positions.npy"
 
 #: 配位子の化学を残すファイル名。解析がこれを読む。
 LIGAND_SDF = "ligand.sdf"
-
-
-class LigandTopologyError(KagigataError):
-    """配位子をトポロジに入れる段で止まった。"""
 
 
 def add_ligand(topology: Any, positions: Any, molecule: Any) -> tuple[Any, Any]:
@@ -108,42 +102,11 @@ def save_ligand_sdf(molecule: Any, system_dir: str | Path) -> Path:
     return path
 
 
-def receptor_chains_of(wanted: tuple[str, ...], topology: Any) -> tuple[str, ...]:
-    """受容体側の鎖。`wanted` が空なら**配位子以外の全鎖**。
-
-    空のまま下流に渡してはいけない。解析は鎖で分子を切り出すので、空だと
-    受容体側のテンプレートが作れない（実測で、解析のずっと先で
-    `'NoneType' object has no attribute 'GetNumAtoms'` になった）。
-    """
-    present = tuple(dict.fromkeys(str(chain.id or "A").strip() for chain in topology.chains()))
-    if wanted:
-        asked = tuple(chain.strip() for chain in wanted)
-        missing = [chain for chain in asked if chain not in present]
-        if missing:
-            raise LigandTopologyError(
-                ErrorCode.INVALID_CHAINS,
-                f"CHAIN の鎖 {', '.join(missing)} が調製後の構造に無い"
-                f"（ある鎖: {', '.join(present)}）",
-                "入力 PDB の鎖 ID を確かめること",
-            )
-        return asked
-    receptor = tuple(chain for chain in present if chain != LIGAND_CHAIN_ID)
-    if not receptor:
-        raise LigandTopologyError(
-            ErrorCode.INVALID_CHAINS,
-            f"受容体側の鎖が無い（ある鎖: {', '.join(present)}）",
-            "入力 PDB にタンパク質の鎖があるか確かめること",
-        )
-    return receptor
-
-
 __all__ = [
     "ANCHOR_NPY",
     "LIGAND_CHAIN_ID",
     "LIGAND_RESNAME",
     "LIGAND_SDF",
-    "LigandTopologyError",
     "add_ligand",
-    "receptor_chains_of",
     "save_ligand_sdf",
 ]
