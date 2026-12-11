@@ -753,3 +753,50 @@ def test_validate_writes_nothing_for_snapshot(tmp_path: Path) -> None:
     assert not report.ok
     assert sorted(p.name for p in work.iterdir()) == before
     assert csv_path.read_text(encoding="utf-8").startswith("ID,PDB,LIGAND_CHAINS")
+
+
+def test_a_refused_column_does_not_hide_the_row_problems(tmp_path: Path) -> None:
+    """**1 パスで全部返すという約束を、拒否する列が壊さないこと。**
+
+    実行して見つけた欠陥: ヘッダのエラーで行の検査を飛ばしていたので、`MD_NS` が
+    1 つあるだけで「界面が無い」が隠れた。利用者は `MD_NS` を消して流し直して
+    から初めて本当の問題を知ることになる（AI エージェントには特に高くつく往復）。
+
+    短絡が要るのは「列の構成が壊れていて全行が同じ誤りを出す」ときだけである。
+    """
+    csv_path = write_csv(
+        tmp_path / "in.csv",
+        [
+            {
+                "ID": "s1",
+                "PDB": str(APART),
+                "LIGAND_CHAINS": "B",
+                "RECEPTOR_CHAINS": "A",
+                "MD_NS": "100",
+            }
+        ],
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    codes = {issue.code for issue in report.issues}
+    assert "invalid_input_csv" in codes, [i.message for i in report.issues]
+    assert "no_interface" in codes, [i.message for i in report.issues]
+
+
+def test_a_broken_column_set_still_short_circuits(tmp_path: Path) -> None:
+    """**逆向きも守る。** 列の構成が壊れているなら行の検査は飛ばす。
+
+    どちらの配位子の列も無ければ、全行が「どちらも空」を出すので本当の問題が
+    埋もれる。ヘッダで 1 回言って止める。
+    """
+    csv_path = write_csv(
+        tmp_path / "in.csv",
+        [{"ID": f"s{i}", "PDB": str(APART)} for i in range(5)],
+    )
+
+    report = validate_file(csv_path, "snapshot")
+
+    assert not report.ok
+    assert report.n_rows == 0, "行の検査に進んでいる"
+    assert len([i for i in report.issues if "どちらかが要る" in i.message]) == 1

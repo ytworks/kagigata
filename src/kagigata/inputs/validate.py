@@ -50,10 +50,10 @@ def validate_file(
         return report
 
     header, records = table
-    _check_header(header, mode, report)
-    if report.errors:
-        # ヘッダが壊れているなら行の検査は意味を持たない（全行が同じ誤りを出し、
-        # 本当の問題が埋もれる）。
+    if not _check_header(header, mode, report):
+        # **列の構成が壊れているときだけ**行の検査を飛ばす（全行が同じ誤りを出し、
+        # 本当の問題が埋もれる）。余分な列を拒否しただけなら飛ばさない — 行は
+        # ちゃんと読めるので、1 パスで全部返すという約束を守る。
         return report
 
     report.n_rows = len(records)
@@ -134,8 +134,18 @@ def _signature(mode: str) -> tuple[str, ...]:
     return required + EXACTLY_ONE_BY_MODE.get(mode, ())
 
 
-def _check_header(header: list[str], mode: Mode, report: ValidationReport) -> None:
-    """必須列の有無と、モードの取り違えを見る。"""
+def _check_header(header: list[str], mode: Mode, report: ValidationReport) -> bool:
+    """必須列の有無と、モードの取り違えを見る。
+
+    返すのは**行の検査に進めるか**。進めないのは「列の構成が壊れている」ときだけで、
+    具体的には必須列が無い・「ちょうど 1 つ」の組がどちらも無い・モードの取り違え。
+    そのときは全行が同じ誤りを出すので、本当の問題が埋もれる。
+
+    **余分な列を拒否しただけでは止めない。** 行はちゃんと読めるのだから、
+    止めると「`MD_NS` を消して流し直したら今度は界面が無いと言われた」という
+    往復になる（1 パスで全部返すという約束の意味がそこにある）。
+    """
+    fatal = False
     required, optional = COLUMNS_BY_MODE[mode]
     exactly_one = EXACTLY_ONE_BY_MODE.get(mode, ())
     present = set(header)
@@ -150,6 +160,7 @@ def _check_header(header: list[str], mode: Mode, report: ValidationReport) -> No
                 row=1,
             )
         )
+        fatal = True
 
     # **「ちょうど 1 つ」はヘッダで 1 回見る。** 行ごとの検査でも見るが、どちらの列も
     # ヘッダに無いのは行の問題ではなくファイルの問題なので、行数ぶん繰り返さない。
@@ -163,6 +174,7 @@ def _check_header(header: list[str], mode: Mode, report: ValidationReport) -> No
                 row=1,
             )
         )
+        fatal = True
 
     # **満たせない列は黙って解決せず拒否する。** 汎用の「未知の列」警告では弱い —
     # `MD_NS` を書いた人は MD が走ると思っているし、`CHAIN` を書いた人は受容体鎖を
@@ -196,6 +208,7 @@ def _check_header(header: list[str], mode: Mode, report: ValidationReport) -> No
                 row=1,
             )
         )
+        fatal = True
 
     unknown = sorted(present - set(required) - set(optional) - set(refused))
     if unknown:
@@ -209,6 +222,7 @@ def _check_header(header: list[str], mode: Mode, report: ValidationReport) -> No
                 row=1,
             )
         )
+    return not fatal
 
 
 def _validate_row(
