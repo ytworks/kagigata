@@ -69,3 +69,7 @@ INTERACTION_TYPES: Final[tuple[str, ...]] = (
 #: 信頼区間・寿命・再現性・ティア・`score` の列は空になり、何を主張できるかは
 #: 出力 CSV のヘッダに入る但し書きが別の本文を名乗る。
 SOURCE_MODES: Final[tuple[str, ...]] = ("small-molecule", "ppi", "snapshot")
+
+#: MD を流さないモードの名前。**文字列を散らさない。**
+#: 列の扱い・但し書きの本文・絵の符号化がこの値で分岐するので、綴りを 1 か所に置く。
+SNAPSHOT_MODE: Final = "snapshot"

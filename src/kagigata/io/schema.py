@@ -26,8 +26,8 @@ from __future__ import annotations
 
 from typing import Final
 
-from .claims import CLAIMS
-from .columns import CONTEXT, HONESTY, Column, _c
+from .claims import CLAIMS, SNAPSHOT_CLAIMS
+from .columns import CONTEXT, HONESTY, SNAPSHOT, Column, _c
 from .versions import ANALYSIS_VERSION, RANKING_VERSION
 from .vocabulary import (
     DIRECTION_KINDS,
@@ -485,6 +485,8 @@ COLUMNS: Final[tuple[Column, ...]] = (
     + _METRICS
     + HONESTY
     + CONTEXT
+    # **末尾に足す。** 既存の列の位置を動かさない（列順は公開している契約）。
+    + SNAPSHOT
 )
 
 #: 列名だけの組。CSV のヘッダであり、テストが凍結する対象。
@@ -512,6 +514,7 @@ __all__ = [
     "INTERACTION_TYPES",
     "PHARMACOPHORE_TYPES",
     "RANKING_VERSION",
+    "SNAPSHOT_CLAIMS",
     "SOURCE_MODES",
     "TIERS",
     "Column",

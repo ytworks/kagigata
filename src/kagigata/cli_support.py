@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import click
 
 #: `click.Context` に持たせる共通設定の入れ物のキー。
@@ -35,4 +37,50 @@ def settings_of(ctx: click.Context) -> Settings:
     return found
 
 
-__all__ = ["CONTEXT_SETTINGS", "SETTINGS_KEY", "Settings", "settings_of"]
+def run_overrides(
+    gpu_ids: str | None,
+    jobs_per_gpu: int | None,
+    mps: bool | None,
+    ns: float | None,
+    replicas: int | None,
+    top_n: int | None,
+    seed: int | None,
+) -> dict[str, Any]:
+    """CLI のフラグを設定の上書きに変える。設定ファイルより強い。"""
+    resources: dict[str, Any] = {}
+    if gpu_ids is not None:
+        resources["gpu_ids"] = gpu_ids
+    if jobs_per_gpu is not None:
+        resources["jobs_per_gpu"] = jobs_per_gpu
+    if mps is not None:
+        resources["mps"] = mps
+
+    md: dict[str, Any] = {}
+    if ns is not None:
+        md["ns"] = ns
+    if replicas is not None:
+        md["replicas"] = replicas
+
+    docking: dict[str, Any] = {}
+    if top_n is not None:
+        docking["top_n"] = top_n
+
+    overrides: dict[str, Any] = {}
+    if resources:
+        overrides["resources"] = resources
+    if md:
+        overrides["md"] = md
+    if docking:
+        overrides["docking"] = docking
+    if seed is not None:
+        overrides["seed"] = seed
+    return overrides
+
+
+__all__ = [
+    "CONTEXT_SETTINGS",
+    "SETTINGS_KEY",
+    "Settings",
+    "run_overrides",
+    "settings_of",
+]

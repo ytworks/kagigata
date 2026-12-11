@@ -26,7 +26,7 @@ from typing import Any
 
 from .. import jsonio
 from ..config.schema import Config
-from ..errors import ErrorCode, ExitCode, KagigataError
+from ..errors import ExitCode
 from ..files import atomic_write_json, read_json
 from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow, SnapshotRow
 from ..seeds import seed_for
@@ -50,9 +50,20 @@ Row = SmallMoleculeRow | PpiRow | SnapshotRow
 POSE_SPEC_NAME = "pose.json"
 
 
-def head_poses(row: Row, config: Config, run_dir: RunDir) -> list[PoseSpec]:
-    """頭部を走らせて `PoseSpec` を出す。モードで分岐するのはここだけ。"""
-    if isinstance(row, PpiRow):
+def head_poses(row: Row, config: Config, run_dir: RunDir, *, reuse: bool = True) -> list[PoseSpec]:
+    """頭部を走らせて `PoseSpec` を出す。モードで分岐するのはここだけ。
+
+    `reuse=False`（`--no-resume`）はスナップショットでだけ効く。MD の 2 モードは
+    保存した系の再利用を**設定の照合で**判断していて（`prep/reference.py`）、
+    そこは `--force-rerun` が受け持つ。
+    """
+    if isinstance(row, SnapshotRow):
+        from ..stages.snapshot import pose_dir_of, prepare_snapshot
+
+        poses = [
+            prepare_snapshot(row, config, pose_dir_of(run_dir.row_dir(row.row_id)), reuse=reuse)
+        ]
+    elif isinstance(row, PpiRow):
         from ..stages.prep_ppi import POSE_INDEX, prepare_pose
 
         system_dir = run_dir.row_dir(row.row_id) / "md" / f"pose_{POSE_INDEX}" / SYSTEM_DIRNAME
@@ -216,7 +227,15 @@ def trajectory_inputs(
 
 def _seeds_of(row: Row, poses: list[PoseSpec], config: Config) -> list[tuple[Any, int]]:
     """導出した種を (run_id, 種) で列挙する。**全部 provenance に記録する**
-    （種無しの RNG をどこにも置かない、が設計判断。計画 §10）。"""
+    （種無しの RNG をどこにも置かない、が設計判断。計画 §10）。
+
+    **スナップショットは空を返す。** 乱数を 1 つも使わない（ドッキングも MD も
+    最小化も無く、解析は同じ構造に対して決定的である）ので、導出した種を
+    記録すると**存在しない run の種**が provenance に並ぶ。種の記録は
+    「この run はこの種で走った」という主張なので、走っていない run の行は嘘になる。
+    """
+    if row.mode == "snapshot":
+        return []
     replicas = row.replicas or config.md.replicas
     out: list[tuple[Any, int]] = []
     for pose in poses:
@@ -277,6 +296,7 @@ def analyse_and_export(
     **順位はモードの中でだけ意味がある。** モードをまたいだ順位は、別の仮説を
     並べて比べることになるので付けない（`rank` は各モード内の値）。
     """
+    from ..analysis.snapshot import finalise as snapshot_finalise
     from ..exports.csv_out import rows_for, write_csv
     from ..exports.kagiana_query import write_queries_per_mode
     from ..exports.pymol_out import write_pymol
@@ -293,7 +313,11 @@ def analyse_and_export(
     from ..stages.analyze import analyze
     from .viewer import rows_by_mode_of, write_viewer_outputs
 
-    target_ns = row.md_ns or config.md.ns
+    # **スナップショットは軌道長 0。** `row.md_ns or config.md.ns` に任せると
+    # `0.0 or 100.0 == 100.0` なので、既定値を falsy にしても直らない。
+    # ここで 100.0 が入ると `md_ns_per_run` 列に「MD を流していない run が
+    # 100 ns 走った」と書くことになる（ファイル中で最も直接的な嘘）。
+    target_ns = 0.0 if row.mode == "snapshot" else (row.md_ns or config.md.ns)
     exports = run_dir.row_dir(row.row_id) / "exports"
     exports.mkdir(parents=True, exist_ok=True)
     reference_pdb = str(row.pdb_path)
@@ -333,6 +357,10 @@ def analyse_and_export(
             n_replicas=len(runs),
             row_id=row.row_id,
         )
+        # **測っていない数値を落とす。** スナップショットの行だけに効く
+        # （`analysis/snapshot.py`）。`analyze` をモード無知のまま保つために、
+        # 分岐はここに置いてある。
+        snapshot_finalise(pose_rows, analysis.ranked)
         rows_by_pose[pose_index] = pose_rows
         rows.extend(pose_rows)
         frame_records.extend(
@@ -350,7 +378,7 @@ def analyse_and_export(
                 segment_identity(path, run_dir.row_dir(row.row_id)) for path in paths
             ]
     analysis_versions = versions
-    csv_path = write_csv(exports / "pharmacophores.csv", rows)
+    csv_path = write_csv(exports / "pharmacophores.csv", rows, source_mode=row.mode)
     # **`output.pymol_script` を実際に読む。** この設定は定義も文書化もされて
     # いたのに `src/` のどこからも読まれておらず、無条件に書いていた。設定に
     # あるのに効かないのは、このリポジトリが [P1] として何度も直してきた
@@ -508,72 +536,27 @@ def run_pipeline(
 ) -> tuple[dict[str, Any], ExitCode]:
     """全行を通す。**部分失敗でも形は変えない。**
 
-    返すのは (payload, 終了コード)。`ExitCode.PARTIAL` は「一部完了・一部失敗で、
-    結果は書かれた」の意味で、`FAILURE` は全滅。呼び出し側がこの 3 つを区別できる
-    ことが、AI エージェントにとって最も要る性質（計画 §10）。
+    ループと payload は `runner/rowloop.py` が持つ（スナップショットの run と
+    **構造で形を揃える**ため。2 か所に書くと静かにずれる）。
     """
+    from .rowloop import collect_rows
+
     supervisor = Supervisor(config, pool, run_dir=run_dir.path)
-    done: list[dict[str, Any]] = []
-    failed: list[dict[str, Any]] = []
 
-    started = time.monotonic()
-    for row in rows:
-        # **時間上限。** 超えたら `cancel` と同じ経路で中断を要求する
-        # （独自に止めない。走っているジョブに最終状態を書かせる）。
-        if max_runtime_s is not None and time.monotonic() - started > max_runtime_s:
-            from .control import cancel
+    def timeout() -> None:
+        from .control import cancel
 
-            cancel(run_dir.path)
-            jsonio.progress(
-                "max_runtime_reached",
-                elapsed_s=round(time.monotonic() - started, 1),
-                limit_s=max_runtime_s,
-            )
-            failed.append(
-                {
-                    "row_id": row.row_id,
-                    "code": ErrorCode.UNEXPECTED,
-                    "message": f"--max-runtime {max_runtime_s} 秒を超えたので投入しなかった",
-                    "hint": "同じコマンドで再開できる（完了した MD は再実行しない）",
-                }
-            )
-            continue
-        jsonio.progress("row_start", row=row.row_id, mode=mode)
-        try:
-            done.append(run_row(row, config, run_dir, supervisor, made_from=made_from))
-        except KagigataError as error:
-            # **`to_payload()` は中身をそのまま返す**（`{"error": ...}` では包まない）。
-            # 一度ここで `["error"]` を取ろうとして `KeyError` を出し、
-            # **本当の失敗を隠した**。エラーの報告が落ちるのは最悪の壊れ方なので、
-            # 以後ここは素直に展開する。
-            failed.append({"row_id": row.row_id, **error.to_payload()})
-            jsonio.progress("row_failed", row=row.row_id, code=error.code)
-        except Exception as error:
-            failed.append(
-                {
-                    "row_id": row.row_id,
-                    "code": ErrorCode.UNEXPECTED,
-                    "message": f"{type(error).__name__}: {error}",
-                    "hint": "--debug を付けて再実行し、トレースバックを添えて報告すること",
-                }
-            )
-            jsonio.progress("row_failed", row=row.row_id, code=ErrorCode.UNEXPECTED)
+        cancel(run_dir.path)
 
-    payload = {
-        "mode": mode,
-        "run_dir": str(run_dir.path),
-        "n_rows": len(rows),
-        "n_done": len(done),
-        "n_failed": len(failed),
-        "rows": done,
-        "failed": failed,
-        "gpu_uuids": [getattr(gpu, "uuid", str(gpu)) for gpu in pool],
-    }
-    if failed and done:
-        return payload, ExitCode.PARTIAL
-    if failed:
-        return payload, ExitCode.FAILURE
-    return payload, ExitCode.OK
+    return collect_rows(
+        rows,
+        mode=mode,
+        run_dir=run_dir,
+        gpu_uuids=[getattr(gpu, "uuid", str(gpu)) for gpu in pool],
+        run_one=lambda row: run_row(row, config, run_dir, supervisor, made_from=made_from),
+        max_runtime_s=max_runtime_s,
+        on_timeout=timeout,
+    )
 
 
 __all__ = [

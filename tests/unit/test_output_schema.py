@@ -156,6 +156,10 @@ FROZEN: tuple[str, ...] = (
     "n_poses",
     "n_replicas",
     "reference_pdb",
+    # **投入構造 1 つのときだけ埋まる列。** MD の行では空である
+    # （`io/single_frame.py` が各列の扱いを持つ）。末尾に足すことで
+    # 既存の 110 列の位置が動かない。
+    "snapshot_detected",
 )
 
 

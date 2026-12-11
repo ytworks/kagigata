@@ -8,8 +8,9 @@
 
 from __future__ import annotations
 
-from .claims import CLAIMS
+from .claims import CLAIMS, SNAPSHOT_CLAIMS
 from .schema import COLUMN_NAMES, COLUMNS, COORD_FRAME, CORE_COLUMN_NAMES
+from .single_frame import payload as single_frame_payload
 from .versions import ANALYSIS_VERSION, RANKING_VERSION
 from .vocabulary import (
     DIRECTION_KINDS,
@@ -36,6 +37,8 @@ def output_csv_schema() -> dict[str, object]:
             "ティア順、次にスコア順に並ぶ"
         ),
         "claims": CLAIMS,
+        "claims_snapshot": SNAPSHOT_CLAIMS,
+        "single_frame": single_frame_payload(),
         "vocabularies": {
             "tier": list(TIERS),
             "pharmacophore_type": list(PHARMACOPHORE_TYPES),

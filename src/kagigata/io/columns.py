@@ -141,9 +141,35 @@ HONESTY: Final[tuple[Column, ...]] = (
 )
 
 CONTEXT: Final[tuple[Column, ...]] = (
-    _c("source_mode", "string", "context", f"入力のモード。{'/'.join(SOURCE_MODES)}"),
+    _c(
+        "source_mode",
+        "string",
+        "context",
+        f"入力のモード。{'/'.join(SOURCE_MODES)}。**`snapshot` は MD を流していない** — "
+        "統計の列は空で、主張できることは CSV ヘッダの但し書きに出る",
+    ),
     _c("md_ns_per_run", "float", "context", "1 run あたりの MD の長さ", "ns"),
     _c("n_poses", "int", "context", "MD を流したポーズの数"),
     _c("n_replicas", "int", "context", "1 ポーズあたりのレプリカ数"),
     _c("reference_pdb", "string", "context", "座標系の基準にした入力 PDB"),
+)
+
+# --------------------------------------------------------------------------
+# 投入構造 1 つのときだけ埋まる列
+#
+# **MD の行では空である。** どの列が何を名乗れるかの表は `io/single_frame.py`。
+# 列を末尾に足すのは、既存の 110 列の位置を動かさないため（出力 CSV の列順は
+# 公開している契約で、名前で凍結してある）。
+# --------------------------------------------------------------------------
+SNAPSHOT: Final[tuple[Column, ...]] = (
+    _c(
+        "snapshot_detected",
+        "bool",
+        "snapshot",
+        "この接触が投入構造 1 つで presence のカットオフを満たしたか。"
+        "**時間の情報ではない**（`occupancy` は空である）。候補の行の印"
+        "（`alternative_point_definition` / `candidate_not_observed`）はこの列で決まる",
+        core=True,
+        nullable=True,
+    ),
 )

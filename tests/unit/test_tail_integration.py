@@ -491,6 +491,10 @@ def test_every_output_column_is_either_filled_or_structurally_empty(
         # **PPI にはドッキングボックスが無い。** 低分子経路だけで埋まる列で、
         # 空は「測れなかった」の意味（0 = ボックスの内側、とは違う）。
         "box_excursion_a",
+        # **MD を流した成果物では空。** `snapshot` モードだけが埋める列で、
+        # 「この接触が投入構造 1 つで検出されたか」を持つ。MD の行で埋めると
+        # 占有率と二重の意味になる（`io/single_frame.py`）。
+        "snapshot_detected",
     }
     always_empty = {
         name for name in rows[0] if all(str(row.get(name, "")).strip() == "" for row in rows)

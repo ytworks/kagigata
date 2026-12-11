@@ -317,15 +317,76 @@ def check_prep_conditions_unchanged(
         )
 
 
+#: スナップショットの再利用で照合する条件。**整形の入力だけである。**
+#:
+#: `SYSTEM_CONDITIONS` の部分集合にしてある（単体テストで固定）。あちらには
+#: 溶媒化の種別・力場の一覧・HMR・バロスタットの温度が入っているが、
+#: スナップショットは**そのどれも作らない** — `build_system` を呼ばないので、
+#: 照合しようとすれば記録に無い鍵を要求することになる。
+#:
+#: 逆に、ここに挙げた 4 つは**実際にトポロジを変える**。`ph` が変われば水素の数と
+#: プロトン化が変わり、`chain_break_a` が変われば鎖を分ける場所が変わり、
+#: `cap_breaks_within_a` が変われば切断端が中性キャップから荷電末端に変わる
+#: （原子数も電荷も違う構造になる）。
+SNAPSHOT_CONDITIONS: tuple[tuple[str, str, str], ...] = (
+    ("ph", "prep.ph", "prep"),
+    ("keep_waters", "prep.keep_waters", "prep"),
+    ("chain_break_a", "prep.chain_break_a", "prep.conditioning.thresholds"),
+    ("cap_breaks_within_a", "prep.cap_breaks_within_a", "prep.conditioning.thresholds"),
+)
+
+
+def check_snapshot_conditions_unchanged(
+    meta: dict[str, Any] | None, config: Any, *, row_id: str
+) -> None:
+    """保存したスナップショットの整形条件が、いまの設定と同じであることを確かめる。
+
+    **`check_prep_conditions_unchanged` はここでは使えない。** あちらは
+    `provenance.solvation.mode` と `has_membrane` と `provenance.forcefields` を
+    要求するが、スナップショットは溶媒化も力場もしないのでどれも記録に無い。
+    無理に通すには嘘の値（`solvation.mode="water"` など）を書くことになり、
+    **再利用の門に嘘を書き込む**ことになる。だから狭い門を別に持つ。
+
+    条件が残っていない古い成果物は拒否する（`check_prep_conditions_unchanged` と
+    同じ「確認できないので使い回さない」規則）。
+    """
+    source_meta: dict[str, Any] = dict(meta or {})
+    if not _dig(source_meta, "prep"):
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 保存した構造に整形条件の記録が無い。"
+            "**いまの設定で作られたものか確認できない**ので使い回さない",
+            "別の出力先を指定するか、`--no-resume` で作り直すこと",
+            locus={"row": row_id},
+        )
+
+    for key, dotted, where in SNAPSHOT_CONDITIONS:
+        source = _dig(source_meta, where)
+        was = (source or {}).get(key) if isinstance(source, dict) else None
+        now = _setting_value(config, dotted)
+        if was is None or _same_value(was, now):
+            continue
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 保存した構造は {dotted}={was!r} で整形されているが、"
+            f"いまの設定は {now!r} である",
+            f"`{dotted}` を {was!r} に戻すか、別の出力先を指定するか、`--no-resume` で作り直すこと",
+            locus={"row": row_id},
+            details={"setting": dotted, "stored": was, "requested": now},
+        )
+
+
 __all__ = [
     "COVERED_BY_FORCEFIELDS",
     "MEMBRANE_CONDITIONS",
     "NOT_SYSTEM_SETTINGS",
     "PREP_CONDITION_KEYS",
     "SKIP_WHEN_STORED",
+    "SNAPSHOT_CONDITIONS",
     "SYSTEM_CONDITIONS",
     "WATER_CONDITIONS",
     "ReferenceChanged",
     "check_prep_conditions_unchanged",
     "check_reference_unchanged",
+    "check_snapshot_conditions_unchanged",
 ]

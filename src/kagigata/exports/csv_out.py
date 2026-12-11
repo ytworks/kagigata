@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from ..analysis.rank import RankedInteraction
+from ..analysis.snapshot import redact_row, was_detected
 from ..files import atomic_write
 from ..io.schema import (
     ANALYSIS_VERSION,
@@ -20,7 +21,9 @@ from ..io.schema import (
     COLUMN_NAMES,
     COORD_FRAME,
     RANKING_VERSION,
+    SNAPSHOT_CLAIMS,
 )
+from ..io.vocabulary import SNAPSHOT_MODE
 from ..pharm.mapping import mapping_for
 
 
@@ -108,6 +111,11 @@ def rows_for(
             _apply_metrics(row, item.metrics)
             _apply_extra(row, item.group.extra)
             _mark_candidate(row, item)
+            # **保険。** 本線は `analyse_and_export` の `finalise` だが、
+            # `rank_groups → rows_for` を直に呼ぶ経路があるので行の
+            # `source_mode` を見てここでも落とす（候補の印が落ちた過去の
+            # 壊れ方と同じ形で、入口が 2 つある）。
+            redact_row(row)
             rows.append(row)
     return rows
 
@@ -126,10 +134,11 @@ def _mark_candidate(row: dict[str, Any], item: RankedInteraction) -> None:
     """
     if item.group.candidate_of is None:
         return
-    try:
-        observed = float(row.get("occupancy") or 0.0) > 0.0
-    except (TypeError, ValueError):  # pragma: no cover - 占有率は必ず数値で入る
-        observed = False
+    # **「観測されたか」をモードに依らない述語で決める。** スナップショットでは
+    # `occupancy` を空にするので、占有率を直に読むと**全候補が未観測の印**を
+    # 付けられ、検索クエリから実在の候補が静かに消える
+    # （`query_points._unusable_reason` が `candidate_not_observed` を落とす）。
+    observed = was_detected(row)
     mark = "alternative_point_definition" if observed else "candidate_not_observed"
     current = str(row.get("flags") or "")
     row["flags"] = f"{current};{mark}" if current else mark
@@ -244,7 +253,11 @@ def _apply_extra(row: dict[str, Any], extra: dict[str, Any]) -> None:
 
 
 def write_csv(
-    path: str | Path, rows: list[dict[str, Any]], *, analysis_version: str | None = None
+    path: str | Path,
+    rows: list[dict[str, Any]],
+    *,
+    analysis_version: str | None = None,
+    source_mode: str = "",
 ) -> Path:
     """CSV を書く。先頭に但し書きのコメントを入れる。
 
@@ -252,20 +265,50 @@ def write_csv(
     軌道を触らないので、解析版を上げてはいけない**（レビュー指摘 [P2]: 版 30 の
     CSV に `kagigata rank` を掛けるとヘッダが 31 になり、再解析していない結果が
     新版の解析済みとして表示された）。
+
+    **但し書きは行の `source_mode` で選ぶ。** MD を流していない成果物に
+    `CLAIMS`（「シミュレーション中でその接触がどれだけ持続的・再現的か」）を
+    載せると文字通り嘘になる。`source_mode` 引数は**行が 0 件のとき**の保険で、
+    行があるときは行の値が勝つ（`report` と `rank` はモードを引数で持たない）。
+
+    **混在は拒否する。** 1 つのファイルに両方の行が入ると、どちらの但し書きを
+    載せても片方について嘘になる。
     """
     target = Path(path)
     version = analysis_version or ANALYSIS_VERSION
+    claims, version_line = _header_for(rows, source_mode, version)
     with atomic_write(target, newline="") as handle:
         handle.write("# kagigata pharmacophores.csv\n")
-        handle.write(f"# analysis_version={version} ranking_version={RANKING_VERSION}\n")
+        handle.write(f"# {version_line}\n")
         handle.write(f"# coord_frame={COORD_FRAME}\n")
-        for line in _wrap(CLAIMS, 92):
+        for line in _wrap(claims, 92):
             handle.write(f"# {line}\n")
         writer = csv.DictWriter(handle, fieldnames=list(COLUMN_NAMES), extrasaction="ignore")
         writer.writeheader()
         for row in rows:
             writer.writerow(row)
     return target
+
+
+def _header_for(rows: list[dict[str, Any]], source_mode: str, version: str) -> tuple[str, str]:
+    """(但し書きの本文, 版の行)。行のモードで選ぶ。"""
+    modes = {str(row.get("source_mode") or "") for row in rows}
+    modes.discard("")
+    if not modes and source_mode:
+        modes = {source_mode}
+    if modes == {SNAPSHOT_MODE}:
+        # **`ranking_version` を出さない。** `score` が空のファイルにあの版を
+        # 書くのは「この順位付けの版を当てた」と主張することになる。
+        # `analysis_version` は残す — 検出と帰属のコードは実際に使っているし、
+        # 再出力の経路が「この成果物の帰属を信用してよいか」の判定に読む。
+        return SNAPSHOT_CLAIMS, f"analysis_version={version} mode={SNAPSHOT_MODE}"
+    if SNAPSHOT_MODE in modes:
+        raise ValueError(
+            "スナップショットと MD の行を同じ CSV に混ぜられない"
+            f"（見つかったモード: {', '.join(sorted(modes))}）。"
+            "どちらの但し書きを載せても片方について嘘になる"
+        )
+    return CLAIMS, f"analysis_version={version} ranking_version={RANKING_VERSION}"
 
 
 def _wrap(text: str, width: int) -> list[str]:

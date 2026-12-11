@@ -340,22 +340,49 @@ def prep_identities(job_dir: Path) -> dict[int, tuple[str, int, str, str, str]]:
     return found
 
 
-def _write_subset_topology(path: Path, simulation: Any, subset: np.ndarray) -> None:
-    """部分集合のトポロジを PDB で書く。解析がこれを読む。
+def write_frame_pdb(
+    path: Path, topology: Any, positions: Any, subset: np.ndarray | None = None
+) -> None:
+    """**解析が読むトポロジ PDB を書く。唯一の writer。**
+
+    `positions` は nm（OpenMM の `Quantity` でも素の配列でもよい）。`subset` を
+    省略すると全原子を書く。
+
+    **mdtraj で書くこと。** 解析側は `Chem.MolFromPDBFile(proximityBonding=True)`
+    で読み（`analysis/molecules.py`）、CONECT レコードが残基テンプレートと衝突する。
+    MD 経路の `subset_topology.pdb` は本番でこの writer が書いたものを読めている
+    （鎖 `X` / 残基 `LIG` を含めて）ので、**通っている byte の形はこちらである**。
+    MD を流さないスナップショットも同じ writer を通す — 2 つの writer を持つと、
+    片方だけで通る形が生まれる。
 
     **原子の同定にこの PDB を使ってはいけない。** 挿入コードが落ち、負の
     残基番号が 9999 になる（`SUBSET_ATOMS_JSON` の説明）。同定は
     `subset_atoms.json` と調製時の `frame.json` を継いで行う。
     """
     import mdtraj
+
+    coordinates = _nanometres(positions)
+    full = mdtraj.Topology.from_openmm(topology)
+    if subset is None:
+        sliced, picked = full, coordinates
+    else:
+        sliced, picked = full.subset(subset.tolist()), coordinates[subset]
+    mdtraj.Trajectory(picked[None, :, :], sliced).save_pdb(str(path))
+
+
+def _nanometres(positions: Any) -> np.ndarray:
+    """座標を nm の素の配列にする。`Quantity` でも配列でも受ける。"""
     from openmm import unit
 
+    if hasattr(positions, "value_in_unit"):
+        return np.array(positions.value_in_unit(unit.nanometer), dtype=float)
+    return np.asarray(positions, dtype=float)
+
+
+def _write_subset_topology(path: Path, simulation: Any, subset: np.ndarray) -> None:
+    """MD ジョブ側の入口。座標は走っている系の状態から取る。"""
     state = simulation.context.getState(getPositions=True)
-    full = mdtraj.Topology.from_openmm(simulation.topology)
-    sliced = full.subset(subset.tolist())
-    coordinates = np.array(state.getPositions().value_in_unit(unit.nanometer))[subset]
-    frame = mdtraj.Trajectory(coordinates[None, :, :], sliced)
-    frame.save_pdb(str(path))
+    write_frame_pdb(path, simulation.topology, state.getPositions(), subset)
 
 
 __all__ = [
@@ -367,4 +394,5 @@ __all__ = [
     "prep_identities",
     "solute_indices",
     "subset_selection",
+    "write_frame_pdb",
 ]

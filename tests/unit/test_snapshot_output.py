@@ -1,0 +1,422 @@
+"""投入構造 1 つの成果物が、測っていない数値を出さないこと。
+
+**1 フレームでも計算は通る。問題はどれも最良の値が出ることである。** 実測
+（クランビン ＋ ベンザミジンのスナップショット 48 行、潰す処理を入れる前）:
+
+| 列 | 出ていた値 | それが意味すること |
+|---|---|---|
+| `occupancy_ci95_lo` | 0.05 | ベルヌーイ試行 1 回の厳密下限 |
+| `ci_method` | `exact_bound` | Clopper–Pearson を計算したと読める文字列 |
+| `reproducibility` | 1.0 | 1 回の観測から得た再現性の**最大値** |
+| `S_prec` | 1.0 | `rmsf = 0` から出る位置精度の**最大値** |
+| `mean_lifetime_ns` | 0.01 | 走っていない MD の保存間隔から作られた数 |
+| `localized` | true | 多峰性を検めずに「単一点でよい」と言う |
+| `ligand_rmsd_from_start_a` | 0.0 | 「ポーズは動かなかった」と読める |
+| `tier` | supporting | 上の 0.05 が門を通した結果（全行一様） |
+
+放っておくと**スナップショットの行が MD の行より良く見える**。
+"""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kagigata.analysis.snapshot import (
+    DETECTED_COLUMN,
+    MD_ONLY_FLAGS,
+    redact_row,
+    strip_md_flags,
+    was_detected,
+)
+from kagigata.exports.csv_out import write_csv
+from kagigata.io.claims import CLAIMS, SNAPSHOT_CLAIMS
+from kagigata.io.schema import COLUMN_NAMES
+from kagigata.io.single_frame import BLANK, MEASURED, REDEFINED, classify
+from kagigata.io.vocabulary import SNAPSHOT_MODE
+
+#: 1 フレームが実際に出していた値。**修正前の実測そのもの。**
+DEGENERATE: dict[str, str] = {
+    "tier": "supporting",
+    "rank": "1",
+    "rank_within_type": "1",
+    "rank_occupancy_only": "1",
+    "score": "0.6",
+    "score_profile": "default",
+    "occupancy": "1.0",
+    "occupancy_strict": "1.0",
+    "occupancy_ci95_lo": "0.05",
+    "occupancy_ci95_hi": "1.0",
+    "n_eff": "1.0",
+    "tau_int_ns": "0.0",
+    "reproducibility": "1.0",
+    "reproducibility_basis": "runs",
+    "n_runs_observed": "1",
+    "n_runs_analysed": "1",
+    "n_time_blocks": "1.0",
+    "ci_basis": "zero_failure_exact",
+    "ci_method": "exact_bound",
+    "n_events": "1",
+    "n_events_raw": "1",
+    "mean_lifetime_ns": "0.01",
+    "lifetime_is_lower_bound": "True",
+    "lifetime_horizon_ns": "0.01",
+    "censored_fraction": "1.0",
+    "occupancy_first_half": "0.0",
+    "occupancy_second_half": "0.0",
+    "geom_quality": "1.0",
+    "r68": "0.0",
+    "r90": "0.0",
+    "rmsf": "0.0",
+    "localized": "True",
+    "subsite_occupancy": "1.0",
+    "pocket_state_id": "state_0",
+    "n_pocket_states_observed": "1",
+    "frame_verdict": "GREEN",
+    "local_frame_rmsd": "0.0",
+    "protein_in_rigid_core": "True",
+    "protein_sidechain_rmsf": "0.0",
+    "ligand_rmsd_from_start_a": "0.0",
+    "ligand_rmsd_second_half_a": "0.0",
+    "box_excursion_a": "0.0",
+    "zero_contact_fraction": "0.0",
+    "md_ns_per_run": "100.0",
+    "n_replicas": "1",
+    "S_occ": "1.0",
+    "S_rep": "1.0",
+    "S_pers": "0.0001",
+    "S_geom": "1.0",
+    "S_prec": "1.0",
+}
+
+#: 1 構造でも本当に測れる値。**潰しすぎていないことを見るために使う。**
+MEASURABLE: dict[str, str] = {
+    "ID": "sm1",
+    "interaction_id": "ARG17-Hydrophobic-c0-s0",
+    "protein_chain": "A",
+    "protein_resseq": "17",
+    "protein_resname": "ARG",
+    "protein_atoms": "CB;CG",
+    "interaction_type": "Hydrophobic",
+    "pharmacophore_type": "LumpedHydrophobe",
+    "point_atoms": "C4+C5+C6",
+    "point_from_fdef": "True",
+    "x": "11.7597",
+    "y": "9.1",
+    "z": "7.2",
+    "coord_frame": "input_pdb",
+    "direction_x": "0.1",
+    "dir_kind": "none",
+    "mean_distance_a": "3.99611",
+    "ambiguous_protonation_nearby": "False",
+    "rebuilt_region": "False",
+    "n_frames_analyzed": "1",
+    "binding_mode_id": "pose_0",
+    "subsite_index": "0",
+    "n_subsites": "1",
+    "n_poses": "1",
+    "reference_pdb": "tests/data/receptor.pdb",
+}
+
+
+def snapshot_row(**overrides: Any) -> dict[str, Any]:
+    """スナップショットの 1 行（潰す前の状態）。"""
+    row = dict.fromkeys(COLUMN_NAMES, "")
+    row.update(DEGENERATE)
+    row.update(MEASURABLE)
+    row["source_mode"] = SNAPSHOT_MODE
+    row.update(overrides)
+    return row
+
+
+def md_row(**overrides: Any) -> dict[str, Any]:
+    row = snapshot_row(**overrides)
+    row["source_mode"] = "ppi"
+    return row
+
+
+def read_rows(path: Path) -> list[dict[str, str]]:
+    with path.open(encoding="utf-8") as handle:
+        return list(csv.DictReader([line for line in handle if not line.startswith("#")]))
+
+
+# --------------------------------------------------------------------------
+# 分類そのもの
+# --------------------------------------------------------------------------
+def test_every_column_is_classified_exactly_once() -> None:
+    """**3 つの分類が列を分割すること。** 重なりも漏れもない。"""
+    names = set(COLUMN_NAMES)
+    assert MEASURED | set(REDEFINED) | BLANK == names
+    assert not MEASURED & set(REDEFINED)
+    assert not MEASURED & BLANK
+    assert not set(REDEFINED) & BLANK
+
+
+def test_the_counts_are_frozen() -> None:
+    """**件数を固定する。** 1 つ動かすには判断が要る。
+
+    列を足した人は `MEASURED` か `REDEFINED` に入れるか、`blank` に落ちることを
+    選ぶかを決めなければならない。**既定が `blank`** なので、判断を忘れた列は
+    未獲得の数値を漏らすのではなく消える（倒れる方向を固定してある）。
+    """
+    assert (len(MEASURED), len(REDEFINED), len(BLANK)) == (38, 13, 60)
+    assert len(COLUMN_NAMES) == 111
+
+
+def test_a_new_column_defaults_to_blank() -> None:
+    """宣言に無い名前は `blank`。"""
+    assert classify("まだ無い列") == "blank"
+
+
+def test_every_redefined_column_says_what_changed() -> None:
+    """**意味が変わる列は、何に変わったかを書く。** 空の説明を許さない。"""
+    for name, reason in REDEFINED.items():
+        assert reason.strip(), name
+
+
+# --------------------------------------------------------------------------
+# 潰す
+# --------------------------------------------------------------------------
+def test_no_snapshot_row_carries_a_tier_or_a_score() -> None:
+    row = snapshot_row()
+    redact_row(row)
+    for name in ("tier", "score", "score_profile", "S_occ", "S_rep", "S_pers", "S_geom", "S_prec"):
+        assert row[name] == "", name
+
+
+def test_no_snapshot_row_carries_a_confidence_interval() -> None:
+    """**0.05 の下限を 1 度も出さない。** ベルヌーイ試行 1 回の統計量である。"""
+    row = snapshot_row()
+    redact_row(row)
+    for name in (
+        "occupancy",
+        "occupancy_strict",
+        "occupancy_ci95_lo",
+        "occupancy_ci95_hi",
+        "n_eff",
+        "tau_int_ns",
+        "ci_basis",
+        "ci_method",
+        "n_time_blocks",
+    ):
+        assert row[name] == "", name
+
+
+def test_no_snapshot_row_carries_a_lifetime_or_a_reproducibility() -> None:
+    row = snapshot_row()
+    redact_row(row)
+    for name in (
+        "mean_lifetime_ns",
+        "median_lifetime_ns",
+        "lifetime_is_lower_bound",
+        "lifetime_horizon_ns",
+        "censored_fraction",
+        "n_events",
+        "n_events_raw",
+        "reproducibility",
+        "reproducibility_basis",
+        "n_runs_observed",
+        "n_runs_analysed",
+    ):
+        assert row[name] == "", name
+
+
+def test_no_snapshot_row_claims_the_pose_did_not_move() -> None:
+    """**最も危険な漏れ。** 0.0 は「動かなかった」ではなく「動く機会が無かった」。"""
+    row = snapshot_row()
+    redact_row(row)
+    assert row["ligand_rmsd_from_start_a"] == ""
+    assert row["ligand_rmsd_second_half_a"] == ""
+
+
+def test_no_snapshot_row_claims_a_recovered_coordinate_frame() -> None:
+    """**重ね合わせをしていないので GREEN は何も検めていないものへの合格証。**
+
+    `0.0000` は算術的には真で認識的には空（偽の精度）。どちらも出さない。
+    """
+    row = snapshot_row()
+    redact_row(row)
+    assert row["frame_verdict"] == ""
+    assert row["local_frame_rmsd"] == ""
+
+
+def test_no_snapshot_row_claims_it_checked_for_multiple_modes() -> None:
+    """`localized=true` は「検めた」を含意する。1 点では検査が走らない。"""
+    row = snapshot_row()
+    redact_row(row)
+    assert row["localized"] == ""
+    assert row["n_subsites"] == "1", "1 は「分けるものが無かった」として残す"
+
+
+def test_redaction_blanks_every_column_the_schema_says_to_blank() -> None:
+    """**宣言から回す。** 手で並べた一覧だと、足した列が漏れる。"""
+    row = snapshot_row()
+    redact_row(row)
+    filled = [name for name in BLANK if str(row.get(name, "")).strip()]
+    assert filled == [], filled
+
+
+def test_redaction_keeps_every_measured_column() -> None:
+    """**潰しすぎを捕まえる。** 空にするのは測っていない列だけである。"""
+    row = snapshot_row()
+    redact_row(row)
+    for name, value in MEASURABLE.items():
+        assert str(row[name]).strip() == value, name
+
+
+def test_redaction_is_idempotent() -> None:
+    """**2 つの入口があるので、何度呼んでも同じ結果になること。**"""
+    once = snapshot_row()
+    redact_row(once)
+    twice = dict(once)
+    redact_row(twice)
+    assert twice == once
+
+
+def test_redaction_leaves_md_rows_alone() -> None:
+    """**MD の行は 1 つも触らない。** だから既存の数値が動かない。"""
+    row = md_row()
+    before = dict(row)
+    redact_row(row)
+    assert row == before
+
+
+# --------------------------------------------------------------------------
+# 検出の事実
+# --------------------------------------------------------------------------
+def test_detection_survives_the_redaction() -> None:
+    """**空にする前に取り出すこと。** 順序を逆にすると全行 `False` になる（実測）。"""
+    observed = snapshot_row(occupancy="1.0")
+    redact_row(observed)
+    assert observed[DETECTED_COLUMN] is True
+
+    unobserved = snapshot_row(occupancy="0.0")
+    redact_row(unobserved)
+    assert unobserved[DETECTED_COLUMN] is False
+
+
+def test_the_candidate_mark_does_not_read_a_blanked_occupancy() -> None:
+    """**候補の印が占有率を直に読むと、検索クエリから実在の候補が消える。**
+
+    `query_points._unusable_reason` が `candidate_not_observed` の行を落とすので、
+    全候補が未観測の印を付けられると実在の候補まで落ちる。
+    """
+    row = snapshot_row(occupancy="1.0")
+    redact_row(row)
+    assert row["occupancy"] == ""
+    # 潰したあとでも「観測された」と答えること。
+    assert was_detected(row) is True
+
+
+@pytest.mark.parametrize("flag", sorted(MD_ONLY_FLAGS))
+def test_md_only_flags_are_stripped(flag: str) -> None:
+    """**空にした列について主張する印を残さない。**
+
+    `lifetime_mostly_censored` は 1 フレームでは**全行に必ず付く**（1 つの
+    エピソードが最初と最後のフレームに触るので定義上すべて打ち切り）。
+    """
+    row = snapshot_row(flags=f"{flag};alternative_point_definition")
+    redact_row(row)
+    assert row["flags"] == "alternative_point_definition"
+
+
+def test_stripping_flags_keeps_the_order_and_the_rest() -> None:
+    assert strip_md_flags("a;lifetime_mostly_censored;b") == "a;b"
+    assert strip_md_flags("") == ""
+    assert strip_md_flags(None) == ""
+
+
+# --------------------------------------------------------------------------
+# 但し書きと版の行
+# --------------------------------------------------------------------------
+def test_a_snapshot_csv_carries_the_snapshot_claims(tmp_path: Path) -> None:
+    """**MD の但し書きを載せない。** あの最初の節は文字通り嘘になる。"""
+    row = snapshot_row()
+    redact_row(row)
+    path = write_csv(tmp_path / "out.csv", [row])
+    text = path.read_text(encoding="utf-8")
+
+    assert SNAPSHOT_CLAIMS[:40] in text.replace("\n# ", "").replace("# ", "")
+    assert "シミュレーション中でその接触がどれだけ持続的" not in text
+
+
+def test_an_md_csv_still_carries_the_md_claims(tmp_path: Path) -> None:
+    path = write_csv(tmp_path / "out.csv", [md_row()])
+    text = path.read_text(encoding="utf-8").replace("\n# ", "").replace("# ", "")
+
+    assert CLAIMS[:40] in text
+    assert SNAPSHOT_CLAIMS[:40] not in text
+
+
+def test_a_snapshot_header_names_the_mode_and_drops_the_ranking_version(
+    tmp_path: Path,
+) -> None:
+    """**`score` が空のファイルに `ranking_version` を書かない。**
+
+    書くと「この順位付けの版を当てた」と主張することになる。`analysis_version` は
+    残す（検出と帰属のコードは実際に使っている）。
+    """
+    row = snapshot_row()
+    redact_row(row)
+    path = write_csv(tmp_path / "out.csv", [row])
+    header = [
+        line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("#")
+    ]
+    version_line = next(line for line in header if "analysis_version" in line)
+
+    assert "mode=snapshot" in version_line
+    assert "ranking_version" not in version_line
+
+
+def test_an_md_header_keeps_the_ranking_version(tmp_path: Path) -> None:
+    path = write_csv(tmp_path / "out.csv", [md_row()])
+    header = [
+        line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("#")
+    ]
+    version_line = next(line for line in header if "analysis_version" in line)
+
+    assert "ranking_version" in version_line
+    assert "mode=snapshot" not in version_line
+
+
+def test_mixing_snapshot_and_md_rows_is_refused(tmp_path: Path) -> None:
+    """**どちらの但し書きを載せても片方について嘘になる。**"""
+    with pytest.raises(ValueError, match="混ぜられない"):
+        write_csv(tmp_path / "out.csv", [snapshot_row(), md_row()])
+
+
+def test_a_snapshot_csv_never_contains_the_statistics_vocabulary(tmp_path: Path) -> None:
+    """**ファイル全体の文字列検査。** 予期しない経路からの漏れを捕まえるのはこれ。
+
+    列ごとの検査は「その列を見ている」ことが前提だが、こちらは**どこから漏れても**
+    捕まる。`0.05` は信頼区間の下限、`exact_bound` は Clopper–Pearson を計算した
+    と読める文字列、`supporting` はティアである。
+    """
+    row = snapshot_row()
+    redact_row(row)
+    body = "\n".join(
+        line
+        for line in write_csv(tmp_path / "out.csv", [row]).read_text(encoding="utf-8").splitlines()
+        if not line.startswith("#")
+    )
+    # ヘッダ行（列名）は残るので、値の行だけを見る。
+    values = body.splitlines()[1]
+
+    for leaked in ("exact_bound", "zero_failure_exact", "supporting", "marginal", "0.05", "GREEN"):
+        assert leaked not in values, leaked
+
+
+def test_the_snapshot_row_still_has_its_coordinates(tmp_path: Path) -> None:
+    """**座標は主成果物である。** 潰す処理がここを消したら意味が無い。"""
+    row = snapshot_row()
+    redact_row(row)
+    written = read_rows(write_csv(tmp_path / "out.csv", [row]))[0]
+
+    assert written["x"] == "11.7597"
+    assert written["coord_frame"] == "input_pdb"
+    assert written["pharmacophore_type"] == "LumpedHydrophobe"
+    assert written["point_atoms"] == "C4+C5+C6"
+    assert written["snapshot_detected"] == "True"

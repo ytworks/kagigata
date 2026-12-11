@@ -26,7 +26,13 @@ from . import PROGRAM_NAME, SCHEMA_VERSION, __version__, jsonio
 from . import cli_postrun as _postrun
 from . import cli_stage as _stage
 from . import schemas as schema_module
-from .cli_support import CONTEXT_SETTINGS, SETTINGS_KEY, Settings, settings_of
+from .cli_support import (
+    CONTEXT_SETTINGS,
+    SETTINGS_KEY,
+    Settings,
+    run_overrides,
+    settings_of,
+)
 from .config.load import load_config
 from .envcheck import doctor_report
 from .errors import (
@@ -187,9 +193,10 @@ def validate(
 @cli.command()
 @click.option(
     "--mode",
-    type=click.Choice(["small-molecule", "ppi"]),
+    type=click.Choice(["small-molecule", "ppi", "snapshot"]),
     required=True,
-    help="入力の種類。必須。",
+    help="入力の種類。必須。snapshot は MD を流さず、投入した構造 1 つを解析する"
+    "（GPU を使わないので --gpu-ids は受け付けない）。",
 )
 @click.option("--input", "input_path", required=True, help="入力 CSV。")
 @click.option("--output", "output_dir", required=True, help="run ディレクトリ。")
@@ -282,7 +289,7 @@ def run(
     """
     settings = settings_of(ctx)
     config = load_config(
-        config_path, _run_overrides(gpu_ids, jobs_per_gpu, mps, ns, replicas, top_n, seed)
+        config_path, run_overrides(gpu_ids, jobs_per_gpu, mps, ns, replicas, top_n, seed)
     )
     typed_mode = cast("Mode", mode)
 
@@ -290,6 +297,24 @@ def run(
     if not report.ok:
         jsonio.emit(jsonio.ok(report.to_payload()), fmt=settings.fmt)
         raise SystemExit(ExitCode.USAGE)
+
+    # **GPU を解決する前に分かれる。** `resolve_pool` は `--gpu-ids` が無ければ
+    # usage エラーで拒否するので、GPU を使わないモードがここを通ってはいけない。
+    if typed_mode == "snapshot":
+        from .cli_snapshot import snapshot_run
+
+        snapshot_run(
+            settings,
+            config,
+            report,
+            ctx.params,
+            output=output_dir,
+            input_path=input_path,
+            row_filter=row_filter,
+            resume=resume,
+            dry_run=dry_run,
+        )
+        return
 
     pool = resolve_pool(
         config.resources.gpu_ids,
@@ -392,46 +417,6 @@ def run(
         jsonio.emit(jsonio.ok(payload), fmt=settings.fmt)
         if code != ExitCode.OK:
             raise SystemExit(code)
-
-
-def _run_overrides(
-    gpu_ids: str | None,
-    jobs_per_gpu: int | None,
-    mps: bool | None,
-    ns: float | None,
-    replicas: int | None,
-    top_n: int | None,
-    seed: int | None,
-) -> dict[str, Any]:
-    """CLI のフラグを設定の上書きに変える。設定ファイルより強い。"""
-    resources: dict[str, Any] = {}
-    if gpu_ids is not None:
-        resources["gpu_ids"] = gpu_ids
-    if jobs_per_gpu is not None:
-        resources["jobs_per_gpu"] = jobs_per_gpu
-    if mps is not None:
-        resources["mps"] = mps
-
-    md: dict[str, Any] = {}
-    if ns is not None:
-        md["ns"] = ns
-    if replicas is not None:
-        md["replicas"] = replicas
-
-    docking: dict[str, Any] = {}
-    if top_n is not None:
-        docking["top_n"] = top_n
-
-    overrides: dict[str, Any] = {}
-    if resources:
-        overrides["resources"] = resources
-    if md:
-        overrides["md"] = md
-    if docking:
-        overrides["docking"] = docking
-    if seed is not None:
-        overrides["seed"] = seed
-    return overrides
 
 
 # --------------------------------------------------------------------------
