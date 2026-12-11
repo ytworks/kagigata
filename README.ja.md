@@ -1,5 +1,6 @@
 # kagigata
 
+[![CI](https://github.com/ytworks/kagigata/actions/workflows/ci.yml/badge.svg)](https://github.com/ytworks/kagigata/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)
 
@@ -17,31 +18,75 @@ kagigata は、タンパク質–リガンド複合体で**どの相互作用が
 
 CLI は人間よりもプログラムが使うことを前提にしている。標準出力は1回の起動につき JSON
 オブジェクト1個、それ以外はすべて標準エラー出力、終了コードは安定、対話的な問い返しは無く、
-`schema` コマンドが契約そのものを出すのでこのファイルを読まずに使える。
+`schema` コマンドが契約そのものを出す。
 
-> **状態: M0。** 環境・CLI の骨格・`doctor` は完成し、実機で検証済み。製品本体（入力検証・
-> ドッキング・MD・フィンガープリント・順位付け・出力）はまだ書いていない。
-> [検証状況](#検証状況) と `PROGRESS.md` を参照。
+> **状態。** 両経路が端から端まで動く。検証系 5 件を本番の長さ（100 ns）で流し、**必須条件は
+> すべて満たした** — どの系でも既知の正解が最上位のティアに出ている
+> （[`docs/validation.md`](docs/validation.md)）。研究用のコードである: CLI の契約と終了
+> コードは安定しているが、出力の列とスコア式はバージョン付きでまだ動く。
+> **座標は `frame_verdict` と併せて読むこと** — 上記 5 系のうち 2 件は RED で、
+> これは書き出した座標が 2 Å 以上ずれていることを意味する。
 
-## 2つのユースケース
+## 何をするか
 
-**低分子。** CSV で受容体 PDB、リガンドの SMILES、ドッキングボックスを渡す
-（`ID,PDB,SMILES,X,Y,Z,DX,DY,DZ`）。AutoDock Vina でドッキングし、上位ポーズを
-クラスタリングして各 MD が本当に別の結合仮説を検証するようにし、それぞれ MD を流して、
-見えた相互作用を順位付けする。
+**低分子。** CSV の1行で受容体 PDB、リガンドの SMILES、ドッキングボックスを渡す。AutoDock
+Vina でドッキングし、上位ポーズをクラスタリングして各 MD が本当に別の結合仮説を検証する
+ようにし、それぞれ MD を流して、見えた相互作用を順位付けする。
 
-**タンパク質間相互作用（PPI）。** CSV で複合体 PDB と、どの鎖をリガンドとして見るかを渡す
-（`ID,PDB,LIGAND_CHAINS`）。ポーズは1つなので MD から始まる。MD 以降は低分子経路と共通。
+**タンパク質間相互作用（PPI）。** CSV の1行で複合体 PDB と、どの鎖をリガンドとして見るかを
+渡す。ポーズは1つなので MD から始まる。MD 以降はすべて共通である。
 
-**スナップショット（MD なし）。** CSV で複合体を渡し、シミュレーションは流さない。
-投入した構造 1 つをそのまま解析する（複合体なら `ID,PDB,LIGAND_CHAINS`、受容体 ＋ 配置済みの
-配位子なら `ID,PDB,LIGAND_SDF`）。水素を足すだけで重原子は 1 原子も動かさず、その 1 枚を
-同じ尾部で読む。**GPU を使わず、1 行あたり数秒。** 大事なのはできないことで、占有率・
-信頼区間・寿命・再現性・ティア・`score` は**すべて空になり、空は「測っていない」であって
-0 ではない**。重要度は別の版定数を持つ幾何スコアから出し、出力 CSV のヘッダには別の
-但し書きが入る。
+**スナップショット（MD なし）。** CSV の1行で複合体 —— あるいは受容体 ＋ 配置済みの配位子 ——
+を渡し、シミュレーションは流さない。水素を足すだけで重原子は 1 原子も動かさず、その 1 構造を
+1 フレームとして同じ尾部で読む。**GPU を使わず、1 行あたり数秒。** 大事なのは主張できない
+ことで、占有率・信頼区間・寿命・再現性・ティア・`score` は**すべて空であり、空は
+「測っていない」であって 0 ではない**。重要度は別の版定数を持つ幾何スコアから出し、
+CSV のヘッダには別の但し書きが入る。
 
-## 1本流す
+| モード | 必須列 | 任意列 |
+|---|---|---|
+| `--mode small-molecule` | `ID,PDB,SMILES,X,Y,Z,DX,DY,DZ` | `CHAIN,REF_LIGAND,COFACTOR,N_POSES,MD_NS,REPLICAS,NOTES` |
+| `--mode ppi` | `ID,PDB,LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,MD_NS,REPLICAS,NOTES` |
+| `--mode snapshot` | `ID,PDB` ＋ `LIGAND_SDF` **か** `LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,NOTES` |
+
+`--mode snapshot` は MD を流さないので MD 関係の列を 1 つも取らない —— `MD_NS` / `REPLICAS` /
+`N_POSES` / `CHAIN` / `SMILES` は**無視せず拒否する**。`LIGAND_SDF`（入力 PDB の外にある配置済みの
+配位子）と `LIGAND_CHAINS`（中にある鎖）の**ちょうど一方**が要る。
+
+`X,Y,Z` はドッキングボックスの中心、`DX,DY,DZ` は辺の長さで、単位は Å。`--mode` は常に必須で、
+**ヘッダから推測しない**。`kagigata validate` は CSV の問題を1回の走査で全部報告し、計算も
+書き込みも一切しない。
+
+## 導入
+
+- Linux、NVIDIA GPU、ピンした CUDA ランタイムに足るドライバ
+- [micromamba](https://mamba.readthedocs.io/) または Docker
+
+```bash
+micromamba create -y -n kagigata -f docker/conda-linux-64.lock
+micromamba run -n kagigata python -m pip install --no-deps -e .
+micromamba run -n kagigata kagigata doctor --require-cuda --gpu-ids 0,1
+```
+
+**`environment.yml` からではなく、コミットしたロックから作ること。** 解き直すと版が動くし、
+ここでは CUDA の構成要素を**意図的に別々の版に**ピンしている — どちらかに揃えると stock
+OpenMM と cuPotential プラグインのどちらかが壊れる（経緯は `docker/environment.yml`、
+切り分けの表は `src/kagigata/_cuda_probe.py`）。**PyPI のパッケージは無い**: 科学スタック
+（OpenMM, RDKit, ProLIF, MDAnalysis, AutoDock Vina, Meeko, OpenFF, AmberTools）は OpenMM に
+CUDA 対応の wheel が無いため conda-forge から入り、pip でやるのはその環境の上に
+`pip install --no-deps -e .` を当てることだけである。
+
+```bash
+docker build -t kagigata:dev -f docker/Dockerfile .
+scripts/in_docker.sh --gpus 6,7 kagigata doctor --require-cuda --gpu-ids 0,1
+```
+
+`--gpus` に渡すのは**ホストの** GPU 番号で、`--gpus '"device=6,7"'` で起動したコンテナの中では
+その2枚は 0 と 1 に振り直される。`--gpu-ids` に渡すのは後者である。番号が内と外で別の意味を
+持つので、kagigata は GPU の同一性を常に UUID で記録する。**イメージは公開していない** —
+自分でビルドする。
+
+## クイックスタート
 
 **CSV の1行がリガンド1個。** 普通はこれだけで、複数行はバッチ用。
 
@@ -55,7 +100,7 @@ tryp1,receptor.pdb,NC(=[NH2+])c1ccccc1,-1.76,14.46,16.92,20,20,20
 scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
   --input my_input.csv --output runs/tryp --gpu-ids 0,1 --dry-run
 #   → 4 ジョブ / 400 ns / 1.5 h / ディスク 0.22 GB
-#     （既定は上位4ポーズ × 各1レプリカ × 100 ns。stock OpenMM なら 4.4 h）
+#      （既定は上位4ポーズ × 各1レプリカ × 100 ns。stock OpenMM なら 4.4 h）
 
 # 流す
 scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
@@ -64,70 +109,65 @@ scripts/in_docker.sh --gpus 6,7 kagigata run --mode small-molecule \
 kagigata status --output runs/tryp     # 副作用なし。進捗と ETA
 ```
 
-成果物は**行ごと**に `runs/tryp/rows/<ID>/exports/` へ出る:
-`pharmacophores.csv`（相互作用1件＝1行）、`pharmacophores.pml`、`pharmacophores.html`、
-`kagiana_query.csv`、`query_map.csv`（検索点から元の接触・残基・構成原子へ戻る対応表）。
-**座標は入力 PDB の座標系**なので、`.pml` を入力 PDB に重ねれば10秒で目視確認できる。
+`resources.gpu_ids` には**既定値が無く**、指定せずに `run` すると拒否される。`0,1` のような
+もっともらしい既定は、マシン上の他のジョブと衝突するからである。他ジョブが使っている GPU は
+相手の PID を名指しして拒否する。`--allow-busy-gpus` で上書きできるが、上書きしたことは run の
+マニフェストに残る。空いている GPU は `kagigata doctor` が一覧する。
 
-`examples/` の CSV はほとんどが `MD_NS` と `REPLICAS` を上書きして短くしてある（検証を速く
-回すため）。そのまま流すと既定より小さい計算になるので、`--dry-run` の数字で確かめること。
-新しい 2 系（`glp1r_tirzepatide`・`gipr_tirzepatide`）は両列を空にしてあり既定
-（100 ns）で走るので、短くするときは `--ns` を渡す。埋まっている列と矛盾するフラグは
-黙って解決せずに拒否する。
+`examples/` の CSV はほとんどが `MD_NS` と `REPLICAS` を上書きして検証を短く回すようにして
+あるので、そのまま流すと既定より小さい計算になる — `--dry-run` の数字で確かめること。
+埋まっている列と矛盾するフラグは、黙って解決せずに拒否する。
 
-**SMILES は pH 7.4 のプロトン化形で渡すこと。** 上の例の `[NH2+]` を中性形にすると、
-Asp189 との塩橋が塩橋ではなく H 結合として出る（プロトン化状態は結果ではなく仮定である。
-`docs/protocol.md`）。
+**SMILES は pH 7.4 のプロトン化形で渡すこと。** 上の例の `[NH2+]` を中性形にすると、Asp189 との
+塩橋が塩橋ではなく水素結合として出る。プロトン化状態は結果ではなく仮定である
+（[`docs/protocol.md`](docs/protocol.md)）。
 
 ## 出力
 
-重要な相互作用1件につき1行。ティア順、次にスコア順:
+成果物は**行ごと**に `runs/tryp/rows/<ID>/exports/` へ出る。表は `pharmacophores.csv` で、
+相互作用1件が1行、ティア順・次にスコア順、110 列。消費する側が「読めない版」を拒否できる
+ように、版を先頭に書いてある。
+
+```text
+# kagigata pharmacophores.csv
+# analysis_version=42 ranking_version=3
+# coord_frame=input_pdb
+```
 
 - タンパク質側の残基番号・残基の種類・関与する原子
 - 相互作用の種類と、幾何が変わる場合はその下位種（face-to-face と edge-to-face の
-  スタッキングは環の置き方が違うので、潰すと設計指示が失われる）
-- **リガンドが提供すべきファーマコフォア** — RDKit の feature family 名
+  スタッキングは環の置き方が違う）
+- **リガンドが提供すべきファーマコフォア** — `pharmacophore_type`。RDKit の feature family
   （`Donor`, `Acceptor`, `Aromatic`, `Hydrophobe`, `LumpedHydrophobe`, `PosIonizable`,
-  `NegIonizable`, `ZnBinder`）で表すので、行がそのまま kagiana に渡る。環や脂肪鎖との
-  疎水接触は、fdef が基全体に与える族 `LumpedHydrophobe` で出す — 点が基そのものの
-  中心になり、そのフレームで偶然触れた原子の間を移動しない
-- **どこにあるべきか**: 入力 PDB 座標系での `x, y, z`、許容半径、ばらつき、そして定義できる
-  場合は方向ベクトル（環の法線、H 結合のベクトル）
-- **順位付けに使った全指標**: ブロックブートストラップの信頼区間付き占有率、ポーズ間・
-  レプリカ間の再現性、Kaplan–Meier の寿命、幾何の品質、位置の収束度、そして各 run の前半と
-  後半を比べる収束チェック
+  `NegIonizable`, `ZnBinder`）なので、行がそのまま kagiana に渡る。環や脂肪鎖との疎水接触は
+  `LumpedHydrophobe`（fdef が基全体に与える族）で出すので、点は基そのものの中心になり、
+  そのフレームで偶然触れた原子の間を移動しない
+- **どこにあるべきか** — 入力 PDB 座標系での `x, y, z`、許容半径 `r68`、ばらつき、定義できる
+  場合は方向ベクトル（環の法線、水素結合のベクトル）、そしてその座標系をどれだけ復元できたかを
+  示す `local_frame_rmsd` と `frame_verdict`
+- **順位付けに使った全指標** — ブロックブートストラップの下限付き `occupancy`
+  （`occupancy_ci95_lo`・`n_eff`）、ポーズ間とレプリカ間の `reproducibility`、Kaplan–Meier の
+  寿命、幾何の品質、位置の収束度、スコアの5成分、そして近傍の His や Asp を仮定した場合に
+  立つ `ambiguous_protonation_nearby`
 
 併せて出るもの: `provenance.json`（版数・シード・全カットオフ・スコア式）、
 `pharmacophores.pml`（入力 PDB にファーマコフォアを置く PyMOL スクリプト。座標がポケットに
-落ちていることを確かめる最短の方法）、`kagiana_query.csv`、そして `frames.parquet`
+落ちていることを確かめる最短の方法）、`pharmacophores.html`、`kagiana_query.csv` と
+`query_map.csv`（検索点から元の接触・残基・構成原子へ戻る対応表）、そして `frames.parquet`
 （MD を流し直さずに全統計を再計算できる）。
 
 ### 目で見る
 
-**`pharmacophores.html` はダブルクリックで開く 1 枚のファイル。** 標的・リガンド・
-**抽出した全ファーマコフォア**を 3D に重ね、フィーチャの族で色分けする。
-**低分子のリガンドが映る唯一の出力**でもある — ドッキングしたリガンドは入力 PDB に
-存在しないので、`.pml` には受容体しか出ない。構造も点もページに埋め込むので、
-`exports/` を**移しても送っても動く**（`reference_pdb` 列は相対パスで、作業
-ディレクトリに依るためである）。入れるものは無い。3Dmol.js だけを表示時に CDN から
-読み、それが読めなければ空の枠ではなくそう書く。
+**`pharmacophores.html` はダブルクリックで開く1枚のファイル。** 標的・リガンド・抽出した全
+ファーマコフォアを 3D に重ねる。**低分子のリガンドが映る唯一の出力**でもある — ドッキングした
+リガンドは入力 PDB に存在しないので、`.pml` には受容体しか出ない。構造も点も埋め込むので
+`exports/` を移しても送っても動き、CDN から読むのは 3Dmol.js だけである。読むためではなく
+操作するために作ってあり、結合モードを選び、ティアと族を切り替え、占有率の下限をつまみで
+動かし、表を並べ替えて行をたどれる。`frame_verdict` は最上段の帯なので、RED の run は何を
+読む前にそう言う。低分子では LigPlot 風の 2D 図（ProLIF の `LigNetwork`）も入り、**辺1本が
+主の CSV 行1行で、太さが占有率**である。
 
-**読むためではなく操作するために作ってある。** 結合モードを選び、ティアと種を
-切り替え、占有率の下限をつまみで動かし、別の座標定義や一度も成立しなかった候補を
-出したり隠したりできる。下の表はどの列でも並べ替えられ、行を押すとその点に寄って
-ラベルが付く。`frame_verdict` は最上段の帯なので、RED の run は何を読む前に
-「座標を信用するな」と言う。3D には**「PNG で保存」のボタン**がある。
-
-低分子では、同じページに LigPlot 風の 2D 相互作用図（ProLIF の `LigNetwork`）も入る。
-**辺 1 本が出力 CSV の主の行 1 行で、太さが占有率**である。`lignetwork.pose_<n>.html`
-としてページの隣にも書く。何であって何でないかに注意: `LigNetwork` が作るのは
-**画像ではなく対話的な HTML** で、開くときに vis-network を CDN から読む。ProLIF の
-`save_png()` はノートブックの中でしか効かないので、この図をファイルで欲しいときは
-右クリックして保存する。残基ラベルは ProLIF に任せずこちらで組む。あちらの経路は
-部分集合トポロジから読むので、**挿入コードが落ち、負の残基番号が 9999 になる**
-ためである。
-
-どちらも `run` が書き、既存の run にも後から足せる（軌道を読み直さない）:
+どちらも `run` が書き、終わった run にも軌道を読み直さずに後から足せる:
 
 ```bash
 kagigata report --output runs/tryp --viewer --lignetwork
@@ -137,137 +177,86 @@ kagigata report --output runs/tryp --viewer --lignetwork
 
 スコアが順位付けるのは、**シミュレーション中でその接触がどれだけ持続的・再現的か**である。
 これは重要性の代理指標であって、結合自由エネルギーへの寄与の測定ではない。エネルギー項は
-一切入っていない。埋没した荷電相互作用が占有率 60% でも、占有率 95% の疎水接触より重要な
-ことは普通にある。固定電荷力場は π スタッキングとカチオン–π を系統的に過小安定化し、塩橋を
-過大安定化するので、**種をまたいだ順位付けは科学的に支持できない**。だから出力はティアと
-種内順位を主に置き、全ての入力指標を独立した列として出し、式にバージョンを付けている。
-**列こそが成果物で、複合値は利便性**と考えること。
+一切入っておらず、MM-GBSA はスコープ外である。埋没した荷電相互作用が占有率 60% でも、占有率
+95% の疎水接触より重要なことは普通にある。固定電荷力場は π スタッキングとカチオン–π を
+系統的に過小安定化し、塩橋を過大安定化するので、**種をまたいだ順位付けは科学的に支持
+できない** — だから出力はティアと種内順位を主に置き、全ての入力指標を独立した列として出し、
+式にバージョンを付けている。**列こそが成果物で、複合スコアは利便性である。**
 
-## 必要なもの
+## 検証
 
-- Linux、NVIDIA GPU、ピンした CUDA ランタイムに足るドライバ
-- [micromamba](https://mamba.readthedocs.io/) または Docker
+5 系を既定のまま（100 ns・1 レプリカ・cuPotential）流した。必須条件は結果を見る前に
+`scripts/compare_validation.py` に固定したものである。5 系すべてが失敗 0 で通った。期待値と
+その出所は [`docs/validation.md`](docs/validation.md) にある。
 
-科学スタック（OpenMM, RDKit, ProLIF, MDAnalysis, AutoDock Vina, Meeko, OpenFF）は
-conda-forge から入る。OpenMM に CUDA 対応の wheel が無いため、PyPI だけでは入らない。
+| 系 | 既知の正解 | 実測 | `frame_verdict` |
+|---|---|---|---|
+| barnase–barstar | Asp39 ↔ Arg83 | **rank 1 `core`**、`Anionic`、占有率 1.00 | AMBER（1.14 Å） |
+| グリコフォリン A（膜） | Ile76 ↔ Ile76 | **rank 2 `core`**、`Hydrophobic`、0.80 | AMBER（1.24 Å） |
+| 7JQD（PAC1R） | Phe7 / Trp35 / Arg8 | **rank 1 / 3 / 4 `core`**、1.00 / 1.00 / 0.93 | AMBER（1.72 Å） |
+| GLP-1R ＋ チルゼパチド | Arg190 ↔ Glu3 | **rank 1 `core`**、占有率 1.00 | RED（3.33 Å） |
+| GIPR ＋ チルゼパチド | Tyr145 ↔ Glu3、Tyr141 ↔ Phe6 | **rank 2 / 5 `core`**、0.995 / 0.98 | RED（2.35 Å） |
 
-## 導入
-
-```bash
-micromamba create -y -n kagigata -f docker/conda-linux-64.lock
-micromamba run -n kagigata python -m pip install --no-deps -e .
-micromamba run -n kagigata kagigata doctor --require-cuda --gpu-ids 6,7
-```
-
-`environment.yml` からではなく**コミットしたロックから**作ること。解き直すと版が動き、
-`cuda-version` がドライバのサポート上限を超えると実際に壊れる（[検証状況](#検証状況)）。
-
-Docker:
-
-```bash
-docker build -t kagigata:dev -f docker/Dockerfile .
-scripts/in_docker.sh --gpus 6,7 kagigata doctor --require-cuda --gpu-ids 0,1
-```
-
-`--gpus '"device=6,7"'` で起動したコンテナの中では、その2枚は 0 と 1 に番号が振り直される。
-だから中で渡す `--gpu-ids` は外とは違う。この読み替えが要るので、kagigata は GPU の同一性を
-常に UUID で記録し、インデックスでは記録しない。
-
-## GPU の選び方
-
-`resources.gpu_ids` には**既定値が無く**、指定せずに `run` すると拒否される。`0,1` のような
-もっともらしい既定は、マシン上の他のジョブと衝突する。空いている GPU は `doctor` が示す:
-
-```bash
-kagigata doctor --format json | jq '.checks[] | select(.name=="gpus") | .detail.suggested_gpu_ids'
-```
-
-他ジョブが使っている GPU は既定で拒否され、エラーにその相手の PID が入る。
-`--allow-busy-gpus` で上書きできるが、上書きしたことは run のマニフェストに記録される。
+回収できなかったものもここに書く: グリコフォリン A の2番目の接触（Ile91 ↔ Ile91）は 100 ns では
+続かず、7JQD の結晶由来の Asp12 水素結合は 10% しか成立せず `marginal` に落ちた。GPCR の 2 系が
+RED なのは 100 ns の間にペプチドと受容体の相対配置が動くためで、占有率・寿命・再現性は MD 自身の
+座標系で測るので**順位には影響しないが、書き出した座標はその分ずれている**。1 レプリカなので
+`reproducibility` は時間ブロック代用になり、`sigma_between_run` は空である。スループットは
+49k 原子で cuPotential が 3300 ns/day、stock OpenMM が 1139 ns/day、ポテンシャルエネルギーは
+0.01% 以内で一致した。
 
 ## CLI
 
-```
-kagigata [--format json|text] [--progress none|jsonl|text] [--debug] [--no-color]
-  doctor    [--require-cuda] [--gpu-ids IDS]
-  schema    list | cli | errors | doctor | ...
-  version
-```
+グローバルオプションは**サブコマンドの前**に置く。後ろに置くと click が exit 2 で拒否する。
 
-`run` / `validate` / `status` / `analyze` / `rank` / `report` / `gc` は予定。`PROGRESS.md` 参照。
+```text
+kagigata [--format json|text] [--progress none|jsonl|text] [--debug] [--no-color] <command>
+
+  doctor     実行環境を検査する: UUID 付きの GPU 一覧、実物の OpenMM CUDA コンテキスト、モジュール、ディスク
+  validate   入力 CSV を検査する。計算は一切せず、何も書かない
+  run        ワークフローを走らせる        [--gpu-ids は必須で既定値が無い]
+  status     run の現状を返す。何も書かず、ロックも取らないので走行中に叩いてよい
+  inspect    出た結果の内訳（ティア・相互作用の種類・空の列）
+  analyze    ディスクにある軌道から、MD をやり直さずに解析をやり直す
+  rank       MD を再計算せずに順位を付け直す。--weights でスコアの5つの重みを上書きする
+  report     副産物だけを書き直す: --pymol, --query, --viewer, --lignetwork
+  gc         中間生成物を消す。出力 CSV と副産物には触らない
+  cancel     走っている run に中断を要求する（SIGINT を送る）。何度呼んでもよい
+  stage      1 ステージだけを走らせる（例: MD ジョブ1本。スーパーバイザが呼ぶのもこれ）
+  schema     契約そのものを JSON Schema で出す。--list で何が出せるかを一覧する
+  version    版を機械可読に出す
+```
 
 終了コード: `0` 成功、`1` 想定外または全滅、`2` 引数または入力の誤り（**何も計算せず何も
 書いていない**）、`3` 部分成功（結果は書かれた。`n_failed` を読む）、`4` 実行環境の不足、
 `5` 資源の拒否、`6` run ディレクトリの衝突、`7` 科学的に空、`130` 中断（再開可能）。
-`kagigata schema errors` が各コードの意味付きで表を出す。
+`kagigata schema errors` が各コードの意味を出す。**JSON の形は成功時と部分失敗時で同一**
+なので、パーサは1つで足りる。
 
-**JSON の形は成功時と部分失敗時で同一**なので、パーサは1つで足りる。
+## 文書
+
+**下記の文書は日本語で書かれている。** 英語の入口はこの README の英語版と `CONTRIBUTING.md`。
+
+- [`docs/protocol.md`](docs/protocol.md) — 手法と、スコアが主張できること・できないこと
+- [`docs/configuration.md`](docs/configuration.md) — 全設定とその根拠。既定値ブロックを
+  コードと byte 一致させる単体テストが付いている
+- [`docs/validation.md`](docs/validation.md) — 検証系、その期待値、そして各系が見つけた
+  バグ
+- [`docs/LICENSING.md`](docs/LICENSING.md) — 依存のライセンス
+- `PROGRESS.md` — 何をどう変えたかの記録
 
 ## 開発
 
-すべて公式イメージの中で走らせる（`scripts/in_docker.sh`）。数値を決める版が、ピンしたものに
-揃うようにするため。
+すべて公式イメージの中で走らせる。数値を決める版が、ピンしたものに揃うようにするため。
+ハウスルール・テスト方針・CI が強制する構造の規約は
+[`CONTRIBUTING.md`](CONTRIBUTING.md)（英語）と [`CONTRIBUTING.ja.md`](CONTRIBUTING.ja.md) にある。
 
 ```bash
-scripts/in_docker.sh python -m pytest -q          # tests/unit。CPU のみ、MD を流さない
+scripts/in_docker.sh python -m pytest -q          # tests/unit。929 件、CPU のみ、MD を流さない
 scripts/in_docker.sh --gpus 6,7 python -m pytest tests/gpu -q
 scripts/lint.sh
 ```
 
-`tests/unit` は GPU の無いマシンで通り、MD を一切流さない。CI が回すのはこれ。
-ハウスルールとテスト方針は `CLAUDE.md` にある。
-
-## 検証状況
-
-書いただけのものと、実際に走らせたものの区別:
-
-| 対象 | 状態 |
-|---|---|
-| CLI の契約（標準出力の純度、終了コード、`schema`） | **検証済み。** `tests/unit` 482 件が CPU のみで 33 秒で通る |
-| GPU プールの解決、`CUDA_VISIBLE_DEVICES` の意味論 | 合成したマシン構成に対して検査済み |
-| CUDA 上の OpenMM（sm_120, driver 595.99.02） | **検証済み: 10 ステップ積分、エネルギー有限** |
-| cuPotential バックエンド | **検証済み: stock の 2.9 倍、エネルギーは 0.01% 以内で一致** |
-| MD のスループット | **実測: 3300 ns/day（cuPotential）/ 1139（stock）、49k 原子** |
-| ProLIF のドナー／アクセプタ規約と原子番号体系 | **ProLIF 2.2.3 に対して検証済み** |
-| Vina 1.2.7 の Python バインディング | **実走で検証済み**（受容体＋ボックス単位でマップ再利用） |
-| Docker イメージ | **ビルドして全ての開発・検証をその中で走らせた。** 成果物は `docker/Dockerfile` ＋ `conda-linux-64.lock` で、イメージは配布しない（`docs/LICENSING.md`） |
-| 膜オプション（脂質二重膜） | **実走で検証済み**（グリコフォリン A 二量体） |
-| ドッキング・MD・フィンガープリント・順位付け・出力 | **両経路が端から端まで実走。** 検証系 5 件で既知の答えを復元（`docs/validation.md`） |
-
-import 検査では現れない種類の発見が2件あり、繰り返す価値がある。
-
-**健全性の検査は、本番と同じ規模でやらなければ検査になっていない。** `import openmm` は
-成功するのにコンテキスト作成が `CUDA_ERROR_UNSUPPORTED_PTX_VERSION` で落ちる、という
-問題を三度診断した。`doctor` は最初から「実際にコンテキストを作って 10 ステップ積分する」
-設計だったが、**その系が 64 原子・箱 4 nm で小さすぎた。** OpenMM は箱と原子数が小さいと
-近傍リストの kernel を作らず、NVRTC をほとんど通らない（実測: 同じ 64 原子でも箱を 8 nm に
-すると落ちる）。探針が通ったので環境は健全だと判断し、**誤った CUDA の pin を 2 回
-コミットした。** 探針を実 MD と同じ規模（3,000 原子・箱 8 nm）に直し、見逃した構成で
-実際に落ちることを確認してある。
-
-結論として、**CUDA の構成要素は版を分けて入れる**: `cuda-nvrtc` はドライバに合わせて 13.2、
-`libcufft` 12.4 と `libnvjitlink` 13.4 は cuPotential の要求。どちらかに揃えると片方が
-壊れる（全て 13.2 で cuPotential が入らず、全て 13.4 で stock OpenMM が落ちる）。
-経緯は `docker/environment.yml` に、切り分けの表は `src/kagigata/_cuda_probe.py` にある。
-
-**cuPotential はこの箱で stock OpenMM の 2.9 倍だった。** 49k 原子系で 3300 対 1139 ns/day、
-ポテンシャルエネルギーは 0.01% 以内で一致。MD の既定バックエンドにしており、プラグインが
-無い環境では stock に落ちる。conda-forge には無く NVIDIA の GitHub リリースから入るので、
-Dockerfile で版と SHA256 を固定している。
-
-**ProLIF は相互作用をリガンド側の視点で命名する。** `HBDonor` はリガンドがドナーという意味。
-`HBDonor` ではリガンド側の原子が2つ返る（ドナー重原子とその水素）ので、ファーマコフォアの点は
-重原子でなければならない。重心を取ると水素側へ 0.3 Å 超ずれる。
-`tests/unit/test_prolif_conventions.py` がこの2つを ProLIF の版に対して固定している。
-
 ## ライセンス
 
 Apache-2.0。[LICENSE](LICENSE) を参照。
-
-kagigata は社内利用で、**イメージは配布しない** — 成果物は `docker/` のビルド定義であり、
-利用者が自分でビルドする。これで「配布」の論点が消える。
-
-配布する判断をするときは、先に `docs/LICENSING.md` を読むこと。実測したライセンスは
-思い込みと違っていた: ProLIF 2.2.3 は **Apache-2.0**、MDAnalysis 2.11 は **LGPL-3.0+** で、
-どちらも GPL ではない。効くのは **cuPotential** で、`libcupo*.so` が NVIDIA 独自で
-再配布できない。`--build-arg WITH_CUPOTENTIAL=0` でそれを含まないイメージが作れる。
