@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import random
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -214,6 +216,42 @@ def _solvate_or_name_the_failure(call: Any, *args: Any, **kwargs: Any) -> Any:
         ) from error
 
 
+@contextmanager
+def _deterministic_hydrogens(seed: int | None) -> Iterator[None]:
+    """水素付加を再現可能にする。**グローバル状態は必ず戻す。**
+
+    触るのは 2 つで、どちらも実測で必要だった（`prepare_protein` の docstring）:
+
+    1. Python 標準の `random` のグローバル状態（OpenMM の `addHydrogens` が
+       `random.random()` で初期配置を決める）
+    2. CPU プラットフォームの `Threads`（そのあとの局所最小化がスレッド数ぶん
+       非決定的で、同じ種でも 10 pm 級の差が残る）
+
+    `seed` が `None` なら何もしない（MD の経路は従来どおり）。
+    """
+    if seed is None:
+        yield
+        return
+
+    from openmm import Platform
+
+    cpu = Platform.getPlatformByName("CPU")
+    state = random.getstate()
+    try:
+        threads = cpu.getPropertyDefaultValue("Threads")
+    except Exception:  # pragma: no cover - 古い版には鍵が無い
+        threads = None
+    try:
+        random.seed(seed)
+        if threads is not None:
+            cpu.setPropertyDefaultValue("Threads", "1")
+        yield
+    finally:
+        random.setstate(state)
+        if threads is not None:
+            cpu.setPropertyDefaultValue("Threads", threads)
+
+
 def prepare_protein(
     pdb_path: str | Path,
     config: Config,
@@ -221,6 +259,8 @@ def prepare_protein(
     site_chains: Sequence[str] = (),
     site_points: Sequence[Sequence[float]] = (),
     cofactor_resnames: Sequence[str] = (),
+    seed: int | None = None,
+    force_cpu: bool = False,
 ) -> tuple[Any, Any, dict[str, Any]]:
     """PDBFixer で水素を付け、欠けた原子を補う。
 
@@ -237,6 +277,34 @@ def prepare_protein(
 
     `site_chains` / `site_points` は切断端を中性キャップにするかの判定に使う
     基準で、**同じ入力に対してはどの入口からでも同じものを渡すこと**。
+
+    ## `seed` — **水素の位置は乱数で決まる**（実測、レビュー指摘 [P1]）
+
+    OpenMM の `Modeller.addHydrogens` は水素を**乱数の位置に置いてから**局所
+    最小化で直す（`openmm/app/modeller.py` の `delta = Vec3(random.random(), …)`）。
+    乱数は Python 標準の `random` のグローバル状態から来るので、種を固定しないと
+    **同じ入力から違う構造が出る**。実測: 付属のインスリン例を 3 回流すと
+    検出が 32 / 32 / 31 行になり、4 点クエリの 1 点が Donor と Hydrophobe の
+    あいだで変わった。
+
+    `seed` を渡すと、呼び出しの前後で `random` の状態を保存・復元した上でその種を
+    使う（**呼び手のグローバル状態を汚さない**）。使った種は
+    `prep_info["hydrogen_seed"]` に出る。
+
+    **種だけでは足りない**（実測）。種は乱数の初期配置を支配し、違う種では水素が
+    2.1 Å 動く（ロータマーが変わる。これがレビューの見た検出の揺れ）。しかし
+    そのあとの局所最小化が CPU プラットフォームの**スレッド数ぶん非決定的**で、
+    同じ種でも 10 pm 級の差が残った。だから `seed` を渡したときは**スレッド数も
+    1 に固定する**（保存・復元する）。実測で差が 0.0 nm になる。50 歩の最小化
+    なので遅くならない。
+
+    ## `force_cpu` — **プラットフォームを明示する**（レビュー指摘 [P2]）
+
+    同じ最小化のために `Context` を作るが、`platform=None` だと OpenMM は
+    **いちばん速いプラットフォームを自動選択する**（CUDA があれば CUDA）。
+    GPU を使わないと宣言した run が GPU を使い得るので、そういう経路では
+    `force_cpu=True` を渡して CPU に固定する。MD の経路は従来どおり自動選択に
+    任せる（あちらは GPU を使うと宣言している）。
     """
     import io
 
@@ -252,8 +320,14 @@ def prepare_protein(
         cofactor_resnames=cofactor_resnames,
     )
     not_built = _survey_unobserved_residues(pdb_path)
+    platform = None
+    if force_cpu:
+        from openmm import Platform
+
+        platform = Platform.getPlatformByName("CPU")
+
     try:
-        fixer = PDBFixer(pdbfile=io.StringIO(conditioned.text))
+        fixer = PDBFixer(pdbfile=io.StringIO(conditioned.text), platform=platform)
         fixer.findMissingResidues()
         fixer.missingResidues = {}
         fixer.findNonstandardResidues()
@@ -266,7 +340,8 @@ def prepare_protein(
         # **何を建てるかを先に覚える。** `addMissingAtoms` はトポロジを作り直す。
         planned = _planned_atoms(fixer)
         fixer.addMissingAtoms()
-        fixer.addMissingHydrogens(config.prep.ph)
+        with _deterministic_hydrogens(seed):
+            fixer.addMissingHydrogens(config.prep.ph)
     except Exception as error:
         raise SystemBuildError(
             ErrorCode.SYSTEM_BUILD_FAILED,
@@ -286,6 +361,10 @@ def prepare_protein(
     clashes = _built_atom_clashes(fixer.topology, fixer.positions, planned)
     provenance = {
         "ph": config.prep.ph,
+        # **水素の位置を決めた種。** `None` なら固定していない（同じ入力から
+        # 違う構造が出得る。`prepare_protein` の docstring に実測）。
+        "hydrogen_seed": seed,
+        "hydrogen_platform": "CPU" if force_cpu else "auto",
         "keep_waters": config.prep.keep_waters,
         "n_titratable_residues": len(titratable),
         "titratable_residues": titratable[:50],

@@ -49,6 +49,7 @@ from ..prep.chains import chain_atom_indices, receptor_chains_of, resolve_comple
 from ..prep.ligand_topology import ANCHOR_NPY, add_ligand, save_ligand_sdf
 from ..prep.store import META_JSON, POSITIONS_NPY, SYSTEM_DIRNAME, TOPOLOGY_PDB
 from ..prep.system import prepare_protein
+from ..seeds import seed_for
 from ..specs import LIGAND_CHAIN_ID, LIGAND_RESNAME, LigandSpec, PoseSpec
 
 #: スナップショットはポーズが 1 種類しかない（投入した構造そのもの）。
@@ -107,12 +108,25 @@ def prepare_snapshot(
         if stored is not None:
             return stored
 
+    # **調製の種を固定する**（レビュー指摘 [P1]）。OpenMM の水素付加は乱数で
+    # 初期配置を決めるので、固定しないと**同じ入力から違う構造が出る**
+    # （実測で検出が 32 / 32 / 31 行になり、4 点クエリの 1 点が Donor と
+    # Hydrophobe のあいだで変わった）。1 つの `--seed` から決定的に導出し、
+    # 使った値は `prep_info["hydrogen_seed"]` と来歴に残る。
+    #
+    # **プラットフォームも CPU に固定する**（レビュー指摘 [P2]）。水素付加は
+    # 最小化のために `Context` を作り、未指定だと OpenMM がいちばん速いもの
+    # （CUDA があれば CUDA）を選ぶ。`gpu_uuids=[]` と報告する run が GPU を
+    # 使ってはいけない。
+    prep_seed = seed_for(config.seed, row.row_id, POSE_INDEX, REPLICA_INDEX, stage="prep_snapshot")
     topology, positions, prep_info = prepare_protein(
         row.pdb_path,
         config,
         site_chains=row.ligand_chains,
         site_points=() if posed is None else (_centroid(posed),),
         cofactor_resnames=row.cofactor_resnames,
+        seed=prep_seed,
+        force_cpu=True,
     )
 
     # **配位子を足す前に原子対応を取る**（`prep_ppi` と同じ順）。受容体の重原子は
@@ -165,7 +179,17 @@ def prepare_snapshot(
         n_atoms=topology.getNumAtoms(),
         n_ligand_atoms=len(ligand_indices),
     )
-    return _pose_for(row, receptor_chains, ligand_chains, system_dir, frame, posed, meta, anchor)
+    return _pose_for(
+        row,
+        receptor_chains,
+        ligand_chains,
+        system_dir,
+        frame,
+        posed,
+        meta,
+        anchor,
+        prep_seed=prep_seed,
+    )
 
 
 def receptor_burial_a2(
@@ -316,6 +340,9 @@ def _write_structure(
             # ここで計算するのは、トポロジと座標とリガンドの原子番号が揃っている
             # 唯一の場所だからである（解析は部分集合しか持たない）。
             "receptor_burial_a2": burial,
+            # **調製の種を構造の隣に残す。** 再利用のときにこれを引き継ぐので、
+            # 2 回目の `PoseSpec` も 1 回目と同じ種を名乗る。
+            "hydrogen_seed": prep_info.get("hydrogen_seed"),
             "n_frames": 1,
             "solvated": False,
             "minimised": False,
@@ -487,6 +514,7 @@ def _reusable(
         posed,
         meta,
         None if posed is None else posed.heavy_coordinates,
+        prep_seed=stored.get("hydrogen_seed"),
     )
 
 
@@ -499,6 +527,7 @@ def _pose_for(
     posed: PosedLigand | None,
     meta: dict[str, Any],
     anchor: np.ndarray | None,
+    prep_seed: int | None = None,
 ) -> PoseSpec:
     """`PoseSpec`。**`LigandSpec.kind` は既存の 2 値のまま**（新しい種別を作らない）。
 
@@ -529,6 +558,9 @@ def _pose_for(
             "ligand_resid_range": row.ligand_resid_range,
             "atom_mapping": frame.provenance,
             "anchor_from": None if anchor is None else "input_sdf",
+            # **調製の種。** これと入力 PDB の sha256 が同じなら、別のプロセスでも
+            # 同じ構造が出る（実測で差 0.0 nm）。
+            "hydrogen_seed": prep_seed,
             "n_anchor_atoms": 0 if anchor is None else len(anchor),
             "system": meta,
             "note": (
