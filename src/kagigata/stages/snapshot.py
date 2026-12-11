@@ -38,6 +38,7 @@ from typing import Any
 import numpy as np
 
 from .. import jsonio
+from ..analysis.burial import ligand_atoms_in_range, receptor_burial_a2
 from ..config.schema import Config
 from ..errors import ErrorCode, KagigataError
 from ..files import atomic_write_json, read_json
@@ -156,7 +157,21 @@ def prepare_snapshot(
     frame = build_input_frame(topology, row.pdb_path, sha256=frame.input_pdb_sha256)
     frame.save(system_dir)
 
-    burial = receptor_burial_a2(topology, positions, ligand_indices)
+    # **埋没度は `LIGAND_RESID_RANGE` を当てた配位子で測る。**
+    #
+    # `ligand_indices` は鎖の全原子である（MD の部分集合選択・PBC・剛体核が
+    # その意味で使うので、MD 経路と同じ規約を崩さない）。一方、解析が配位子と
+    # 見なすのは範囲内の残基だけなので（`analysis/grouping`）、鎖の全原子で
+    # 面積を測ると**利用者が外した残基が覆った分まで配位子の功績になる**
+    # （実測で A:13 が 110.87 Å²、範囲を当てると 38.93 Å²）。
+    #
+    # 範囲外の鎖の原子は受容体側に残る。単離状態にも複合体状態にも在るので、
+    # 差には現れず、遮蔽だけが正しく効く。
+    burial = receptor_burial_a2(
+        topology,
+        positions,
+        ligand_atoms_in_range(topology, ligand_indices, row.ligand_resid_range),
+    )
     meta = _write_structure(
         system_dir,
         topology,
@@ -190,68 +205,6 @@ def prepare_snapshot(
         anchor,
         prep_seed=prep_seed,
     )
-
-
-def receptor_burial_a2(
-    topology: Any, positions: Any, ligand_indices: np.ndarray
-) -> dict[str, float]:
-    """リガンドが覆った受容体残基の面積（Å²）。鍵は `residue_key`。
-
-    **絶対面積で返す。** 相対値（その残基の露出のうち何割を覆ったか）は実測で
-    順位を反転させた — クランビン ＋ ベンザミジンで、元の露出が 6.4 Å² しかない
-    PHE13 が相対 1.0000 になり、**7 倍の 43.6 Å²** を覆われた ARG17 が 0.4265 に
-    なった。相対値が測っているのは**その残基の事前の埋没度**であって接触の
-    広がりではない。
-
-    受容体のみと複合体の Shrake–Rupley の差を取る。読めなければ空を返す
-    （スコアの項が 1 つ欠けるだけで、残りで再正規化される）。
-    """
-    try:
-        import mdtraj
-    except Exception:  # pragma: no cover - mdtraj はロックに入っている
-        return {}
-
-    from ..analysis.residue_metrics import residue_key
-    from ..frame.subset import _nanometres
-
-    ligand = {int(index) for index in ligand_indices}
-    try:
-        md_top = mdtraj.Topology.from_openmm(topology)
-        frame = mdtraj.Trajectory(_nanometres(positions)[None, :, :], md_top)
-        receptor = [atom.index for atom in md_top.atoms if atom.index not in ligand]
-        if not receptor or len(receptor) == md_top.n_atoms:
-            return {}
-        complex_sasa = mdtraj.shrake_rupley(frame, mode="residue")[0]
-        alone_sasa = mdtraj.shrake_rupley(frame.atom_slice(receptor), mode="residue")[0]
-    except Exception:  # pragma: no cover - 読めない構造は頭部が先に落ちる
-        return {}
-
-    residues = list(md_top.residues)
-    # **`ligand` は原子の番号である。** 残基のリストを原子番号で引くと範囲外になる
-    # （実測で `IndexError`）。原子から残基へ辿る。
-    ligand_residues = {md_top.atom(index).residue.index for index in ligand}
-    # **受容体残基は出現順で対応する**（`atom_slice` が並びを保つ）。
-    order = [
-        position
-        for position, residue in enumerate(residues)
-        if residue.index not in ligand_residues
-    ]
-    out: dict[str, float] = {}
-    for alone_index, complex_index in enumerate(order):
-        if alone_index >= len(alone_sasa) or complex_index >= len(complex_sasa):
-            continue
-        covered = float(alone_sasa[alone_index]) - float(complex_sasa[complex_index])
-        if covered <= 0.0:
-            continue
-        residue = residues[complex_index]
-        key = residue_key(
-            str(getattr(residue.chain, "chain_id", "") or "A").strip() or "A",
-            int(residue.resSeq),
-            str(getattr(residue, "insertionCode", "") or "").strip(),
-        )
-        # mdtraj は nm^2 を返す。出力の単位は Å^2。
-        out[key] = round(covered * 100.0, 4)
-    return out
 
 
 def _posed_ligand(row: SnapshotRow) -> PosedLigand | None:
