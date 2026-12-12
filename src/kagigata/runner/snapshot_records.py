@@ -28,22 +28,25 @@ from .recorded import recorded_burial_of
 from .retention import PostRunError
 
 
-def check_recorded_formula(
-    exports_dir: Any, config: Config, *, row_id: str, recovered: bool
-) -> None:
+def check_recorded_formula(exports_dir: Any, config: Config, *, row_id: str) -> None:
     """行が記録した**採点式**と、これから使う設定が同じか。
 
-    行の設定を復元できたときは自明に一致するので何もしない（`recovered`）。
-    **後退したときだけ検める** — レビュー指摘 4 巡目 [P2]: 行の来歴から `config`
-    だけが欠けた成果物では、シードと pH が同じなら門を通ってしまい、
-    **`score_formula` に元の重み（0.45 / 0.20 / 0.35）と半径 1.5 Å が残っていても
-    他の行の設定で再採点していた**（48 件中 28 件のスコア、全 48 件の順位）。
+    レビュー指摘 4 巡目 [P2]: 行の来歴から `config` だけが欠けた成果物では、
+    シードと pH が同じなら門を通ってしまい、**`score_formula` に元の重み
+    （0.45 / 0.20 / 0.35）と半径 1.5 Å が残っていても他の行の設定で再採点して
+    いた**（48 件中 28 件のスコア、全 48 件の順位）。
 
-    `score_formula` はその行を採点したときの重みと半径を持っている。設定が
-    復元できなくても、**これで食い違いは見える**。
+    **「復元できたか」で飛ばしてはいけない**（レビュー指摘 5 巡目 [P2]）。
+    `provenance.config.snapshot` **だけ**が欠けた記録では、復元した設定の
+    欠けた項目が**既定値で埋まる**ので「復元済み」になり、照合を飛ばして
+    既定の採点で上書きしていた（実測: geometry-only で走らせた行の
+    `score_formula` に重み 1/0/0・半径 3.0 Å が残っているのに、A13 が
+    1.0・1 位から 0.71349・4 位になった）。
+
+    だから**常に照合する**。記録が完全なら自明に一致するので、通る行は通る。
+    `score_formula` はその行を採点したときの重みと半径を持っているので、
+    設定がどう復元されたかに関わらず食い違いは見える。
     """
-    if recovered:
-        return
     path = Path(exports_dir) / "provenance.json"
     if not path.is_file():
         return
@@ -77,8 +80,8 @@ def check_recorded_formula(
         return
     raise PostRunError(
         "scoring_settings_differ",
-        f"行 {row_id} の来歴に設定が残っていないので run の設定で採点することに"
-        f"なるが、**その行を採点した式と食い違う**（{differs}）。"
+        f"行 {row_id} をこれから採点する設定が、**その行を採点した式と食い違う**"
+        f"（{differs}）。"
         "このまま上書きすると、来歴に残っている式と出力の数値が合わなくなる",
         "その行を `kagigata run --mode snapshot --rows " + row_id + "` で"
         "作り直すか、来歴の式と同じ設定を `resolved_config.yaml` に書くこと",
@@ -117,7 +120,6 @@ def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str
         stored_meta: dict[str, Any] = {}
         if meta_path.is_file():
             stored_meta = read_json(meta_path)
-            check_snapshot_conditions_unchanged(stored_meta, config, row_id=row_id)
             stored_areas, stored_was = recorded_burial_of(stored_meta)
             if (stored_areas, stored_was) != (areas, was):
                 raise PostRunError(
@@ -160,6 +162,11 @@ def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str
         # 照合できる（実測: `system.json` が欠けると、`pose.json` に
         # `hydrogen_seed=128950770` が残るのに照合が省かれ、新しい来歴の基準
         # シード 91234 から導く 824338759 と食い違ったまま通った）。
+        # **整形条件もシードも、`system.json` が無ければポーズの記録で照合する**
+        # （レビュー指摘 5 巡目 [P2]）。`system.json` だけを退避すると、
+        # `pose.json` に pH 7.4 が残っているのに再解析が成功し、来歴に pH 5.0 を
+        # 書いていた。採点が読むのは `pose.json` なので、**そちらが最後の砦**である。
+        check_snapshot_conditions_unchanged(stored_meta or used, config, row_id=row_id)
         check_snapshot_reusable_seed(stored_meta or used, config, row_id=row_id)
 
 

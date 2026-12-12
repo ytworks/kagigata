@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import random
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -26,6 +27,39 @@ PDB = Path(__file__).parent.parent / "data" / "complex_touching.pdb"
 
 def _config() -> Config:
     return Config(resources={"gpu_ids": "6,7"})  # type: ignore[arg-type]
+
+
+#: 補完を起こすために落とす側鎖の原子（原子名, 残基名）。
+_STRIP = frozenset(
+    {
+        ("CG", "LYS"),
+        ("CD", "LYS"),
+        ("CE", "LYS"),
+        ("NZ", "LYS"),
+        ("CG", "ARG"),
+        ("CD", "ARG"),
+        ("NE", "ARG"),
+        ("CZ", "ARG"),
+        ("NH1", "ARG"),
+        ("NH2", "ARG"),
+    }
+)
+
+
+def _with_missing_side_chains(path: Path) -> Path:
+    """側鎖の末端を落とした受容体。**PDBFixer が建て直す入力になる。**
+
+    実測で重原子 12 個が建つ。追跡しているフィクスチャは 8 件すべて
+    `n_atoms_built = 0` なので、補完の経路を検めるにはこれが要る。
+    """
+    source = Path(__file__).parent.parent / "data" / "receptor.pdb"
+    kept = [
+        line
+        for line in source.read_text(encoding="utf-8").splitlines(keepends=True)
+        if not (line.startswith("ATOM") and (line[12:16].strip(), line[17:20].strip()) in _STRIP)
+    ]
+    path.write_text("".join(kept), encoding="utf-8")
+    return path
 
 
 def _positions(seed: int | None) -> np.ndarray:
@@ -93,3 +127,76 @@ def test_the_global_random_state_is_restored() -> None:
 def test_edge_seeds_still_work(seed: int) -> None:
     """境界の種でも落ちないこと（`seed_for` は 1..MAX を返すが、直接渡せる）。"""
     assert _positions(seed).shape[1] == 3
+
+
+def test_the_added_heavy_atoms_are_reproducible(tmp_path: Path) -> None:
+    """**補完する重原子も固定されること**（レビュー指摘 5 巡目 [P2]）。
+
+    `addMissingAtoms` は近接した補完原子を Langevin 積分器で緩和するので、
+    積分器の乱数種を設定しないと**同じ入力・同じ種でも重原子が動く**。実測
+    （GLP-1R–チルゼパチド、同じ行 ID・既定シードで新規の出力先に 2 回）—
+    解析用 PDB の**重原子 139 個が 0.1 Å 以上**ずれ、R:GLN112 の NE2 は
+    6.262 Å ずれた。価のエラーで止まる残基も実行ごとに違った。
+
+    `_deterministic_hydrogens` では足りない（あちらが固定するのは Python の
+    `random` と CPU のスレッド数で、OpenMM の積分器の種は別である）。
+
+    **確率的な経路は小さなフィクスチャでは走らない。** PDBFixer が
+    `integrator.step(200)` を回すのは**補完原子が 0.13 nm より近づいたときだけ**で
+    （`addMissingAtoms` の実装）、クランビンの側鎖を 46 残基ぶん落として 142 原子を
+    建てても走らなかった（実測。追跡しているフィクスチャ 8 件はそもそも
+    `n_atoms_built = 0`）。走るのを確かめられたのは GLP-1R–チルゼパチドだけで、
+    1 回の調製に 27 秒かかるので単体テストには入れない。
+
+    だから**種が渡っていること自体**を捕まえる（3 巡目の教訓: 配線の欠陥は
+    配線を見るテストでしか落ちない）。併せて、補完が起きる入力で結果が
+    再現することも見る。
+    """
+    from openmm import unit
+    from pdbfixer import PDBFixer
+
+    stripped = _with_missing_side_chains(tmp_path / "stripped.pdb")
+    config = _config()
+
+    seen: list[Any] = []
+    original = PDBFixer.addMissingAtoms
+
+    def spy(self: Any, seed: Any = None) -> Any:
+        seen.append(seed)
+        return original(self, seed=seed)
+
+    PDBFixer.addMissingAtoms = spy  # type: ignore[method-assign]
+    try:
+        first = prepare_protein(stripped, config, seed=7, force_cpu=True, align_ring_nh=True)
+        random.seed(999)
+        second = prepare_protein(stripped, config, seed=7, force_cpu=True, align_ring_nh=True)
+        # MD の経路（種なし）は従来どおり渡さない。
+        prepare_protein(stripped, config)
+    finally:
+        PDBFixer.addMissingAtoms = original  # type: ignore[method-assign]
+
+    assert len(seen) == 3, seen
+    assert seen[0] is not None, "調製の種が `addMissingAtoms` に渡っていない"
+    assert seen[0] == seen[1], "同じ種から違う値が出ている"
+    assert seen[2] is None, "MD の経路に種を渡している"
+
+    built = int(first[2].get("n_atoms_built") or 0)
+    assert built > 0, "補完が起きていないなら、再現性の側を検めていない"
+
+    left = np.array(first[1].value_in_unit(unit.nanometer), dtype=float)
+    right = np.array(second[1].value_in_unit(unit.nanometer), dtype=float)
+    assert np.array_equal(left, right), (
+        f"同じ種で構造が動いた（最大 {float(np.abs(left - right).max()):.6g} nm、"
+        f"補完した重原子 {built} 個）"
+    )
+
+
+def test_the_ring_nh_alignment_is_off_for_md() -> None:
+    """**MD の経路には当てない**（対照）。
+
+    あちらは最小化と平衡化で水素が落ち着くので、ここで動かすと既存の軌道の
+    出発構造が変わる。当てる理由は「最小化しない」ことそのものである。
+    """
+    _topology, _unused, info = prepare_protein(PDB, _config())
+
+    assert info["ring_nh_realigned"] == []

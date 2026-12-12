@@ -190,6 +190,7 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
             "テンプレートと衝突するので、トポロジには書かないこと"
         )
     whole, dropped = _drop_unrecorded_bonds(whole, recorded_bonds)
+    repaired = _repair_overfull_nitrogen(whole)
     try:
         Chem.SanitizeMol(whole)
     except Exception as error:  # pragma: no cover - 読めない構造は頭部が先に落ちる
@@ -197,7 +198,7 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
             f"{topology_pdb} を RDKit で読めない（{error}）。"
             "距離から推定した結合が調製の結合と合わない可能性がある"
             f"（調製の記録{'あり' if recorded_bonds is not None else 'なし'}、"
-            f"落とした結合 {dropped} 本）"
+            f"落とした結合 {dropped} 本、直した窒素 {len(repaired)} 個）"
         ) from error
 
     by_chain_atoms: dict[str, list[int]] = {}
@@ -281,6 +282,36 @@ def _drop_unrecorded_bonds(
     for left, right in extra:
         editable.RemoveBond(left, right)
     return editable.GetMol(), len(extra)
+
+
+def _repair_overfull_nitrogen(whole: Any) -> list[str]:
+    """価が 4 なのに電荷 0 の窒素に **+1** を付ける。返すのは直した原子の名前。
+
+    PDB の読み手は残基テンプレートから結合次数と電荷を付けるが、**余分な結合が
+    付いていると電荷の付与を外す**ことがある。その結合を落としたあと、次数だけが
+    残って電荷が 0 のままになる（レビュー指摘 5 巡目 [P1]。実測: GLP-1R–
+    チルゼパチドで R:ARG64・ARG102 の NH2 が CZ への二重結合と水素 2 本を持つのに
+    電荷 0 で、`Explicit valence for atom N, 4, is greater than permitted` で
+    解析が止まった）。
+
+    **窒素だけに限る。** 価 4 の中性窒素は存在しないので、+1 が唯一の整合する
+    答えである（グアニジニウム・アミジニウム・アンモニウム）。他の元素では
+    「次数が違う」のか「電荷が違う」のか決められないので触らない
+    （`analysis/charges` の「推測せず拒む」と同じ方針）。
+    """
+    fixed: list[str] = []
+    for atom in whole.GetAtoms():
+        if atom.GetSymbol() != "N" or atom.GetFormalCharge() != 0:
+            continue
+        order = sum(int(bond.GetBondTypeAsDouble()) for bond in atom.GetBonds())
+        if order != 4:
+            continue
+        atom.SetFormalCharge(1)
+        # **暗黙の水素を禁じる。** 許すと RDKit が 5 本目を足して価が合わなくなる。
+        atom.SetNoImplicit(True)
+        atom.SetNumExplicitHs(0)
+        fixed.append(_atom_label(atom))
+    return fixed
 
 
 def _chain_of(atom: Any) -> str:

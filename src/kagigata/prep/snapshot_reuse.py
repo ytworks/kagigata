@@ -111,6 +111,15 @@ def check_snapshot_reusable(
     if not stored.get("ligand_chains") and not stored.get("receptor_chains"):
         # この仕組みより前の記録（鎖を残していない）。確認できないので使い回さない。
         return None
+    if not stored.get("ring_nh_aligned"):
+        # **環の N–H の向きを化学で決める前に作った構造。** 水素の向きが古いので
+        # 使い回さない（レビュー指摘 5 巡目 [P1]）。作り直しは数秒である。
+        jsonio.progress(
+            "prep_snapshot_rebuild_old_hydrogens",
+            row=row.row_id,
+            note="環の N–H の向きを揃える前に作った構造なので、作り直す",
+        )
+        return None
     if str(stored.get("burial_analysis_version") or "") != str(ANALYSIS_VERSION):
         # **埋没度を測った版が違う。** 保存した面積は現在の定義のものではないので
         # 使い回さない（レビュー指摘 2 巡目 [P1]）。構造の作り直しは数秒である。

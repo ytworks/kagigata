@@ -1287,3 +1287,113 @@ def test_the_fallback_refuses_a_formula_that_does_not_match(
     assert (out / "rows" / "ben2" / "exports" / "pharmacophores.csv").read_bytes() == csv_before, (
         "拒否なのに成果物を上書きしている"
     )
+
+
+def test_a_ring_nh_points_where_chemistry_says(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**既知の水素結合が付加水素の向きで消えないこと**（レビュー指摘 5 巡目 [P1]）。
+
+    この経路は最小化しないので、補った水素の向きは PDBFixer が置いたままになる。
+    実測（付属の MDM2–p53）— p53 Trp23 のインドール NH → MDM2 Leu54 の主鎖 O は
+    重原子 N–O が 2.831 Å なのに、HE1 が環平面から 0.545 Å 外れて N–H…O が
+    **101.11°**。検出下限 130° を割るので接触表にもクエリにも出なかった
+    （シード 1・2・3 でも出ない。種の引きの問題ではない）。
+
+    芳香環の N–H は sp2 で環平面内にあり、環内の 2 原子がなす角の外側を二等分
+    する向きを取る。そこに置くと **149.98°** になり、順位 1 で戻る。
+    """
+    pytest.importorskip("prolif")
+
+    complex_pdb = Path("examples/mdm2/complex.pdb")
+    if not complex_pdb.is_file():
+        pytest.skip("examples/mdm2/complex.pdb が無い")
+
+    import numpy as np
+
+    csv_path = tmp_path / "in.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=["ID", "PDB", "LIGAND_CHAINS", "RECEPTOR_CHAINS"]
+        )
+        writer.writeheader()
+        writer.writerow(
+            {"ID": "mdm2", "PDB": str(complex_pdb), "LIGAND_CHAINS": "B", "RECEPTOR_CHAINS": "A"}
+        )
+    out = tmp_path / "run"
+    code, _payload = cli(
+        capsys, "run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)
+    )
+    assert code == ExitCode.OK
+
+    # 幾何: N–H…O が検出下限を超えていること。
+    frame_pdb = next(out.glob("rows/mdm2/md/pose_0/rep_0/subset_topology.pdb"))
+    places: dict[tuple[str, int, str], Any] = {}
+    for line in frame_pdb.read_text(encoding="utf-8").splitlines():
+        if line.startswith("ATOM"):
+            places[(line[21], int(line[22:26]), line[12:16].strip())] = np.array(
+                [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+            )
+    nitrogen = places[("B", 23, "NE1")]
+    hydrogen = places[("B", 23, "HE1")]
+    oxygen = places[("A", 54, "O")]
+    first, second = nitrogen - hydrogen, oxygen - hydrogen
+    angle = float(
+        np.degrees(
+            np.arccos(
+                np.clip(
+                    first @ second / (np.linalg.norm(first) * np.linalg.norm(second)), -1.0, 1.0
+                )
+            )
+        )
+    )
+    assert angle > 130.0, f"N-H...O が {angle:.2f}°（検出下限 130° を割っている）"
+
+    # 結果: その接触が行とクエリに出ていること。
+    exports = out / "rows" / "mdm2" / "exports"
+    rows = read_rows(exports / "pharmacophores.csv")
+    donors = [
+        row
+        for row in rows
+        if row["interaction_type"] == "HBDonor" and "TRP23" in row["ligand_feature_id"]
+    ]
+    assert donors, "Trp23 のドナーが接触表に出ていない"
+    query = (exports / "kagiana_query.csv").read_text(encoding="utf-8")
+    assert "Donor" in query, f"クエリにドナーが入っていない: {query.splitlines()[:5]}"
+
+    # 直したことを来歴に残すこと（位置は測ったものではない）。
+    prepared = json.loads((exports / "provenance.json").read_text(encoding="utf-8"))
+    realigned = prepared["preparation"]["pose_0"]["ring_nh_realigned"]
+    assert any("TRP23" in name for name in realigned), realigned
+
+
+def test_an_old_structure_without_aligned_hydrogens_is_rebuilt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**向きを揃える前に作った構造を使い回さない**（レビュー指摘 5 巡目 [P1]）。
+
+    整形の仕方が変わったので、それより前に作った構造は古い水素の向きを持つ。
+    使い回すと、新しい版の成果物に古い向きの構造から出た結果が載る。
+    埋没度の版と同じ扱いにして、`run` は作り直す（数秒）。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+
+    meta_path = next(out.glob("rows/*/md/pose_0/system/system.json"))
+    stored = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert stored["snapshot"]["ring_nh_aligned"] is True
+    stored["snapshot"].pop("ring_nh_aligned")
+    meta_path.write_text(json.dumps(stored), encoding="utf-8")
+
+    jsonio.reset_for_tests()
+    assert _run(tmp_path, out) == ExitCode.OK
+    stderr = capsys.readouterr().err
+
+    assert "prep_snapshot_rebuild_old_hydrogens" in stderr, "古い構造を使い回している"
+    assert "prep_snapshot_reuse" not in stderr
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["ring_nh_aligned"] is True

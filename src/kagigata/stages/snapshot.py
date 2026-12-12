@@ -134,6 +134,12 @@ def prepare_snapshot(
         cofactor_resnames=row.cofactor_resnames,
         seed=prep_seed,
         force_cpu=True,
+        # **環の N–H の向きを化学で決める**（レビュー指摘 5 巡目 [P1]）。
+        # この経路は最小化しないので、補った水素は PDBFixer が置いたままになり、
+        # 既知の水素結合が検出下限を割ることがある（実測: MDM2–p53 の
+        # Trp23 NH → Leu54 O が 101.11°。環平面の外角二等分線に置くと 149.98°）。
+        # MD には当てない — あちらは最小化と平衡化で落ち着く。
+        align_ring_nh=True,
     )
 
     # **配位子を足す前に原子対応を取る**（`prep_ppi` と同じ順）。受容体の重原子は
@@ -308,6 +314,12 @@ def _write_structure(
             # 版が違えば使い回さない（家の規則「確認できないので使い回さない」）。
             # 構造の作り直しは数秒なので、速さより測定の筋を採る。
             "burial_analysis_version": ANALYSIS_VERSION,
+            # **整形の仕方が変わったことを残す。** 環の N–H の向きを化学で
+            # 決めるようにしたので、それより前に作った構造は**古い水素の向き**を
+            # 持っている（レビュー指摘 5 巡目 [P1]: MDM2 の既知のドナーが
+            # 101.11° で検出下限を割っていた）。使い回すと、新しい版の成果物に
+            # 古い向きの構造から出た結果が載る。埋没度の版と同じ扱いにする。
+            "ring_nh_aligned": True,
             # **調製の種を構造の隣に残す。** 再利用のときにこれを引き継ぐので、
             # 2 回目の `PoseSpec` も 1 回目と同じ種を名乗る。
             "hydrogen_seed": prep_info.get("hydrogen_seed"),

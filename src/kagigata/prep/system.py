@@ -15,9 +15,7 @@
 
 from __future__ import annotations
 
-import random
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -216,42 +214,6 @@ def _solvate_or_name_the_failure(call: Any, *args: Any, **kwargs: Any) -> Any:
         ) from error
 
 
-@contextmanager
-def _deterministic_hydrogens(seed: int | None) -> Iterator[None]:
-    """水素付加を再現可能にする。**グローバル状態は必ず戻す。**
-
-    触るのは 2 つで、どちらも実測で必要だった（`prepare_protein` の docstring）:
-
-    1. Python 標準の `random` のグローバル状態（OpenMM の `addHydrogens` が
-       `random.random()` で初期配置を決める）
-    2. CPU プラットフォームの `Threads`（そのあとの局所最小化がスレッド数ぶん
-       非決定的で、同じ種でも 10 pm 級の差が残る）
-
-    `seed` が `None` なら何もしない（MD の経路は従来どおり）。
-    """
-    if seed is None:
-        yield
-        return
-
-    from openmm import Platform
-
-    cpu = Platform.getPlatformByName("CPU")
-    state = random.getstate()
-    try:
-        threads = cpu.getPropertyDefaultValue("Threads")
-    except Exception:  # pragma: no cover - 古い版には鍵が無い
-        threads = None
-    try:
-        random.seed(seed)
-        if threads is not None:
-            cpu.setPropertyDefaultValue("Threads", "1")
-        yield
-    finally:
-        random.setstate(state)
-        if threads is not None:
-            cpu.setPropertyDefaultValue("Threads", threads)
-
-
 def prepare_protein(
     pdb_path: str | Path,
     config: Config,
@@ -261,6 +223,7 @@ def prepare_protein(
     cofactor_resnames: Sequence[str] = (),
     seed: int | None = None,
     force_cpu: bool = False,
+    align_ring_nh: bool = False,
 ) -> tuple[Any, Any, dict[str, Any]]:
     """PDBFixer で水素を付け、欠けた原子を補う。
 
@@ -312,6 +275,11 @@ def prepare_protein(
 
     from .conditioning import condition_pdb
 
+    # **別名で入れる。** 引数が `align_ring_nh` なので、同じ名前で import すると
+    # **引数を上書きする**（一度そうなって、MD の経路でも向きを直していた）。
+    from .hydrogens import align_ring_nh as realign_ring_nh
+    from .hydrogens import deterministic_placement, openmm_seed
+
     conditioned = condition_pdb(
         pdb_path,
         config,
@@ -339,9 +307,29 @@ def prepare_protein(
         fixer.findMissingAtoms()
         # **何を建てるかを先に覚える。** `addMissingAtoms` はトポロジを作り直す。
         planned = _planned_atoms(fixer)
-        fixer.addMissingAtoms()
-        with _deterministic_hydrogens(seed):
+        # **重原子の補完も固定する**（レビュー指摘 5 巡目 [P2]）。
+        #
+        # `addMissingAtoms` は近接した補完原子を緩和するときに確率的な積分を
+        # 使うので、固定しないと**同じ入力・同じ種でも重原子が動く**。実測
+        # （GLP-1R–チルゼパチド、同じ行 ID・既定シードで新規の出力先に 2 回）—
+        # 解析用 PDB の重原子 139 個が 0.1 Å 以上ずれ、R:GLN112 の NE2 は
+        # **6.262 Å** ずれた。価のエラーで止まる残基も実行ごとに違った。
+        #
+        # **`with` を 2 つに分けるのが要点。** 1 つにまとめると
+        # `addMissingHydrogens` が乱数列の続きを使うので、**既存の水素の位置が
+        # 動く**。別の `with` にすれば各呼び出しが同じ種から始まり、水素の側は
+        # 従来どおりになる（実測で付属 2 例の CSV が byte 一致）。
+        # **`seed` を渡す。** `addMissingAtoms` は近接した補完原子を Langevin
+        # 積分器で緩和するので、積分器の乱数種を設定しないと結果が動く。
+        # `_deterministic_hydrogens` だけでは足りなかった（実測で 139 原子・
+        # 最大 6.09 Å ずれたまま）— あちらが固定するのは Python の `random` と
+        # CPU のスレッド数で、OpenMM の積分器の種は別である。
+        with deterministic_placement(seed):
+            fixer.addMissingAtoms(seed=None if seed is None else openmm_seed(seed))
+        with deterministic_placement(seed):
             fixer.addMissingHydrogens(config.prep.ph)
+        # **環の N–H の向きを化学で決める**（`align_ring_nh`。下の関数に経緯）。
+        realigned = realign_ring_nh(fixer.topology, fixer.positions) if align_ring_nh else []
     except Exception as error:
         raise SystemBuildError(
             ErrorCode.SYSTEM_BUILD_FAILED,
@@ -372,6 +360,10 @@ def prepare_protein(
         "residues_not_built": not_built,
         "nonstandard_replaced": replaced,
         "disulfides": _disulfide_labels(fixer.topology),
+        # **向きを直した環の N–H。** 直したことを残す — 位置は測ったものではなく
+        # 化学から決めたものである（調製が置いたものも同じだが、こちらは
+        # 「環平面の外角二等分線」という明示の規則で置いている）。
+        "ring_nh_realigned": realigned,
         "n_atoms_built": len(planned),
         "n_built_atom_clashes": len(clashes),
         "built_atom_clashes": clashes[:50],

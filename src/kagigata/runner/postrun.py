@@ -459,15 +459,11 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
             from .snapshot_records import check_recorded_formula, check_snapshot_reanalyzable
             from .snapshot_run import SNAPSHOT_MD_SUMMARY, snapshot_inputs
 
-            # **後退したときは、残っている記録と照合する**（レビュー指摘 4 巡目 [P2]）。
-            # 行の `score_formula` はその行を採点した重みと半径を持っているので、
-            # 設定が復元できなくても食い違いは見える。
-            check_recorded_formula(
-                row_exports,
-                row_config,
-                row_id=row.row_id,
-                recovered=recorded_settings is not None,
-            )
+            # **常に残っている記録と照合する**（レビュー指摘 5 巡目 [P2]）。
+            # 「復元できたか」で飛ばすと、`provenance.config.snapshot` だけが
+            # 欠けた記録で**欠けた項目が既定値で埋まって「復元済み」になり**、
+            # 既定の採点で上書きしていた。記録が完全なら自明に一致する。
+            check_recorded_formula(row_exports, row_config, row_id=row.row_id)
             check_snapshot_reanalyzable(poses, row_config, row_id=row.row_id)
             inputs = snapshot_inputs(poses, row)
             summary: dict[str, Any] = {
