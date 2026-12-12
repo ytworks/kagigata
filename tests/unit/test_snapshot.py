@@ -1606,3 +1606,66 @@ def test_an_interrupted_rebuild_does_not_claim_the_new_conditioning(
         json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["conditioning_version"]
         == PREP_CONDITIONING_VERSION
     )
+
+
+def test_an_interrupted_force_rerun_invalidates_the_old_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**作り直しに入る時点で古い完了記録を落とすこと**（レビュー指摘 10 巡目 [P2]）。
+
+    9 巡目に「版は最後に書く」ことにしたが、**作り直しでは古い版がそのまま残る**
+    ので足りなかった。作り直しの途中で中断すると、**新しい参照（`frame.json`）と
+    古い完了記録（`system.json` の版）が混ざった出力**が残る。次の再開は版を見て
+    `prep_snapshot_reuse` を選び、終了コード 0 で**更新後の入力ハッシュを来歴に
+    載せながら旧座標の結果**を出した（実測: 3INS の B:Leu6 が 158.34°・厳格 1・
+    順位 3 で検索点に入る。同じ入力の新規実行は 139.65°・厳格 0・順位 7）。
+
+    書き始める前に版を落としておけば、どこで中断しても「未完了」として読める。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+    from kagigata.io.versions import PREP_CONDITIONING_VERSION
+    from kagigata.stages import snapshot as stage
+
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+    meta_path = next(out.glob("rows/*/md/pose_0/system/system.json"))
+    assert (
+        json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["conditioning_version"]
+        == PREP_CONDITIONING_VERSION
+    )
+
+    class Interrupted(Exception):
+        pass
+
+    original = stage._write_structure
+
+    def interrupt(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise Interrupted("記録を書く直前で中断する")
+
+    stage._write_structure = interrupt  # type: ignore[assignment]
+    try:
+        jsonio.reset_for_tests()
+        assert _run(tmp_path, out, "--force-rerun", "prep_snapshot") != ExitCode.OK
+    finally:
+        stage._write_structure = original  # type: ignore[assignment]
+    capsys.readouterr()
+
+    # **中断の跡: 版が落ちている。** 記録そのものは診断のために残る。
+    interrupted = json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]
+    assert "conditioning_version" not in interrupted, "作り直しの途中なのに版が残っている"
+    assert interrupted.get("receptor_chains"), "記録ごと消してしまっている"
+
+    # **そこからの再開は作り直す。**
+    jsonio.reset_for_tests()
+    assert _run(tmp_path, out) == ExitCode.OK
+    stderr = capsys.readouterr().err
+
+    assert "prep_snapshot_reuse" not in stderr, "未完了の出力を使い回している"
+    assert "prep_snapshot_done" in stderr
+    assert (
+        json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["conditioning_version"]
+        == PREP_CONDITIONING_VERSION
+    )

@@ -41,7 +41,7 @@ from .. import jsonio
 from ..analysis.burial import ligand_atoms_in_range, receptor_burial_a2
 from ..config.schema import Config
 from ..errors import ErrorCode, KagigataError
-from ..files import atomic_write_json
+from ..files import atomic_write_json, read_json
 from ..frame.inputframe import build_input_frame
 from ..frame.subset import SUBSET_ATOMS_JSON, write_frame_pdb
 from ..inputs.ligand_file import PosedLigand, read_posed_ligand
@@ -114,6 +114,19 @@ def prepare_snapshot(
         stored = _reusable(row, posed, config, system_dir, rep_dir)
         if stored is not None:
             return stored
+
+    # **これから書くので、古い完了記録をここで無効にする**（レビュー指摘 10 巡目 [P2]）。
+    #
+    # 作り直しの途中で中断すると、**新しい参照（`frame.json`）と古い完了記録
+    # （`system.json` の版）が混ざった出力**が残る。次の再開は版を見て
+    # `prep_snapshot_reuse` を選び、終了コード 0 で**更新後の入力ハッシュを来歴に
+    # 載せながら旧座標の結果**を出した（実測: 3INS の B:Leu6 が 158.34°・厳格 1・
+    # 順位 3 で検索点に入る。同じ入力の新規実行は 139.65°・厳格 0・順位 7）。
+    #
+    # 9 巡目に「版は最後に書く」ことにしたが、**作り直しでは古い版がそのまま
+    # 残る**ので足りなかった。書き始める前に落としておけば、どこで中断しても
+    # 「未完了」として読める。
+    _invalidate_conditioning(system_dir)
 
     # **調製の種を固定する**（レビュー指摘 [P1]）。OpenMM の水素付加は乱数で
     # 初期配置を決めるので、固定しないと**同じ入力から違う構造が出る**
@@ -349,6 +362,30 @@ def _write_structure(
     }
     atomic_write_json(system_dir / META_JSON, meta)
     return meta
+
+
+def _invalidate_conditioning(system_dir: Path) -> None:
+    """古い完了記録を無効にする。**書き始める前に呼ぶ。**
+
+    版は「この構造は完成している」という主張なので、作り直しに入る時点で嘘になる。
+    落とさないと、途中で中断した出力が**新しい参照と古い版**を同時に持ち、次の
+    再開がそれを完成品として使い回す（レビュー指摘 10 巡目 [P2]）。
+
+    記録そのものは消さない（鎖・配位子・埋没度は診断に使える）。**版だけを落とす** —
+    再利用の門が見るのはそれである。
+    """
+    path = system_dir / META_JSON
+    if not path.is_file():
+        return
+    try:
+        meta = read_json(path)
+    except (OSError, ValueError):
+        return
+    snapshot = meta.get("snapshot")
+    if not isinstance(snapshot, dict) or "conditioning_version" not in snapshot:
+        return
+    snapshot.pop("conditioning_version")
+    atomic_write_json(path, meta)
 
 
 def _finalise_conditioning(system_dir: Path, meta: dict[str, Any]) -> dict[str, Any]:
