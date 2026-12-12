@@ -383,8 +383,11 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 f"（記録 {manifest.input_sha256[:12]}… / 現在 {actual[:12]}…）。"
                 "軌道は記録時の入力から作られているので、"
                 "**新しい入力の結果として説明することになる**",
-                "別の出力先を指定するか、入力を元に戻すこと。"
-                "意図して作り直すなら `kagigata run --force-rerun prep` を使うこと",
+                # **`--force-rerun` を案内しない**（レビュー指摘 12 巡目 [P3]）。
+                # 入力の同一性の検査は `--force-rerun` より前に走るので、どの
+                # ステージを指定しても直らない（実測で snapshot では `prep` が
+                # 無く終了コード 2、在る `prep_snapshot` でも同じ拒否になる）。
+                "直し方は 2 つある: (1) 変更後の入力を**新しい出力先**で走らせる（`--output` に別のディレクトリを渡す）。(2) 入力を**元に戻して**この出力先を再解析する。**`--force-rerun` では直らない** — あれはステージの選択で、入力の同一性の検査はその前に走る",
             )
 
     report = validate_file(manifest.input_path, manifest.mode)

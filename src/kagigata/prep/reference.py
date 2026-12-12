@@ -27,18 +27,25 @@ def check_reference_unchanged(
     *,
     row_id: str,
     what: str,
-    rebuild_stage: str = "prep",
+    rebuild_stage: str | None = None,
 ) -> None:
     """保存した系・軌道を使う前に、参照構造が同じであることを確かめる。
 
     `frame` は `InputFrame`（または `input_pdb_sha256` を持つもの）。
     sha を残す前に作られた run は素通しする（古い run を壊さない）。
 
-    `rebuild_stage` は**ヒントに出すステージ名**。モードによって違う
-    （レビュー指摘 11 巡目 [P3]: snapshot から呼んでも `--force-rerun prep` と
-    案内していたが、**そのステージはこのモードに無い**ので、言われたとおりに
-    打つと `invalid_argument`・終了コード 2 になる。正しくは `prep_snapshot`）。
-    **実行できないコマンドを案内するのは、案内が無いより悪い。**
+    `rebuild_stage` は**その経路で実際に打てる `--force-rerun` のステージ名**。
+    無ければ `None`（そのときは「別の出力先を使う」だけを案内する）。
+
+    レビュー指摘 11・12 巡目 [P3]: 既定で `prep` というステージを案内していたが、
+    **その名前はどのモードにも無い**（small-molecule は `prep_receptor` /
+    `prep_ligand`、ppi は `prep_complex`、snapshot は `prep_snapshot`）。しかも
+    MD の `--force-rerun` は `md` 以外を**黙って無視する**（`cli.py` の help が
+    「いまは `md` のみ」と書いている）ので、言われたとおり打っても同じ拒否に
+    戻るだけだった。snapshot では `refuse_md_stages` が終了コード 2 で止める。
+
+    **実行できないコマンドを案内するのは、案内が無いより悪い。** 利用者は
+    ヒントを信じて打ち、2 回失敗してから自分で手を探すことになる。
     """
     from ..files import sha256_of
 
@@ -57,8 +64,15 @@ def check_reference_unchanged(
         f"（記録 {recorded[:12]}… / 現在 {actual[:12]}…）。"
         f"{what}は古い構造から作られているので、"
         "**新しい PDB の座標系で説明すると数 Å ずれる**",
-        "別の出力先を指定するか、PDB を元に戻すこと。"
-        f"意図して作り直すなら `--force-rerun {rebuild_stage}` を使うこと",
+        (
+            "別の出力先を指定するか、PDB を元に戻すこと。"
+            + (
+                f"意図して作り直すなら `--force-rerun {rebuild_stage}` を使うこと"
+                if rebuild_stage
+                else "**保存した系は同じ出力先では作り直せない**"
+                "（`--force-rerun` は MD のステージだけに効く）"
+            )
+        ),
         locus={"row": row_id, "pdb": str(pdb_path)},
     )
 
@@ -217,7 +231,8 @@ def check_prep_conditions_unchanged(
             f"{row_id}: 保存した系に調製条件の記録が無い"
             "（この仕組みより前に作られた系）。"
             "**いまの設定で作られたものか確認できない**ので使い回さない",
-            "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
+            "**別の出力先を指定すること**（`--output` に別のディレクトリを渡す）。"
+            "保存した系は作り直せないので、同じ出力先では使い回せない",
             locus={"row": row_id},
         )
     # **種別（水系 / 膜系）を最初に照合する。**
@@ -234,7 +249,8 @@ def check_prep_conditions_unchanged(
             ErrorCode.MANIFEST_MISMATCH,
             f"{row_id}: 保存した系の種別（水系 / 膜系）が記録されていない。"
             "**いまの設定で作られたものか確認できない**ので使い回さない",
-            "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
+            "**別の出力先を指定すること**（`--output` に別のディレクトリを渡す）。"
+            "保存した系は作り直せないので、同じ出力先では使い回せない",
             locus={"row": row_id},
         )
     if stored_mode is not None and str(stored_mode) != wanted_mode:
@@ -244,7 +260,8 @@ def check_prep_conditions_unchanged(
             f"（いまの設定は {wanted_mode} 系）。"
             "**箱の形もバロスタットも違う**ので使い回せない",
             "別の出力先を指定するか、`membrane.enabled` を戻すこと。"
-            "意図して作り直すなら `--force-rerun prep` を使うこと",
+            "作り直すなら**別の出力先**を使うこと（`--force-rerun` は MD の"
+            "ステージだけに効くので、保存した系は作り直せない）",
             locus={"row": row_id, "stored_mode": stored_mode, "config_mode": wanted_mode},
         )
     if stored_has_membrane is not None and bool(stored_has_membrane) != (wanted_mode == "membrane"):
@@ -252,7 +269,8 @@ def check_prep_conditions_unchanged(
             ErrorCode.MANIFEST_MISMATCH,
             f"{row_id}: 保存した系の has_membrane={stored_has_membrane} が"
             f"いまの設定（membrane.enabled={config.membrane.enabled}）と合わない",
-            "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
+            "**別の出力先を指定すること**（`--output` に別のディレクトリを渡す）。"
+            "保存した系は作り直せないので、同じ出力先では使い回せない",
             locus={"row": row_id},
         )
 
@@ -270,7 +288,8 @@ def check_prep_conditions_unchanged(
             f"{row_id}: 保存した系から力場の一覧を復元できない"
             "（この項目を残す前に作られた系）。"
             "**いまの設定で作られたものか確認できない**ので使い回さない",
-            "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
+            "**別の出力先を指定すること**（`--output` に別のディレクトリを渡す）。"
+            "保存した系は作り直せないので、同じ出力先では使い回せない",
             locus={"row": row_id},
         )
     if stored_forcefields is not None:
@@ -284,7 +303,8 @@ def check_prep_conditions_unchanged(
                 f"（いまの設定は {wanted_forcefields}）。"
                 "**設定したつもりの力場で計算していない**ことになる",
                 "別の出力先を指定するか、設定を戻すこと。"
-                "意図して作り直すなら `--force-rerun prep` を使うこと",
+                "作り直すなら**別の出力先**を使うこと（`--force-rerun` は MD の"
+                "ステージだけに効くので、保存した系は作り直せない）",
                 locus={"row": row_id, "stored": list(stored_forcefields)},
             )
 
@@ -301,7 +321,8 @@ def check_prep_conditions_unchanged(
             f"{row_id}: 保存した系から条件 {', '.join(missing)} を復元できない"
             "（この項目を残す前に作られた系）。"
             "**いまの設定で作られたものか確認できない**ので使い回さない",
-            "別の出力先を指定するか、`--force-rerun prep` で作り直すこと",
+            "**別の出力先を指定すること**（`--output` に別のディレクトリを渡す）。"
+            "保存した系は作り直せないので、同じ出力先では使い回せない",
             locus={"row": row_id, "missing": missing},
         )
 
@@ -325,7 +346,8 @@ def check_prep_conditions_unchanged(
             "（プロトン化は仮定であり、His の誤りは Donor と Acceptor を反転させる。"
             "塩濃度は静電遮蔽を変えるので塩橋の寿命に効く）",
             "別の出力先を指定するか、設定を戻すこと。"
-            "意図して作り直すなら `--force-rerun prep` を使うこと",
+            "作り直すなら**別の出力先**を使うこと（`--force-rerun` は MD の"
+            "ステージだけに効くので、保存した系は作り直せない）",
             locus={"row": row_id, "setting": dotted, "stored": was, "config": now},
         )
 

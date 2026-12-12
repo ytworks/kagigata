@@ -1737,3 +1737,127 @@ def test_the_input_changed_hint_names_a_stage_that_exists(
     assert main([*base, "--force-rerun", stage.group(1)]) == ExitCode.OK, (
         "案内したコマンドが通らない"
     )
+
+
+def test_the_changed_csv_hint_names_recoveries_that_work(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**案内した手順が実際に通ること**（レビュー指摘 12 巡目 [P3]）。
+
+    11 巡目に直したのは「PDB の中身が変わった」経路だけだった。**入力 CSV 自体を
+    変えると、PDB より先に CSV のハッシュが照合される**ので別の経路になる。
+    そこのヒストは `--force-rerun md`（通常再開）と `--force-rerun prep`（再解析）で、
+    どちらも**このモードに無い**ので終了コード 2 になる。
+
+    さらに悪いことに、在る `prep_snapshot` を指定しても同じ `manifest_mismatch` で
+    止まる — **この経路は `--force-rerun` では直らない**（検査が
+    `check_compatible` の中で走り、あの関数は `force_rerun` を受け取りもしない）。
+
+    だからヒントは「新しい出力先で走らせる」「入力を元に戻す」の 2 つを出す。
+    ここでは**その 2 つを実際に実行して通ること**を検める。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    first = tmp_path / "a.pdb"
+    second = tmp_path / "b.pdb"
+    for path in (first, second):
+        path.write_text(TOUCHING.read_text(encoding="utf-8"), encoding="utf-8")
+
+    csv_path = tmp_path / "in.csv"
+
+    def point_at(pdb: Path) -> None:
+        with csv_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(
+                handle, fieldnames=["ID", "PDB", "LIGAND_CHAINS", "RECEPTOR_CHAINS"]
+            )
+            writer.writeheader()
+            writer.writerow(
+                {"ID": "ins1", "PDB": str(pdb), "LIGAND_CHAINS": "B", "RECEPTOR_CHAINS": "A"}
+            )
+
+    out = tmp_path / "run"
+    base = ["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)]
+    point_at(first)
+    jsonio.reset_for_tests()
+    assert main(base) == ExitCode.OK
+    capsys.readouterr()
+
+    # **CSV 自体を変える。** 行は同じで、指す PDB が別ファイルになる。
+    point_at(second)
+
+    for command, code in (
+        (base, "manifest_mismatch"),
+        (["analyze", "--reanalyze", "--output", str(out)], "input_changed"),
+    ):
+        jsonio.reset_for_tests()
+        assert main(command) != ExitCode.OK
+        error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+        assert error["code"] == code, error
+        hint = error["hint"]
+        # **`--force-rerun` を案内しないこと。** この経路では直らない。
+        assert "--force-rerun" not in hint.split("**`--force-rerun` では直らない**")[0], (
+            f"直らない手段を案内している: {hint}"
+        )
+        assert "新しい出力先" in hint and "元に戻し" in hint, hint
+
+    # **案内 (1): 変更後の入力を新しい出力先で走らせる。**
+    jsonio.reset_for_tests()
+    assert (
+        main(
+            [
+                "run",
+                "--mode",
+                "snapshot",
+                "--input",
+                str(csv_path),
+                "--output",
+                str(tmp_path / "new"),
+            ]
+        )
+        == ExitCode.OK
+    ), "案内した「新しい出力先」が通らない"
+    capsys.readouterr()
+
+    # **案内 (2): 入力を元に戻して、この出力先を使い続ける。**
+    point_at(first)
+    jsonio.reset_for_tests()
+    assert main(["analyze", "--reanalyze", "--output", str(out)]) == ExitCode.OK, (
+        "案内した「元に戻す」が通らない"
+    )
+    capsys.readouterr()
+    jsonio.reset_for_tests()
+    assert main(base) == ExitCode.OK
+
+
+def test_every_force_rerun_hint_names_a_real_stage() -> None:
+    """**案内する `--force-rerun` の綴りが、どこかのモードに在ること。**
+
+    レビュー指摘 11・12 巡目 [P3] は同じ形で 2 度来た。綴りを 1 つずつ直しても
+    **`src/` には他にも 8 件残っていた** — しかも `prep` は
+    **どのモードにも無い**（small-molecule は `prep_receptor` / `prep_ligand`、
+    ppi は `prep_complex`、snapshot は `prep_snapshot`）。MD の `--force-rerun` は
+    `md` 以外を黙って無視するので、言われたとおり打っても同じ拒否に戻るだけ
+    だった（`cli.py` の help が「いまは `md` のみ」と書いている）。
+
+    **1 件ずつ直すのをやめて、機械で守る。** 文面にステージ名を書くなら、
+    その綴りが実在すること。
+    """
+    import re as regex
+    from pathlib import Path as FilePath
+
+    from kagigata.runner.dag import stages_for
+
+    known = {
+        stage.name for mode in ("small-molecule", "ppi", "snapshot") for stage in stages_for(mode)
+    }
+    source = FilePath(__file__).resolve().parents[2] / "src" / "kagigata"
+    found: dict[str, list[str]] = {}
+    for path in sorted(source.rglob("*.py")):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for name in regex.findall(r"--force-rerun ([a-z_]+)", line):
+                if name not in known:
+                    found.setdefault(name, []).append(f"{path.name}:{number}")
+
+    assert found == {}, f"実在しないステージを案内している: {found}"
