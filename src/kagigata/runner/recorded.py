@@ -173,11 +173,63 @@ def recorded_burial_of(meta: dict[str, Any]) -> tuple[dict[str, float], str]:
     return areas, str(snapshot.get("burial_analysis_version") or "")
 
 
+def recorded_coord_tolerance(root: Path) -> float | None:
+    """その run の `resolved_config.yaml` が宣言した許容半径。無ければ `None`。
+
+    **現在の既定で埋めない。** 別の設定で作られた成果物に今の値を書き込むと、
+    絵が「この run はこの半径で作られた」と嘘を言う。
+
+    これは run の**最後の**設定なので、行ごとの来歴より弱い
+    （`row_coord_tolerance`）。行の来歴が引けないときの後退先である。
+    """
+    from ..config.load import load_recorded_config
+
+    path = root / "resolved_config.yaml"
+    if not path.is_file():
+        return None
+    try:
+        return float(load_recorded_config(str(path), {}).snapshot.coord_tolerance_a)
+    except Exception:  # pragma: no cover - 読めない設定は再解析が名指しで落とす
+        return None
+
+
+def row_coord_tolerance(exports_dir: Path) -> float | None:
+    """**その行を解析したときの**宣言半径。`provenance.json` から読む。
+
+    レビュー指摘 2 巡目 [P2]: `resolved_config.yaml` は run に 1 つしか無く、
+    **最後に走らせた設定**を持つ。2 行を 1.5 Å で完走させたあと
+    `run --rows ben1` で 1 行だけ 3.0 Å にすると、再計算していない `ben2` の
+    来歴は 1.5 Å のままなのに、`report` はその行の絵も 3.0 Å で描いていた
+    （run 全体の最後の設定を全行に当てていた）。
+
+    行の来歴にはその行を解析したときの値が入っている（`score_formula`）ので、
+    そちらを優先する。
+    """
+    from ..files import read_json
+
+    path = exports_dir / "provenance.json"
+    if not path.is_file():
+        return None
+    try:
+        formula = read_json(path).get("score_formula") or {}
+    except (OSError, ValueError):
+        return None
+    value = formula.get("coord_tolerance_a") if isinstance(formula, dict) else None
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):  # pragma: no cover - 数値で書いている
+        return None
+
+
 __all__ = [
     "declared_frames_of",
     "declared_runs_of",
     "frame_records_of",
     "recorded_burial_of",
     "recorded_config_of",
+    "recorded_coord_tolerance",
     "recorded_reference_pdb",
+    "row_coord_tolerance",
 ]

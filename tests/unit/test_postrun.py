@@ -16,6 +16,7 @@ MD のやり直しになっていた。
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -2115,3 +2116,52 @@ def test_md_reanalysis_enumerates_the_replicas_the_row_recorded(tmp_path: Path) 
         len(read_rows(directory.row_dir(row_id) / "exports" / "pharmacophores.csv"))
         == rows_with_two
     ), "取り込んだ軌道が減って特徴表が縮んだ"
+
+
+def test_md_reanalysis_does_not_hint_a_stage_that_cannot_be_run(tmp_path: Path) -> None:
+    """**MD の再解析も、打てないステージを案内しないこと**（レビュー指摘 13 巡目 [P3]）。
+
+    11 巡目に `reanalyze` のヒント用ステージ名を「snapshot なら `prep_snapshot`、
+    それ以外は `prep`」と書いた。12 巡目に共有関数の既定を `None`（＝ステージ名を
+    出さない）に変えたが、**明示した `"prep"` がその既定を上書きしていた**ので、
+    MD では `--force-rerun prep` を案内し続けた。`prep` はどのモードにも無く、
+    MD の `--force-rerun` は `md` 以外を黙って無視するので、言われたとおり打つと
+    調製で同じ不一致に戻る（レビュー実測で終了コード 1・完了 0 行）。
+
+    **`src/` の文字列を走査するテストでは捕まらない** — ヒントが変数から
+    組み立てられているため。だから**公開の口が返すヒントそのもの**を検める。
+    """
+    pytest.importorskip("prolif")
+    from kagigata.errors import KagigataError
+    from kagigata.runner.dag import stages_for
+    from kagigata.runner.postrun import reanalyze
+
+    _directory, _row_id = _synthetic_run(tmp_path / "out")
+
+    # **参照 PDB の重原子を 0.06 Å 動かす。** 参照の照合が止めるはず。
+    reference = tmp_path / "reference.pdb"
+    lines = reference.read_text(encoding="utf-8").splitlines(keepends=True)
+    moved = False
+    for index, line in enumerate(lines):
+        if line.startswith("ATOM"):
+            lines[index] = line[:30] + f"{float(line[30:38]) + 0.06:8.3f}" + line[38:]
+            moved = True
+            break
+    assert moved, "動かす原子が無い"
+    reference.write_text("".join(lines), encoding="utf-8")
+
+    with pytest.raises(KagigataError) as caught:
+        reanalyze(tmp_path / "out")
+
+    assert caught.value.code == "manifest_mismatch"
+    hint = caught.value.hint
+    named = re.findall(r"--force-rerun ([a-z_]+)", hint)
+    known = {
+        stage.name for mode in ("small-molecule", "ppi", "snapshot") for stage in stages_for(mode)
+    }
+    assert not [name for name in named if name not in known], (
+        f"実在しないステージを案内している: {hint}"
+    )
+    # **MD では `--force-rerun` を案内しない。** 保存した系は作り直せない。
+    assert "--force-rerun" not in hint.split("`--force-rerun` は MD の")[0], hint
+    assert "別の出力先" in hint, hint
