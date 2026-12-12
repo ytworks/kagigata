@@ -200,3 +200,63 @@ def test_the_ring_nh_alignment_is_off_for_md() -> None:
     _topology, _unused, info = prepare_protein(PDB, _config())
 
     assert info["planar_nh_realigned"] == []
+
+
+def test_input_hydrogens_keep_their_measured_positions(tmp_path: Path) -> None:
+    """**入力 PDB にあった水素は動かさない**（レビュー指摘 7 巡目 [P2]）。
+
+    平面の N–H の向き直しは、調製が足した水素と**入力にあった水素の両方**を
+    動かしていた。中性子・X 線で精密化した構造を水素ごと渡す利用者がいるので、
+    それは測った値を書き換えることになる。
+
+    実測（3INS を水素ごと渡した対照）— B:Leu6 の主鎖 H が入力位置から 0.250 Å
+    動き、N–H…O が 139.65° から 160.41° に変わって `Q_strict` が 0 から 1、
+    スコアが 0.784382 から 1.0、順位が 7 から 3 になり、**上位 4 検索点の 1 点が
+    疎水点から Donor に入れ替わった**。
+
+    ここでは、一度調製した構造の主鎖 H を 1 つだけ二等分線から 0.30 Å ずらして
+    入力に使う。**ずらしたまま残ること**が、入力の水素を測った値として扱って
+    いることの証拠である。
+    """
+    from openmm import unit
+    from openmm.app import PDBFile
+
+    config = _config()
+    topology, positions, _info = prepare_protein(
+        PDB, config, seed=7, force_cpu=True, align_planar_nh=True
+    )
+    with_hydrogens = tmp_path / "with_h.pdb"
+    with with_hydrogens.open("w", encoding="utf-8") as handle:
+        PDBFile.writeFile(topology, positions, handle)
+
+    lines = with_hydrogens.read_text(encoding="utf-8").splitlines(keepends=True)
+    index = next(
+        position
+        for position, line in enumerate(lines)
+        if line.startswith("ATOM") and line[12:16].strip() == "H" and line[21] == "B"
+    )
+    place = np.array(
+        [float(lines[index][30:38]), float(lines[index][38:46]), float(lines[index][46:54])]
+    )
+    nudged = place + np.array([0.30, 0.0, 0.0])
+    lines[index] = (
+        lines[index][:30] + f"{nudged[0]:8.3f}{nudged[1]:8.3f}{nudged[2]:8.3f}" + lines[index][54:]
+    )
+    with_hydrogens.write_text("".join(lines), encoding="utf-8")
+    wanted = (lines[index][21], int(lines[index][22:26]))
+
+    topology2, positions2, info = prepare_protein(
+        with_hydrogens, config, seed=7, force_cpu=True, align_planar_nh=True
+    )
+    coordinates = np.array(positions2.value_in_unit(unit.angstrom), dtype=float)
+    found = {
+        (atom.residue.chain.id, int(atom.residue.id)): coordinates[atom.index]
+        for atom in topology2.atoms()
+        if atom.element is not None and atom.element.symbol == "H" and atom.name.strip() == "H"
+    }
+    assert wanted in found, f"主鎖の H が見つからない（{wanted}）"
+    moved = float(np.linalg.norm(found[wanted] - nudged))
+
+    assert moved < 1e-3, f"入力の水素を {moved:.4f} Å 動かした（測った値である）"
+    # **全部明示されていれば直す対象は無い。**
+    assert info["planar_nh_realigned"] == [], info["planar_nh_realigned"]

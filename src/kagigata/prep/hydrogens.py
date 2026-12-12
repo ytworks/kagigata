@@ -23,10 +23,52 @@ from contextlib import contextmanager
 from typing import Any
 
 
-def align_planar_nh(topology: Any, positions: Any) -> list[str]:
+def _identity_of(atom: Any) -> tuple[str, int, str, str, str]:
+    """原子の同一性（鎖・残基番号・挿入コード・残基名・原子名）。
+
+    番号ではなくこれで追うのは、`addMissingHydrogens` が**トポロジを作り直す**
+    ためである。
+    """
+    residue = atom.residue
+    return (
+        str(getattr(residue.chain, "id", "") or "A").strip() or "A",
+        int(residue.id),
+        str(getattr(residue, "insertionCode", "") or "").strip(),
+        str(residue.name).strip(),
+        str(atom.name).strip(),
+    )
+
+
+def hydrogen_identities(topology: Any) -> frozenset[tuple[str, int, str, str, str]]:
+    """いま在る水素の同一性（鎖・残基番号・挿入コード・残基名・原子名）。
+
+    **`addMissingHydrogens` の前に取る。** あれはトポロジを作り直すので番号では
+    追えない。入力 PDB にあった水素と、調製が足した水素を**区別するため**に要る
+    （`align_planar_nh` の `keep`）。
+    """
+    return frozenset(
+        _identity_of(atom)
+        for atom in topology.atoms()
+        if atom.element is not None and atom.element.symbol == "H"
+    )
+
+
+def align_planar_nh(
+    topology: Any,
+    positions: Any,
+    keep: frozenset[tuple[str, int, str, str, str]] = frozenset(),
+) -> list[str]:
     """平面の N–H を**外角二等分線**に置き直す。返すのは直した原子の名前。
 
     `positions` をその場で書き換える。**重原子は 1 原子も動かさない。**
+
+    `keep` は**動かしてはいけない水素**の同一性（`hydrogen_identities`）。
+    入力 PDB にあった水素は**測った値**なので触らない（レビュー指摘 7 巡目 [P2]。
+    実測: 中性子・X 線で精密化した 3INS を水素ごと渡すと、B:Leu6 の主鎖 H が
+    入力位置から 0.250 Å 動き、N–H…O が 139.65° から 160.41° に変わって
+    `Q_strict` が 0 から 1、スコアが 0.784382 から 1.0、順位が 7 から 3 になり、
+    **上位 4 検索点の 1 点が疎水点から Donor に入れ替わった**）。
+    直すのは**調製が足した水素だけ**である。
 
     調製は最小化をしないので、補った水素の向きは PDBFixer が置いたままになる。
     それが化学的に妥当でないことがあり、**既知の水素結合が検出下限を割る**
@@ -60,6 +102,7 @@ def align_planar_nh(topology: Any, positions: Any) -> list[str]:
             else:
                 heavy_of.setdefault(atom.index, []).append(other.index)
 
+    by_index = {atom.index: atom for atom in topology.atoms()}
     fixed: list[str] = []
     for atom in topology.atoms():
         if atom.element is None or atom.element.symbol != "N":
@@ -82,6 +125,11 @@ def align_planar_nh(topology: Any, positions: Any) -> list[str]:
         # あるので二等分線では決まらない。触らない。
         # プロリンの主鎖 N は水素 0 なので外れる。
         if len(hydrogens) != 1 or len(neighbours) != 2:
+            continue
+        # **入力 PDB にあった水素は動かさない。** あれは測った値である
+        # （中性子・X 線で精密化した構造を水素ごと渡す利用者がいる）。
+        # 直すのは調製が足した水素だけ。
+        if keep and _identity_of(by_index[hydrogens[0]]) in keep:
             continue
         centre = coordinates[atom.index]
         first = coordinates[neighbours[0]] - centre
@@ -159,5 +207,6 @@ def deterministic_placement(seed: int | None) -> Iterator[None]:
 __all__ = [
     "align_planar_nh",
     "deterministic_placement",
+    "hydrogen_identities",
     "openmm_seed",
 ]

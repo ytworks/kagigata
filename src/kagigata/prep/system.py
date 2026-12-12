@@ -278,7 +278,7 @@ def prepare_protein(
     # **別名で入れる。** 引数が `align_planar_nh` なので、同じ名前で import すると
     # **引数を上書きする**（一度そうなって、MD の経路でも向きを直していた）。
     from .hydrogens import align_planar_nh as realign_nh
-    from .hydrogens import deterministic_placement, openmm_seed
+    from .hydrogens import deterministic_placement, hydrogen_identities, openmm_seed
 
     conditioned = condition_pdb(
         pdb_path,
@@ -326,10 +326,16 @@ def prepare_protein(
         # CPU のスレッド数で、OpenMM の積分器の種は別である。
         with deterministic_placement(seed):
             fixer.addMissingAtoms(seed=None if seed is None else openmm_seed(seed))
+        # **入力にあった水素を先に覚える。** `addMissingHydrogens` はトポロジを
+        # 作り直すので番号では追えない。入力の水素は測った値なので、下の
+        # 向き直しから外す（レビュー指摘 7 巡目 [P2]）。
+        given_hydrogens = hydrogen_identities(fixer.topology)
         with deterministic_placement(seed):
             fixer.addMissingHydrogens(config.prep.ph)
         # **平面の N–H の向きを化学で決める**（`align_planar_nh`。下の関数に経緯）。
-        realigned = realign_nh(fixer.topology, fixer.positions) if align_planar_nh else []
+        realigned = (
+            realign_nh(fixer.topology, fixer.positions, given_hydrogens) if align_planar_nh else []
+        )
     except Exception as error:
         raise SystemBuildError(
             ErrorCode.SYSTEM_BUILD_FAILED,
