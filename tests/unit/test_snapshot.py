@@ -354,23 +354,23 @@ def test_a_refused_resume_leaves_the_directory_alone(
     )
 
 
-def test_reanalyze_refuses_a_config_that_does_not_match_the_structure(
+def test_reanalyze_ignores_a_hand_edited_run_config(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """**読む側でも整形条件を検める**（レビュー指摘 [P1] の後半）。
+    """**行の来歴が勝つ。** run の設定を手で直しても採点は変わらない。
 
-    `resolved_config.yaml` は人が手で直せる。参照構造の照合はファイルの中身
-    しか見ないので、整形条件の違いは素通りして、**成果物の来歴が構造と
-    合わなくなる**。
+    レビュー指摘 3 巡目 [P1] で `reanalyze` が**行ごとの設定**を使うように
+    したので、`resolved_config.yaml` を書き換えても（たとえ manifest ごと
+    書き換えても）その行の採点には効かない。これは正しい — 構造はその行の
+    設定で作られているので、行の記録だけが構造と整合する。
     """
+    from kagigata import jsonio
+
     out = tmp_path / "run"
     assert _run(tmp_path, out) == ExitCode.OK
     capsys.readouterr()
+    before = (out / "rows" / "ins1" / "exports" / "pharmacophores.csv").read_bytes()
 
-    # **修正前の拒否が残した状態をそのまま作る。** 設定だけを直すと manifest と
-    # 食い違い、別の既存の門（設定と manifest の整合）が先に当たるので、この
-    # 経路を検められない。レビューが踏んだのは**両方が新しい値になっていて、
-    # 構造だけが古い**状態である。
     config = out / "resolved_config.yaml"
     config.write_text(config.read_text(encoding="utf-8").replace("ph: 7.4", "ph: 5.0"), "utf-8")
     manifest = out / "manifest.json"
@@ -378,6 +378,47 @@ def test_reanalyze_refuses_a_config_that_does_not_match_the_structure(
     payload["config"]["prep"]["ph"] = 5.0
     manifest.write_text(json.dumps(payload), encoding="utf-8")
 
+    jsonio.reset_for_tests()
+    assert main(["analyze", "--reanalyze", "--output", str(out)]) == ExitCode.OK
+    capsys.readouterr()
+
+    assert (out / "rows" / "ins1" / "exports" / "pharmacophores.csv").read_bytes() == before
+    recorded = json.loads(
+        (out / "rows" / "ins1" / "exports" / "provenance.json").read_text(encoding="utf-8")
+    )
+    assert recorded["config"]["prep"]["ph"] == 7.4, "書き換えた run の設定が来歴に入った"
+
+
+def test_reanalyze_checks_the_conditions_when_the_row_record_is_gone(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**行の設定が引けないときは run の設定で採点するので、構造と照合する**
+    （レビュー指摘 [P1] の後半）。
+
+    参照構造の照合はファイルの中身しか見ないので、整形条件の違いは素通りして
+    **成果物の来歴が構造と合わなくなる**（pH 7.4 で作られた構造の来歴に
+    「pH 5.0」と書く）。行の来歴が無い成果物でも、そこで止める。
+    """
+    from kagigata import jsonio
+
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+
+    # **行の来歴から設定を外す**（この仕組みより前の成果物を模す）。
+    provenance = out / "rows" / "ins1" / "exports" / "provenance.json"
+    payload = json.loads(provenance.read_text(encoding="utf-8"))
+    payload.pop("config", None)
+    provenance.write_text(json.dumps(payload), encoding="utf-8")
+
+    config = out / "resolved_config.yaml"
+    config.write_text(config.read_text(encoding="utf-8").replace("ph: 7.4", "ph: 5.0"), "utf-8")
+    manifest = out / "manifest.json"
+    stored = json.loads(manifest.read_text(encoding="utf-8"))
+    stored["config"]["prep"]["ph"] = 5.0
+    manifest.write_text(json.dumps(stored), encoding="utf-8")
+
+    jsonio.reset_for_tests()
     code = main(["analyze", "--reanalyze", "--output", str(out)])
     error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
 
@@ -986,10 +1027,23 @@ def test_a_stale_burial_record_is_not_reused(
     assert payload["snapshot"]["burial_analysis_version"] == ANALYSIS_VERSION
     assert payload["snapshot"]["receptor_burial_a2"], "埋没度が保存されていない"
 
+    pose_path = meta_path.parent.parent / "pose.json"
+
     def mark_stale() -> None:
+        """**両方の記録を古くする。** 旧い版が作った構造は実際にそうなる。
+
+        採点が読むのは `pose.json` の方で、`system.json` だけを古くした状態は
+        別の拒否（`burial_records_disagree`）になる。
+        """
         stored = json.loads(meta_path.read_text(encoding="utf-8"))
         stored["snapshot"]["burial_analysis_version"] = "42"
         meta_path.write_text(json.dumps(stored), encoding="utf-8")
+        if pose_path.is_file():
+            spec = json.loads(pose_path.read_text(encoding="utf-8"))
+            snapshot = ((spec.get("provenance") or {}).get("system") or {}).get("snapshot")
+            if isinstance(snapshot, dict):
+                snapshot["burial_analysis_version"] = "42"
+                pose_path.write_text(json.dumps(spec), encoding="utf-8")
 
     # (1) `run` は作り直す。
     mark_stale()
@@ -1013,3 +1067,106 @@ def test_a_stale_burial_record_is_not_reused(
     assert error["code"] == "stale_burial"
     assert "42" in error["message"] and ANALYSIS_VERSION in error["message"]
     assert "--force-rerun prep_snapshot" in error["hint"]
+
+
+def test_reanalyze_uses_the_rows_own_settings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**再解析は対象行が記録した設定で採点すること**（レビュー指摘 3 巡目 [P1]）。
+
+    `resolved_config.yaml` は run に 1 つしか無い。`run --rows ben1` でその行だけ
+    重みと半径を変えたあと `analyze --reanalyze --row ben2` を設定指定なしで
+    走らせると、**ben2 にもその重みと半径が適用されていた**（実測で 48 行中
+    28 行のスコアと 48 行すべての順位が変わり、`A13-Hydrophobic-c2-s0` が
+    0.707296・4 位から 1.0・1 位になった）。
+
+    `reanalyze` は `--config` を取らないので、**行の来歴が唯一の正しい出所**である。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    csv_path = tmp_path / "two.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["ID", "PDB", "LIGAND_SDF"])
+        writer.writeheader()
+        for row_id in ("ben1", "ben2"):
+            writer.writerow({"ID": row_id, "PDB": str(RECEPTOR), "LIGAND_SDF": str(POSED_LIGAND)})
+    other = tmp_path / "geom.yaml"
+    other.write_text(
+        "snapshot:\n"
+        "  coord_tolerance_a: 3.0\n"
+        "  w_geometry: 1.0\n"
+        "  w_strict: 0.0\n"
+        "  w_burial: 0.0\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "run"
+    base = ["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)]
+
+    jsonio.reset_for_tests()
+    assert main(base) == ExitCode.OK
+    capsys.readouterr()
+
+    def scored(row_id: str) -> dict[str, str]:
+        rows = read_rows(out / "rows" / row_id / "exports" / "pharmacophores.csv")
+        return next(row for row in rows if row["interaction_id"].startswith("A13-Hydrophobic"))
+
+    before = scored("ben2")
+    assert before["snapshot_score"] and before["snapshot_rank"]
+
+    # ben1 だけを別の重み・別の半径で作り直す。
+    jsonio.reset_for_tests()
+    assert main([*base, "--rows", "ben1", "--config", str(other)]) == ExitCode.OK
+    capsys.readouterr()
+
+    jsonio.reset_for_tests()
+    assert main(["analyze", "--reanalyze", "--output", str(out), "--row", "ben2"]) == ExitCode.OK
+    capsys.readouterr()
+
+    after = scored("ben2")
+    assert after["snapshot_score"] == before["snapshot_score"], "他の行の重みで採点している"
+    assert after["snapshot_rank"] == before["snapshot_rank"], "他の行の重みで順位が変わった"
+
+    formula = json.loads(
+        (out / "rows" / "ben2" / "exports" / "provenance.json").read_text(encoding="utf-8")
+    )["score_formula"]
+    assert formula["coord_tolerance_a"] == 1.5, "他の行の半径が来歴に載った"
+    assert formula["weights"]["w_burial"] > 0.0, "他の行の重みが来歴に載った"
+
+
+def test_reanalyze_refuses_when_the_two_burial_records_disagree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**採点に使う面積と版を同じ記録から読むこと**（レビュー指摘 3 巡目 [P2]）。
+
+    版は `system.json`、面積は `pose.json` の `provenance.system.snapshot` から
+    読んでいた。**別の記録なので食い違う** — 新しい `system.json` を書いたあと
+    `pose.json` を更新する前に中断した状態では、版の検査を通って旧値が新しい版の
+    結果として出ていた（実測で A:13 が 109.42 Å²・スコア 0.576792。同じ座標から
+    の正しい値は 37.9155 Å²・0.558553）。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+
+    # **`system.json` だけを更新した状態を作る**（`pose.json` は古いまま）。
+    meta_path = next(out.glob("rows/*/md/pose_0/system/system.json"))
+    stored = json.loads(meta_path.read_text(encoding="utf-8"))
+    areas = dict(stored["snapshot"]["receptor_burial_a2"])
+    assert areas, "埋没度が保存されていない"
+    key = sorted(areas)[0]
+    stored["snapshot"]["receptor_burial_a2"][key] = round(areas[key] + 70.0, 4)
+    meta_path.write_text(json.dumps(stored), encoding="utf-8")
+
+    jsonio.reset_for_tests()
+    code = main(["analyze", "--reanalyze", "--output", str(out)])
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+
+    assert code != ExitCode.OK
+    assert error["code"] == "burial_records_disagree"
+    assert "pose.json" in error["message"] and "system.json" in error["message"]

@@ -32,7 +32,6 @@ from typing import Any
 from ..analysis.snapshot import is_snapshot_row
 from ..exports import write_pymol
 from ..exports.kagiana_query import write_queries_per_mode
-from ..io.versions import ANALYSIS_VERSION
 from ..io.vocabulary import SNAPSHOT_MODE
 from ..prep.reference import check_reference_unchanged
 
@@ -43,6 +42,7 @@ from .recorded import (
     declared_frames_of,
     declared_runs_of,
     frame_records_of,
+    recorded_config_of,
     recorded_reference_pdb,
 )
 from .rerank import rerank
@@ -146,9 +146,21 @@ def report(
 
     for row_output in find_rows(run_dir):
         rows = read_rows(row_output.csv_path)
+        # **行が 0 件でもモードを復元する**（レビュー指摘 2 巡目 [P2]）。
+        # ヘッダは成果物の自己記述なので、行が無くても残っている。
+        header = read_versions(row_output.csv_path)
+        single_frame = is_snapshot_row(rows[0]) if rows else header.get("mode", "") == SNAPSHOT_MODE
+        # **宣言半径は投入構造 1 つの行にだけ使う**（レビュー指摘 3 巡目 [P2]）。
+        # MD の行に渡すと、`r68` と `r90` がどちらも 0 の点がこの値を採り、
+        # 共有の設定ファイルに書いた snapshot の項目が MD の共起判定に入る。
+        #
         # **行の来歴を優先する。** `resolved_config.yaml` は run の最後の設定なので、
         # 1 行だけ作り直した run では残りの行に他人の値を当てることになる。
-        coord_tolerance_a = _row_coord_tolerance(row_output.exports_dir) or run_coord_tolerance_a
+        coord_tolerance_a = (
+            (_row_coord_tolerance(row_output.exports_dir) or run_coord_tolerance_a)
+            if single_frame
+            else None
+        )
         entry: dict[str, Any] = {"row_id": row_output.row_id, "n_interactions": len(rows)}
         # **フレーム記録は要るときに 1 回だけ読む**（レビュー指摘 [P2]）。
         # Parquet 全体を観測ごとの辞書に展開するので、`--viewer` だけや PPI の
@@ -191,18 +203,10 @@ def report(
                 "top_k": top_k,
                 "per_mode": written_queries,
             }
-        # **行が 0 件でもモードと参照 PDB を復元する**（レビュー指摘 2 巡目 [P2]）。
-        #
         # 接触が 1 件も無い行（`LIGAND_RESID_RANGE` で範囲を絞ったときなど）は
-        # 正常に完了するが行が無い。行から取れないものを空で済ませていたので、
+        # 正常に完了するが行が無い。参照 PDB も行から取れないので空になり、
         # `report --pymol` が `load , receptor` という**参照の無いスクリプト**を
-        # 書き、ビューアも参照構造なし・`single_frame=false` で MD 用の説明文に
-        # なっていた。**`run` 直後の成果物は正しかった**ので、書き直すだけで
-        # 壊れていたことになる。
-        #
-        # ヘッダ（成果物の自己記述）と来歴は行が無くても残っている。
-        header = read_versions(row_output.csv_path)
-        single_frame = is_snapshot_row(rows[0]) if rows else header.get("mode", "") == SNAPSHOT_MODE
+        # 書いていた（レビュー指摘 2 巡目 [P2]）。来歴は行が無くても残っている。
         reference = str(rows[0].get("reference_pdb", "")) if rows else ""
         if not reference:
             reference = recorded_reference_pdb(row_output.exports_dir)
@@ -332,7 +336,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
     無いので、推測で埋めずに名指しで落ちる（どの鎖がリガンドか、SDF がどれか、
     ドッキングのスコアが何だったかは推測では復元できない）。
     """
-    from ..config.load import load_recorded_config
+    from ..config.load import load_recorded_config, recorded_config_from
     from ..inputs import validate_file
     from .manifest import Manifest
     from .pipeline import (
@@ -429,46 +433,33 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 what="保存した軌道と原子対応（CSV の参照先が指す構造）",
             )
 
+        # **採点にはその行が記録した設定を使う**（レビュー指摘 3 巡目 [P1]）。
+        #
+        # `resolved_config.yaml` は run に 1 つしか無く、最後に走らせた設定を
+        # 持つ。`run --rows ben1` で 1 行だけ別の重みや半径で作り直すと、
+        # そのあとの `analyze --reanalyze --row ben2` が**他の行の設定で ben2 を
+        # 採点していた**（実測で 48 行中 28 行のスコアと 48 行すべての順位が
+        # 変わり、シードでも再現した）。
+        #
+        # `reanalyze` は `--config` を取らないので、**行の来歴が唯一の正しい
+        # 出所**である。引けないときは run の設定に後退し、下の門で保存構造との
+        # 食い違いを検める。
+        row_exports = directory.row_dir(row.row_id) / "exports"
+        recorded_settings = recorded_config_of(row_exports)
+        row_config = config
+        if recorded_settings is not None:
+            row_config = recorded_config_from(
+                recorded_settings, source=str(row_exports / "provenance.json")
+            )
+
         if manifest.mode == SNAPSHOT_MODE:
-            # **整形条件も検める**（レビュー指摘 [P1]）。
-            #
-            # ここは `resolved_config.yaml` を読んで解析をやり直す口なので、
-            # 設定と保存した構造が食い違っていたら、**成果物に書く来歴が
-            # 構造と合わなくなる**（pH 7.4 で作られた構造の provenance に
-            # 「pH 5.0」と書く）。参照構造の照合（上の (a)(b)）はファイルの
-            # 中身しか見ないので、整形条件の違いは素通りする。
-            #
-            # `run` 側は書く前に同じ門を通すようにしたが、設定ファイルは
-            # 人が手で直せるので、読む側でも検める。
-            from ..files import read_json
-            from ..prep.reference import check_snapshot_conditions_unchanged
+            # **軌道が無いのは正常である。** `trajectory_inputs` は完了した MD
+            # ジョブを探すので、スナップショットでは必ず空になり
+            # 「軌道が捨てられている」という嘘の診断が出る（実測）。
+            from .snapshot_records import check_snapshot_reanalyzable
             from .snapshot_run import SNAPSHOT_MD_SUMMARY, snapshot_inputs
 
-            for pose in poses:
-                meta_path = pose.system_dir / "system.json"
-                if not meta_path.is_file():
-                    continue
-                stored_meta = read_json(meta_path)
-                check_snapshot_conditions_unchanged(stored_meta, config, row_id=row.row_id)
-                # **埋没度を測った版も検める**（レビュー指摘 2 巡目 [P1]）。
-                #
-                # 面積は構造の隣に保存してあり、ここは**作り直さない口**なので、
-                # 別の版で測った値をそのまま新しい版の CSV に載せることになる
-                # （実測: 版 42 で作った構造を版 44 で再解析すると、A:13 が
-                # 108.60 Å²・スコア 0.576792 のまま残る。正しくは 37.4539 Å²・
-                # 0.554514）。`run` は構造を作り直せるが、こちらはできないので
-                # 名指しで拒否して作り直しを案内する。
-                was = str((stored_meta.get("snapshot") or {}).get("burial_analysis_version") or "")
-                if was != str(ANALYSIS_VERSION):
-                    raise PostRunError(
-                        "stale_burial",
-                        f"行 {row.row_id} の保存した埋没度は解析版 {was or '不明'} で"
-                        f"測ったもので、いまの版は {ANALYSIS_VERSION} である。"
-                        "**別の定義で測った面積を新しい版の結果として出すことになる**",
-                        "`kagigata run --mode snapshot --force-rerun prep_snapshot` で"
-                        "構造を作り直すこと（数秒で終わる）",
-                    )
-
+            check_snapshot_reanalyzable(poses, row_config, row_id=row.row_id)
             inputs = snapshot_inputs(poses, row)
             summary: dict[str, Any] = {
                 **SNAPSHOT_MD_SUMMARY,
@@ -489,7 +480,8 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 "`kagigata status --output DIR` でジョブの状態を見る。"
                 "`gc --level results` で軌道を捨てていないか確かめること",
             )
-        result = analyse_and_export(row, poses, inputs, config, directory, summary)
+        # **採点はその行が記録した設定で行う**（上で決めた row_config）。
+        result = analyse_and_export(row, poses, inputs, row_config, directory, summary)
         analysed.append({"row_id": row.row_id, "n_poses": len(poses), **result})
 
     return {"reanalyzed": analysed, "n_rows": len(analysed)}

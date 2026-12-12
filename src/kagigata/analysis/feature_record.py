@@ -74,15 +74,31 @@ def _fdef_inventory(ligand_template: Any) -> dict[int, list[tuple[str, str, tupl
     except Exception:  # pragma: no cover - フィーチャが引けないことは致命ではない
         return {}
 
+    # **鎖をまたぐ結合を切られた原子を含むフィーチャは落とす**
+    # （`analysis/fdef_points` と `analysis/candidates` と同じ判定）。
+    #
+    # レビュー指摘 3 巡目 [P2]: 候補の表からは消えたのに、**来歴には残っていた** —
+    # `ligand_features.sites[].fdef_available` に `ZnBinder1`（SG,CB）、
+    # `families_available_not_used_for_points` に `ZnBinder` が出る。
+    # `used_for_points: false` は「採点に使っていない」としか言わないので、
+    # 利用可能な特徴の一覧を読んだ人には**2 部位とも金属結合候補に見える**。
+    #
+    # 分割前の分子では硫黄にフィーチャが 1 件も当たらないので、これは分割の
+    # 産物であって化学ではない。一覧にも出さない。
+    severed = frozenset(int(index) for index in getattr(ligand_template, "severed_atoms", ()) or ())
+
     found: dict[int, list[tuple[str, str, tuple[int, ...]]]] = {}
     for feature in features:
         local = [int(index) for index in feature.GetAtomIds()]
         if any(index >= len(to_parent) for index in local):
             continue
+        atoms = tuple(to_parent[index] for index in local)
+        if severed.intersection(atoms):
+            continue
         entry = (
             str(feature.GetFamily()),
             str(feature.GetType()),
-            tuple(to_parent[index] for index in local),
+            atoms,
         )
         for index in local:
             found.setdefault(to_parent[index], []).append(entry)

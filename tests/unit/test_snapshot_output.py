@@ -848,3 +848,76 @@ def test_the_declared_radius_reaches_the_query_assignment() -> None:
 
     assert counted[1.5] == 0, f"1.5 Å で 2.0 Å 離れた記録を拾っている（{counted}）"
     assert counted[3.0] == 1, f"3.0 Å を指定しても割り当てに届いていない（{counted}）"
+
+
+def test_the_declared_radius_does_not_reach_md_rows(tmp_path: Path) -> None:
+    """**snapshot 専用の半径を MD の行に渡さない**（レビュー指摘 3 巡目 [P2]）。
+
+    `snapshot.coord_tolerance_a` は「点群が無いので `r68` が空」という前提の
+    ための値である。MD の行にも渡していたので、**`r68` と `r90` がどちらも 0 の
+    MD の点がこの値を採り**、MD の設定と軌道が同じでも共起判定が変わり得た
+    （実測: 5-HT1B–エルゴタミンの 1 フレームで、1.5 Å なら 4 点共起 1/1、
+    0.00001 Å なら同じ 4 点で 0/1）。共有の設定ファイルに書いた snapshot の
+    項目が MD の結果に入ってはいけない。
+
+    `_tolerance_of` の既定への後退が MD の以前の挙動である。
+    """
+    from kagigata.exports.cooccurrence import DEFAULT_COORD_TOLERANCE_A, _tolerance_of
+
+    # `r68` も `r90` も 0 の MD の行（実在する。測ったが広がりが無かった点）。
+    md = {"r68": "0.0", "r90": "0.0"}
+
+    # snapshot では宣言値を使う。
+    assert _tolerance_of(md, 3.0) == 3.0
+    # MD では渡さない（`None`）ので、このモジュールの既定に後退する。
+    assert _tolerance_of(md, None) == DEFAULT_COORD_TOLERANCE_A
+
+    # ビューアも同じ分かれ方をする（MD は測った半径の予備値 0.5）。
+    assert (
+        _viewer_data([md_row()], tmp_path, "ppi", coord_tolerance_a=3.0)["default_radius_a"] == 0.5
+    )
+
+
+def test_report_does_not_hand_the_snapshot_radius_to_an_md_row(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**配線まで検める。** `_tolerance_of` は前から既定を持つので、問題は
+    「誰が値を渡すか」だった（レビュー指摘 3 巡目 [P2]）。
+
+    `report --query` が MD の行にも `config.snapshot.coord_tolerance_a` を
+    渡していた。渡す側を捕まえて、MD の行では `None` になることを固定する。
+    """
+    from kagigata import jsonio
+    from kagigata.runner import postrun
+
+    captured: dict[str, Any] = {}
+
+    def spy(*_args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        captured["seen"] = kwargs.get("coord_tolerance_a")
+        return []
+
+    def write_run(mode: str) -> Path:
+        root = tmp_path / mode
+        exports = root / "rows" / "r1" / "exports"
+        exports.mkdir(parents=True)
+        (root / "resolved_config.yaml").write_text(
+            "snapshot:\n  coord_tolerance_a: 3.0\n", encoding="utf-8"
+        )
+        with (exports / "pharmacophores.csv").open("w", newline="", encoding="utf-8") as handle:
+            handle.write(f"# kagigata pharmacophores.csv\n# analysis_version=1 mode={mode}\n")
+            csv.DictWriter(handle, fieldnames=list(COLUMN_NAMES)).writeheader()
+        return root
+
+    original = postrun.write_queries_per_mode
+    postrun.write_queries_per_mode = spy  # type: ignore[assignment]
+    try:
+        for mode, expected in ((SNAPSHOT_MODE, 3.0), ("ppi", None)):
+            captured.clear()
+            jsonio.reset_for_tests()
+            postrun.report(write_run(mode), query=True)
+            capsys.readouterr()
+            assert captured["seen"] == expected, (
+                f"mode={mode} に渡した半径が {captured['seen']}（期待 {expected}）"
+            )
+    finally:
+        postrun.write_queries_per_mode = original  # type: ignore[assignment]

@@ -26,6 +26,7 @@ from ..inputs.ligand_file import PosedLigand
 from ..inputs.rows import SnapshotRow
 from ..io.versions import ANALYSIS_VERSION
 from ..seeds import seed_for
+from .reference import ReferenceChanged
 from .store import META_JSON
 
 #: スナップショットのポーズとレプリカの番号。**常に 1 つずつ。**
@@ -35,6 +36,35 @@ REPLICA_INDEX = 0
 #: 解析が読むトポロジの名前。`subset` が何もしていなくてもこの名前にする
 #: （「解析が読むトポロジ」の唯一の名前）。
 FRAME_PDB = "subset_topology.pdb"
+
+
+def check_snapshot_reusable_seed(meta: dict[str, Any], config: Config, *, row_id: str) -> None:
+    """保存した構造の調製シードが、いまの設定から出る値と同じか。
+
+    **シードは水素の初期配置を決めるので、違えば別の構造である。** 照合して
+    いなかったので、既定シードで完了した出力先に `--seed 91234` を指定すると
+    保存構造をそのまま再利用していた（レビュー指摘 2 巡目 [P1]。実測で、同じ
+    シードを新しい出力先に流すと検出が 1 行増え、検索クエリまで変わる）。
+
+    `analyze --reanalyze` からも呼ぶ。あちらは構造を作り直さないので、設定と
+    保存構造が食い違ったまま採点すると**来歴が構造と合わなくなる**
+    （レビュー指摘 3 巡目 [P1]: 別の行のシードが来歴に載った）。
+    """
+    stored = dict((meta or {}).get("snapshot") or {})
+    was_seed = stored.get("hydrogen_seed")
+    if was_seed is None:
+        return
+    now_seed = seed_for(config.seed, row_id, POSE_INDEX, REPLICA_INDEX, stage="prep_snapshot")
+    if int(was_seed) == int(now_seed):
+        return
+    raise ReferenceChanged(
+        ErrorCode.MANIFEST_MISMATCH,
+        f"{row_id}: 保存した構造は調製シード {was_seed} で作られているが、"
+        f"いまの設定から出るのは {now_seed} である（水素の位置が変わる）",
+        "`--seed` を元に戻すか、別の出力先を指定するか、`--no-resume` で作り直すこと",
+        locus={"row": row_id},
+        details={"field": "hydrogen_seed", "stored": was_seed, "requested": int(now_seed)},
+    )
 
 
 def check_snapshot_reusable(
@@ -104,17 +134,7 @@ def check_snapshot_reusable(
     # **保存構造をそのまま再利用**していた。実測で、同じ 91234 を新しい出力先に
     # 流すと検出が 31 → 32 行になり、B:GLY23 の H 結合アクセプターが加わって
     # 検索クエリまで変わる（使われた調製シードは再開 416897684 / 新規 665185151）。
-    was_seed = stored.get("hydrogen_seed")
-    now_seed = seed_for(config.seed, row.row_id, POSE_INDEX, REPLICA_INDEX, stage="prep_snapshot")
-    if was_seed is not None and int(was_seed) != int(now_seed):
-        raise ReferenceChanged(
-            ErrorCode.MANIFEST_MISMATCH,
-            f"{row.row_id}: 保存した構造は調製シード {was_seed} で作られているが、"
-            f"いまの設定から出るのは {now_seed} である（水素の位置が変わる）",
-            "`--seed` を元に戻すか、別の出力先を指定するか、`--no-resume` で作り直すこと",
-            locus={"row": row.row_id},
-            details={"field": "hydrogen_seed", "stored": was_seed, "requested": int(now_seed)},
-        )
+    check_snapshot_reusable_seed(meta, config, row_id=row.row_id)
 
     shape = "chains" if posed is None else "posed_ligand"
     if stored.get("shape") != shape:
@@ -146,4 +166,5 @@ __all__ = [
     "POSE_INDEX",
     "REPLICA_INDEX",
     "check_snapshot_reusable",
+    "check_snapshot_reusable_seed",
 ]

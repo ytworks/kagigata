@@ -64,7 +64,23 @@ def load_recorded_config(path: str | Path, overrides: dict[str, Any] | None = No
 
     利用者が書いた設定には使わない（`load_config` は従来どおり拒否する）。
     """
-    data = _read_yaml(Path(path))
+    return recorded_config_from(_read_yaml(Path(path)), source=str(path), overrides=overrides)
+
+
+def recorded_config_from(
+    data: dict[str, Any],
+    *,
+    source: str,
+    overrides: dict[str, Any] | None = None,
+) -> Config:
+    """**記録された設定の辞書**から `Config` を作る。廃止キーを読み飛ばす。
+
+    ファイルからではなく辞書から作る口が要るのは、**行ごとの来歴
+    （`exports/provenance.json` の `config`）から復元する**ためである。
+    `resolved_config.yaml` は run に 1 つしか無く、`run --rows` で 1 行だけ
+    作り直すと他の行に別の行の設定を当てることになる（レビュー指摘 3 巡目 [P1]）。
+    """
+    data = dict(data)
     dropped: dict[str, str] = {}
     for dotted, note in RETIRED_KEYS.items():
         section, _, key = dotted.partition(".")
@@ -77,7 +93,7 @@ def load_recorded_config(path: str | Path, overrides: dict[str, Any] | None = No
 
         jsonio.progress(
             "retired_config_keys_ignored",
-            path=str(path),
+            path=source,
             keys=sorted(dropped),
             notes=dropped,
             note=(
@@ -91,7 +107,7 @@ def load_recorded_config(path: str | Path, overrides: dict[str, Any] | None = No
     try:
         return Config(**data)
     except ValidationError as error:
-        raise _translate(error, path) from None
+        raise _translate(error, source) from None
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:

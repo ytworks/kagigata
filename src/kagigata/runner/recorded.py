@@ -131,9 +131,53 @@ def recorded_reference_pdb(exports_dir: Path) -> str:
     return str(inputs.get("pdb") or "") if isinstance(inputs, dict) else ""
 
 
+def recorded_config_of(exports_dir: Path) -> dict[str, Any] | None:
+    """**その行を解析したときの設定**。`provenance.json` の `config` から読む。
+
+    `resolved_config.yaml` は run に 1 つしか無く、**最後に走らせた設定**を持つ。
+    `run --rows ben1` で 1 行だけ別の重みや半径で作り直すと、そのあとの
+    `analyze --reanalyze --row ben2` が**他の行の設定で ben2 を採点する**
+    （レビュー指摘 3 巡目 [P1]。実測で 48 行中 28 行のスコアと 48 行すべての
+    順位が変わり、`A13-Hydrophobic-c2-s0` が 0.707296・4 位から 1.0・1 位に
+    なった。シードでも再現し、ben2 の来歴に別の行のシードが載った）。
+
+    行の来歴にはその行を解析したときの設定が丸ごと入っているので、そちらを使う。
+    """
+    path = exports_dir / "provenance.json"
+    if not path.is_file():
+        return None
+    try:
+        found = read_json(path).get("config")
+    except (OSError, ValueError):
+        return None
+    return dict(found) if isinstance(found, dict) else None
+
+
+def recorded_burial_of(meta: dict[str, Any]) -> tuple[dict[str, float], str]:
+    """保存した記録から**面積と、それを測った版を一緒に**取る。
+
+    レビュー指摘 3 巡目 [P2]: 版は `system.json` から、面積は `pose.json` の
+    `provenance.system.snapshot` から読んでいた。**別の記録なので食い違う** —
+    実測で、新しい `system.json`（A:13 が 37.9155 Å²）を書いたあと
+    `pose.json` を更新する前に中断した状態では、`--reanalyze` が版の検査を通り、
+    旧値 109.42 Å²・スコア 0.576792 を版 44 の結果として出した（同じ座標から
+    計算した正しいスコアは 0.558553）。
+
+    **1 つの記録から両方を読む。** 版が無ければ空文字を返す（呼び手が拒否する）。
+    """
+    snapshot = dict((meta or {}).get("snapshot") or {})
+    found = snapshot.get("receptor_burial_a2")
+    areas = (
+        {str(key): float(value) for key, value in found.items()} if isinstance(found, dict) else {}
+    )
+    return areas, str(snapshot.get("burial_analysis_version") or "")
+
+
 __all__ = [
     "declared_frames_of",
     "declared_runs_of",
     "frame_records_of",
+    "recorded_burial_of",
+    "recorded_config_of",
     "recorded_reference_pdb",
 ]

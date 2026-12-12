@@ -62,6 +62,22 @@ class PosedLigand:
     record: dict[str, Any]
 
 
+def _after_first_record(path: Path) -> int:
+    """最初の `$$$$` 行より後ろにある**空白以外**の文字数。無ければ 0。
+
+    `$$$$` を含む行が無ければ 0（終端を書かない書き手もいる。そのときは
+    レコード数の検査が受け持つ）。
+    """
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    except OSError:  # pragma: no cover - 直前に is_file() を見ている
+        return 0
+    for position, line in enumerate(lines):
+        if line.strip() == "$$$$":
+            return len("".join(lines[position + 1 :]).strip())
+    return 0
+
+
 def _implicit_hydrogens(molecule: Any) -> int:
     """原子として存在しない水素の数（暗黙 ＋ 明示個数プロパティ）。
 
@@ -124,6 +140,26 @@ def read_posed_ligand(path: str | Path, *, add_hydrogens: bool = True) -> PosedL
             f"{resolved} に {n_entries} 件のレコードがある（RDKit が読めたのは {len(molecules)} 件）",
             "1 レコードだけを含む SDF に分けること。複数のポーズを 1 ファイルに入れると、"
             "どのポーズを解析したのかが成果物から分からない",
+        )
+    # **RDKit が数え切れない分も、テキストで見る。**
+    #
+    # **第 1 レコードの終端より後ろに、空白以外の内容があれば拒否する。**
+    #
+    # RDKit の数え方では捕まらない 2 レコード目がある（レビュー指摘 3 巡目 [P2]）。
+    # 実測: 正常な SDF を 2 つ連結し、最初の `$$$$` と 2 つ目のブロックのあいだに
+    # 空行を 3 行挟むと、**分子ブロックと `$$$$` が各 2 個あるのに
+    # `len(supplier)` は列挙前も後も 1** になり、`validate` が `valid: true` を
+    # 返していた。2 つ目のポーズを黙って捨てることになる。
+    #
+    # 判定はテキストで行う（RDKit の数え方に依らない唯一の手がある場所）。
+    # 末尾の空行は許す — 書き手によって付くし、情報を運ばない。
+    trailing = _after_first_record(resolved)
+    if trailing:
+        raise LigandFileError(
+            f"{resolved} の最初の `$$$$` より後ろに内容がある（{trailing} 文字）",
+            "1 レコードだけを含む SDF に分けること。**RDKit が数えないレコードもある** — "
+            "空行を挟んだ 2 つ目の分子は 1 件として読めてしまうので、"
+            "テキストとして見ている（末尾の空行は許す）",
         )
     if not molecules:
         raise LigandFileError(

@@ -418,3 +418,36 @@ def test_a_severed_atom_grows_no_chemical_feature() -> None:
             if template.severed_atoms.intersection(atoms)
         }
         assert leaked == {}, f"鎖 {chain} で切られた原子にフィーチャが生えている: {leaked}"
+
+
+def test_the_provenance_inventory_hides_the_severed_feature() -> None:
+    """**来歴の特徴一覧にも出さない**（レビュー指摘 3 巡目 [P2]）。
+
+    候補の表からは消えたのに、来歴には残っていた — `ligand_features.sites[]` の
+    `fdef_available` に `ZnBinder1`（SG,CB）、
+    `families_available_not_used_for_points` に `ZnBinder` が出る。実測で
+    インスリン A+B の CYS7.B と CYS19.B の 2 部位に出ていた。
+
+    `used_for_points: false` は「採点に使っていない」としか言わないので、
+    **利用可能な特徴の一覧を読んだ人には 2 部位とも金属結合候補に見える。**
+    分割前の分子では硫黄にフィーチャが 1 件も当たらないので、これは分割の
+    産物であって化学ではない。
+    """
+    from pathlib import Path
+
+    from kagigata.analysis.feature_record import _fdef_inventory
+    from kagigata.analysis.molecules import load_templates
+
+    pdb = Path(__file__).resolve().parents[1] / "data" / "complex_touching.pdb"
+    templates = load_templates(pdb)
+
+    for chain, template in sorted(templates.by_chain.items()):
+        assert template.severed_atoms, f"鎖 {chain} に切られた原子が無い（前提が崩れた）"
+        inventory = _fdef_inventory(template)
+        leaked = {
+            atom: entries
+            for atom, entries in inventory.items()
+            for _family, _type, atoms in entries
+            if template.severed_atoms.intersection(atoms)
+        }
+        assert leaked == {}, f"鎖 {chain} の特徴一覧に切られた原子が出ている: {leaked}"

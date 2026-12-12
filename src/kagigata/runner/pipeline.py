@@ -370,6 +370,18 @@ def analyse_and_export(
                 segment_identity(path, run_dir.row_dir(row.row_id)) for path in paths
             ]
     analysis_versions = versions
+    # **宣言した許容半径は投入構造 1 つの行にだけ渡す**（レビュー指摘 3 巡目 [P2]）。
+    #
+    # `snapshot.coord_tolerance_a` は「点群が無いので `r68` が空」という前提の
+    # ための値である。MD の行にも渡していたので、**`r68` と `r90` がどちらも 0 の
+    # MD の点がこの値を採り**、MD の設定と軌道が同じでも共起判定が変わり得た
+    # （実測: 5-HT1B–エルゴタミンの 1 フレームで、1.5 Å なら 4 点共起 1/1、
+    # 0.00001 Å なら同じ 4 点で 0/1）。共有の設定ファイルに書いた snapshot の
+    # 項目が MD の結果に入ってはいけない。
+    #
+    # MD では `None` を渡し、受け手側の既定（`DEFAULT_COORD_TOLERANCE_A`）に
+    # 委ねる — これが以前の挙動である。
+    declared_radius_a = config.snapshot.coord_tolerance_a if row.mode == SNAPSHOT_MODE else None
     csv_path = write_csv(exports / "pharmacophores.csv", rows, source_mode=row.mode)
     # **`output.pymol_script` を実際に読む。** この設定は定義も文書化もされて
     # いたのに `src/` のどこからも読まれておらず、無条件に書いていた。設定に
@@ -384,7 +396,7 @@ def analyse_and_export(
             rows,
             reference_pdb,
             single_frame=row.mode == SNAPSHOT_MODE,
-            coord_tolerance_a=config.snapshot.coord_tolerance_a,
+            coord_tolerance_a=declared_radius_a,
         )
         if config.output.pymol_script
         else None
@@ -418,7 +430,7 @@ def analyse_and_export(
         # **ポーズごとに渡す。** 全 run を渡すと別ポーズの run が分母に入る。
         frames_by_mode=coverage_by_mode,
         # 点群が無い成果物で共起の照合に使う許容幅（`r68` が空の行にだけ効く）。
-        coord_tolerance_a=config.snapshot.coord_tolerance_a,
+        coord_tolerance_a=declared_radius_a,
     )
     query_path = queries[0]["path"] if queries else ""
     n_points = sum(int(entry["n_points"]) for entry in queries)
@@ -457,7 +469,7 @@ def analyse_and_export(
         # 分母を宣言と照合する（記録が短い群は推定に倒す）。
         expected_frames=coverage_by_mode,
         # **設定の宣言半径を渡す**（点群が無い成果物の球の大きさ）。
-        coord_tolerance_a=config.snapshot.coord_tolerance_a,
+        coord_tolerance_a=declared_radius_a,
     )
     # **調製で構造に手を入れたことを provenance に出す。** 記録は系と一緒に
     # （`system/system.json`）残っているが、利用者が読むのは行の

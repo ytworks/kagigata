@@ -279,6 +279,48 @@ def test_a_short_broken_record_is_refused(tmp_path: Path) -> None:
     assert "2 件" in caught.value.message
 
 
+def test_a_second_record_behind_blank_lines_is_refused(tmp_path: Path) -> None:
+    """**RDKit が数えないレコードもテキストで捕まえる**（レビュー指摘 3 巡目 [P2]）。
+
+    正常な SDF を 2 つ連結し、最初の `$$$$` と 2 つ目のブロックのあいだに空行を
+    3 行挟むと、**分子ブロックと `$$$$` が各 2 個あるのに `len(supplier)` は
+    列挙前も後も 1** になる（実測）。数えるだけでは捕まらないので、第 1 レコードの
+    終端より後ろに空白以外の内容があるかをテキストで見る。
+    """
+    good = (Path(__file__).resolve().parents[1] / "data" / "ligand_posed.sdf").read_text(
+        encoding="utf-8"
+    )
+    head, _, _rest = good.partition("$$$$\n")
+    path = tmp_path / "blank_separated.sdf"
+    path.write_text(head + "$$$$\n\n\n\n" + good, encoding="utf-8")
+
+    # 前提: RDKit の数え方では 1 件に見える（これが捕まらない理由）。
+    from rdkit import Chem, RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+    assert len(Chem.SDMolSupplier(str(path), removeHs=False, sanitize=True)) == 1
+
+    with pytest.raises(LigandFileError) as caught:
+        read_posed_ligand(path)
+
+    assert caught.value.code == ErrorCode.INVALID_LIGAND_SDF
+    assert "$$$$" in caught.value.message
+
+
+def test_trailing_blank_lines_are_allowed(tmp_path: Path) -> None:
+    """**末尾の空行は許す**（対照）。書き手によって付くし、情報を運ばない。
+
+    ここで拒否すると、正常な SDF が書き手の癖で落ちる。
+    """
+    good = (Path(__file__).resolve().parents[1] / "data" / "ligand_posed.sdf").read_text(
+        encoding="utf-8"
+    )
+    path = tmp_path / "trailing_blanks.sdf"
+    path.write_text(good.rstrip("\n") + "\n\n\n\n", encoding="utf-8")
+
+    assert read_posed_ligand(path).record["n_heavy_atoms"] > 0
+
+
 def test_an_empty_sdf_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "empty.sdf"
     path.write_text("", encoding="utf-8")
