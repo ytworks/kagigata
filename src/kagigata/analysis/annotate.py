@@ -57,7 +57,7 @@ def summarise_directions(group: GroupedObservations, kind: DirectionKind) -> dic
 
 def annotate(
     ranked: list[Any],
-    core: RigidCore,
+    core: RigidCore | None,
     diagnostics: dict[str, Any],
     first_run: Any,
     chain_of: Callable[[Any], str],
@@ -71,7 +71,12 @@ def annotate(
     剛直コアに入っているか・補われた領域かは、どれも「この数字をどこまで信じて
     よいか」を読者に伝えるためのもので、無いと複合スコアだけが残る。
     """
-    core_residues = set(core.residues)
+    # **コアが無い run もある。** 座標が既に入力 PDB の座標系にあるとき
+    # （MD を流していない経路）は剛直コアを作らないので、
+    # `protein_in_rigid_core` は**空**になる — 「コアに入っていない」ではなく
+    # 「コアという概念が無い」である。その列はその経路では潰される
+    # （`io/single_frame`）。
+    core_residues = set(core.residues) if core is not None else set()
     # フレームごとの fit RMSD は run ごとに出ている。**最悪の run の値を使う。**
     # 平均にすると、1 本だけ座標系が怪しい run が薄まって見えなくなる。
     local_frame_rmsd = max(

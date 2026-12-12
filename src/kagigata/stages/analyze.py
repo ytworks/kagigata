@@ -39,7 +39,7 @@ from ..analysis.residue_metrics import (
 )
 from ..config.schema import Config
 from ..frame import RigidCore, rigid_core_from_reference, superpose
-from ..frame.diagnostics import summarise
+from ..frame.diagnostics import not_superposed, summarise
 from ..frame.inputframe import fill_identities_from_prep, spread_identities_within_residues
 from ..frame.rigidcore import core_for_run
 from ..prep.membrane import is_lipid
@@ -91,6 +91,22 @@ class TrajectoryInput:
     #: 管理の「投入ポーズからどれだけ動いたか」はこれが無いと測れない
     #: （レビュー指摘 [P1]: 平衡化中に 12 Å 移った run が 0 Å で合格した）。
     input_conformer: Any | None = None
+    #: **この軌道の座標が既に入力 PDB の座標系にあるか。**
+    #:
+    #: 真なら重ね合わせをしない（剛直コアも作らない）。MD を流していない経路の
+    #: ための性質で、**モードの名前ではない** — 「座標を動かした工程が無い」と
+    #: いう入力についての事実である。
+    #:
+    #: 重ね合わせは MD の箱の座標系から入力 PDB の座標系へ戻す手続きなので、
+    #: 戻す必要が無いときに走らせると 2 つの困り方をする:
+    #:
+    #: 1. **落ちる。** 剛直コアは主鎖重原子 12 個以上を要求する（`RigidCore`）。
+    #:    小さな受容体（ペプチドなど）は検証を通るのにここで落ちる
+    #:    （実測 8 個。レビュー指摘 [P2]）。
+    #: 2. **何も検めていないものに合格証を出す。** 恒等変換の RMSD は 0.0 で、
+    #:    それを `summarise` に通すと `GREEN`（「座標を信じてよい」）になる。
+    #:    失敗し得ない手続きの合格証は、検査が無いより悪い。
+    coordinates_already_restored: bool = False
 
 
 @dataclass
@@ -317,15 +333,20 @@ def analyze_trajectory(
             else mda.Universe(str(inputs.topology)).atoms.positions.copy()
         )
     )
+    # **戻す必要が無ければ剛直コアを作らない**（上の `coordinates_already_restored`）。
     rigid = (
-        core
-        if core is not None
-        else build_rigid_core(
-            universe,
-            ligand_template.parent_indices,
-            config,
-            input_frame=inputs.input_frame,
-            anchor_positions=inputs.anchor_positions,
+        None
+        if inputs.coordinates_already_restored
+        else (
+            core
+            if core is not None
+            else build_rigid_core(
+                universe,
+                ligand_template.parent_indices,
+                config,
+                input_frame=inputs.input_frame,
+                anchor_positions=inputs.anchor_positions,
+            )
         )
     )
 
@@ -334,6 +355,11 @@ def analyze_trajectory(
     restored: dict[int, np.ndarray] = {}
     fits: list[float] = []
     for frame in universe.trajectory:
+        if rigid is None:
+            # 座標はそのまま。**フィット値も作らない** — 恒等変換の 0.0 は
+            # 算術的には真だが、認識的には「測っていない」である。
+            restored[int(frame.frame)] = frame.positions.copy()
+            continue
         coordinates, fit = superpose(frame.positions, rigid.indices, rigid.reference)
         restored[int(frame.frame)] = coordinates
         fits.append(fit)
@@ -367,7 +393,11 @@ def analyze_trajectory(
         identity_of=identity_of,
     )
 
-    diagnostics = summarise(fits, config.frame.verdict_green_a, config.frame.verdict_amber_a)
+    diagnostics = (
+        not_superposed(len(restored))
+        if rigid is None
+        else summarise(fits, config.frame.verdict_green_a, config.frame.verdict_amber_a)
+    )
     # **相手側に使った鎖を記録する。** 脂質接触を出す設定では脂質の鎖が増える
     # ので、成果物を見ただけで「脂質が相手だったか」が分かるようにする。
     diagnostics["partner_chains"] = list(partner_chains)
@@ -436,14 +466,18 @@ def analyze(
         if runs[0].input_frame is not None
         else reference_universe.atoms.positions.copy()
     )
-    first_templates = load_templates(runs[0].topology)
-    shared_core = build_rigid_core(
-        reference_universe,
-        first_templates.group(runs[0].ligand_chains).parent_indices,
-        config,
-        input_frame=runs[0].input_frame,
-        anchor_positions=runs[0].anchor_positions,
-    )
+    # **戻す必要が無ければプールしたコアも作らない。** 全 run で共有するのは
+    # `sigma_between_run` を比較可能にするためで、run が 1 本なら意味が無い。
+    shared_core = None
+    if not runs[0].coordinates_already_restored:
+        first_templates = load_templates(runs[0].topology)
+        shared_core = build_rigid_core(
+            reference_universe,
+            first_templates.group(runs[0].ligand_chains).parent_indices,
+            config,
+            input_frame=runs[0].input_frame,
+            anchor_positions=runs[0].anchor_positions,
+        )
 
     merged: dict[tuple[Any, ...], GroupedObservations] = {}
     frames_by_run: dict[str, int] = {}
@@ -462,7 +496,7 @@ def analyze(
         # RMSD が 5.2627 Å になって棄却され検索 0 点、逆順では `IndexError`
         # になった。共有するのは**入力 PDB 上の原子 ID と参照座標**で、
         # ローカル番号は run ごとに対応表で引き直す。
-        run_core = core_for_run(shared_core, runs[0], run)
+        run_core = None if shared_core is None else core_for_run(shared_core, runs[0], run)
         # **参照座標も run ごとに引き直す。** レビュー指摘 [P1]: 先頭レプリカの
         # 配列で並べた参照を品質判定にも渡していたので、保存範囲が違うレプリカの
         # 「投入ポーズからのリガンド RMSD」が 9.5404 Å と誤計算され、正常な

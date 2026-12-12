@@ -92,6 +92,21 @@ def snapshot_inputs(poses: list[PoseSpec], row: SnapshotRow) -> dict[int, list[A
                 ligand_sdf=_ligand_sdf_for(pose),
                 anchor_positions=_anchor_for(pose),
                 input_conformer=_input_conformer_for(pose),
+                # **座標は既に入力 PDB の座標系にある。**
+                #
+                # 頭部は入力 PDB を読んで水素を足しただけで、重原子を 1 つも
+                # 動かしていない。だから重ね合わせは恒等変換になる。走らせると
+                # 2 つの困り方をする:
+                #
+                # 1. **落ちる。** 剛直コアは主鎖重原子 12 個以上を要求するので、
+                #    小さな受容体（ペプチドなど）は検証を通るのにここで落ちる
+                #    （実測 8 個。レビュー指摘 [P2]）。
+                # 2. **何も検めていないものに合格証を出す。** 恒等変換の
+                #    RMSD 0.0 は `GREEN`（「座標を信じてよい」）になる。
+                #
+                # `input_frame` は渡し続ける（上のとおり、残基の同定と
+                # `coord_frame` の主張の裏づけに使う）。
+                coordinates_already_restored=True,
             )
         )
     return inputs

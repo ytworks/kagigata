@@ -123,6 +123,31 @@ def test_the_provenance_records_that_no_md_ran(finished: dict[str, Any]) -> None
     assert payload["qc"]["md"]["applicable"] is False
 
 
+def test_the_provenance_records_the_snapshot_formula(finished: dict[str, Any]) -> None:
+    """**来歴が MD の式とクレームを名乗らないこと**（レビュー指摘 [P2]）。
+
+    モードに関わらず MD の式・MD のクレーム・`ranking_version=3` を書いていたので、
+    MD を 1 ns も流していない run の来歴が「占有率 0.40・再現性 0.25 …の重み付き和で
+    スコアを付けた」と名乗っていた。出力 CSV のヘッダは同じ区別を既にしていたので、
+    **3 箇所のうち 1 箇所だけが MD のふりをしていた。**
+    """
+    payload = json.loads((finished["exports"] / "provenance.json").read_text(encoding="utf-8"))
+
+    assert "ranking_version" not in payload, "順位を出していない run が順位付けの版を名乗った"
+    assert payload["snapshot_score_version"]
+    assert "投入した 1 つの構造" in payload["claims"]
+    assert "シミュレーション中" not in payload["claims"], "MD のクレームが混ざっている"
+
+    formula = payload["score_formula"]
+    assert "Q_geom" in formula["expression"]
+    assert "occupancy" not in formula["expression"], "MD の式が残っている"
+    # **有効な重みと飽和面積を出す。** 無いと行の値を手で再現できない。
+    assert set(formula["weights"]) == {"w_geometry", "w_strict", "w_burial"}
+    assert formula["burial_saturate_a2"] > 0
+    assert formula["version"] == payload["snapshot_score_version"]
+    assert "interaction_prior" not in formula, "置いていない事前重みを名乗っている"
+
+
 def test_the_run_payload_has_the_same_shape_as_an_md_run(finished: dict[str, Any]) -> None:
     """**呼び手にとって区別が付かないこと**（行ループを共有している）。"""
     payload = json.loads((finished["run_dir"] / "plan.json").read_text(encoding="utf-8"))
@@ -640,3 +665,87 @@ def test_inspect_does_not_report_a_histogram_keyed_by_nothing(
     # 測った内訳は出る。
     assert row["interaction_types"], "相互作用の種が 1 つも出ていない"
     assert any("tier は空" in note for note in row["notes"]), row["notes"]
+
+
+def test_a_peptide_sized_receptor_works(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """**ペプチドほどの受容体でも端から端まで通ること。**
+
+    クランビンの**連続した 8 残基**（7-14）だけを残した受容体を流す。5 Å 以内の
+    原子対は 29（検証の閾値 10 を満たす）だが、8 Å 以内の**主鎖**重原子は 11 しか
+    なく、剛直コアの閾値 12 に届かない。
+
+    レビューはここが `RigidCore` で落ちると指摘したが、**再現しなかった** —
+    `build_rigid_core` には「主鎖だけで足りないなら重原子全体に緩める」段が
+    あり（`frame/rigidcore.py`、まさに「小さな系やペプチドで起きる」と
+    書いてある）、そこで回復する。落ちるのは重原子全体でも 12 個に届かない
+    入力で、検証の 10 原子対を満たしながらそうなる入力は作れなかった。
+
+    このテストが守るのは**その緩和の段**である。外すか閾値を上げると、
+    ペプチドの受容体が通らなくなる。
+
+    **連続した断片にする。** 近い残基を飛び飛びに拾うと、繋がっていない残基の
+    集まりになって `subset_topology.pdb` を RDKit が読めず、読み戻しの番が
+    先に落とす（実測）。それは別の正しい拒否である。
+    """
+    pytest.importorskip("prolif")
+
+    kept = set(range(7, 15))
+    lines = RECEPTOR.read_text(encoding="utf-8").splitlines(keepends=True)
+    receptor = tmp_path / "tiny.pdb"
+    receptor.write_text(
+        "".join(
+            line
+            for line in lines
+            if not line.startswith(("ATOM", "HETATM")) or int(line[22:26]) in kept
+        ),
+        encoding="utf-8",
+    )
+    assert any(
+        line.startswith("ATOM") for line in receptor.read_text(encoding="utf-8").splitlines()
+    )
+
+    csv_path = tmp_path / "in.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["ID", "PDB", "LIGAND_SDF"])
+        writer.writeheader()
+        writer.writerow({"ID": "tiny1", "PDB": str(receptor), "LIGAND_SDF": str(POSED_LIGAND)})
+
+    out = tmp_path / "run"
+    code, payload = cli(
+        capsys, "run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)
+    )
+
+    assert code == ExitCode.OK, f"小さな受容体で落ちた: {payload}"
+    assert payload["n_failed"] == 0
+    rows = read_rows(out / "rows" / "tiny1" / "exports" / "pharmacophores.csv")
+    assert rows, "行が出ていない"
+    # **剛直コアの列は空。** 「コアに入っていない」ではなく「コアという概念が無い」。
+    assert {row["protein_in_rigid_core"] for row in rows} == {""}
+    assert {row["frame_verdict"] for row in rows} == {""}
+
+
+def test_the_provenance_claims_no_frame_verdict(finished: dict[str, Any]) -> None:
+    """**何も検めていないものに合格証を出さない**（レビュー指摘 [P2] の実体）。
+
+    `GREEN` の意味は「入力座標系の復元が信頼できる」であり、**復元という手続きが
+    行われ、失敗し得た**ことを前提にした合格証である。投入構造 1 つでは座標が
+    最初から入力 PDB の座標系にあるので失敗し得ない。
+
+    出力 CSV の `frame_verdict` と `local_frame_rmsd` は空にしていたのに、
+    来歴は `{'mean_a': 0.0, 'verdict': 'GREEN'}` を書いていた（実測）—
+    **3 箇所のうち 1 箇所だけが合格証を出していた。** 重ね合わせ自体をやめ、
+    判定の代わりに言葉で理由を置く。
+
+    恒等変換だったことは実測で確かめてある: 重ね合わせを外しても
+    `pharmacophores.csv` の座標とスコア、`kagiana_query.csv` が完全に一致する。
+    """
+    payload = json.loads((finished["exports"] / "provenance.json").read_text(encoding="utf-8"))
+    diagnostics = payload["frame_diagnostics"]["pose_0"]
+    assert diagnostics, "run の診断が無いと何も検めていない"
+
+    for run_id, entry in diagnostics.items():
+        assert entry["verdict"] is None, f"{run_id} が座標系の合格証を出している"
+        assert entry["superposed"] is False
+        assert entry["mean_a"] is None, "恒等変換の 0.0 を測定値として出している"
+        assert entry["note"], "判定を出さない理由を言葉で置くこと"
+        assert entry["n_frames"] == 1

@@ -730,3 +730,46 @@ def test_two_observations_keep_their_spread(tmp_path: Path) -> None:
 
     assert row["n_pair_observations"] == 2
     assert row["sd_distance_a"] == "0.2"
+
+
+# --------------------------------------------------------------------------
+# 来歴がモードごとの主張を書くこと（レビュー指摘 [P2]）
+# --------------------------------------------------------------------------
+def test_the_provenance_picks_the_formula_by_mode() -> None:
+    """**MD と投入構造 1 つで別の式・別のクレーム・別の版を書く。**
+
+    出力 CSV のヘッダ・`schema output-csv`・来歴の 3 箇所に同じ区別を置く
+    という設計なのに、来歴だけがモードを見ていなかった。
+    """
+    from kagigata.config.schema import Config
+    from kagigata.exports.sidecar import build_provenance
+    from kagigata.io.schema import RANKING_VERSION
+
+    config = Config(resources={"gpu_ids": "6,7"})  # type: ignore[arg-type]
+    common: dict[str, Any] = {
+        "inputs": {},
+        "versions": {},
+        "seeds": {},
+        "gpu_uuids": [],
+    }
+
+    snapshot = build_provenance(config, mode=SNAPSHOT_MODE, **common)
+    assert "ranking_version" not in snapshot
+    assert snapshot["snapshot_score_version"]
+    assert "Q_geom" in snapshot["score_formula"]["expression"]
+    assert "投入した 1 つの構造" in snapshot["claims"]
+
+    md = build_provenance(config, mode="ppi", **common)
+    assert md["ranking_version"] == RANKING_VERSION
+    assert "snapshot_score_version" not in md
+    assert "occupancy" in md["score_formula"]["expression"]
+    assert "シミュレーション中" in md["claims"]
+    # **MD の来歴は 1 文字も変わらない。** 事前重みの注記まで含めて同じ。
+    assert md["score_formula"]["interaction_prior"] == config.ranking.interaction_prior
+    assert set(md["score_formula"]["weights"]) == {
+        "w_occupancy",
+        "w_reproducibility",
+        "w_persistence",
+        "w_geometry",
+        "w_precision",
+    }
