@@ -34,6 +34,7 @@ from ..exports import write_pymol
 from ..exports.kagiana_query import write_queries_per_mode
 from ..io.vocabulary import SNAPSHOT_MODE
 from ..prep.reference import check_reference_unchanged
+from ..prep.snapshot_reuse import PREP_STAGE
 
 # **行の場所と CSV の読み方は `rows.py`、再順位付けは `rerank.py` が持つ**
 # （1 モジュール 600 行の上限）。ここから再公開して、呼び出し側がどちらを
@@ -396,6 +397,10 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
         )
 
     directory = RunDir(path=root)
+    # **ヒントに出すステージ名はモードで違う**（レビュー指摘 11 巡目 [P3]）。
+    # snapshot に `prep` は無いので、言われたとおりに打つと `invalid_argument` に
+    # なる。**実行できないコマンドを案内するのは、案内が無いより悪い。**
+    rebuild_stage = PREP_STAGE if manifest.mode == SNAPSHOT_MODE else "prep"
     analysed: list[dict[str, Any]] = []
     for row in rows:
         md_dir = directory.row_dir(row.row_id) / "md"
@@ -420,6 +425,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 (pose.provenance or {}).get("input_pdb") or row.pdb_path,
                 row_id=row.row_id,
                 what="保存した軌道と原子対応",
+                rebuild_stage=rebuild_stage,
             )
             # (b) **いまの CSV が指す PDB**が、記録した構造と同じか。
             #
@@ -431,6 +437,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 row.pdb_path,
                 row_id=row.row_id,
                 what="保存した軌道と原子対応（CSV の参照先が指す構造）",
+                rebuild_stage=rebuild_stage,
             )
 
         # **採点にはその行が記録した設定を使う**（レビュー指摘 3 巡目 [P1]）。

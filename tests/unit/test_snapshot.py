@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -1668,4 +1669,71 @@ def test_an_interrupted_force_rerun_invalidates_the_old_record(
     assert (
         json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["conditioning_version"]
         == PREP_CONDITIONING_VERSION
+    )
+
+
+def test_the_input_changed_hint_names_a_stage_that_exists(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**案内したコマンドが実行できること**（レビュー指摘 11 巡目 [P3]）。
+
+    入力 PDB を同じパスで更新すると参照の照合が `manifest_mismatch` で止まるが、
+    共有の `check_reference_unchanged` が返すヒントは `--force-rerun prep` だった。
+    **`prep` はこのモードに無い**ので、言われたとおりに打つと `invalid_argument`・
+    終了コード 2 になる。**実行できないコマンドを案内するのは、案内が無いより
+    悪い。**
+
+    ここでは「ヒントの綴りをそのまま打って通ること」を検める。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    pdb = tmp_path / "complex.pdb"
+    pdb.write_text(TOUCHING.read_text(encoding="utf-8"), encoding="utf-8")
+    csv_path = tmp_path / "in.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=["ID", "PDB", "LIGAND_CHAINS", "RECEPTOR_CHAINS"]
+        )
+        writer.writeheader()
+        writer.writerow(
+            {"ID": "ins1", "PDB": str(pdb), "LIGAND_CHAINS": "B", "RECEPTOR_CHAINS": "A"}
+        )
+    out = tmp_path / "run"
+    base = ["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)]
+
+    jsonio.reset_for_tests()
+    assert main(base) == ExitCode.OK
+    capsys.readouterr()
+
+    # **同じパスの入力を更新する。** 原子 1 つを 0.20 Å 動かす。
+    moved: list[str] = []
+    done = False
+    for line in pdb.read_text(encoding="utf-8").splitlines(keepends=True):
+        if not done and line.startswith("ATOM") and line[21] == "B":
+            moved.append(line[:30] + f"{float(line[30:38]) + 0.20:8.3f}" + line[38:])
+            done = True
+            continue
+        moved.append(line)
+    assert done, "動かす原子が無い"
+    pdb.write_text("".join(moved), encoding="utf-8")
+
+    jsonio.reset_for_tests()
+    assert main(base) != ExitCode.OK
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert error["code"] == "manifest_mismatch"
+
+    # **ヒントから綴りを取り出して、そのまま打つ。**
+    stage = re.search(r"--force-rerun ([a-z_]+)", error["hint"])
+    assert stage, f"ヒントに綴りが無い: {error['hint']}"
+
+    from kagigata.runner.dag import stages_for
+
+    assert stage.group(1) in {item.name for item in stages_for("snapshot")}, (
+        f"このモードに無いステージを案内している: {stage.group(1)}"
+    )
+    jsonio.reset_for_tests()
+    assert main([*base, "--force-rerun", stage.group(1)]) == ExitCode.OK, (
+        "案内したコマンドが通らない"
     )

@@ -21,11 +21,24 @@ class ReferenceChanged(KagigataError):
     """参照構造が変わっている。系も軌道も使い回せない。"""
 
 
-def check_reference_unchanged(frame: Any, pdb_path: str | Path, *, row_id: str, what: str) -> None:
+def check_reference_unchanged(
+    frame: Any,
+    pdb_path: str | Path,
+    *,
+    row_id: str,
+    what: str,
+    rebuild_stage: str = "prep",
+) -> None:
     """保存した系・軌道を使う前に、参照構造が同じであることを確かめる。
 
     `frame` は `InputFrame`（または `input_pdb_sha256` を持つもの）。
     sha を残す前に作られた run は素通しする（古い run を壊さない）。
+
+    `rebuild_stage` は**ヒントに出すステージ名**。モードによって違う
+    （レビュー指摘 11 巡目 [P3]: snapshot から呼んでも `--force-rerun prep` と
+    案内していたが、**そのステージはこのモードに無い**ので、言われたとおりに
+    打つと `invalid_argument`・終了コード 2 になる。正しくは `prep_snapshot`）。
+    **実行できないコマンドを案内するのは、案内が無いより悪い。**
     """
     from ..files import sha256_of
 
@@ -45,7 +58,7 @@ def check_reference_unchanged(frame: Any, pdb_path: str | Path, *, row_id: str, 
         f"{what}は古い構造から作られているので、"
         "**新しい PDB の座標系で説明すると数 Å ずれる**",
         "別の出力先を指定するか、PDB を元に戻すこと。"
-        "意図して作り直すなら `--force-rerun prep` を使うこと",
+        f"意図して作り直すなら `--force-rerun {rebuild_stage}` を使うこと",
         locus={"row": row_id, "pdb": str(pdb_path)},
     )
 

@@ -29,6 +29,12 @@ from ..seeds import seed_for
 from .reference import ReferenceChanged
 from .store import META_JSON
 
+#: 構造を作り直すステージの名前。**`--force-rerun` に渡せる綴り。**
+#:
+#: ヒントに出すので、`runner/dag.stages_for("snapshot")` が返す名前と同じで
+#: なければならない（実行できないコマンドを案内するのは、案内が無いより悪い）。
+PREP_STAGE = "prep_snapshot"
+
 #: スナップショットのポーズとレプリカの番号。**常に 1 つずつ。**
 POSE_INDEX = 0
 REPLICA_INDEX = 0
@@ -140,7 +146,15 @@ def check_snapshot_reusable(
         return None
 
     frame = InputFrame.load(system_dir)
-    check_reference_unchanged(frame, row.pdb_path, row_id=row.row_id, what="保存した構造")
+    check_reference_unchanged(
+        frame,
+        row.pdb_path,
+        row_id=row.row_id,
+        what="保存した構造",
+        # **このモードにあるステージ名を出す。** `prep` は無いので、言われた
+        # とおりに打つと `invalid_argument` になる（レビュー指摘 11 巡目 [P3]）。
+        rebuild_stage=PREP_STAGE,
+    )
     check_snapshot_conditions_unchanged(meta, config, row_id=row.row_id)
 
     # **調製のシードも照合する**（レビュー指摘 2 巡目 [P1]）。
@@ -180,6 +194,7 @@ def check_snapshot_reusable(
 __all__ = [
     "FRAME_PDB",
     "POSE_INDEX",
+    "PREP_STAGE",
     "REPLICA_INDEX",
     "check_snapshot_reusable",
     "check_snapshot_reusable_seed",

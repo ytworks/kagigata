@@ -28,6 +28,7 @@ from .errors import ErrorCode, ExitCode, KagigataError, UsageError
 from .inputs.ligand_file import read_posed_ligand
 from .inputs.report import ValidationReport
 from .inputs.rows import SnapshotRow
+from .prep.snapshot_reuse import PREP_STAGE
 
 #: 受け付けないフラグ → （理由, ヒント）。
 #:
@@ -101,8 +102,9 @@ def refuse_md_stages(force_rerun: str | None) -> None:
         )
 
 
-#: 構造を作り直すステージの名前（`--force-rerun` で指定される）。
-PREP_STAGE: Final = "prep_snapshot"
+# **ステージ名は `prep/snapshot_reuse` が持つ**（上の import）。再開の門が
+# ヒントに出すので下の層に置いてあり、ここから再公開している
+# （1 つのものに 2 つの名前を置かない）。
 
 
 def _forcing_prep(force_rerun: str | None) -> bool:
