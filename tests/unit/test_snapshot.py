@@ -1535,3 +1535,74 @@ def test_reanalyze_refuses_another_conditioning_version(
     assert next(out.glob("rows/*/exports/pharmacophores.csv")).read_bytes() == csv_before, (
         "拒否なのに成果物を上書きしている"
     )
+
+
+def test_an_interrupted_rebuild_does_not_claim_the_new_conditioning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**版は「完成している」という主張なので、完成してから書く**
+    （レビュー指摘 9 巡目 [P2]）。
+
+    版を `system.json` と一緒に書いていたので、**解析用 PDB を書く前に中断すると
+    版だけが新しくなった**。そこから再開すると再利用の門を通って
+    `prep_snapshot_reuse` になり、終了コード 0 で `pose.json` にも新しい版が載り、
+    `analyze --reanalyze` まで旧座標の結果を成功として出した（実測: 3INS の
+    B:Leu6 が 160.41°・順位 3 で検索点に入り、5-HT1B のフレーム 230 が 106 行で
+    Val201 の H 結合が検索点から欠落）。
+
+    **この中断位置からの再開でテストする**（家の方針: 各書き込み点での中断と再開）。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+    from kagigata.io.versions import PREP_CONDITIONING_VERSION
+    from kagigata.stages import snapshot as stage
+
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+
+    meta_path = next(out.glob("rows/*/md/pose_0/system/system.json"))
+    frame_pdb = next(out.glob("rows/*/md/pose_0/rep_0/subset_topology.pdb"))
+    before = frame_pdb.read_bytes()
+
+    # **旧い世代にしておく。** 再開が作り直す対象になる。
+    stored = json.loads(meta_path.read_text(encoding="utf-8"))
+    stored["snapshot"]["conditioning_version"] = "0"
+    meta_path.write_text(json.dumps(stored), encoding="utf-8")
+
+    class Interrupted(Exception):
+        pass
+
+    original = stage._write_frame
+
+    def interrupt(*_args: Any, **_kwargs: Any) -> None:
+        raise Interrupted("解析用 PDB を書く直前で中断する")
+
+    stage._write_frame = interrupt  # type: ignore[assignment]
+    try:
+        jsonio.reset_for_tests()
+        # **行の失敗として受け取られる**（パイプラインが例外を拾うので raise しない）。
+        assert _run(tmp_path, out) != ExitCode.OK
+    finally:
+        stage._write_frame = original  # type: ignore[assignment]
+    capsys.readouterr()
+
+    # **中断の跡: 版は無く、解析用 PDB は旧いまま。**
+    interrupted = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert "conditioning_version" not in interrupted["snapshot"], (
+        "解析用 PDB を書く前に版を主張している"
+    )
+    assert frame_pdb.read_bytes() == before, "中断したのに解析用 PDB が変わっている"
+
+    # **そこからの再開は作り直す**（使い回さない）。
+    jsonio.reset_for_tests()
+    assert _run(tmp_path, out) == ExitCode.OK
+    stderr = capsys.readouterr().err
+
+    assert "prep_snapshot_reuse" not in stderr, "中断した出力を使い回している"
+    assert "prep_snapshot_done" in stderr
+    assert (
+        json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["conditioning_version"]
+        == PREP_CONDITIONING_VERSION
+    )

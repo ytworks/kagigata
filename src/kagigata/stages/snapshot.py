@@ -198,6 +198,18 @@ def prepare_snapshot(
     )
     _write_frame(rep_dir, topology, positions, row_id=row.row_id)
     _verify_readable(rep_dir / FRAME_PDB, posed, receptor_chains, ligand_chains, row.row_id)
+    # **全部書いて読めたあとに整形の版を確定する**（レビュー指摘 9 巡目 [P2]）。
+    #
+    # 版を `system.json` と一緒に書いていたので、**解析用 PDB を書く前に中断すると
+    # 版だけが新しくなった**。そこから再開すると再利用の門を通って
+    # `prep_snapshot_reuse` になり、終了コード 0 で `pose.json` にも新しい版が
+    # 載り、`analyze --reanalyze` まで旧座標の結果を成功として出した（実測:
+    # 3INS の B:Leu6 が 160.41°・順位 3、5-HT1B のフレーム 230 が 106 行で
+    # Val201 の H 結合が検索点から欠落）。
+    #
+    # **版は「この構造は完成している」という主張**なので、完成してから書く。
+    # 途中で中断した出力は版を持たないので、次の再開が作り直す。
+    meta = _finalise_conditioning(system_dir, meta)
 
     jsonio.progress(
         "prep_snapshot_done",
@@ -320,11 +332,6 @@ def _write_structure(
             # 101.11° で検出下限を割っていた）。使い回すと、新しい版の成果物に
             # 古い向きの構造から出た結果が載る。埋没度の版と同じ扱いにする。
             "planar_nh_aligned": True,
-            # **整形の版を残す。** 真偽値では世代が区別できなかった
-            # （レビュー指摘 8 巡目 [P2]: 入力の水素も動かしていた世代も
-            # `planar_nh_aligned: true` を記録するので、新しい版が「現行の構造」
-            # として使い回し、旧い水素座標のまま成功した）。
-            "conditioning_version": PREP_CONDITIONING_VERSION,
             # **調製の種を構造の隣に残す。** 再利用のときにこれを引き継ぐので、
             # 2 回目の `PoseSpec` も 1 回目と同じ種を名乗る。
             "hydrogen_seed": prep_info.get("hydrogen_seed"),
@@ -342,6 +349,23 @@ def _write_structure(
     }
     atomic_write_json(system_dir / META_JSON, meta)
     return meta
+
+
+def _finalise_conditioning(system_dir: Path, meta: dict[str, Any]) -> dict[str, Any]:
+    """整形の版を記録に書き足す。**解析用 PDB を書いて読めたあとに呼ぶ。**
+
+    版は「この構造は完成している」という主張である。`system.json` と一緒に
+    書いていたときは、**解析用 PDB を書く前に中断すると版だけが新しくなり**、
+    次の再開が旧座標の構造を「現行」として使い回した（レビュー指摘 9 巡目 [P2]）。
+
+    書き足す順序が、そのまま「どこまで終わったか」になる。
+    """
+    updated = dict(meta)
+    snapshot = dict(updated.get("snapshot") or {})
+    snapshot["conditioning_version"] = PREP_CONDITIONING_VERSION
+    updated["snapshot"] = snapshot
+    atomic_write_json(system_dir / META_JSON, updated)
+    return updated
 
 
 def _write_frame(rep_dir: Path, topology: Any, positions: Any, *, row_id: str) -> None:
