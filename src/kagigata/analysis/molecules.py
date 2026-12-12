@@ -31,6 +31,7 @@ from typing import Any
 
 import numpy as np
 
+from ..frame.subset import prep_bonds
 from .charges import fix_formal_charges
 
 
@@ -164,14 +165,40 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
     # 混ざると機械可読性が壊れるので黙らせる。
     RDLogger.DisableLog("rdApp.*")
 
+    # **調製時の結合を隣から読む**（`subset_atoms.json` の `prep_bonds`）。
+    #
+    # `proximityBonding=True` は距離から結合を推定するので、調製が補った原子の
+    # 位置が悪いと**在りもしない結合が生える**（レビュー指摘 4 巡目 [P1]。実測:
+    # MDM2–p53 で PDBFixer が足した A:VAL109 の OXT が CA から 1.827 Å に置かれ、
+    # CA–OXT が結合と推定されて **CA の価が 5**（N・HA・C・CB・OXT）になり、
+    # 価の検査で解析が止まった。MD 経路では最小化で OXT が動くので起きない —
+    # **最小化しないスナップショットだけが踏む**）。
+    #
+    # CONECT は書けない（残基テンプレートと衝突する。この関数の docstring）。
+    # 代わりに調製のトポロジが持つ正しい結合を隣に置いてあるので、**余った結合を
+    # 落とす**。記録が無い古い run では推定をそのまま使う（従来の挙動）。
+    recorded_bonds = prep_bonds(Path(topology_pdb).parent)
+
+    # **先に sanitize しない。** 価の検査は読み込みの中で走るので、余った結合を
+    # 落とす前に落ちる。読んでから落として、それから sanitize する。
     whole = Chem.MolFromPDBFile(
-        str(topology_pdb), removeHs=False, sanitize=True, proximityBonding=True
+        str(topology_pdb), removeHs=False, sanitize=False, proximityBonding=True
     )
     if whole is None:
         raise ValueError(
             f"{topology_pdb} を RDKit で読めない。CONECT 行があると"
             "テンプレートと衝突するので、トポロジには書かないこと"
         )
+    whole, dropped = _drop_unrecorded_bonds(whole, recorded_bonds)
+    try:
+        Chem.SanitizeMol(whole)
+    except Exception as error:  # pragma: no cover - 読めない構造は頭部が先に落ちる
+        raise ValueError(
+            f"{topology_pdb} を RDKit で読めない（{error}）。"
+            "距離から推定した結合が調製の結合と合わない可能性がある"
+            f"（調製の記録{'あり' if recorded_bonds is not None else 'なし'}、"
+            f"落とした結合 {dropped} 本）"
+        ) from error
 
     by_chain_atoms: dict[str, list[int]] = {}
     resnames: dict[str, set[str]] = {}
@@ -226,6 +253,34 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
         charges=charges,
         resnames_by_chain={chain: frozenset(found) for chain, found in sorted(resnames.items())},
     )
+
+
+def _drop_unrecorded_bonds(
+    whole: Any, recorded: frozenset[tuple[int, int]] | None
+) -> tuple[Any, int]:
+    """調製の記録に無い結合を落とす。返すのは (分子, 落とした本数)。
+
+    記録が `None`（古い run）なら何もしない。**足しはしない** — 調製のトポロジは
+    残基テンプレート由来の正しい結合を持っているので、距離からの推定が
+    **余分に付けた**ぶんだけが問題である。
+    """
+    if recorded is None:
+        return whole, 0
+    extra: list[tuple[int, int]] = []
+    for bond in whole.GetBonds():
+        left, right = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+        pair = (left, right) if left < right else (right, left)
+        if pair not in recorded:
+            extra.append(pair)
+    if not extra:
+        return whole, 0
+
+    from rdkit import Chem
+
+    editable = Chem.RWMol(whole)
+    for left, right in extra:
+        editable.RemoveBond(left, right)
+    return editable.GetMol(), len(extra)
 
 
 def _chain_of(atom: Any) -> str:

@@ -1170,3 +1170,120 @@ def test_reanalyze_refuses_when_the_two_burial_records_disagree(
     assert code != ExitCode.OK
     assert error["code"] == "burial_records_disagree"
     assert "pose.json" in error["message"] and "system.json" in error["message"]
+
+
+def test_a_badly_placed_added_atom_does_not_grow_a_bond(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**距離からの推定が調製の結合を上書きしないこと**（レビュー指摘 4 巡目 [P1]）。
+
+    解析は部分集合トポロジ PDB を `MolFromPDBFile(proximityBonding=True)` で読む
+    （CONECT は残基テンプレートと衝突するので書けない）。**距離から結合を推定する**
+    ので、調製が補った原子の位置が悪いと在りもしない結合が生える。
+
+    実測（付属の `examples/mdm2/complex.pdb`）— PDBFixer が足した A:VAL109 の OXT が
+    CA から 1.827 Å に置かれ、CA–OXT が結合と推定されて **CA の価が 5**
+    （N・HA・C・CB・OXT）になり、`system_build_failed`・0 行で止まっていた。
+    MD 経路では最小化で OXT が動くので起きない — **最小化しないこの経路だけが踏む。**
+
+    調製のトポロジが持つ結合を隣に残し、**余った結合を落とす**（足しはしない）。
+    付属の 2 例では落ちる結合が 0 本なので、あちらの数値は動かない。
+    """
+    pytest.importorskip("prolif")
+
+    complex_pdb = Path("examples/mdm2/complex.pdb")
+    if not complex_pdb.is_file():
+        pytest.skip("examples/mdm2/complex.pdb が無い")
+
+    csv_path = tmp_path / "in.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=["ID", "PDB", "LIGAND_CHAINS", "RECEPTOR_CHAINS"]
+        )
+        writer.writeheader()
+        writer.writerow(
+            {"ID": "mdm2", "PDB": str(complex_pdb), "LIGAND_CHAINS": "B", "RECEPTOR_CHAINS": "A"}
+        )
+    out = tmp_path / "run"
+    code, payload = cli(
+        capsys, "run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)
+    )
+
+    assert code == ExitCode.OK, f"MDM2–p53 で落ちた: {payload}"
+    assert payload["n_failed"] == 0
+    exports = out / "rows" / "mdm2" / "exports"
+    assert read_rows(exports / "pharmacophores.csv"), "接触が 1 件も出ていない"
+    assert (exports / "kagiana_query.csv").read_text(encoding="utf-8").count("\n") > 1, (
+        "検索点が出ていない"
+    )
+
+    # **落ちたのはちょうど 1 本**（CA–OXT）であることを固定する。
+    from kagigata.analysis.molecules import _drop_unrecorded_bonds
+    from kagigata.frame.subset import prep_bonds
+
+    frame_pdb = next(out.glob("rows/mdm2/md/pose_0/rep_0/subset_topology.pdb"))
+    recorded = prep_bonds(frame_pdb.parent)
+    assert recorded, "調製の結合が記録されていない"
+
+    from rdkit import Chem, RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+    guessed = Chem.MolFromPDBFile(
+        str(frame_pdb), removeHs=False, sanitize=False, proximityBonding=True
+    )
+    _pruned, dropped = _drop_unrecorded_bonds(guessed, recorded)
+    assert dropped == 1, f"落ちた結合が {dropped} 本（1 本のはず）"
+
+
+def test_the_fallback_refuses_a_formula_that_does_not_match(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**後退したときは残っている記録と照合する**（レビュー指摘 4 巡目 [P2]）。
+
+    行の来歴から `config` だけが欠けた成果物では、シードと pH が同じなら門を
+    通ってしまい、**`score_formula` に元の重みと半径が残っていても他の行の設定で
+    再採点していた**（実測で 48 件中 28 件のスコア、全 48 件の順位）。
+
+    `score_formula` はその行を採点した重みと半径を持っているので、設定が復元
+    できなくても食い違いは見える。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    csv_path = tmp_path / "two.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["ID", "PDB", "LIGAND_SDF"])
+        writer.writeheader()
+        for row_id in ("ben1", "ben2"):
+            writer.writerow({"ID": row_id, "PDB": str(RECEPTOR), "LIGAND_SDF": str(POSED_LIGAND)})
+    other = tmp_path / "geom.yaml"
+    other.write_text(
+        "snapshot:\n  w_geometry: 1.0\n  w_strict: 0.0\n  w_burial: 0.0\n", encoding="utf-8"
+    )
+    out = tmp_path / "run"
+    base = ["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)]
+
+    jsonio.reset_for_tests()
+    assert main(base) == ExitCode.OK
+    jsonio.reset_for_tests()
+    assert main([*base, "--rows", "ben1", "--config", str(other)]) == ExitCode.OK
+    capsys.readouterr()
+
+    # **行の来歴から設定だけを外す**（旧形式・不完全な保存結果を模す）。
+    provenance = out / "rows" / "ben2" / "exports" / "provenance.json"
+    payload = json.loads(provenance.read_text(encoding="utf-8"))
+    payload.pop("config", None)
+    provenance.write_text(json.dumps(payload), encoding="utf-8")
+    csv_before = (out / "rows" / "ben2" / "exports" / "pharmacophores.csv").read_bytes()
+
+    jsonio.reset_for_tests()
+    code = main(["analyze", "--reanalyze", "--output", str(out), "--row", "ben2"])
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+
+    assert code != ExitCode.OK
+    assert error["code"] == "scoring_settings_differ"
+    assert "w_geometry" in error["message"]
+    assert (out / "rows" / "ben2" / "exports" / "pharmacophores.csv").read_bytes() == csv_before, (
+        "拒否なのに成果物を上書きしている"
+    )

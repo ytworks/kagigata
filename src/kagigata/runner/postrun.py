@@ -456,9 +456,18 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
             # **軌道が無いのは正常である。** `trajectory_inputs` は完了した MD
             # ジョブを探すので、スナップショットでは必ず空になり
             # 「軌道が捨てられている」という嘘の診断が出る（実測）。
-            from .snapshot_records import check_snapshot_reanalyzable
+            from .snapshot_records import check_recorded_formula, check_snapshot_reanalyzable
             from .snapshot_run import SNAPSHOT_MD_SUMMARY, snapshot_inputs
 
+            # **後退したときは、残っている記録と照合する**（レビュー指摘 4 巡目 [P2]）。
+            # 行の `score_formula` はその行を採点した重みと半径を持っているので、
+            # 設定が復元できなくても食い違いは見える。
+            check_recorded_formula(
+                row_exports,
+                row_config,
+                row_id=row.row_id,
+                recovered=recorded_settings is not None,
+            )
             check_snapshot_reanalyzable(poses, row_config, row_id=row.row_id)
             inputs = snapshot_inputs(poses, row)
             summary: dict[str, Any] = {
@@ -469,8 +478,20 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
         else:
             # **ジョブの状態は読むだけ。** `md_jobs_for` は書く側なので呼ばない
             # （再解析がジョブ記録を触るのは筋が違う）。
-            jobs = md_jobs_of(poses, row, config, directory)
-            inputs = trajectory_inputs(poses, jobs, config)
+            # **軌道の列挙にも行ごとの設定を使う**（レビュー指摘 4 巡目 [P1]）。
+            #
+            # `REPLICAS` を CSV で上書きしていない行では、`md_jobs_of` が
+            # `config.md.replicas` で**保存軌道の探索本数**を決める。採点と来歴を
+            # 行ごとの設定にしたのに列挙だけ run の設定のままだったので、別の行の
+            # 実行で共有設定が 1 本になっていると、**2 本とも完了済みの行を
+            # 再解析しても 2 本目を黙って除外していた**（実測: 軌道ファイルは
+            # 同一で、取り込んだ本数 2 → 1、特徴表 153 → 114 行。来歴は
+            # `config.md.replicas=2` なのに `qc.n_runs_analyzed=1`）。
+            #
+            # **これは私が 3 巡目に入れた食い違いである。** 採点だけを行ごとに
+            # 変えて、同じ設定から導く列挙を揃えなかった。
+            jobs = md_jobs_of(poses, row, row_config, directory)
+            inputs = trajectory_inputs(poses, jobs, row_config)
             summary = {"reanalyzed": True, "note": "既にある軌道から解析だけをやり直した"}
         if not inputs:
             raise PostRunError(

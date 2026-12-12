@@ -2056,3 +2056,62 @@ def test_a_blank_chain_uses_the_same_rule_as_the_analysis(tmp_path: Path) -> Non
     # 鎖欄が空の PDB も、行の `A` と同じ `LEU57.A` に揃う（棒が出る）。
     assert entry["viewer"]["residues_not_in_reference"] == []
     assert entry["viewer"]["n_residues"] == 1
+
+
+def test_md_reanalysis_enumerates_the_replicas_the_row_recorded(tmp_path: Path) -> None:
+    """**軌道の列挙にも行ごとの設定を使うこと**（レビュー指摘 4 巡目 [P1]）。
+
+    `REPLICAS` を CSV で上書きしていない行では、`md_jobs_of` が
+    `config.md.replicas` で**保存軌道の探索本数**を決める。採点と来歴を行ごとの
+    設定にしたのに列挙だけ run の設定のままだったので、別の行の実行で共有設定が
+    1 本になっていると、**2 本とも完了済みの行を再解析しても 2 本目を黙って
+    除外していた**（実測で取り込んだ本数 2 → 1、特徴表 153 → 114 行。来歴は
+    `config.md.replicas=2` なのに `qc.n_runs_analyzed=1`）。
+    """
+    import shutil
+
+    pytest.importorskip("prolif")
+    from kagigata.runner.md_job import MDJob
+    from kagigata.runner.postrun import reanalyze
+    from kagigata.runner.supervisor import JobState
+
+    out = tmp_path / "out"
+    directory, row_id = _synthetic_run(out)
+
+    # **2 本目の完了済みレプリカを置く。** 軌道は 1 本目と同じファイルでよい
+    # （ここで見たいのは「何本取り込んだか」である）。
+    first = directory.md_dir(row_id, 0, 0)
+    second = directory.md_dir(row_id, 0, 1)
+    second.mkdir(parents=True, exist_ok=True)
+    for name in ("subset_topology.pdb", "traj.000.xtc"):
+        shutil.copy(first / name, second / name)
+    if (first / "subset_atoms.json").exists():
+        shutil.copy(first / "subset_atoms.json", second / "subset_atoms.json")
+    MDJob(row_id=row_id, pose=0, replica=1, target_ns=20.0, seed=2, job_dir=second).write_state(
+        state=str(JobState.DONE), completed_ns=20.0, attempts=1
+    )
+
+    # 行の設定を 2 本にして 1 回走らせる（来歴に 2 本が残る）。
+    config_path = out / "resolved_config.yaml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace("replicas: 1", "replicas: 2"),
+        encoding="utf-8",
+    )
+    both = reanalyze(out)["reanalyzed"][0]
+    assert both["n_runs_analyzed"] == 2, f"2 本置いたのに {both['n_runs_analyzed']} 本"
+    rows_with_two = len(read_rows(directory.row_dir(row_id) / "exports" / "pharmacophores.csv"))
+
+    # **共有設定だけを 1 本に戻す。** 行の来歴は 2 本のままである。
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace("replicas: 2", "replicas: 1"),
+        encoding="utf-8",
+    )
+    again = reanalyze(out)["reanalyzed"][0]
+
+    assert again["n_runs_analyzed"] == 2, (
+        f"共有設定の本数で軌道を切り捨てている（{again['n_runs_analyzed']} 本）"
+    )
+    assert (
+        len(read_rows(directory.row_dir(row_id) / "exports" / "pharmacophores.csv"))
+        == rows_with_two
+    ), "取り込んだ軌道が減って特徴表が縮んだ"

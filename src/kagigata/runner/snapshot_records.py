@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from ..config.schema import Config
@@ -25,6 +26,63 @@ from ..prep.reference import check_snapshot_conditions_unchanged
 from ..prep.snapshot_reuse import check_snapshot_reusable_seed
 from .recorded import recorded_burial_of
 from .retention import PostRunError
+
+
+def check_recorded_formula(
+    exports_dir: Any, config: Config, *, row_id: str, recovered: bool
+) -> None:
+    """行が記録した**採点式**と、これから使う設定が同じか。
+
+    行の設定を復元できたときは自明に一致するので何もしない（`recovered`）。
+    **後退したときだけ検める** — レビュー指摘 4 巡目 [P2]: 行の来歴から `config`
+    だけが欠けた成果物では、シードと pH が同じなら門を通ってしまい、
+    **`score_formula` に元の重み（0.45 / 0.20 / 0.35）と半径 1.5 Å が残っていても
+    他の行の設定で再採点していた**（48 件中 28 件のスコア、全 48 件の順位）。
+
+    `score_formula` はその行を採点したときの重みと半径を持っている。設定が
+    復元できなくても、**これで食い違いは見える**。
+    """
+    if recovered:
+        return
+    path = Path(exports_dir) / "provenance.json"
+    if not path.is_file():
+        return
+    try:
+        formula = read_json(path).get("score_formula") or {}
+    except (OSError, ValueError):
+        return
+    if not isinstance(formula, dict):
+        return
+    settings = config.snapshot
+    wanted: dict[str, float] = {
+        "w_geometry": float(settings.w_geometry),
+        "w_strict": float(settings.w_strict),
+        "w_burial": float(settings.w_burial),
+    }
+    stored_weights = formula.get("weights")
+    differs: dict[str, Any] = {}
+    if isinstance(stored_weights, dict):
+        for name, now in wanted.items():
+            was = stored_weights.get(name)
+            if was is not None and float(was) != now:
+                differs[name] = {"stored": float(was), "requested": now}
+    for name, now in (
+        ("coord_tolerance_a", float(settings.coord_tolerance_a)),
+        ("burial_saturate_a2", float(settings.burial_saturate_a2)),
+    ):
+        was = formula.get(name)
+        if was is not None and float(was) != now:
+            differs[name] = {"stored": float(was), "requested": now}
+    if not differs:
+        return
+    raise PostRunError(
+        "scoring_settings_differ",
+        f"行 {row_id} の来歴に設定が残っていないので run の設定で採点することに"
+        f"なるが、**その行を採点した式と食い違う**（{differs}）。"
+        "このまま上書きすると、来歴に残っている式と出力の数値が合わなくなる",
+        "その行を `kagigata run --mode snapshot --rows " + row_id + "` で"
+        "作り直すか、来歴の式と同じ設定を `resolved_config.yaml` に書くこと",
+    )
 
 
 def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str) -> None:
@@ -97,8 +155,12 @@ def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str
         # （レビュー指摘 3 巡目 [P1] の後半: ben2 の来歴に別の行のシードが
         # 載り、その値から導くシード 824338759 と、使った構造の記録
         # 128950770 が違っていた）。
-        if stored_meta:
-            check_snapshot_reusable_seed(stored_meta, config, row_id=row_id)
+        # **`system.json` が無くても飛ばさない**（レビュー指摘 4 巡目 [P2]）。
+        # 採点が読む `pose.json` にも `hydrogen_seed` が残っているので、そちらで
+        # 照合できる（実測: `system.json` が欠けると、`pose.json` に
+        # `hydrogen_seed=128950770` が残るのに照合が省かれ、新しい来歴の基準
+        # シード 91234 から導く 824338759 と食い違ったまま通った）。
+        check_snapshot_reusable_seed(stored_meta or used, config, row_id=row_id)
 
 
-__all__ = ["check_snapshot_reanalyzable"]
+__all__ = ["check_recorded_formula", "check_snapshot_reanalyzable"]

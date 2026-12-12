@@ -289,7 +289,7 @@ def _write_subset_atoms(path: Path, subset: np.ndarray, topology: Any = None) ->
     from ..files import atomic_write_json
 
     payload: dict[str, Any] = {
-        "format": 2,
+        "format": 3,
         "n_atoms": len(subset),
         # 添字が部分集合（XTC）内の番号、値が全系トポロジの番号。
         "system_indices": [int(index) for index in subset],
@@ -311,7 +311,60 @@ def _write_subset_atoms(path: Path, subset: np.ndarray, topology: Any = None) ->
             )
         # 調製時の所属。**入力 PDB に無い原子でもこれで残基が決まる。**
         payload["prep_residues"] = identities
+
+        # **調製時の結合も残す。** 解析は PDB を
+        # `MolFromPDBFile(proximityBonding=True)` で読むので、**距離から
+        # 結合を推定する**。調製が補った原子の位置が悪いと、在りもしない結合が
+        # 生える（レビュー指摘 4 巡目 [P1]。実測: MDM2–p53 で PDBFixer が足した
+        # A:VAL109 の OXT が CA から 1.827 Å に置かれ、CA–OXT が結合と推定されて
+        # **CA の価が 5**（N・HA・C・CB・OXT）になり、RDKit の価の検査で
+        # 解析が止まった。CONECT は書けない — 残基テンプレートと衝突する）。
+        #
+        # 調製のトポロジは残基テンプレート由来の正しい結合を持っているので、
+        # それを部分集合の番号で残し、解析側で**余った結合を落とす**。
+        # **結合を持たないトポロジもある**（合成フィクスチャ）。そのときは
+        # 記録を書かない — 空の記録を書くと「結合が 1 本も無い」という別の
+        # 事実になり、解析が全ての結合を落とす。
+        listed = getattr(topology, "bonds", None)
+        if callable(listed):
+            position_of = {int(index): place for place, index in enumerate(subset)}
+            bonds: set[tuple[int, int]] = set()
+            for first, second in listed():
+                left = position_of.get(int(first.index))
+                right = position_of.get(int(second.index))
+                if left is None or right is None:
+                    continue
+                bonds.add((left, right) if left < right else (right, left))
+            payload["prep_bonds"] = sorted(bonds)
     atomic_write_json(path, payload)
+
+
+def prep_bonds(job_dir: Path) -> frozenset[tuple[int, int]] | None:
+    """調製時の結合（部分集合の番号の対）。記録が無ければ `None`。
+
+    **`None` と空集合を分ける。** 記録が無い（古い run）なら解析は従来どおり
+    距離からの推定をそのまま使うしかない。空集合は「結合が 1 本も無い」という
+    別の事実である。
+    """
+    from ..files import read_json
+
+    path = job_dir / SUBSET_ATOMS_JSON
+    if not path.exists():
+        return None
+    try:
+        rows = read_json(path).get("prep_bonds")
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(rows, list):
+        return None
+    found: set[tuple[int, int]] = set()
+    for row in rows:
+        try:
+            left, right = int(row[0]), int(row[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        found.add((left, right) if left < right else (right, left))
+    return frozenset(found)
 
 
 def prep_identities(job_dir: Path) -> dict[int, tuple[str, int, str, str, str]]:
@@ -391,6 +444,7 @@ __all__ = [
     "discard_unaccounted_segments",
     "frames_in",
     "next_segment",
+    "prep_bonds",
     "prep_identities",
     "solute_indices",
     "subset_selection",
