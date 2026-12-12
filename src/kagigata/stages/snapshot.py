@@ -41,27 +41,33 @@ from .. import jsonio
 from ..analysis.burial import ligand_atoms_in_range, receptor_burial_a2
 from ..config.schema import Config
 from ..errors import ErrorCode, KagigataError
-from ..files import atomic_write_json, read_json
+from ..files import atomic_write_json
 from ..frame.inputframe import build_input_frame
 from ..frame.subset import SUBSET_ATOMS_JSON, write_frame_pdb
 from ..inputs.ligand_file import PosedLigand, read_posed_ligand
 from ..inputs.rows import SnapshotRow
+from ..io.versions import ANALYSIS_VERSION
 from ..prep.chains import chain_atom_indices, receptor_chains_of, resolve_complex_chains
 from ..prep.ligand_topology import ANCHOR_NPY, add_ligand, save_ligand_sdf
+from ..prep.snapshot_reuse import (
+    FRAME_PDB,
+    POSE_INDEX,
+    REPLICA_INDEX,
+    check_snapshot_reusable,
+)
 from ..prep.store import META_JSON, POSITIONS_NPY, SYSTEM_DIRNAME, TOPOLOGY_PDB
 from ..prep.system import prepare_protein
 from ..seeds import seed_for
 from ..specs import LIGAND_CHAIN_ID, LIGAND_RESNAME, LigandSpec, PoseSpec
 
-#: スナップショットはポーズが 1 種類しかない（投入した構造そのもの）。
-POSE_INDEX = 0
-
-#: レプリカも 1 つしかない。`MDJob.job_id` と同じ形の run ID を作るために使う。
-REPLICA_INDEX = 0
-
-#: 解析が読むトポロジの名前。**部分集合ではないが同じ名前にする。**
-#: 「解析が読むトポロジ」の名前を 1 つに保つと、これを glob するものが全部動く。
-FRAME_PDB = "subset_topology.pdb"
+# **番号とトポロジの名前は `prep/snapshot_reuse` が持つ。**
+# 再開の門があれを使い、`stages/*` は互いを import できないので、下の層に置いて
+# ある。ここから再公開するのは、既存の import 元（`runner/snapshot_run` など）を
+# 壊さないためである。
+#
+# `POSE_INDEX` は 0（投入した構造そのものしかない）、`REPLICA_INDEX` は 0
+# （`MDJob.job_id` と同じ形の run ID を作るために使う）、`FRAME_PDB` は
+# 「解析が読むトポロジ」の唯一の名前（これを glob するものが全部動く）。
 
 #: この行が MD ジョブではないことを残す。**`job.json` という名前にしない** —
 #: `status` が `rep_*/job.json` を glob するので、MD ジョブとして数えられてしまう。
@@ -293,6 +299,15 @@ def _write_structure(
             # ここで計算するのは、トポロジと座標とリガンドの原子番号が揃っている
             # 唯一の場所だからである（解析は部分集合しか持たない）。
             "receptor_burial_a2": burial,
+            # **測った版を残す。** 埋没度は解析の入力なので、過程が変わったら
+            # 保存した値はもう現在の定義のものではない（レビュー指摘 2 巡目 [P1]:
+            # PR の途中版で作った構造を最新版で再開すると、**解析版 44 の CSV に
+            # 版 42 の面積が残っていた** — A:13 が 108.60 Å²・スコア 0.576792 で、
+            # 範囲を当てた正しい値は 37.4539 Å²・0.554514）。
+            #
+            # 版が違えば使い回さない（家の規則「確認できないので使い回さない」）。
+            # 構造の作り直しは数秒なので、速さより測定の筋を採る。
+            "burial_analysis_version": ANALYSIS_VERSION,
             # **調製の種を構造の隣に残す。** 再利用のときにこれを引き継ぐので、
             # 2 回目の `PoseSpec` も 1 回目と同じ種を名乗る。
             "hydrogen_seed": prep_info.get("hydrogen_seed"),
@@ -401,61 +416,22 @@ def _reusable(
     rep_dir: Path,
 ) -> PoseSpec | None:
     """保存済みの構造が使えるならその `PoseSpec`。無い・足りないなら `None`。
-    **条件が違うなら拒否する**（黙って作り直さない）。
 
-    **重い処理の前に判定する。** 照合するのは入力 PDB の内容、整形条件、形、そして
-    低分子の形では **SDF の sha256 と canonical SMILES**（あのファイルが化学と
-    ポーズの両方を決めるので、差し替わったら別の計算である）。
+    判定は `check_snapshot_reusable` に持たせてある（CLI が設定を書く前にも
+    同じ門を通すため）。ここは**通ったあとに `PoseSpec` を組む**だけ。
 
     記録から組み直すのは `pose.json` に依存しないため — あれは `head_poses` が
     返した**あとで**パイプラインが書くので、頭部がそれを前提にすると
     「書かれる前の状態」で動かなくなる。
     """
-    from ..frame.inputframe import FRAME_JSON, InputFrame
-    from ..prep.reference import (
-        ReferenceChanged,
-        check_reference_unchanged,
-        check_snapshot_conditions_unchanged,
-    )
+    from ..frame.inputframe import InputFrame
 
-    needed = (system_dir / META_JSON, system_dir / FRAME_JSON, rep_dir / FRAME_PDB)
-    if not all(path.exists() for path in needed):
-        return None
-    try:
-        meta = read_json(system_dir / META_JSON)
-    except (OSError, ValueError):
+    meta = check_snapshot_reusable(row, posed, config, system_dir, rep_dir)
+    if meta is None:
         return None
     stored = dict(meta.get("snapshot") or {})
-    if not stored.get("ligand_chains") and not stored.get("receptor_chains"):
-        # この仕組みより前の記録（鎖を残していない）。確認できないので使い回さない。
-        return None
-
     frame = InputFrame.load(system_dir)
-    check_reference_unchanged(frame, row.pdb_path, row_id=row.row_id, what="保存した構造")
-    check_snapshot_conditions_unchanged(meta, config, row_id=row.row_id)
-
     shape = "chains" if posed is None else "posed_ligand"
-    if stored.get("shape") != shape:
-        raise ReferenceChanged(
-            ErrorCode.MANIFEST_MISMATCH,
-            f"{row.row_id}: 保存した構造は {stored.get('shape')!r} の形で作られているが、"
-            f"いまの入力は {shape!r} の形である",
-            "同じ形の列を渡すか、別の出力先を指定するか、`--no-resume` で作り直すこと",
-            locus={"row": row.row_id},
-        )
-
-    if posed is not None:
-        stored_ligand = dict(stored.get("ligand") or {})
-        for key, label in (("sha256", "SDF の内容"), ("canonical_smiles", "配位子の化学")):
-            was, now = stored_ligand.get(key), posed.record.get(key)
-            if was is not None and was != now:
-                raise ReferenceChanged(
-                    ErrorCode.MANIFEST_MISMATCH,
-                    f"{row.row_id}: 保存した構造と {label} が違う（保存 {was!r} / いま {now!r}）",
-                    "同じ SDF を渡すか、別の出力先を指定するか、`--no-resume` で作り直すこと",
-                    locus={"row": row.row_id},
-                    details={"field": key, "stored": was, "requested": now},
-                )
 
     jsonio.progress("prep_snapshot_reuse", row=row.row_id, shape=shape)
     return _pose_for(

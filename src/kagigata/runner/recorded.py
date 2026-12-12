@@ -14,6 +14,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..files import read_json
+
 
 def declared_frames_of(exports_dir: Path) -> dict[str, dict[str, int]] | None:
     """`frames_coverage.json` が宣言する**ポーズごと**の解析フレーム数。
@@ -110,4 +112,28 @@ def frame_records_of(exports_dir: Path) -> list[dict[str, Any]] | None:
         return None
 
 
-__all__ = ["declared_frames_of", "declared_runs_of", "frame_records_of"]
+def recorded_reference_pdb(exports_dir: Path) -> str:
+    """その行が解析した入力 PDB のパス。来歴から読む。無ければ空。
+
+    **行が 0 件の成果物のために在る。** 普通は行の `reference_pdb` 列から取るが、
+    接触が 1 件も無い行（`LIGAND_RESID_RANGE` で範囲を絞ったときなど）では
+    行そのものが無い。実測（レビュー指摘 2 巡目 [P2]）— `report --pymol` が
+    `load , receptor` という参照の無いスクリプトを書き、ビューアも参照構造なしで
+    MD 用の説明文になった。
+    """
+    path = exports_dir / "provenance.json"
+    if not path.is_file():
+        return ""
+    try:
+        inputs = read_json(path).get("inputs") or {}
+    except (OSError, ValueError):
+        return ""
+    return str(inputs.get("pdb") or "") if isinstance(inputs, dict) else ""
+
+
+__all__ = [
+    "declared_frames_of",
+    "declared_runs_of",
+    "frame_records_of",
+    "recorded_reference_pdb",
+]

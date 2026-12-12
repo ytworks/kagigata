@@ -804,3 +804,212 @@ def test_report_uses_each_rows_own_radius(
         assert f'"default_radius_a": {expected}' in html, (
             f"{row_id} の HTML が他の行の半径で描かれている"
         )
+
+
+def test_a_row_with_no_contacts_keeps_its_promises_on_re_export(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**行が 0 件でも、絵がモードと参照を失わないこと**（レビュー指摘 2 巡目 [P2]）。
+
+    `LIGAND_RESID_RANGE` で範囲を絞ると接触が 1 件も無い行ができる。正常に完了する
+    が行が無いので、行から取っていたモードと参照 PDB が空になり、
+    `report --pymol` が **`load , receptor`** という参照の無いスクリプトを書き、
+    ビューアも参照構造なし・`single_frame=false`・半径 0.5 Å で MD 用の説明文に
+    なっていた（実測）。**`run` 直後の成果物は正しかった**ので、書き直すだけで
+    壊れていたことになる。
+
+    ヘッダ（成果物の自己記述。`mode=snapshot`）と来歴（`inputs.pdb`）は行が
+    無くても残っているので、そこから復元する。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    csv_path = write_input(
+        tmp_path / "in.csv",
+        LIGAND_CHAINS="B",
+        RECEPTOR_CHAINS="A",
+        LIGAND_RESID_RANGE="2-2",
+    )
+    out = tmp_path / "run"
+    jsonio.reset_for_tests()
+    code = main(["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)])
+    capsys.readouterr()
+    assert code == ExitCode.OK
+
+    exports = out / "rows" / "ins1" / "exports"
+    assert read_rows(exports / "pharmacophores.csv") == [], (
+        "このフィクスチャは接触 0 件でなければ意味が無い"
+    )
+    before = (exports / "pharmacophores.pml").read_text(encoding="utf-8")
+    assert "load " in before and ", receptor" in before
+
+    jsonio.reset_for_tests()
+    assert main(["report", "--output", str(out), "--pymol", "--viewer"]) == ExitCode.OK
+    capsys.readouterr()
+
+    pml = (exports / "pharmacophores.pml").read_text(encoding="utf-8")
+    assert "load , receptor" not in pml, "参照 PDB を失っている"
+    assert str(TOUCHING) in pml, "参照 PDB が別のものになっている"
+    assert "半径は測定ではない" in pml, "絵が MD の約束に戻っている"
+    assert "球の半径は r68" not in pml
+
+    html = (exports / "pharmacophores.html").read_text(encoding="utf-8")
+    assert '"single_frame": true' in html
+    assert '"default_radius_a": 1.5' in html
+
+
+def test_a_changed_seed_is_refused_on_resume(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**シードが違えば別の構造である**（レビュー指摘 2 巡目 [P1]）。
+
+    シードは水素の初期配置を決める。照合していなかったので、既定シードで完了した
+    出力先に `--seed` を指定すると**保存構造をそのまま再利用**していた。実測で、
+    同じシードを新しい出力先に流すと検出が 1 行増え（B:GLY23 の H 結合アクセプター）、
+    検索クエリまで変わる。「指定したのに効かない」が最も静かな壊れ方である。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+    config_before = (out / "resolved_config.yaml").read_bytes()
+
+    jsonio.reset_for_tests()
+    code = _run(tmp_path, out, "--seed", "91234")
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+
+    assert code != ExitCode.OK
+    assert error["code"] == "manifest_mismatch"
+    assert error["details"]["field"] == "hydrogen_seed"
+    assert error["details"]["stored"] != error["details"]["requested"]
+    assert (out / "resolved_config.yaml").read_bytes() == config_before, (
+        "拒否なのに設定を書き換えている"
+    )
+
+
+def test_a_changed_sdf_is_refused_before_the_config_is_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**SDF の不一致も設定を書く前に見ること**（レビュー指摘 2 巡目 [P1]）。
+
+    `prep.ph` の不一致は止まるのに SDF は止まっていなかったので、**座標を
+    0.15 Å 動かして許容半径を変えて再開すると**、SDF の `manifest_mismatch` を
+    返した時点で `resolved_config.yaml` は新しい半径になっていた。成功済みの行の
+    来歴は古い半径のままなので、以降の `report --pymol` がその行を別の半径で描く。
+
+    入力 CSV は変えない（変えると manifest の入力 sha の門が先に当たって、
+    この経路を検められない）。**CSV が指す SDF の中身だけ**を動かす。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    sdf = tmp_path / "lig.sdf"
+    sdf.write_text(POSED_LIGAND.read_text(encoding="utf-8"), encoding="utf-8")
+    csv_path = tmp_path / "in.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["ID", "PDB", "LIGAND_SDF"])
+        writer.writeheader()
+        writer.writerow({"ID": "ben1", "PDB": str(RECEPTOR), "LIGAND_SDF": str(sdf)})
+    out = tmp_path / "run"
+    base = ["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)]
+
+    jsonio.reset_for_tests()
+    assert main(base) == ExitCode.OK
+    capsys.readouterr()
+    config_before = (out / "resolved_config.yaml").read_bytes()
+    provenance = out / "rows" / "ben1" / "exports" / "provenance.json"
+    radius_before = json.loads(provenance.read_text(encoding="utf-8"))["score_formula"][
+        "coord_tolerance_a"
+    ]
+
+    # **中身だけを動かす。** 座標 3 列を 0.15 Å ずらす。
+    moved = []
+    for line in sdf.read_text(encoding="utf-8").splitlines(keepends=True):
+        if len(line) > 34:
+            try:
+                x, y, z = float(line[0:10]), float(line[10:20]), float(line[20:30])
+            except ValueError:
+                moved.append(line)
+                continue
+            moved.append(f"{x + 0.15:10.4f}{y:10.4f}{z:10.4f}" + line[30:])
+            continue
+        moved.append(line)
+    sdf.write_text("".join(moved), encoding="utf-8")
+
+    wider = tmp_path / "wider.yaml"
+    wider.write_text("snapshot:\n  coord_tolerance_a: 4.0\n", encoding="utf-8")
+    jsonio.reset_for_tests()
+    code = main([*base, "--config", str(wider)])
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+
+    assert code != ExitCode.OK
+    assert error["code"] == "manifest_mismatch"
+    assert error["details"]["field"] == "sha256"
+    assert (out / "resolved_config.yaml").read_bytes() == config_before, (
+        "拒否なのに設定を書き換えている"
+    )
+    after = json.loads(provenance.read_text(encoding="utf-8"))["score_formula"]
+    assert after["coord_tolerance_a"] == radius_before
+
+
+def test_a_stale_burial_record_is_not_reused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**別の版で測った埋没度を使い回さない**（レビュー指摘 2 巡目 [P1]）。
+
+    面積は構造の隣（`system.json`）に保存してあるので、過程が変わっても古い値が
+    残る。実測で、PR の途中版（解析版 42）で作った構造を最新版で再開すると
+    **解析版 44 の CSV に版 42 の面積が残っていた** — A:13 が 108.60 Å²・
+    スコア 0.576792 で、範囲を当てた正しい値は 37.4539 Å²・0.554514 である。
+
+    2 つの口で扱いが違うのが要点:
+
+    - `run` は構造を作り直せるので**作り直す**（数秒）
+    - `analyze --reanalyze` は作り直さない口なので**名指しで拒否**して案内する
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+    from kagigata.io.versions import ANALYSIS_VERSION
+
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+
+    meta_path = next(out.glob("rows/*/md/pose_0/system/system.json"))
+    payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert payload["snapshot"]["burial_analysis_version"] == ANALYSIS_VERSION
+    assert payload["snapshot"]["receptor_burial_a2"], "埋没度が保存されていない"
+
+    def mark_stale() -> None:
+        stored = json.loads(meta_path.read_text(encoding="utf-8"))
+        stored["snapshot"]["burial_analysis_version"] = "42"
+        meta_path.write_text(json.dumps(stored), encoding="utf-8")
+
+    # (1) `run` は作り直す。
+    mark_stale()
+    jsonio.reset_for_tests()
+    assert _run(tmp_path, out) == ExitCode.OK
+    stderr = capsys.readouterr().err
+    assert "prep_snapshot_rebuild_stale_burial" in stderr, "古い埋没度を使い回している"
+    assert "prep_snapshot_reuse" not in stderr
+    assert (
+        json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["burial_analysis_version"]
+        == ANALYSIS_VERSION
+    )
+
+    # (2) `analyze --reanalyze` は拒否する（作り直せない口である）。
+    mark_stale()
+    jsonio.reset_for_tests()
+    code = main(["analyze", "--reanalyze", "--output", str(out)])
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+
+    assert code != ExitCode.OK
+    assert error["code"] == "stale_burial"
+    assert "42" in error["message"] and ANALYSIS_VERSION in error["message"]
+    assert "--force-rerun prep_snapshot" in error["hint"]

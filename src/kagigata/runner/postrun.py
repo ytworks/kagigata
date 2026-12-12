@@ -32,12 +32,19 @@ from typing import Any
 from ..analysis.snapshot import is_snapshot_row
 from ..exports import write_pymol
 from ..exports.kagiana_query import write_queries_per_mode
+from ..io.versions import ANALYSIS_VERSION
+from ..io.vocabulary import SNAPSHOT_MODE
 from ..prep.reference import check_reference_unchanged
 
 # **行の場所と CSV の読み方は `rows.py`、再順位付けは `rerank.py` が持つ**
 # （1 モジュール 600 行の上限）。ここから再公開して、呼び出し側がどちらを
 # import しても同じものを指すようにする。
-from .recorded import declared_frames_of, declared_runs_of, frame_records_of
+from .recorded import (
+    declared_frames_of,
+    declared_runs_of,
+    frame_records_of,
+    recorded_reference_pdb,
+)
 from .rerank import rerank
 
 # **掃除は `retention.py` が持つ。** ここから再公開して、呼び出し側が
@@ -56,6 +63,7 @@ from .rows import (
     find_rows,
     read_analysis_version,
     read_rows,
+    read_versions,
 )
 
 
@@ -183,7 +191,21 @@ def report(
                 "top_k": top_k,
                 "per_mode": written_queries,
             }
+        # **行が 0 件でもモードと参照 PDB を復元する**（レビュー指摘 2 巡目 [P2]）。
+        #
+        # 接触が 1 件も無い行（`LIGAND_RESID_RANGE` で範囲を絞ったときなど）は
+        # 正常に完了するが行が無い。行から取れないものを空で済ませていたので、
+        # `report --pymol` が `load , receptor` という**参照の無いスクリプト**を
+        # 書き、ビューアも参照構造なし・`single_frame=false` で MD 用の説明文に
+        # なっていた。**`run` 直後の成果物は正しかった**ので、書き直すだけで
+        # 壊れていたことになる。
+        #
+        # ヘッダ（成果物の自己記述）と来歴は行が無くても残っている。
+        header = read_versions(row_output.csv_path)
+        single_frame = is_snapshot_row(rows[0]) if rows else header.get("mode", "") == SNAPSHOT_MODE
         reference = str(rows[0].get("reference_pdb", "")) if rows else ""
+        if not reference:
+            reference = recorded_reference_pdb(row_output.exports_dir)
         if pymol:
             # **行が名乗るモードから `single_frame` を決める。** 渡し忘れると
             # `report --pymol` で絵が静かに MD の約束に戻る（レビュー指摘 [P2]:
@@ -194,7 +216,7 @@ def report(
                 row_output.exports_dir / PYMOL_NAME,
                 rows,
                 reference,
-                single_frame=bool(rows) and is_snapshot_row(rows[0]),
+                single_frame=single_frame,
                 coord_tolerance_a=coord_tolerance_a,
             )
             entry["pymol"] = {"path": str(path), "reference_pdb": reference}
@@ -203,7 +225,6 @@ def report(
         # リガンド構造が残っている run ならポーズは見せられるし、復元できない
         # 項目（参照・判定・版）は「不明」と出せばよい。
         if viewer or lignetwork:
-            from .rows import read_versions
             from .viewer import (
                 discover_ligand_sdfs,
                 recorded_reference_shas,
@@ -228,7 +249,9 @@ def report(
                     # **ポーズの仕様を読まない。** CSV だけで動ける経路にして
                     # あるので、系の記録が掃除されていても SDF を拾える。
                     ligand_sdfs=ligand_sdfs,
-                    source_mode=str(rows[0].get("source_mode", "")) if rows else "",
+                    source_mode=(
+                        str(rows[0].get("source_mode", "")) if rows else header.get("mode", "")
+                    ),
                     row_id=row_output.row_id,
                     viewer=viewer,
                     lignetwork=lignetwork,
@@ -311,7 +334,6 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
     """
     from ..config.load import load_recorded_config
     from ..inputs import validate_file
-    from ..io.vocabulary import SNAPSHOT_MODE
     from .manifest import Manifest
     from .pipeline import (
         POSE_SPEC_NAME,
@@ -426,7 +448,26 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 meta_path = pose.system_dir / "system.json"
                 if not meta_path.is_file():
                     continue
-                check_snapshot_conditions_unchanged(read_json(meta_path), config, row_id=row.row_id)
+                stored_meta = read_json(meta_path)
+                check_snapshot_conditions_unchanged(stored_meta, config, row_id=row.row_id)
+                # **埋没度を測った版も検める**（レビュー指摘 2 巡目 [P1]）。
+                #
+                # 面積は構造の隣に保存してあり、ここは**作り直さない口**なので、
+                # 別の版で測った値をそのまま新しい版の CSV に載せることになる
+                # （実測: 版 42 で作った構造を版 44 で再解析すると、A:13 が
+                # 108.60 Å²・スコア 0.576792 のまま残る。正しくは 37.4539 Å²・
+                # 0.554514）。`run` は構造を作り直せるが、こちらはできないので
+                # 名指しで拒否して作り直しを案内する。
+                was = str((stored_meta.get("snapshot") or {}).get("burial_analysis_version") or "")
+                if was != str(ANALYSIS_VERSION):
+                    raise PostRunError(
+                        "stale_burial",
+                        f"行 {row.row_id} の保存した埋没度は解析版 {was or '不明'} で"
+                        f"測ったもので、いまの版は {ANALYSIS_VERSION} である。"
+                        "**別の定義で測った面積を新しい版の結果として出すことになる**",
+                        "`kagigata run --mode snapshot --force-rerun prep_snapshot` で"
+                        "構造を作り直すこと（数秒で終わる）",
+                    )
 
             inputs = snapshot_inputs(poses, row)
             summary: dict[str, Any] = {

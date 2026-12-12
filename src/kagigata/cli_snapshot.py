@@ -24,8 +24,8 @@ from typing import Any, Final
 from . import jsonio
 from .cli_support import Settings
 from .config.schema import Config
-from .errors import ErrorCode, ExitCode, UsageError
-from .files import read_json
+from .errors import ErrorCode, ExitCode, KagigataError, UsageError
+from .inputs.ligand_file import read_posed_ligand
 from .inputs.report import ValidationReport
 from .inputs.rows import SnapshotRow
 
@@ -118,25 +118,39 @@ def _forcing_prep(force_rerun: str | None) -> bool:
 
 
 def check_stored_conditions(rows: list[SnapshotRow], config: Config, directory: Any) -> None:
-    """保存済みの構造が、いまの設定で作られたものか確かめる。**何も書かない。**
+    """保存済みの構造が、いまの入力と設定で作られたものか確かめる。**何も書かない。**
 
-    頭部（`stages/snapshot`）が持つ門と**同じ関数**を使う。別に書くと、通る
-    条件と通らない条件が 2 か所で食い違う。ここは「書く前に落とす」ための
-    先出しであって、新しい判定ではない。
+    頭部（`stages/snapshot`）が持つ門と**同じ関数**を呼ぶ
+    （`check_snapshot_reusable`）。別に書くと、通る条件と通らない条件が 2 か所で
+    食い違い、**拒否なのに設定だけが書き換わる**。
+
+    レビュー指摘 2 巡目 [P1]: ここが整形条件だけを見ていたので、`prep.ph` の
+    不一致は正しく止まるのに、**SDF の座標を 0.15 Å 動かして許容半径を
+    1.5 → 4.0 にすると** SDF の `manifest_mismatch` を返した時点で
+    `resolved_config.yaml` は 4.0 になっていた。成功済みの行の来歴は 1.5 の
+    ままなので、以降の `report --pymol` がその行を 4.0 で描く。
+
+    照合の対象は頭部と同じ（入力 PDB・整形条件・調製シード・形・SDF）。
     """
-    from .prep.reference import check_snapshot_conditions_unchanged
-    from .prep.store import META_JSON, SYSTEM_DIRNAME
+    from .prep.snapshot_reuse import REPLICA_INDEX, check_snapshot_reusable
+    from .prep.store import SYSTEM_DIRNAME
     from .stages.snapshot import pose_dir_of
 
     for row in rows:
-        meta_path = pose_dir_of(directory.row_dir(row.row_id)) / SYSTEM_DIRNAME / META_JSON
-        if not meta_path.is_file():
+        pose_dir = pose_dir_of(directory.row_dir(row.row_id))
+        system_dir = pose_dir / SYSTEM_DIRNAME
+        rep_dir = pose_dir / f"rep_{REPLICA_INDEX}"
+        if not (system_dir / "system.json").is_file():
             continue  # まだ作っていない行。頭部が作る。
-        try:
-            stored = read_json(meta_path)
-        except (OSError, ValueError):
-            continue  # 読めない記録は頭部が名指しで落とす（ここでは判定しない）
-        check_snapshot_conditions_unchanged(stored, config, row_id=row.row_id)
+        # **SDF はここで読む。** 照合に sha256 と canonical SMILES が要る
+        # （検証も頭部も同じ関数で読むので、3 度読んでも同じ結論になる）。
+        posed = None
+        if row.ligand_sdf is not None:
+            try:
+                posed = read_posed_ligand(row.ligand_sdf)
+            except KagigataError:
+                continue  # 読めない SDF は頭部が名指しで落とす（ここでは判定しない）
+        check_snapshot_reusable(row, posed, config, system_dir, rep_dir)
 
 
 def snapshot_run(
