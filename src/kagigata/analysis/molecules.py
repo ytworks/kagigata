@@ -47,6 +47,15 @@ class ChainTemplate:
     #: この部分分子の原子 i が、元のトポロジの何番か。
     parent_indices: np.ndarray
     n_residues: int = 0
+    #: **鎖をまたぐ共有結合を切られた原子**（元のトポロジの番号）。
+    #:
+    #: 切られた側は結合相手を 1 つ失った形で残るので、**配位数に依存する化学
+    #: フィーチャが偽に成立する**。実測（インスリン A+B の鎖間ジスルフィド）—
+    #: 分割前の分子で硫黄に当たるフィーチャは **0 件**なのに、鎖ごとに切ると
+    #: 切られた 4 本の硫黄に `ZnBinder1`（`[S;D1]-[#6]`）が当たる（degree 1 ＋
+    #: 不対電子 1 個）。鎖内のジスルフィド（degree 2）は正しく 1 件も当たらない。
+    #: つまり**鎖をまたぐかどうかだけでフィーチャが生えていた。**
+    severed_atoms: frozenset[int] = frozenset()
 
     def with_coordinates(self, coordinates: np.ndarray) -> Any:
         """元のトポロジの全原子座標から、この鎖の配座を差し替えた分子を返す。"""
@@ -134,6 +143,12 @@ class TopologyTemplates:
             molecule=combined,
             parent_indices=np.array(indices, dtype=int),
             n_residues=sum(self.by_chain[chain].n_residues for chain in chains),
+            # **まとめても結合は戻らない**（`CombineMols` は結合を足さない）ので、
+            # 切られた原子は切られたままである。番号は元のトポロジのものなので
+            # 付け替えも要らない。
+            severed_atoms=frozenset().union(
+                *(self.by_chain[chain].severed_atoms for chain in chains)
+            ),
         )
 
 
@@ -194,6 +209,10 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
             molecule=molecule,
             parent_indices=np.array(atom_indices, dtype=int),
             n_residues=_count_residues(molecule),
+            # 元のトポロジの番号で持つ（`group` でまとめても付け替えが要らない）。
+            severed_atoms=frozenset(
+                int(parent) for position, parent in enumerate(atom_indices) if position in severed
+            ),
         )
 
     return TopologyTemplates(

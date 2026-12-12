@@ -76,6 +76,16 @@ def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, FdefCand
         return {}
     if molecule.GetNumAtoms() != len(parents):
         return {}
+    # **鎖をまたぐ結合を切られた原子を含むフィーチャは落とす。**
+    #
+    # 切られた側は結合相手を 1 つ失った形で残るので、配位数に依存する定義が偽に
+    # 成立する。実測（インスリン A+B）— 分割前の分子で硫黄に当たるフィーチャは
+    # **0 件**なのに、鎖ごとに切ると切られた 4 本の硫黄に `ZnBinder1`
+    # （`[S;D1]-[#6]`）が当たり、未観測の `MetalDonor` 候補として行に出ていた。
+    # 鎖内のジスルフィドは degree 2 なので正しく当たらない。**落として失うものは
+    # 無い**（分割前に 1 件も無いことが、それを言っている）。
+    severed = frozenset(int(index) for index in getattr(ligand_template, "severed_atoms", ()) or ())
+
     to_parent = [int(value) for value in parents]
     mapped: dict[int, dict[str, FdefCandidates]] = {}
     for index, by_family in local.items():
@@ -84,11 +94,15 @@ def _fdef_features_by_atom(ligand_template: Any) -> dict[int, dict[str, FdefCand
         for family, found in by_family.items():
             # **候補は全部写す。** ここで落とすと、どれを採るかの判断が
             # 原子順に左右される（トリフェニレンの中央環）。
-            usable = tuple(
-                (tuple(to_parent[atom] for atom in atoms), weights)
-                for atoms, weights in found
-                if all(atom < len(to_parent) for atom in atoms)
-            )
+            kept: list[tuple[tuple[int, ...], tuple[float, ...]]] = []
+            for atoms, weights in found:
+                if any(atom >= len(to_parent) for atom in atoms):
+                    continue
+                in_parent = tuple(to_parent[atom] for atom in atoms)
+                if severed.intersection(in_parent):
+                    continue
+                kept.append((in_parent, weights))
+            usable = tuple(kept)
             if usable:
                 mapped.setdefault(to_parent[index], {})[family] = usable
     return mapped

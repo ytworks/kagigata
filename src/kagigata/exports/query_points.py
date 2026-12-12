@@ -260,6 +260,9 @@ def select_points(
     input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
     icode_trusted: bool = True,
     report: dict[str, Any] | None = None,
+    #: `r68` が空の行に使う宣言半径（`snapshot.coord_tolerance_a`）。
+    #: **割り当ての段に渡す** — ここが共起の判定を決める。
+    coord_tolerance_a: float | None = None,
 ) -> list[dict[str, Any]]:
     """クエリに出す点を選ぶ。
 
@@ -318,7 +321,7 @@ def select_points(
         # 依らなくなる（同じ座標の 2 本目の接触が、別座標との共通フレームを
         # 持っていても見落とされていた）。
         kept_here: list[Place] = []
-        places = places_of(rows_of_key)
+        places = places_of(rows_of_key, coord_tolerance_a=coord_tolerance_a)
         # 段 1: 暫定の割り当てで同一性を決める。
         attribute(places, cooccurrence)
         for place in places:

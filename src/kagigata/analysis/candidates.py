@@ -94,12 +94,25 @@ def fdef_definitions(ligand_template: Any) -> dict[tuple[str, tuple[int, ...]], 
     except Exception:  # pragma: no cover - フィーチャが引けないことは致命ではない
         return {}
 
+    # **鎖をまたぐ結合を切られた原子を含むフィーチャは落とす。**
+    #
+    # 切られた側は結合相手を 1 つ失った形で残るので、配位数に依存する定義が偽に
+    # 成立する。実測（インスリン A+B）— 分割前の分子で硫黄に当たるフィーチャは
+    # **0 件**なのに、鎖ごとに切ると切られた 4 本の硫黄に `ZnBinder1`
+    # （`[S;D1]-[#6]`）が当たり、未観測の `MetalDonor` 候補として行に出ていた。
+    # 鎖内のジスルフィドは degree 2 なので正しく当たらない。**落として失うものは
+    # 無い**（分割前に 1 件も無いことが、それを言っている）。
+    severed = frozenset(int(index) for index in getattr(ligand_template, "severed_atoms", ()) or ())
+
     found: dict[tuple[str, tuple[int, ...]], str] = {}
     for feature in features:
         local = [int(index) for index in feature.GetAtomIds()]
         if any(index >= len(to_parent) for index in local):
             continue
-        key = (str(feature.GetFamily()), tuple(to_parent[index] for index in local))
+        atoms = tuple(to_parent[index] for index in local)
+        if severed.intersection(atoms):
+            continue
+        key = (str(feature.GetFamily()), atoms)
         # 同じ (族, 原子集合) に 2 つの型が当たることは無いが、当たったら
         # 名前順で決める（原子の並び順で出力が変わらないようにする）。
         name = str(feature.GetType())

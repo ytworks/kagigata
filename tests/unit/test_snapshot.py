@@ -749,3 +749,58 @@ def test_the_provenance_claims_no_frame_verdict(finished: dict[str, Any]) -> Non
         assert entry["mean_a"] is None, "恒等変換の 0.0 を測定値として出している"
         assert entry["note"], "判定を出さない理由を言葉で置くこと"
         assert entry["n_frames"] == 1
+
+
+def test_report_uses_each_rows_own_radius(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**行ごとの来歴の半径で描くこと**（レビュー指摘 2 巡目 [P2]）。
+
+    `resolved_config.yaml` は run に 1 つしか無く、**最後に走らせた設定**を持つ。
+    2 行を 1.5 Å で完走させたあと `run --rows ben1` で 1 行だけ 3.0 Å にすると、
+    再計算していない `ben2` の来歴は 1.5 Å のままなのに、`report` はその行の絵も
+    3.0 Å で描いていた（run 全体の最後の設定を全行に当てていた）。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    csv_path = tmp_path / "two.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["ID", "PDB", "LIGAND_SDF"])
+        writer.writeheader()
+        for row_id in ("ben1", "ben2"):
+            writer.writerow({"ID": row_id, "PDB": str(RECEPTOR), "LIGAND_SDF": str(POSED_LIGAND)})
+    wider = tmp_path / "wider.yaml"
+    wider.write_text("snapshot:\n  coord_tolerance_a: 3.0\n", encoding="utf-8")
+    out = tmp_path / "run"
+
+    base = ["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)]
+    jsonio.reset_for_tests()
+    assert main(base) == ExitCode.OK
+    # **1 行だけ作り直す。** これで run の設定と行の来歴がずれる。
+    jsonio.reset_for_tests()
+    assert main([*base, "--rows", "ben1", "--config", str(wider)]) == ExitCode.OK
+    capsys.readouterr()
+
+    def recorded(row_id: str) -> float:
+        payload = json.loads(
+            (out / "rows" / row_id / "exports" / "provenance.json").read_text(encoding="utf-8")
+        )
+        return float(payload["score_formula"]["coord_tolerance_a"])
+
+    assert recorded("ben1") == 3.0
+    assert recorded("ben2") == 1.5, "作り直していない行の来歴が書き換わっている"
+
+    jsonio.reset_for_tests()
+    assert main(["report", "--output", str(out), "--pymol", "--viewer"]) == ExitCode.OK
+    capsys.readouterr()
+
+    for row_id, expected in (("ben1", "3.0"), ("ben2", "1.5")):
+        exports = out / "rows" / row_id / "exports"
+        pml = (exports / "pharmacophores.pml").read_text(encoding="utf-8")
+        html = (exports / "pharmacophores.html").read_text(encoding="utf-8")
+        assert f"宣言値 {expected} Å" in pml, f"{row_id} の .pml が他の行の半径で描かれている"
+        assert f'"default_radius_a": {expected}' in html, (
+            f"{row_id} の HTML が他の行の半径で描かれている"
+        )

@@ -773,3 +773,78 @@ def test_the_provenance_picks_the_formula_by_mode() -> None:
         "w_geometry",
         "w_precision",
     }
+
+
+# --------------------------------------------------------------------------
+# 宣言した許容半径が**検索クエリの共起判定**にも届くこと（レビュー指摘 2 巡目）
+# --------------------------------------------------------------------------
+def test_the_declared_radius_reaches_the_query_assignment() -> None:
+    """**絵に届けるだけでは足りない。**
+
+    レビュー指摘 2 巡目 [P2]: HTML と PyMOL には 3.0 Å が届くのに、検索クエリの
+    共起判定は 1.5 Å のままだった。`attribution.Place.radius` が
+    `_tolerance_of(rows[0])` を既定で呼んでいて、**そこが記録の割り当てを
+    決めている**（`frames_per_point`）。
+
+    ここでは記録を点から **2.0 Å** 離して置く（`r68` は空。投入構造 1 つの形）:
+
+    - 1.5 Å では届かないので共起 0
+    - 3.0 Å では届くので共起 1
+
+    どちらも同じになるなら、設定が割り当てに効いていない。
+    """
+    from kagigata.exports.kagiana_query import cooccurrence_from_records, select_points
+
+    def row(rank: int, interaction: str, feature: str, x: float) -> dict[str, Any]:
+        return {
+            "rank": rank,
+            "snapshot_rank": rank,
+            "pharmacophore_type": "Donor" if interaction == "HBDonor" else "Acceptor",
+            "point_from_fdef": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+            # **空にする。** 投入構造 1 つでは点群が無いので `r68` は出ない。
+            # ここが空であることが、宣言半径が使われる条件そのものである。
+            "r68": "",
+            "protein_resseq": 189 if interaction == "HBDonor" else 220,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "frame_verdict": "",
+            "localized": "",
+            "source_mode": SNAPSHOT_MODE,
+        }
+
+    def record(interaction: str, feature: str, x: float) -> dict[str, Any]:
+        return {
+            "run_id": "rep0",
+            "frame": 0,
+            "binding_mode_id": "pose_0",
+            "protein_resseq": 189 if interaction == "HBDonor" else 220,
+            "interaction_type": interaction,
+            "ligand_feature_id": feature,
+            "present": True,
+            "x": x,
+            "y": 0.0,
+            "z": 0.0,
+        }
+
+    rows = [row(1, "HBDonor", "c0", 0.0), row(2, "HBAcceptor", "c1", 10.0)]
+    # **片方の記録を 2.0 Å 動かす。** 1.5 Å の外、3.0 Å の内。
+    records = [record("HBDonor", "c0", 2.0), record("HBAcceptor", "c1", 10.0)]
+    cooccurrence = cooccurrence_from_records(records)
+
+    counted = {}
+    for tolerance in (1.5, 3.0):
+        report: dict[str, Any] = {}
+        select_points(
+            rows,
+            top_k=4,
+            cooccurrence=cooccurrence,
+            report=report,
+            coord_tolerance_a=tolerance,
+        )
+        counted[tolerance] = report["cooccurrence_support"]["n_frames_all_points"]
+
+    assert counted[1.5] == 0, f"1.5 Å で 2.0 Å 離れた記録を拾っている（{counted}）"
+    assert counted[3.0] == 1, f"3.0 Å を指定しても割り当てに届いていない（{counted}）"

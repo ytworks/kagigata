@@ -368,3 +368,53 @@ def test_an_intra_chain_disulfide_needs_no_special_case() -> None:
     # A:CYS6 — A:CYS11 は同じ鎖の中なので、切られた結合には出てこない。
     assert "CYS6.A:SG" not in labels
     assert "CYS11.A:SG" not in labels
+
+
+def test_a_severed_atom_grows_no_chemical_feature() -> None:
+    """**切られた原子に化学フィーチャを生やさない**（レビュー指摘 2 巡目 [P2]）。
+
+    電荷は直したが、**切られた原子の配位数はそのまま残っていた**。配位数に
+    依存する fdef の定義はそれで偽に成立する。
+
+    実測（`complex_touching.pdb` = インスリン A+B）— 分割前の分子で硫黄に当たる
+    フィーチャは **0 件**なのに、鎖ごとに切ると切られた 4 本の硫黄に
+    `ZnBinder1`（`[S;D1]-[#6]`）が当たる（degree 1 ＋ 不対電子 1 個）。鎖内の
+    ジスルフィド（degree 2）は正しく 1 件も当たらない。つまり**鎖をまたぐか
+    どうかだけでフィーチャが生えていた。**
+
+    「分割前に 0 件」が、落として失うものが無いことの根拠である。
+    """
+    import os
+    from pathlib import Path
+
+    from rdkit import Chem, RDConfig, RDLogger
+    from rdkit.Chem import ChemicalFeatures
+
+    from kagigata.analysis.candidates import fdef_definitions
+    from kagigata.analysis.molecules import load_templates
+
+    RDLogger.DisableLog("rdApp.*")
+    pdb = Path(__file__).resolve().parents[1] / "data" / "complex_touching.pdb"
+
+    # 分割前の分子では硫黄にフィーチャが 1 件も当たらない（この検査の根拠）。
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    whole = Chem.MolFromPDBFile(str(pdb), removeHs=False, sanitize=True, proximityBonding=True)
+    on_sulfur = [
+        feature
+        for feature in factory.GetFeaturesForMol(whole)
+        if any(whole.GetAtomWithIdx(index).GetSymbol() == "S" for index in feature.GetAtomIds())
+    ]
+    assert on_sulfur == [], "分割前に硫黄のフィーチャがあるなら、落とす根拠が崩れる"
+
+    templates = load_templates(pdb)
+    for chain, template in sorted(templates.by_chain.items()):
+        assert template.severed_atoms, f"鎖 {chain} に切られた原子が無い（前提が崩れた）"
+        definitions = fdef_definitions(template)
+        leaked = {
+            atoms: name
+            for (_family, atoms), name in definitions.items()
+            if template.severed_atoms.intersection(atoms)
+        }
+        assert leaked == {}, f"鎖 {chain} で切られた原子にフィーチャが生えている: {leaked}"

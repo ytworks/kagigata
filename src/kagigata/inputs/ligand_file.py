@@ -99,8 +99,13 @@ def read_posed_ligand(path: str | Path, *, add_hydrogens: bool = True) -> PosedL
         )
     try:
         supplier = Chem.SDMolSupplier(str(resolved), removeHs=False, sanitize=True)
-        molecules = [molecule for molecule in supplier if molecule is not None]
+        # **数えるのを列挙より先にする。** `len()` は列挙で値が変わる
+        # （レビュー指摘 [P2] 2 巡目。実測: 正常な 1 件の後ろに `junk` と `$$$$` の
+        # 2 行を足した SDF で、**列挙前は 2、列挙後は 1**。読めない短いレコードに
+        # 当たった時点で RDKit が数え直すため）。列挙してから数えていたので、
+        # 1 件と読めて検査を素通りし、**先頭を黙って採っていた。**
         n_entries = len(supplier)
+        molecules = [molecule for molecule in supplier if molecule is not None]
     except OSError as error:
         raise LigandFileError(
             f"{resolved} を読めない（{error}）",
@@ -112,9 +117,8 @@ def read_posed_ligand(path: str | Path, *, add_hydrogens: bool = True) -> PosedL
     # `len(supplier)=2` / 読めたのは 1 件）が `len(molecules) > 1` を通り抜け、
     # **先頭を黙って採る**ことになる。家の規則は「黙って解決せず拒否」である。
     #
-    # 限界を正直に: RDKit は `$$$$` と counts 行を持つものをレコードと数えるので、
-    # 途中で切れたファイルや molblock ですらない文字列は**数に現れない**
-    # （実測で `len(supplier)=1`）。そこはこの検査では捕まらない。
+    # 限界を正直に: 冒頭に `$$$$` の無いごみを足しても数に現れないことがある。
+    # 数えられるのは RDKit がレコードの始まりと見なせるものだけである。
     if n_entries > 1:
         raise LigandFileError(
             f"{resolved} に {n_entries} 件のレコードがある（RDKit が読めたのは {len(molecules)} 件）",

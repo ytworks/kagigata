@@ -258,6 +258,27 @@ def test_a_second_record_that_fails_to_parse_is_refused(tmp_path: Path) -> None:
     assert "1 件" in caught.value.message
 
 
+def test_a_short_broken_record_is_refused(tmp_path: Path) -> None:
+    """**数えるのを列挙より先にする**（レビュー指摘 [P2] 2 巡目）。
+
+    `len(SDMolSupplier)` は列挙で値が変わる。実測で、正常な 1 件の後ろに
+    `junk` と `$$$$` の 2 行を足した SDF は**列挙前が 2、列挙後が 1** になる
+    （読めない短いレコードに当たった時点で RDKit が数え直す）。列挙してから
+    数えていたので 1 件と読めて検査を素通りし、**先頭を黙って採っていた。**
+    """
+    good = (Path(__file__).resolve().parents[1] / "data" / "ligand_posed.sdf").read_text(
+        encoding="utf-8"
+    )
+    path = tmp_path / "trailing_junk.sdf"
+    path.write_text(good + "junk\n$$$$\n", encoding="utf-8")
+
+    with pytest.raises(LigandFileError) as caught:
+        read_posed_ligand(path)
+
+    assert caught.value.code == ErrorCode.INVALID_LIGAND_SDF
+    assert "2 件" in caught.value.message
+
+
 def test_an_empty_sdf_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "empty.sdf"
     path.write_text("", encoding="utf-8")

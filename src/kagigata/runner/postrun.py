@@ -37,6 +37,7 @@ from ..prep.reference import check_reference_unchanged
 # **行の場所と CSV の読み方は `rows.py`、再順位付けは `rerank.py` が持つ**
 # （1 モジュール 600 行の上限）。ここから再公開して、呼び出し側がどちらを
 # import しても同じものを指すようにする。
+from .recorded import declared_frames_of, declared_runs_of, frame_records_of
 from .rerank import rerank
 
 # **掃除は `retention.py` が持つ。** ここから再公開して、呼び出し側が
@@ -63,6 +64,9 @@ def _recorded_coord_tolerance(root: Path) -> float | None:
 
     **現在の既定で埋めない。** 別の設定で作られた成果物に今の値を書き込むと、
     絵が「この run はこの半径で作られた」と嘘を言う。
+
+    これは run の**最後の**設定なので、行ごとの来歴より弱い
+    （`_row_coord_tolerance`）。行の来歴が引けないときの後退先である。
     """
     from ..config.load import load_recorded_config
 
@@ -72,6 +76,36 @@ def _recorded_coord_tolerance(root: Path) -> float | None:
     try:
         return float(load_recorded_config(str(path), {}).snapshot.coord_tolerance_a)
     except Exception:  # pragma: no cover - 読めない設定は再解析が名指しで落とす
+        return None
+
+
+def _row_coord_tolerance(exports_dir: Path) -> float | None:
+    """**その行を解析したときの**宣言半径。`provenance.json` から読む。
+
+    レビュー指摘 2 巡目 [P2]: `resolved_config.yaml` は run に 1 つしか無く、
+    **最後に走らせた設定**を持つ。2 行を 1.5 Å で完走させたあと
+    `run --rows ben1` で 1 行だけ 3.0 Å にすると、再計算していない `ben2` の
+    来歴は 1.5 Å のままなのに、`report` はその行の絵も 3.0 Å で描いていた
+    （run 全体の最後の設定を全行に当てていた）。
+
+    行の来歴にはその行を解析したときの値が入っている（`score_formula`）ので、
+    そちらを優先する。
+    """
+    from ..files import read_json
+
+    path = exports_dir / "provenance.json"
+    if not path.is_file():
+        return None
+    try:
+        formula = read_json(path).get("score_formula") or {}
+    except (OSError, ValueError):
+        return None
+    value = formula.get("coord_tolerance_a") if isinstance(formula, dict) else None
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):  # pragma: no cover - 数値で書いている
         return None
 
 
@@ -100,10 +134,13 @@ def report(
     # 絵だけ設定と違う半径になる（レビュー指摘 [P2]）。設定が無い（この仕組みより
     # 前の）run では `None` にして、受け手側の既定に委ねる — ここで現在の既定を
     # 埋めると、別の設定で作られた成果物に今の値を書き込むことになる。
-    coord_tolerance_a = _recorded_coord_tolerance(Path(run_dir))
+    run_coord_tolerance_a = _recorded_coord_tolerance(Path(run_dir))
 
     for row_output in find_rows(run_dir):
         rows = read_rows(row_output.csv_path)
+        # **行の来歴を優先する。** `resolved_config.yaml` は run の最後の設定なので、
+        # 1 行だけ作り直した run では残りの行に他人の値を当てることになる。
+        coord_tolerance_a = _row_coord_tolerance(row_output.exports_dir) or run_coord_tolerance_a
         entry: dict[str, Any] = {"row_id": row_output.row_id, "n_interactions": len(rows)}
         # **フレーム記録は要るときに 1 回だけ読む**（レビュー指摘 [P2]）。
         # Parquet 全体を観測ごとの辞書に展開するので、`--viewer` だけや PPI の
@@ -111,7 +148,7 @@ def report(
         loaded_records: list[dict[str, Any]] | None = None
 
         if query:
-            loaded_records = _frame_records_of(row_output.exports_dir) or []
+            loaded_records = frame_records_of(row_output.exports_dir) or []
             # **`run` と同じ選択処理を通す。** レビュー指摘 [P1]: `run` は
             # 結合モードごとに出すのに、`report --query` は全ポーズの行を
             # 1 つの `write_query` に渡していた。順位はポーズごとに 1 から
@@ -134,10 +171,10 @@ def report(
                 # **照合の基準は同梱の網羅性の記録から取る**（レビュー指摘 [P2]）。
                 # 記録から数え直すと、記録が欠けたときに分母も縮んで欠落が
                 # 見えない（`rep1` の 1 フレームを抜くと 23/23 になった）。
-                frames_by_mode=_declared_frames_of(row_output.exports_dir),
+                frames_by_mode=declared_frames_of(row_output.exports_dir),
                 # **旧形式の宣言も渡す。** ポーズの対応が無くても、各ポーズの
                 # 行が名指す run に当てれば分母を失わない（レビュー指摘 [P2]）。
-                frames_by_run=_declared_runs_of(row_output.exports_dir),
+                frames_by_run=declared_runs_of(row_output.exports_dir),
                 coord_tolerance_a=coord_tolerance_a,
             )
             entry["query"] = {
@@ -181,7 +218,7 @@ def report(
             ligand_sdfs = discover_ligand_sdfs(row_dir)
             # 2D 図を出す対象が無ければ記録は要らない（PPI はここで止まる）。
             if lignetwork and ligand_sdfs and loaded_records is None:
-                loaded_records = _frame_records_of(row_output.exports_dir) or []
+                loaded_records = frame_records_of(row_output.exports_dir) or []
             entry.update(
                 write_viewer_outputs(
                     row_output.exports_dir,
@@ -205,7 +242,7 @@ def report(
                     frame_records=loaded_records,
                     # **分母を宣言と照合する**（レビュー指摘 [P2]: 記録から
                     # 不成立の末尾フレームが欠けると 3/12 が 3/6 になった）。
-                    expected_frames=_declared_frames_of(row_output.exports_dir),
+                    expected_frames=declared_frames_of(row_output.exports_dir),
                     # **設定の宣言半径を渡す。** 渡さないと `report --viewer` で
                     # 書き直した絵だけが既定の 1.5 Å に戻る（実測）。
                     coord_tolerance_a=coord_tolerance_a,
@@ -227,101 +264,6 @@ class _FrameSha:
     """
 
     input_pdb_sha256: str
-
-
-def _declared_frames_of(exports_dir: Path) -> dict[str, dict[str, int]] | None:
-    """`frames_coverage.json` が宣言する**ポーズごと**の解析フレーム数。
-
-    **照合対象（`frames.parquet`）とは独立した記録**である。無ければ `None`
-    （そのときは記録から数えるしかなく、run まるごとの欠落しか見えない）。
-
-    `runs_by_mode` を持たない旧記録では、`runs`（全 run）を**単一ポーズの
-    宣言として**扱う。ポーズが 1 つなら同じものだからで、複数ポーズの旧成果物
-    では分母が広くなる（その場合は再解析すれば正しくなる）。
-    """
-    from ..io.frames import COVERAGE_NAME, read_coverage
-
-    path = exports_dir / COVERAGE_NAME
-    if not path.exists():
-        return None
-    try:
-        coverage = read_coverage(path)
-    except (OSError, ValueError):
-        return None
-
-    def counts(raw: Any) -> dict[str, int]:
-        found: dict[str, int] = {}
-        for name, count in (raw or {}).items():
-            try:
-                found[str(name)] = int(count)
-            except (TypeError, ValueError):
-                continue
-        return found
-
-    by_mode = coverage.get("runs_by_mode")
-    if isinstance(by_mode, dict) and by_mode:
-        found = {str(mode): counts(runs) for mode, runs in by_mode.items()}
-        return {mode: runs for mode, runs in found.items() if runs} or None
-    runs = counts(coverage.get("runs"))
-    if not runs:
-        return None
-    # **旧記録（形式 8 以前）はポーズの対応を持たない。** ここでは `None` を
-    # 返し、ポーズごとの割り当ては `_declared_runs_of` の全 run 宣言と
-    # **各ポーズの行**から書き出し側が決める（`_declared_for`）。
-    #
-    # レビュー指摘 [P2] 2 巡: 最初は推測で全ポーズに全 run を割り当てたので
-    # 別ポーズのフレームが分母に入り（各 12/12 が 12/24）、次に記録から所属を
-    # 復元して確定できない run を**落としたら**、後段が残った記録から分母を
-    # 作り直して誤った値を検証済みと報告した。**行は記録が欠けても残る**ので、
-    # 所属は行から取るのが正しい。
-    del runs
-    return None
-
-
-def _declared_runs_of(exports_dir: Path) -> dict[str, int] | None:
-    """`frames_coverage.json` が宣言する run ごとの解析フレーム数（全ポーズ分）。
-
-    ポーズの対応は持たないので、書き出し側が**各ポーズの行**と突き合わせる。
-    """
-    from ..io.frames import COVERAGE_NAME, read_coverage
-
-    path = exports_dir / COVERAGE_NAME
-    if not path.exists():
-        return None
-    try:
-        coverage = read_coverage(path)
-    except (OSError, ValueError):
-        return None
-    found: dict[str, int] = {}
-    for name, count in (coverage.get("runs") or {}).items():
-        try:
-            found[str(name)] = int(count)
-        except (TypeError, ValueError):
-            continue
-    return found or None
-
-
-def _frame_records_of(exports_dir: Path) -> list[dict[str, Any]] | None:
-    """その行のフレーム記録。無ければ `None`（共起は未検証になる）。
-
-    `None` のときは `select_points` が共起を確かめずに選ぶ（記録を書く前に
-    作られた run のため）。記録があるのに読めないときも `None` に倒すが、
-    その場合は `gc` が軌道を消さないので再解析で作り直せる。
-
-    **ポーズごとの絞り込みは `write_queries_per_mode` が行う**（記録の
-    `binding_mode_id` を見る）。ここで表に畳むとポーズ間で流用される。
-    """
-    from ..io.frames import FRAMES_NAME, read_frames
-
-    path = exports_dir / FRAMES_NAME
-    if not path.exists():
-        path = path.with_suffix(".csv")
-    if not path.exists():
-        return None
-    try:
-        return read_frames(path)
-    except Exception:  # pragma: no cover - 読めない記録は使わない
-        return None
 
 
 def _rows_by_mode(rows: list[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
