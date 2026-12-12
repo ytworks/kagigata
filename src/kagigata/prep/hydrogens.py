@@ -6,8 +6,10 @@
    配置は `random.random()` で決まり、そのあとの局所最小化は CPU のスレッド数ぶん
    非決定的で、補完原子の緩和は OpenMM の積分器の乱数を使う。**3 つを別々に
    固定しないと構造が動く**（実測で順に 0.00027 nm、10 pm 級、6.09 Å）。
-2. **環の N–H の向きを化学で決める**（`align_ring_nh`）。PDBFixer が置いた向きが
-   化学的に妥当でないことがあり、**既知の水素結合が検出下限を割る**。
+2. **平面の N–H の向きを化学で決める**（`align_planar_nh`）。PDBFixer が置いた
+   向きが化学的に妥当でないことがあり、**既知の水素結合が検出下限を割る**。
+   対象は「重原子 2 つ・水素 1 つ」の窒素 — 主鎖アミド・Trp NE1・His ND1/NE2・
+   Arg NE。名前の表ではなく**幾何で選ぶ**（表にしたら主鎖アミドが漏れた）。
 
 MD の経路には当てない（最小化と平衡化で水素が落ち着くので、ここで動かすと
 既存の軌道の出発構造が変わる）。当てる理由は「最小化しない」ことそのものである。
@@ -18,24 +20,11 @@ from __future__ import annotations
 import random
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Final
-
-#: 環の中にあって水素を 1 つ持つ窒素。**名前で持つ。**
-#:
-#: 環かどうかを位相から判定するには閉路の検出が要るが、調製が扱う残基は
-#: 標準残基に揃えられている（非標準は置換される）ので、名前の表で足りる。
-#: `analysis/charges.CATIONIC_NITROGENS` と同じ持ち方である。
-RING_NH: Final[dict[str, tuple[str, ...]]] = {
-    "TRP": ("NE1",),
-    "HIS": ("ND1", "NE2"),
-    "HID": ("ND1",),
-    "HIE": ("NE2",),
-    "HIP": ("ND1", "NE2"),
-}
+from typing import Any
 
 
-def align_ring_nh(topology: Any, positions: Any) -> list[str]:
-    """環の N–H を**環平面の外角二等分線**に置き直す。返すのは直した原子の名前。
+def align_planar_nh(topology: Any, positions: Any) -> list[str]:
+    """平面の N–H を**外角二等分線**に置き直す。返すのは直した原子の名前。
 
     `positions` をその場で書き換える。**重原子は 1 原子も動かさない。**
 
@@ -48,11 +37,11 @@ def align_ring_nh(topology: Any, positions: Any) -> list[str]:
     順位 1 で戻る。シード 1・2・3 でも検出されなかったので、種の引きの問題では
     ない）。
 
-    芳香環の N–H は sp2 で**環平面内**にあり、2 つの環内隣接原子がなす角の
+    芳香平面の N–H は sp2 で**環平面内**にあり、2 つの環内隣接原子がなす角の
     外側を二等分する向きを取る。結合長は調製が置いた値をそのまま使う
     （向きだけを決める。長さは別の判断である）。
 
-    **MD の経路には当てない**（`align_ring_nh=False` が既定）。あちらは最小化と
+    **MD の経路には当てない**（`align_planar_nh=False` が既定）。あちらは最小化と
     平衡化で水素が落ち着くので、ここで動かすと既存の軌道の出発構造が変わる。
     当てる理由は「最小化しない」ことそのものである。
     """
@@ -75,12 +64,23 @@ def align_ring_nh(topology: Any, positions: Any) -> list[str]:
     for atom in topology.atoms():
         if atom.element is None or atom.element.symbol != "N":
             continue
-        if atom.name.strip() not in RING_NH.get(str(atom.residue.name).strip().upper(), ()):
-            continue
         hydrogens = hydrogen_of.get(atom.index) or []
         neighbours = heavy_of.get(atom.index) or []
-        # **水素 1 つ・重原子 2 つでなければ触らない。** 想定した形でないものを
-        # 動かすほうが、置き直さないより悪い。
+        # **判定は幾何だけで行う。重原子 2 つ・水素 1 つ。**
+        #
+        # はじめは残基と原子名の表（`TRP:NE1`, `HIS:ND1` …）で平面の N–H だけを
+        # 選んでいたが、**主鎖アミドの N–H が漏れた**（レビュー指摘 6 巡目 [P1]:
+        # 1YCR の p53 Phe19 の主鎖 NH → MDM2 Gln72 側鎖 O が、補完した H が
+        # ペプチド平面から 0.598 Å 外れて N–H…O が 114.51°。検出下限 130° を
+        # 割って出なかった）。
+        #
+        # この形（重原子 2・水素 1）の窒素は sp2 で平面にあり、2 つの重原子が
+        # なす角の外側を二等分する向きを取る。主鎖アミド・Trp NE1・His ND1/NE2・
+        # Arg NE がすべてこれで、**名前の表より広く、しかも推測が少ない**。
+        #
+        # 水素 2 つの窒素（Arg NH1/NH2・Asn ND2・Gln NE2）は回転の自由度が
+        # あるので二等分線では決まらない。触らない。
+        # プロリンの主鎖 N は水素 0 なので外れる。
         if len(hydrogens) != 1 or len(neighbours) != 2:
             continue
         centre = coordinates[atom.index]
@@ -157,8 +157,7 @@ def deterministic_placement(seed: int | None) -> Iterator[None]:
 
 
 __all__ = [
-    "RING_NH",
-    "align_ring_nh",
+    "align_planar_nh",
     "deterministic_placement",
     "openmm_seed",
 ]

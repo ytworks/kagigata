@@ -223,7 +223,7 @@ def prepare_protein(
     cofactor_resnames: Sequence[str] = (),
     seed: int | None = None,
     force_cpu: bool = False,
-    align_ring_nh: bool = False,
+    align_planar_nh: bool = False,
 ) -> tuple[Any, Any, dict[str, Any]]:
     """PDBFixer で水素を付け、欠けた原子を補う。
 
@@ -275,9 +275,9 @@ def prepare_protein(
 
     from .conditioning import condition_pdb
 
-    # **別名で入れる。** 引数が `align_ring_nh` なので、同じ名前で import すると
+    # **別名で入れる。** 引数が `align_planar_nh` なので、同じ名前で import すると
     # **引数を上書きする**（一度そうなって、MD の経路でも向きを直していた）。
-    from .hydrogens import align_ring_nh as realign_ring_nh
+    from .hydrogens import align_planar_nh as realign_nh
     from .hydrogens import deterministic_placement, openmm_seed
 
     conditioned = condition_pdb(
@@ -328,8 +328,8 @@ def prepare_protein(
             fixer.addMissingAtoms(seed=None if seed is None else openmm_seed(seed))
         with deterministic_placement(seed):
             fixer.addMissingHydrogens(config.prep.ph)
-        # **環の N–H の向きを化学で決める**（`align_ring_nh`。下の関数に経緯）。
-        realigned = realign_ring_nh(fixer.topology, fixer.positions) if align_ring_nh else []
+        # **平面の N–H の向きを化学で決める**（`align_planar_nh`。下の関数に経緯）。
+        realigned = realign_nh(fixer.topology, fixer.positions) if align_planar_nh else []
     except Exception as error:
         raise SystemBuildError(
             ErrorCode.SYSTEM_BUILD_FAILED,
@@ -360,10 +360,10 @@ def prepare_protein(
         "residues_not_built": not_built,
         "nonstandard_replaced": replaced,
         "disulfides": _disulfide_labels(fixer.topology),
-        # **向きを直した環の N–H。** 直したことを残す — 位置は測ったものではなく
+        # **向きを直した平面の N–H。** 直したことを残す — 位置は測ったものではなく
         # 化学から決めたものである（調製が置いたものも同じだが、こちらは
         # 「環平面の外角二等分線」という明示の規則で置いている）。
-        "ring_nh_realigned": realigned,
+        "planar_nh_realigned": realigned,
         "n_atoms_built": len(planned),
         "n_built_atom_clashes": len(clashes),
         "built_atom_clashes": clashes[:50],

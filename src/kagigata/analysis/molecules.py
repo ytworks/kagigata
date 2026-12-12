@@ -174,9 +174,13 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
     # 価の検査で解析が止まった。MD 経路では最小化で OXT が動くので起きない —
     # **最小化しないスナップショットだけが踏む**）。
     #
+    # 逆に**取りこぼしもする**（実測: GLP-1R の R:TYR101 の CB–HB2 が抜けて
+    # 水素が孤立し、ProLIF が `FragmentedResidueError` で止まった）。
+    #
     # CONECT は書けない（残基テンプレートと衝突する。この関数の docstring）。
-    # 代わりに調製のトポロジが持つ正しい結合を隣に置いてあるので、**余った結合を
-    # 落とす**。記録が無い古い run では推定をそのまま使う（従来の挙動）。
+    # 代わりに調製のトポロジが持つ結合を隣に置いてあるので、**推定をそれに
+    # 合わせる**（余った分を落とし、足りない分を足す）。記録が無い古い run では
+    # 推定をそのまま使う（従来の挙動）。
     recorded_bonds = prep_bonds(Path(topology_pdb).parent)
 
     # **先に sanitize しない。** 価の検査は読み込みの中で走るので、余った結合を
@@ -189,7 +193,7 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
             f"{topology_pdb} を RDKit で読めない。CONECT 行があると"
             "テンプレートと衝突するので、トポロジには書かないこと"
         )
-    whole, dropped = _drop_unrecorded_bonds(whole, recorded_bonds)
+    whole, dropped, added = _match_recorded_bonds(whole, recorded_bonds)
     repaired = _repair_overfull_nitrogen(whole)
     try:
         Chem.SanitizeMol(whole)
@@ -198,7 +202,8 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
             f"{topology_pdb} を RDKit で読めない（{error}）。"
             "距離から推定した結合が調製の結合と合わない可能性がある"
             f"（調製の記録{'あり' if recorded_bonds is not None else 'なし'}、"
-            f"落とした結合 {dropped} 本、直した窒素 {len(repaired)} 個）"
+            f"落とした結合 {dropped} 本・足した結合 {added} 本、"
+            f"直した窒素 {len(repaired)} 個）"
         ) from error
 
     by_chain_atoms: dict[str, list[int]] = {}
@@ -256,32 +261,51 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
     )
 
 
-def _drop_unrecorded_bonds(
+def _match_recorded_bonds(
     whole: Any, recorded: frozenset[tuple[int, int]] | None
-) -> tuple[Any, int]:
-    """調製の記録に無い結合を落とす。返すのは (分子, 落とした本数)。
+) -> tuple[Any, int, int]:
+    """推定した結合を調製の記録に**合わせる**。返すのは (分子, 落とした本数, 足した本数)。
 
-    記録が `None`（古い run）なら何もしない。**足しはしない** — 調製のトポロジは
-    残基テンプレート由来の正しい結合を持っているので、距離からの推定が
-    **余分に付けた**ぶんだけが問題である。
+    記録が `None`（古い run）なら何もしない。
+
+    **落とすだけでは足りなかった**（レビュー指摘 6 巡目 [P1]）。はじめは
+    「調製のトポロジは正しい結合を持っているので、推定が余分に付けたぶんだけが
+    問題である」と書いたが、**推定は取りこぼしもする**。実測（GLP-1R–
+    チルゼパチド）— `subset_atoms.json` に R:TYR101 の CB–HB2（部分集合番号
+    1560–1561、距離 1.246 Å）が記録されているのに距離推定ではこの 1 本が抜け、
+    **水素が孤立したまま ProLIF に渡って `FragmentedResidueError`** で解析 0 件に
+    なった。その 1 本を戻すだけで 78 行・検索 4 点まで完走する。
+
+    だから両方向に合わせる。**記録が化学の出所**であって、距離の推定はその
+    近似にすぎない。足す結合は単結合にする — 調製のトポロジは結合次数を持たない
+    ので、次数は読み手のテンプレートが入れたものだけを信じる（足りない 1 本は
+    水素や切り詰めの端で、ほぼ単結合である）。
     """
     if recorded is None:
-        return whole, 0
-    extra: list[tuple[int, int]] = []
+        return whole, 0, 0
+    guessed: set[tuple[int, int]] = set()
     for bond in whole.GetBonds():
         left, right = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
-        pair = (left, right) if left < right else (right, left)
-        if pair not in recorded:
-            extra.append(pair)
-    if not extra:
-        return whole, 0
+        guessed.add((left, right) if left < right else (right, left))
+    extra = sorted(guessed - recorded)
+    # **記録にあって推定に無いものを足す。** 番号は部分集合の中のものなので、
+    # 原子数が合わないときは何もしない（記録が別の構造のもの）。
+    missing = (
+        sorted(recorded - guessed)
+        if max((right for _left, right in recorded), default=-1) < whole.GetNumAtoms()
+        else []
+    )
+    if not extra and not missing:
+        return whole, 0, 0
 
     from rdkit import Chem
 
     editable = Chem.RWMol(whole)
     for left, right in extra:
         editable.RemoveBond(left, right)
-    return editable.GetMol(), len(extra)
+    for left, right in missing:
+        editable.AddBond(left, right, Chem.BondType.SINGLE)
+    return editable.GetMol(), len(extra), len(missing)
 
 
 def _repair_overfull_nitrogen(whole: Any) -> list[str]:

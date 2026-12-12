@@ -143,6 +143,24 @@ def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str
         #
         # **`system.json` が無くても飛ばさない。** 採点は `pose.json` から
         # 読むので、こちらの版だけで判定できる。
+        # **調製の仕方も検める**（レビュー指摘 6 巡目 [P2]）。
+        #
+        # `run` の再開は構造の記録の `planar_nh_aligned` を見て作り直すが、
+        # ここは埋没度の版しか見ていなかった。**古い記録にも版 45 がある**ので
+        # 素通りし、古い水素配置のまま成功していた（実測: 同じ MDM2 の出力で、
+        # 通常再開は 61 行で Trp23 のドナーがクエリ先頭に入るのに、
+        # `analyze --reanalyze` は 59 行のまま成功し、両方が解析版 45 を名乗った）。
+        #
+        # こちらは作り直せないので、名指しで拒否して再調製を案内する。
+        if not (stored_meta or used).get("snapshot", {}).get("planar_nh_aligned"):
+            raise PostRunError(
+                "stale_hydrogens",
+                f"行 {row_id} の保存した構造は、平面の N–H の向きを化学で決める前に"
+                "作られている。**既知の水素結合が検出下限を割ったままの構造**を"
+                "新しい版の結果として出すことになる",
+                "`kagigata run --mode snapshot --force-rerun prep_snapshot` で"
+                "構造を作り直すこと（数秒で終わる）",
+            )
         if was != str(ANALYSIS_VERSION):
             raise PostRunError(
                 "stale_burial",

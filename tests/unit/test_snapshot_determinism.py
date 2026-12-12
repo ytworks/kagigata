@@ -167,9 +167,9 @@ def test_the_added_heavy_atoms_are_reproducible(tmp_path: Path) -> None:
 
     PDBFixer.addMissingAtoms = spy  # type: ignore[method-assign]
     try:
-        first = prepare_protein(stripped, config, seed=7, force_cpu=True, align_ring_nh=True)
+        first = prepare_protein(stripped, config, seed=7, force_cpu=True, align_planar_nh=True)
         random.seed(999)
-        second = prepare_protein(stripped, config, seed=7, force_cpu=True, align_ring_nh=True)
+        second = prepare_protein(stripped, config, seed=7, force_cpu=True, align_planar_nh=True)
         # MD の経路（種なし）は従来どおり渡さない。
         prepare_protein(stripped, config)
     finally:
@@ -199,4 +199,4 @@ def test_the_ring_nh_alignment_is_off_for_md() -> None:
     """
     _topology, _unused, info = prepare_protein(PDB, _config())
 
-    assert info["ring_nh_realigned"] == []
+    assert info["planar_nh_realigned"] == []

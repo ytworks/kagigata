@@ -1218,7 +1218,7 @@ def test_a_badly_placed_added_atom_does_not_grow_a_bond(
     )
 
     # **落ちたのはちょうど 1 本**（CA–OXT）であることを固定する。
-    from kagigata.analysis.molecules import _drop_unrecorded_bonds
+    from kagigata.analysis.molecules import _match_recorded_bonds
     from kagigata.frame.subset import prep_bonds
 
     frame_pdb = next(out.glob("rows/mdm2/md/pose_0/rep_0/subset_topology.pdb"))
@@ -1231,8 +1231,8 @@ def test_a_badly_placed_added_atom_does_not_grow_a_bond(
     guessed = Chem.MolFromPDBFile(
         str(frame_pdb), removeHs=False, sanitize=False, proximityBonding=True
     )
-    _pruned, dropped = _drop_unrecorded_bonds(guessed, recorded)
-    assert dropped == 1, f"落ちた結合が {dropped} 本（1 本のはず）"
+    _pruned, dropped, added = _match_recorded_bonds(guessed, recorded)
+    assert (dropped, added) == (1, 0), f"落ちた {dropped} 本・足した {added} 本（1 本・0 本のはず）"
 
 
 def test_the_fallback_refuses_a_formula_that_does_not_match(
@@ -1289,10 +1289,10 @@ def test_the_fallback_refuses_a_formula_that_does_not_match(
     )
 
 
-def test_a_ring_nh_points_where_chemistry_says(
+def test_both_known_donors_of_mdm2_are_detected(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """**既知の水素結合が付加水素の向きで消えないこと**（レビュー指摘 5 巡目 [P1]）。
+    """**既知の水素結合 2 件が付加水素の向きで消えないこと**（レビュー指摘 5・6 巡目 [P1]）。
 
     この経路は最小化しないので、補った水素の向きは PDBFixer が置いたままになる。
     実測（付属の MDM2–p53）— p53 Trp23 のインドール NH → MDM2 Leu54 の主鎖 O は
@@ -1300,7 +1300,7 @@ def test_a_ring_nh_points_where_chemistry_says(
     **101.11°**。検出下限 130° を割るので接触表にもクエリにも出なかった
     （シード 1・2・3 でも出ない。種の引きの問題ではない）。
 
-    芳香環の N–H は sp2 で環平面内にあり、環内の 2 原子がなす角の外側を二等分
+    芳香平面の N–H は sp2 で環平面内にあり、環内の 2 原子がなす角の外側を二等分
     する向きを取る。そこに置くと **149.98°** になり、順位 1 で戻る。
     """
     pytest.importorskip("prolif")
@@ -1334,37 +1334,54 @@ def test_a_ring_nh_points_where_chemistry_says(
             places[(line[21], int(line[22:26]), line[12:16].strip())] = np.array(
                 [float(line[30:38]), float(line[38:46]), float(line[46:54])]
             )
-    nitrogen = places[("B", 23, "NE1")]
-    hydrogen = places[("B", 23, "HE1")]
-    oxygen = places[("A", 54, "O")]
-    first, second = nitrogen - hydrogen, oxygen - hydrogen
-    angle = float(
-        np.degrees(
-            np.arccos(
-                np.clip(
-                    first @ second / (np.linalg.norm(first) * np.linalg.norm(second)), -1.0, 1.0
+
+    def angle_of(
+        donor: tuple[str, int, str], proton: tuple[str, int, str], acceptor: tuple[str, int, str]
+    ) -> float:
+        first = places[donor] - places[proton]
+        second = places[acceptor] - places[proton]
+        return float(
+            np.degrees(
+                np.arccos(
+                    np.clip(
+                        first @ second / (np.linalg.norm(first) * np.linalg.norm(second)),
+                        -1.0,
+                        1.0,
+                    )
                 )
             )
         )
-    )
-    assert angle > 130.0, f"N-H...O が {angle:.2f}°（検出下限 130° を割っている）"
 
-    # 結果: その接触が行とクエリに出ていること。
+    # (1) インドール NH（環）。(2) 主鎖アミド NH。**どちらも下限を超えること。**
+    indole = angle_of(("B", 23, "NE1"), ("B", 23, "HE1"), ("A", 54, "O"))
+    backbone = angle_of(("B", 19, "N"), ("B", 19, "H"), ("A", 72, "OE1"))
+    assert indole > 130.0, f"Trp23 の N-H...O が {indole:.2f}°（下限 130°）"
+    assert backbone > 130.0, f"Phe19 の N-H...O が {backbone:.2f}°（下限 130°）"
+
+    # 結果: 2 件とも行に出て、クエリにドナーが 2 点入ること。
     exports = out / "rows" / "mdm2" / "exports"
     rows = read_rows(exports / "pharmacophores.csv")
-    donors = [
-        row
+    donors = {
+        row["ligand_feature_id"]
         for row in rows
-        if row["interaction_type"] == "HBDonor" and "TRP23" in row["ligand_feature_id"]
+        if row["interaction_type"] == "HBDonor"
+        and ("TRP23" in row["ligand_feature_id"] or "PHE19" in row["ligand_feature_id"])
+    }
+    assert any("TRP23" in name for name in donors), "Trp23 のドナーが出ていない"
+    assert any("PHE19" in name for name in donors), "Phe19 の主鎖ドナーが出ていない"
+    query = [
+        row["feature_type"]
+        for row in csv.DictReader(
+            (exports / "kagiana_query.csv").read_text(encoding="utf-8").splitlines()
+        )
     ]
-    assert donors, "Trp23 のドナーが接触表に出ていない"
-    query = (exports / "kagiana_query.csv").read_text(encoding="utf-8")
-    assert "Donor" in query, f"クエリにドナーが入っていない: {query.splitlines()[:5]}"
+    assert query.count("Donor") >= 2, f"クエリのドナーが 2 点に届いていない: {query}"
 
     # 直したことを来歴に残すこと（位置は測ったものではない）。
     prepared = json.loads((exports / "provenance.json").read_text(encoding="utf-8"))
-    realigned = prepared["preparation"]["pose_0"]["ring_nh_realigned"]
+    realigned = prepared["preparation"]["pose_0"]["planar_nh_realigned"]
     assert any("TRP23" in name for name in realigned), realigned
+    assert any("PHE19" in name for name in realigned), "主鎖アミドを直していない"
 
 
 def test_an_old_structure_without_aligned_hydrogens_is_rebuilt(
@@ -1386,8 +1403,8 @@ def test_an_old_structure_without_aligned_hydrogens_is_rebuilt(
 
     meta_path = next(out.glob("rows/*/md/pose_0/system/system.json"))
     stored = json.loads(meta_path.read_text(encoding="utf-8"))
-    assert stored["snapshot"]["ring_nh_aligned"] is True
-    stored["snapshot"].pop("ring_nh_aligned")
+    assert stored["snapshot"]["planar_nh_aligned"] is True
+    stored["snapshot"].pop("planar_nh_aligned")
     meta_path.write_text(json.dumps(stored), encoding="utf-8")
 
     jsonio.reset_for_tests()
@@ -1396,4 +1413,110 @@ def test_an_old_structure_without_aligned_hydrogens_is_rebuilt(
 
     assert "prep_snapshot_rebuild_old_hydrogens" in stderr, "古い構造を使い回している"
     assert "prep_snapshot_reuse" not in stderr
-    assert json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["ring_nh_aligned"] is True
+    assert (
+        json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["planar_nh_aligned"] is True
+    )
+
+
+def test_a_recorded_bond_missed_by_the_guess_is_restored(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**推定の取りこぼしも記録に合わせること**（レビュー指摘 6 巡目 [P1]）。
+
+    はじめ「調製のトポロジは正しい結合を持っているので、推定が余分に付けたぶん
+    だけが問題である」と書いたが、**推定は取りこぼしもする**。実測（付属の
+    GLP-1R–チルゼパチド）— `subset_atoms.json` に R:TYR101 の CB–HB2
+    （距離 1.246 Å）が記録されているのに距離推定ではこの 1 本が抜け、**水素が
+    孤立したまま ProLIF に渡って `FragmentedResidueError`** で解析 0 件になった。
+
+    記録が化学の出所で、距離の推定はその近似にすぎない。両方向に合わせる。
+    """
+    pytest.importorskip("prolif")
+
+    from rdkit import Chem, RDLogger
+
+    from kagigata.analysis.molecules import _match_recorded_bonds
+    from kagigata.frame.subset import prep_bonds
+
+    # **孤立した水素を作る。** 記録には結合があるのに推定が落とした状態を、
+    # 推定の側から 1 本抜いて再現する（本番ではこれが距離の都合で起きる）。
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+
+    frame_pdb = next(out.glob("rows/*/md/pose_0/rep_0/subset_topology.pdb"))
+    recorded = prep_bonds(frame_pdb.parent)
+    assert recorded, "調製の結合が記録されていない"
+
+    RDLogger.DisableLog("rdApp.*")
+    guessed = Chem.MolFromPDBFile(
+        str(frame_pdb), removeHs=False, sanitize=False, proximityBonding=True
+    )
+    editable = Chem.RWMol(guessed)
+    hydrogen = next(
+        bond
+        for bond in guessed.GetBonds()
+        if "H" in (bond.GetBeginAtom().GetSymbol(), bond.GetEndAtom().GetSymbol())
+    )
+    left, right = hydrogen.GetBeginAtomIdx(), hydrogen.GetEndAtomIdx()
+    editable.RemoveBond(left, right)
+    before = editable.GetMol()
+    assert before.GetAtomWithIdx(left).GetDegree() == 0 or (
+        before.GetAtomWithIdx(right).GetDegree() == 0
+    ), "水素が孤立していないと、この経路を検めていない"
+
+    after, dropped, added = _match_recorded_bonds(before, recorded)
+
+    assert added >= 1, f"記録にある結合を足していない（落とした {dropped} / 足した {added}）"
+    assert after.GetBondBetweenAtoms(left, right) is not None, "抜いた結合が戻っていない"
+
+
+def test_reanalyze_refuses_old_hydrogen_placement(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """**再解析も調製の仕方を検めること**（レビュー指摘 6 巡目 [P2]）。
+
+    `run` の再開は構造の記録の `planar_nh_aligned` を見て作り直すが、再解析は
+    埋没度の版しか見ていなかった。**古い記録にも版 45 がある**ので素通りし、
+    古い水素配置のまま成功していた（実測: 同じ MDM2 の出力で、通常再開は 61 行で
+    Trp23 のドナーがクエリ先頭に入るのに、`analyze --reanalyze` は 59 行のまま
+    成功し、両方が解析版 45 を名乗った）。
+
+    こちらは作り直せないので、名指しで拒否して再調製を案内する。
+    """
+    pytest.importorskip("prolif")
+
+    from kagigata import jsonio
+
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+
+    # 正常な記録では通ること（対照）。
+    jsonio.reset_for_tests()
+    assert main(["analyze", "--reanalyze", "--output", str(out)]) == ExitCode.OK
+    capsys.readouterr()
+
+    # **両方の記録から外す。** 採点が読むのは `pose.json` の側である。
+    meta_path = next(out.glob("rows/*/md/pose_0/system/system.json"))
+    stored = json.loads(meta_path.read_text(encoding="utf-8"))
+    stored["snapshot"].pop("planar_nh_aligned", None)
+    meta_path.write_text(json.dumps(stored), encoding="utf-8")
+    pose_path = meta_path.parent.parent / "pose.json"
+    spec = json.loads(pose_path.read_text(encoding="utf-8"))
+    snapshot = ((spec.get("provenance") or {}).get("system") or {}).get("snapshot")
+    assert isinstance(snapshot, dict)
+    snapshot.pop("planar_nh_aligned", None)
+    pose_path.write_text(json.dumps(spec), encoding="utf-8")
+    csv_before = next(out.glob("rows/*/exports/pharmacophores.csv")).read_bytes()
+
+    jsonio.reset_for_tests()
+    code = main(["analyze", "--reanalyze", "--output", str(out)])
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+
+    assert code != ExitCode.OK
+    assert error["code"] == "stale_hydrogens"
+    assert "--force-rerun prep_snapshot" in error["hint"]
+    assert next(out.glob("rows/*/exports/pharmacophores.csv")).read_bytes() == csv_before, (
+        "拒否なのに成果物を上書きしている"
+    )
