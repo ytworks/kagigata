@@ -1705,7 +1705,7 @@ def test_the_frame_records_are_not_read_for_a_3d_only_report(tmp_path: Path) -> 
     """**[P2] 2D 図を出さないなら Parquet を読まないこと。**
 
     レビュー指摘: `report --viewer` や PPI の `--viewer --lignetwork` でも
-    `_frame_records_of()` が Parquet 全体を観測ごとの辞書に展開していた。
+    `recorded.frame_records_of()` が Parquet 全体を観測ごとの辞書に展開していた。
     使うのは低分子の 2D 図だけである。
     """
     from kagigata.exports.csv_out import write_csv
@@ -1733,19 +1733,19 @@ def test_the_frame_records_are_not_read_for_a_3d_only_report(tmp_path: Path) -> 
     )
 
     reads: list[str] = []
-    original = postrun._frame_records_of
+    original = postrun.frame_records_of
 
     def spy(directory: Any) -> Any:
         reads.append(str(directory))
         return original(directory)
 
-    postrun._frame_records_of = spy  # type: ignore[assignment]
+    postrun.frame_records_of = spy  # type: ignore[assignment]
     try:
         # PPI（配位子の SDF が無い）で 2D も頼んでも読まない。
         postrun.report(run_dir, viewer=True, lignetwork=True)
         assert reads == [], f"使わない記録を読んでいる: {reads}"
     finally:
-        postrun._frame_records_of = original  # type: ignore[assignment]
+        postrun.frame_records_of = original  # type: ignore[assignment]
 
 
 def test_one_acceptor_keeps_one_edge_when_the_neighbour_changes(tmp_path: Path) -> None:

@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS,NOTES
+ins1,tests/data/complex_touching.pdb,B,A,インスリン A+B を MD なしで解析する。接触 275 重原子ペア・最接近 1.97 Å の本物の2鎖界面。**MD 関係の列は 1 つも書けない**（書くと拒否される）

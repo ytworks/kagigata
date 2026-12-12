@@ -20,6 +20,7 @@ from .. import jsonio
 from ..exports.edge_occupancy import untagged_records_are_usable
 from ..exports.lignetwork import remove_stale, write_lignetwork
 from ..exports.viewer_html import write_viewer_html
+from ..io.vocabulary import SNAPSHOT_MODE
 
 #: 2D 図のファイル名（結合モードごと）。
 LIGNETWORK_NAME = "lignetwork.{mode}.html"
@@ -121,6 +122,8 @@ def write_viewer_outputs(
     expected_sha256: frozenset[str] = frozenset(),
     frame_records: list[dict[str, Any]] | None = None,
     expected_frames: dict[str, dict[str, int]] | None = None,
+    #: 点群が無い成果物で球を描く宣言半径（`snapshot.coord_tolerance_a`）。
+    coord_tolerance_a: float | None = None,
 ) -> dict[str, Any]:
     """3D ビューアと 2D 図を書く。返すのは `outputs` に入れる記録。
 
@@ -167,6 +170,8 @@ def write_viewer_outputs(
                     mode_rows,
                     sdf,
                     min_occupancy=min_occupancy,
+                    # **投入構造 1 つでは閾値を当てず、太さを占有率と呼ばない。**
+                    single_frame=source_mode == SNAPSHOT_MODE,
                     # **辺ごとの占有率を記録から数えるために渡す**（レビュー指摘 [P1]）。
                     # モードが復元できない記録は渡さない（上の `allowed`）。
                     frame_records=_records_for_mode(
@@ -228,6 +233,7 @@ def write_viewer_outputs(
             analysis_version=analysis_version,
             ranking_version=ranking_version,
             expected_sha256=expected_sha256,
+            coord_tolerance_a=coord_tolerance_a,
         )
         payload["viewer"] = record
     else:

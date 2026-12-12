@@ -141,9 +141,118 @@ HONESTY: Final[tuple[Column, ...]] = (
 )
 
 CONTEXT: Final[tuple[Column, ...]] = (
-    _c("source_mode", "string", "context", f"入力のモード。{'/'.join(SOURCE_MODES)}"),
+    _c(
+        "source_mode",
+        "string",
+        "context",
+        f"入力のモード。{'/'.join(SOURCE_MODES)}。**`snapshot` は MD を流していない** — "
+        "統計の列は空で、主張できることは CSV ヘッダの但し書きに出る",
+    ),
     _c("md_ns_per_run", "float", "context", "1 run あたりの MD の長さ", "ns"),
     _c("n_poses", "int", "context", "MD を流したポーズの数"),
     _c("n_replicas", "int", "context", "1 ポーズあたりのレプリカ数"),
     _c("reference_pdb", "string", "context", "座標系の基準にした入力 PDB"),
+)
+
+# --------------------------------------------------------------------------
+# 投入構造 1 つのときだけ埋まる列
+#
+# **MD の行では空である。** どの列が何を名乗れるかの表は `io/single_frame.py`。
+# 列を末尾に足すのは、既存の 110 列の位置を動かさないため（出力 CSV の列順は
+# 公開している契約で、名前で凍結してある）。
+# --------------------------------------------------------------------------
+SNAPSHOT: Final[tuple[Column, ...]] = (
+    _c(
+        "snapshot_detected",
+        "bool",
+        "snapshot",
+        "この接触が投入構造 1 つで presence のカットオフを満たしたか。"
+        "**時間の情報ではない**（`occupancy` は空である）。候補の行の印"
+        "（`alternative_point_definition` / `candidate_not_observed`）はこの列で決まる",
+        core=True,
+        nullable=True,
+    ),
+    _c(
+        "snapshot_score",
+        "float",
+        "snapshot",
+        "**幾何的完全性のヒューリスティック**（0-1）。重要度でも親和性でも占有率でも"
+        "持続性でもない。**MD の run が出した `score` と同じ尺度で比べてはいけない** — "
+        "入力も式も版定数も違う。別の受容体のスナップショットとも比べられない"
+        "（`Q_burial` は受容体に固有）。式と重みは `snapshot_score_version` と "
+        "`provenance.json` に記録",
+        core=True,
+        nullable=True,
+    ),
+    _c(
+        "snapshot_score_profile",
+        "string",
+        "snapshot",
+        "使った重み組の識別子（`snapshot.profile`）",
+        nullable=True,
+    ),
+    _c(
+        "snapshot_rank",
+        "int",
+        "snapshot",
+        "kagiana のクエリが上位 K 点を埋める**選択順**。**重要度の順位ではない** — "
+        "種をまたいだ順位付けは支持できない（`docs/protocol.md`）。これが要るのは "
+        "`output.kagiana_top_k` が全順序を要求するためで、空だと上位 K が"
+        "「CSV の先頭 K 行」に静かに変わる",
+        nullable=True,
+    ),
+    _c(
+        "snapshot_rank_within_type",
+        "int",
+        "snapshot",
+        "同じ `interaction_type` の中での `snapshot_score` の順位。"
+        "**種をまたぐ比較よりこちらが確か**",
+        core=True,
+        nullable=True,
+    ),
+    _c(
+        "Q_geom",
+        "float",
+        "snapshot",
+        "窓の中心度。presence と strict のカットオフの**間**で測った距離・角度の位置"
+        "（0 = presence の端、1 = strict の中以上）。距離と角度の**弱い方**を採る。"
+        "新しい閾値を 1 つも発明していない — 使うのは出荷済みの 2 セットだけ",
+        nullable=True,
+    ),
+    _c(
+        "Q_strict",
+        "float",
+        "snapshot",
+        "strict のカットオフも満たした原子対の割合。**フレーム数ではなく原子対の数**で"
+        "測るので 1 構造でも階調がある（`occupancy_strict` と `geom_quality` は"
+        "フレームを単位にするので空になる）",
+        nullable=True,
+    ),
+    _c(
+        "Q_burial",
+        "float",
+        "snapshot",
+        "相手残基を覆った面積を `snapshot.burial_saturate_a2` で飽和させた値。"
+        "**絶対面積で測る** — 相対値は実測で順位を反転させた（元の露出が 6.4 Å² の"
+        "残基が 1.0 になり、7 倍の面積を覆われた残基が 0.43 になった）",
+        nullable=True,
+    ),
+    _c(
+        "contact_buried_a2",
+        "float",
+        "snapshot",
+        "相手残基の SASA のうちリガンドが覆った面積（`Q_burial` の素の値）。"
+        "受容体のみと複合体の Shrake–Rupley の差",
+        "A^2",
+        nullable=True,
+    ),
+    _c(
+        "n_pair_observations",
+        "int",
+        "snapshot",
+        "この接触を支えた原子対の観測数（`count=True` で全組み合わせが残る）。"
+        "`Q_strict` の素の分母。**スコアには入らない** — 線形に入れると、環の疎水"
+        "接触（1 フレームで最大 12 対）が常に H 結合（1 対）に勝つ",
+        nullable=True,
+    ),
 )

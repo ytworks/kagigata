@@ -71,7 +71,7 @@ def read_rows(csv_path: str | Path) -> list[dict[str, Any]]:
 
 
 def read_versions(csv_path: str | Path) -> dict[str, str]:
-    """出力 CSV のヘッダが名乗る版（`analysis_version` / `ranking_version`）。
+    """出力 CSV のヘッダが名乗る版と**モード**。
 
     無い鍵は入らない。**現在の定数で埋めない** — レビュー指摘 [P2]: 3D ビューアが
     現在の定数を書いていたので、解析版 18 の CSV から作ったページが「解析版 42」と
@@ -86,7 +86,20 @@ def read_versions(csv_path: str | Path) -> dict[str, str]:
                     break
                 for field in line.lstrip("#").split():
                     name, _, value = field.partition("=")
-                    if name in ("analysis_version", "ranking_version") and value:
+                    # **`mode` も読む。** 行が 0 件の成果物では、行から
+                    # モードを取れない（レビュー指摘 2 巡目 [P2]: 接触 0 件の
+                    # 行を `report` で書き直すと、絵が MD の約束に戻った）。
+                    # ヘッダは成果物の自己記述なので、行が無くても残っている。
+                    if (
+                        name
+                        in (
+                            "analysis_version",
+                            "ranking_version",
+                            "snapshot_score_version",
+                            "mode",
+                        )
+                        and value
+                    ):
                         found[name] = value
     except OSError:
         return {}

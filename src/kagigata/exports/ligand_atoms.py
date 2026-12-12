@@ -155,7 +155,7 @@ def protein_label(row: dict[str, Any]) -> str:
 def read_ligand(sdf: str | Path) -> Any:
     """`pose_<n>/system/ligand.sdf` を RDKit の分子として読む。
 
-    **`removeHs=False`。** 原子の並びが `stages/prep_smallmol._add_ligand` が
+    **`removeHs=False`。** 原子の並びが `prep/ligand_topology.add_ligand` が
     付けた原子名（`<元素記号><番号+1>`）と 1 対 1 なので、水素を落とすと
     その対応が全部ずれる。
     """
@@ -171,7 +171,7 @@ def read_ligand(sdf: str | Path) -> Any:
 def atom_indices_by_name(molecule: Any) -> dict[str, int]:
     """原子名 → RDKit の原子番号。**規則を 1 か所に閉じる。**
 
-    `stages/prep_smallmol._add_ligand` が `f"{atom.GetSymbol()}{index + 1}"` で
+    `prep/ligand_topology.add_ligand` が `f"{atom.GetSymbol()}{index + 1}"` で
     名前を付け、その `index` が `ligand.sdf` に書いた分子の原子番号そのもので
     ある（実測、`runs/gaff2-check`: SDF が `N C N C C C C C C H×9`、部分集合
     トポロジが `N1 C2 N3 C4 … H18`）。

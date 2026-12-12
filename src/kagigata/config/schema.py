@@ -30,10 +30,11 @@ from .blocks import (
     Resources,
 )
 from .cutoffs import PRESENCE_CUTOFFS, STRICT_CUTOFFS
+from .keeping import Output, Retention
 
 # **成果物と保持は `keeping.py`。** `blocks.py` が 600 行の上限に当たったときの
 # 継ぎ目で、区切りとしても自然（あちらは計算をどう回すか、こちらは何を残すか）。
-from .keeping import Output, Retention
+from .snapshot import Snapshot
 
 
 class Config(BaseModel):
@@ -57,6 +58,7 @@ class Config(BaseModel):
     analysis: Analysis = Field(default_factory=Analysis)
     ranking: Ranking = Field(default_factory=Ranking)
     qc: QualityControl = Field(default_factory=QualityControl)
+    snapshot: Snapshot = Field(default_factory=Snapshot)
     output: Output = Field(default_factory=Output)
     retention: Retention = Field(default_factory=Retention)
 

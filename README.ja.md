@@ -36,10 +36,22 @@ Vina でドッキングし、上位ポーズをクラスタリングして各 MD
 **タンパク質間相互作用（PPI）。** CSV の1行で複合体 PDB と、どの鎖をリガンドとして見るかを
 渡す。ポーズは1つなので MD から始まる。MD 以降はすべて共通である。
 
+**スナップショット（MD なし）。** CSV の1行で複合体 —— あるいは受容体 ＋ 配置済みの配位子 ——
+を渡し、シミュレーションは流さない。水素を足すだけで重原子は 1 原子も動かさず、その 1 構造を
+1 フレームとして同じ尾部で読む。**GPU を使わず、1 行あたり数秒。** 大事なのは主張できない
+ことで、占有率・信頼区間・寿命・再現性・ティア・`score` は**すべて空であり、空は
+「測っていない」であって 0 ではない**。重要度は別の版定数を持つ幾何スコアから出し、
+CSV のヘッダには別の但し書きが入る。
+
 | モード | 必須列 | 任意列 |
 |---|---|---|
 | `--mode small-molecule` | `ID,PDB,SMILES,X,Y,Z,DX,DY,DZ` | `CHAIN,REF_LIGAND,COFACTOR,N_POSES,MD_NS,REPLICAS,NOTES` |
 | `--mode ppi` | `ID,PDB,LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,MD_NS,REPLICAS,NOTES` |
+| `--mode snapshot` | `ID,PDB` ＋ `LIGAND_SDF` **か** `LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,NOTES` |
+
+`--mode snapshot` は MD を流さないので MD 関係の列を 1 つも取らない —— `MD_NS` / `REPLICAS` /
+`N_POSES` / `CHAIN` / `SMILES` は**無視せず拒否する**。`LIGAND_SDF`（入力 PDB の外にある配置済みの
+配位子）と `LIGAND_CHAINS`（中にある鎖）の**ちょうど一方**が要る。
 
 `X,Y,Z` はドッキングボックスの中心、`DX,DY,DZ` は辺の長さで、単位は Å。`--mode` は常に必須で、
 **ヘッダから推測しない**。`kagigata validate` は CSV の問題を1回の走査で全部報告し、計算も

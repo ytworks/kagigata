@@ -31,6 +31,7 @@ from typing import Any
 
 import numpy as np
 
+from ..frame.subset import prep_bonds
 from .charges import fix_formal_charges
 
 
@@ -47,6 +48,15 @@ class ChainTemplate:
     #: この部分分子の原子 i が、元のトポロジの何番か。
     parent_indices: np.ndarray
     n_residues: int = 0
+    #: **鎖をまたぐ共有結合を切られた原子**（元のトポロジの番号）。
+    #:
+    #: 切られた側は結合相手を 1 つ失った形で残るので、**配位数に依存する化学
+    #: フィーチャが偽に成立する**。実測（インスリン A+B の鎖間ジスルフィド）—
+    #: 分割前の分子で硫黄に当たるフィーチャは **0 件**なのに、鎖ごとに切ると
+    #: 切られた 4 本の硫黄に `ZnBinder1`（`[S;D1]-[#6]`）が当たる（degree 1 ＋
+    #: 不対電子 1 個）。鎖内のジスルフィド（degree 2）は正しく 1 件も当たらない。
+    #: つまり**鎖をまたぐかどうかだけでフィーチャが生えていた。**
+    severed_atoms: frozenset[int] = frozenset()
 
     def with_coordinates(self, coordinates: np.ndarray) -> Any:
         """元のトポロジの全原子座標から、この鎖の配座を差し替えた分子を返す。"""
@@ -134,6 +144,12 @@ class TopologyTemplates:
             molecule=combined,
             parent_indices=np.array(indices, dtype=int),
             n_residues=sum(self.by_chain[chain].n_residues for chain in chains),
+            # **まとめても結合は戻らない**（`CombineMols` は結合を足さない）ので、
+            # 切られた原子は切られたままである。番号は元のトポロジのものなので
+            # 付け替えも要らない。
+            severed_atoms=frozenset().union(
+                *(self.by_chain[chain].severed_atoms for chain in chains)
+            ),
         )
 
 
@@ -149,14 +165,46 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
     # 混ざると機械可読性が壊れるので黙らせる。
     RDLogger.DisableLog("rdApp.*")
 
+    # **調製時の結合を隣から読む**（`subset_atoms.json` の `prep_bonds`）。
+    #
+    # `proximityBonding=True` は距離から結合を推定するので、調製が補った原子の
+    # 位置が悪いと**在りもしない結合が生える**（レビュー指摘 4 巡目 [P1]。実測:
+    # MDM2–p53 で PDBFixer が足した A:VAL109 の OXT が CA から 1.827 Å に置かれ、
+    # CA–OXT が結合と推定されて **CA の価が 5**（N・HA・C・CB・OXT）になり、
+    # 価の検査で解析が止まった。MD 経路では最小化で OXT が動くので起きない —
+    # **最小化しないスナップショットだけが踏む**）。
+    #
+    # 逆に**取りこぼしもする**（実測: GLP-1R の R:TYR101 の CB–HB2 が抜けて
+    # 水素が孤立し、ProLIF が `FragmentedResidueError` で止まった）。
+    #
+    # CONECT は書けない（残基テンプレートと衝突する。この関数の docstring）。
+    # 代わりに調製のトポロジが持つ結合を隣に置いてあるので、**推定をそれに
+    # 合わせる**（余った分を落とし、足りない分を足す）。記録が無い古い run では
+    # 推定をそのまま使う（従来の挙動）。
+    recorded_bonds = prep_bonds(Path(topology_pdb).parent)
+
+    # **先に sanitize しない。** 価の検査は読み込みの中で走るので、余った結合を
+    # 落とす前に落ちる。読んでから落として、それから sanitize する。
     whole = Chem.MolFromPDBFile(
-        str(topology_pdb), removeHs=False, sanitize=True, proximityBonding=True
+        str(topology_pdb), removeHs=False, sanitize=False, proximityBonding=True
     )
     if whole is None:
         raise ValueError(
             f"{topology_pdb} を RDKit で読めない。CONECT 行があると"
             "テンプレートと衝突するので、トポロジには書かないこと"
         )
+    whole, dropped, added = _match_recorded_bonds(whole, recorded_bonds)
+    repaired = _repair_overfull_nitrogen(whole)
+    try:
+        Chem.SanitizeMol(whole)
+    except Exception as error:  # pragma: no cover - 読めない構造は頭部が先に落ちる
+        raise ValueError(
+            f"{topology_pdb} を RDKit で読めない（{error}）。"
+            "距離から推定した結合が調製の結合と合わない可能性がある"
+            f"（調製の記録{'あり' if recorded_bonds is not None else 'なし'}、"
+            f"落とした結合 {dropped} 本・足した結合 {added} 本、"
+            f"直した窒素 {len(repaired)} 個）"
+        ) from error
 
     by_chain_atoms: dict[str, list[int]] = {}
     resnames: dict[str, set[str]] = {}
@@ -167,6 +215,10 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
         if info is not None:
             resnames.setdefault(chain, set()).add(str(info.GetResidueName()).strip().upper())
 
+    # **鎖をまたぐ共有結合は、切り分ける前に数えておかなければ分からない。**
+    # 下の `_submol` が鎖ごとに切るので、そこでは失われている（下記）。
+    cross_chain = _cross_chain_partners(whole)
+
     templates: dict[str, ChainTemplate] = {}
     charges: dict[str, dict[str, int]] = {}
     for chain, atom_indices in by_chain_atoms.items():
@@ -175,12 +227,25 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
         # RDKit が暗黙の水素を足して中性の酸にしてしまう。そのままでは
         # ProLIF の `Anionic` / `Cationic` が成立せず、**塩橋が検出されない**
         # （`analysis/charges.py` に実測の経緯）。
-        charges[chain] = fix_formal_charges(molecule)
+        #
+        # 鎖をまたぐ結合で切られた原子は、その規則から外す。切り分けで
+        # 結合相手を失っただけなのに「プロトンが無い酸」として読まれる
+        # （実測: インスリンの鎖間ジスルフィド 4 本の SG が全部 −1 になった）。
+        severed = {
+            position: cross_chain[parent]
+            for position, parent in enumerate(atom_indices)
+            if parent in cross_chain
+        }
+        charges[chain] = fix_formal_charges(molecule, severed=severed)
         templates[chain] = ChainTemplate(
             chain=chain,
             molecule=molecule,
             parent_indices=np.array(atom_indices, dtype=int),
             n_residues=_count_residues(molecule),
+            # 元のトポロジの番号で持つ（`group` でまとめても付け替えが要らない）。
+            severed_atoms=frozenset(
+                int(parent) for position, parent in enumerate(atom_indices) if position in severed
+            ),
         )
 
     return TopologyTemplates(
@@ -194,6 +259,117 @@ def load_templates(topology_pdb: str | Path) -> TopologyTemplates:
         charges=charges,
         resnames_by_chain={chain: frozenset(found) for chain, found in sorted(resnames.items())},
     )
+
+
+def _match_recorded_bonds(
+    whole: Any, recorded: frozenset[tuple[int, int]] | None
+) -> tuple[Any, int, int]:
+    """推定した結合を調製の記録に**合わせる**。返すのは (分子, 落とした本数, 足した本数)。
+
+    記録が `None`（古い run）なら何もしない。
+
+    **落とすだけでは足りなかった**（レビュー指摘 6 巡目 [P1]）。はじめは
+    「調製のトポロジは正しい結合を持っているので、推定が余分に付けたぶんだけが
+    問題である」と書いたが、**推定は取りこぼしもする**。実測（GLP-1R–
+    チルゼパチド）— `subset_atoms.json` に R:TYR101 の CB–HB2（部分集合番号
+    1560–1561、距離 1.246 Å）が記録されているのに距離推定ではこの 1 本が抜け、
+    **水素が孤立したまま ProLIF に渡って `FragmentedResidueError`** で解析 0 件に
+    なった。その 1 本を戻すだけで 78 行・検索 4 点まで完走する。
+
+    だから両方向に合わせる。**記録が化学の出所**であって、距離の推定はその
+    近似にすぎない。足す結合は単結合にする — 調製のトポロジは結合次数を持たない
+    ので、次数は読み手のテンプレートが入れたものだけを信じる（足りない 1 本は
+    水素や切り詰めの端で、ほぼ単結合である）。
+    """
+    if recorded is None:
+        return whole, 0, 0
+    guessed: set[tuple[int, int]] = set()
+    for bond in whole.GetBonds():
+        left, right = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+        guessed.add((left, right) if left < right else (right, left))
+    extra = sorted(guessed - recorded)
+    # **記録にあって推定に無いものを足す。** 番号は部分集合の中のものなので、
+    # 原子数が合わないときは何もしない（記録が別の構造のもの）。
+    missing = (
+        sorted(recorded - guessed)
+        if max((right for _left, right in recorded), default=-1) < whole.GetNumAtoms()
+        else []
+    )
+    if not extra and not missing:
+        return whole, 0, 0
+
+    from rdkit import Chem
+
+    editable = Chem.RWMol(whole)
+    for left, right in extra:
+        editable.RemoveBond(left, right)
+    for left, right in missing:
+        editable.AddBond(left, right, Chem.BondType.SINGLE)
+    return editable.GetMol(), len(extra), len(missing)
+
+
+def _repair_overfull_nitrogen(whole: Any) -> list[str]:
+    """価が 4 なのに電荷 0 の窒素に **+1** を付ける。返すのは直した原子の名前。
+
+    PDB の読み手は残基テンプレートから結合次数と電荷を付けるが、**余分な結合が
+    付いていると電荷の付与を外す**ことがある。その結合を落としたあと、次数だけが
+    残って電荷が 0 のままになる（レビュー指摘 5 巡目 [P1]。実測: GLP-1R–
+    チルゼパチドで R:ARG64・ARG102 の NH2 が CZ への二重結合と水素 2 本を持つのに
+    電荷 0 で、`Explicit valence for atom N, 4, is greater than permitted` で
+    解析が止まった）。
+
+    **窒素だけに限る。** 価 4 の中性窒素は存在しないので、+1 が唯一の整合する
+    答えである（グアニジニウム・アミジニウム・アンモニウム）。他の元素では
+    「次数が違う」のか「電荷が違う」のか決められないので触らない
+    （`analysis/charges` の「推測せず拒む」と同じ方針）。
+    """
+    fixed: list[str] = []
+    for atom in whole.GetAtoms():
+        if atom.GetSymbol() != "N" or atom.GetFormalCharge() != 0:
+            continue
+        order = sum(int(bond.GetBondTypeAsDouble()) for bond in atom.GetBonds())
+        if order != 4:
+            continue
+        atom.SetFormalCharge(1)
+        # **暗黙の水素を禁じる。** 許すと RDKit が 5 本目を足して価が合わなくなる。
+        atom.SetNoImplicit(True)
+        atom.SetNumExplicitHs(0)
+        fixed.append(_atom_label(atom))
+    return fixed
+
+
+def _chain_of(atom: Any) -> str:
+    info = atom.GetPDBResidueInfo()
+    return (info.GetChainId() if info else "") or "A"
+
+
+def _atom_label(atom: Any) -> str:
+    """`CYS7.B:SG` のような人が読める名前。"""
+    info = atom.GetPDBResidueInfo()
+    if info is None:
+        return f"atom{atom.GetIdx()}"
+    return (
+        f"{info.GetResidueName().strip()}{info.GetResidueNumber()}"
+        f".{_chain_of(atom)}:{info.GetName().strip()}"
+    )
+
+
+def _cross_chain_partners(whole: Any) -> dict[int, str]:
+    """別の鎖と共有結合している原子 → 相手の名前。
+
+    **鎖ごとに切り分けると、この結合は失われる。** 残った側の原子は結合相手を
+    1 つ失った形になるので、電荷の規則がそれを「プロトンが無い酸」と読む。
+    インスリンのように鎖間ジスルフィドを持つ系では実際に誤り、この一覧が
+    それを止める唯一の情報である（切ったあとの分子からは分からない）。
+    """
+    partners: dict[int, str] = {}
+    for bond in whole.GetBonds():
+        begin, end = bond.GetBeginAtom(), bond.GetEndAtom()
+        if _chain_of(begin) == _chain_of(end):
+            continue
+        partners[begin.GetIdx()] = _atom_label(end)
+        partners[end.GetIdx()] = _atom_label(begin)
+    return partners
 
 
 def _submol(whole: Any, atom_indices: list[int]) -> Any:

@@ -15,9 +15,14 @@ import pytest
 
 from kagigata.config.schema import Config
 from kagigata.errors import ExitCode, RunDirConflict
-from kagigata.inputs.rows import Box, PpiRow, SmallMoleculeRow
+from kagigata.inputs.rows import Box, PpiRow, SmallMoleculeRow, SnapshotRow
 from kagigata.runner import Manifest, RunDir, StageState, build_plan, stages_for
-from kagigata.runner.dag import STAGES, TAIL_STAGE_NAMES, downstream_of
+from kagigata.runner.dag import (
+    ANALYSIS_TAIL_STAGE_NAMES,
+    STAGES,
+    TAIL_STAGE_NAMES,
+    downstream_of,
+)
 from kagigata.runner.manifest import settings_differences, settings_for
 from kagigata.seeds import MAX_SEED, seed_for
 
@@ -43,6 +48,18 @@ def ppi(row_id: str = "P1") -> PpiRow:
     )
 
 
+def snapshot(row_id: str = "S1", **kwargs: object) -> SnapshotRow:
+    """スナップショットの行。既定は PPI の形（鎖を指定）。"""
+    fields: dict[str, object] = {"ligand_chains": ("B",), "receptor_chains": ("A",)}
+    fields.update(kwargs)
+    return SnapshotRow(
+        row_number=2,
+        row_id=row_id,
+        pdb_path=Path("x.pdb"),
+        **fields,  # type: ignore[arg-type]
+    )
+
+
 # --------------------------------------------------------------------------
 # DAG
 # --------------------------------------------------------------------------
@@ -64,6 +81,36 @@ def test_ppi_skips_docking() -> None:
 def test_only_md_uses_the_gpu() -> None:
     """GPU を使うステージだけがスケジューラのキューに乗る。"""
     assert [name for name, stage in STAGES.items() if stage.uses_gpu] == ["md"]
+
+
+def test_snapshot_shares_the_analysis_tail_but_not_md() -> None:
+    """**スナップショットは解析の段を共有し、MD の段を通らない。**
+
+    `build_systems` と `md` を返すと、`status` が永遠に来ないステージを「未了」として
+    見せ続ける（MD ジョブが 1 つも作られないので、待っても埋まらない）。
+    """
+    names = [stage.name for stage in stages_for("snapshot")]
+
+    assert names[-len(ANALYSIS_TAIL_STAGE_NAMES) :] == list(ANALYSIS_TAIL_STAGE_NAMES)
+    assert "md" not in names
+    assert "build_systems" not in names
+    assert "dock" not in names
+    assert names[0] == "prep_snapshot"
+    # GPU を使うステージは増えていない。
+    assert [name for name, stage in STAGES.items() if stage.uses_gpu] == ["md"]
+
+
+def test_the_md_modes_still_get_the_full_tail() -> None:
+    """**解析の段を切り出しても MD 側の尾部は変わらない。**
+
+    `_TAIL` を 2 つに割ったので、割り方を間違えると MD の 2 モードから
+    `build_systems` か `md` が静かに消える。
+    """
+    for mode in ("small-molecule", "ppi"):
+        names = [stage.name for stage in stages_for(mode)]  # type: ignore[arg-type]
+        assert names[-len(TAIL_STAGE_NAMES) :] == list(TAIL_STAGE_NAMES)
+        assert "build_systems" in names
+        assert "md" in names
 
 
 def test_resources_never_invalidate_a_stage() -> None:
@@ -331,6 +378,40 @@ def test_job_count_is_rows_times_poses_times_replicas() -> None:
         [smallmol(f"L{i}") for i in range(rows)], config, "small-molecule", ["GPU-a", "GPU-b"]
     )
     assert len(plan.jobs) == rows * poses * replicas
+
+
+def test_a_snapshot_plan_has_no_md_jobs_and_no_gpus() -> None:
+    """**MD を流さないので、ジョブも時間も GPU も 0。**
+
+    `--dry-run` の数字は利用者が払う費用の宣言なので、MD を走らせないモードが
+    「100 ns × 4 ポーズ」を名乗ってはいけない。
+    """
+    plan = build_plan([snapshot("S1"), snapshot("S2")], Config(), "snapshot", [])
+
+    assert plan.jobs == []
+    assert plan.hours == 0.0
+    assert plan.waves == 0
+    assert plan.slots == 0
+    assert plan.gpu_uuids == []
+    assert plan.backend == ""
+    assert plan.n_rows == 2
+    assert plan.advice, "MD を走らせないことを言わずに 0 を並べるだけでは読めない"
+
+
+def test_a_snapshot_plan_still_estimates_disk() -> None:
+    """**ディスクだけは実数で見積る。**
+
+    この数字は `check_disk` の拒否ゲートに効くので、**小さく出すほうが危ない**。
+    軌道が無いからといって 0.0 にすると、受け付けたバッチが書いている最中に
+    ディスクを使い切る。行が増えれば増える。
+    """
+    one = build_plan([snapshot("S1")], Config(), "snapshot", []).disk_gb
+    three = build_plan(
+        [snapshot("S1"), snapshot("S2"), snapshot("S3")], Config(), "snapshot", []
+    ).disk_gb
+
+    assert one > 0.0
+    assert three > one
 
 
 def test_ppi_has_one_pose() -> None:

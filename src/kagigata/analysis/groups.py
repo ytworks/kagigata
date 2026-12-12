@@ -242,7 +242,9 @@ class RankedInteraction:
     metrics: dict[str, Any]
     cluster: ClusterResult
     tier: str = "marginal"
-    score: float = 0.0
+    #: 複合スコア。**`None` は「出せなかった」**（持続性の分母が無い入力）。
+    #: 0.0 で埋めない — 0 点は「最下位と同点」という測っていない主張になる。
+    score: float | None = 0.0
     rank: int = 0
     rank_within_type: int = 0
     rank_occupancy_only: int = 0

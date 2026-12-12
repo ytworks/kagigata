@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import ErrorCode, KagigataError
-from ..inputs.rows import PpiRow, SmallMoleculeRow
+from ..inputs.rows import PpiRow, SmallMoleculeRow, SnapshotRow
 
-Row = SmallMoleculeRow | PpiRow
+Row = SmallMoleculeRow | PpiRow | SnapshotRow
 
 
 class PipelineError(KagigataError):

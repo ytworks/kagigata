@@ -293,3 +293,161 @@ def test_summary_reports_the_net_charge() -> None:
     assert summary["net_formal_charge"] == -1
     assert summary["n_negative_atoms"] == 1
     assert summary["note"]
+
+
+# --------------------------------------------------------------------------
+# 鎖をまたぐ共有結合（レビュー指摘 [P1]）
+# --------------------------------------------------------------------------
+def test_an_inter_chain_disulfide_is_not_read_as_a_thiolate() -> None:
+    """**鎖で切り分けた結合を、電荷として読まないこと。**
+
+    解析は鎖ごとに分子を切り出す。鎖をまたぐ共有結合はそこで失われるので、
+    残った側の SG は結合相手を 1 つ失った形になり、上の規則が「プロトンが
+    無い酸」として −1 を付けていた。−1 の SG は `Anionic` を名乗るので、
+    **在りもしない塩橋が出る。**
+
+    実測（`tests/data/complex_touching.pdb` = インスリン A+B）— 鎖間ジスルフィド
+    2 本の **SG 4 本すべてが −1**。鎖内の A:CYS6–A:CYS11 は結合が切られないので
+    正しく無電荷だった。つまり**鎖をまたぐかどうかだけで結果が変わっていた。**
+    """
+    from pathlib import Path
+
+    from kagigata.analysis.molecules import load_templates
+
+    templates = load_templates(
+        Path(__file__).resolve().parents[1] / "data" / "complex_touching.pdb"
+    )
+
+    severed = {
+        entry["atom"]: entry["partner"]
+        for record in templates.charges.values()
+        for entry in record["severed_bonds"]
+    }
+    assert severed == {
+        "CYS7.A:SG": "CYS7.B:SG",
+        "CYS20.A:SG": "CYS19.B:SG",
+        "CYS7.B:SG": "CYS7.A:SG",
+        "CYS19.B:SG": "CYS20.A:SG",
+    }
+
+    charged = [
+        atom for record in templates.charges.values() for atom in record["atoms"] if ":SG" in atom
+    ]
+    assert charged == [], f"ジスルフィドの硫黄に電荷が付いた: {charged}"
+
+    # **水素も足さない。** 足せば在りもしない供与体ができる。
+    for chain, template in templates.by_chain.items():
+        for atom in template.molecule.GetAtoms():
+            info = atom.GetPDBResidueInfo()
+            if info is None or info.GetName().strip() != "SG":
+                continue
+            label = f"{info.GetResidueName().strip()}{info.GetResidueNumber()}.{chain}:SG"
+            if label not in severed:
+                continue
+            assert atom.GetFormalCharge() == 0, label
+            assert atom.GetTotalNumHs(includeNeighbors=True) == 0, label
+
+
+def test_an_intra_chain_disulfide_needs_no_special_case() -> None:
+    """鎖内のジスルフィドは結合が残るので、前からも今も無電荷（対照）。
+
+    これが落ちるなら、上の仕掛けが「ジスルフィドだから」で動いていることになる。
+    正しい理由は「鎖をまたぐ結合が切られたから」である。
+    """
+    from pathlib import Path
+
+    from kagigata.analysis.molecules import load_templates
+
+    templates = load_templates(
+        Path(__file__).resolve().parents[1] / "data" / "complex_touching.pdb"
+    )
+
+    labels = {
+        entry["atom"] for record in templates.charges.values() for entry in record["severed_bonds"]
+    }
+    # A:CYS6 — A:CYS11 は同じ鎖の中なので、切られた結合には出てこない。
+    assert "CYS6.A:SG" not in labels
+    assert "CYS11.A:SG" not in labels
+
+
+def test_a_severed_atom_grows_no_chemical_feature() -> None:
+    """**切られた原子に化学フィーチャを生やさない**（レビュー指摘 2 巡目 [P2]）。
+
+    電荷は直したが、**切られた原子の配位数はそのまま残っていた**。配位数に
+    依存する fdef の定義はそれで偽に成立する。
+
+    実測（`complex_touching.pdb` = インスリン A+B）— 分割前の分子で硫黄に当たる
+    フィーチャは **0 件**なのに、鎖ごとに切ると切られた 4 本の硫黄に
+    `ZnBinder1`（`[S;D1]-[#6]`）が当たる（degree 1 ＋ 不対電子 1 個）。鎖内の
+    ジスルフィド（degree 2）は正しく 1 件も当たらない。つまり**鎖をまたぐか
+    どうかだけでフィーチャが生えていた。**
+
+    「分割前に 0 件」が、落として失うものが無いことの根拠である。
+    """
+    import os
+    from pathlib import Path
+
+    from rdkit import Chem, RDConfig, RDLogger
+    from rdkit.Chem import ChemicalFeatures
+
+    from kagigata.analysis.candidates import fdef_definitions
+    from kagigata.analysis.molecules import load_templates
+
+    RDLogger.DisableLog("rdApp.*")
+    pdb = Path(__file__).resolve().parents[1] / "data" / "complex_touching.pdb"
+
+    # 分割前の分子では硫黄にフィーチャが 1 件も当たらない（この検査の根拠）。
+    factory = ChemicalFeatures.BuildFeatureFactory(
+        os.path.join(RDConfig.RDDataDir, "BaseFeatures.fdef")
+    )
+    whole = Chem.MolFromPDBFile(str(pdb), removeHs=False, sanitize=True, proximityBonding=True)
+    on_sulfur = [
+        feature
+        for feature in factory.GetFeaturesForMol(whole)
+        if any(whole.GetAtomWithIdx(index).GetSymbol() == "S" for index in feature.GetAtomIds())
+    ]
+    assert on_sulfur == [], "分割前に硫黄のフィーチャがあるなら、落とす根拠が崩れる"
+
+    templates = load_templates(pdb)
+    for chain, template in sorted(templates.by_chain.items()):
+        assert template.severed_atoms, f"鎖 {chain} に切られた原子が無い（前提が崩れた）"
+        definitions = fdef_definitions(template)
+        leaked = {
+            atoms: name
+            for (_family, atoms), name in definitions.items()
+            if template.severed_atoms.intersection(atoms)
+        }
+        assert leaked == {}, f"鎖 {chain} で切られた原子にフィーチャが生えている: {leaked}"
+
+
+def test_the_provenance_inventory_hides_the_severed_feature() -> None:
+    """**来歴の特徴一覧にも出さない**（レビュー指摘 3 巡目 [P2]）。
+
+    候補の表からは消えたのに、来歴には残っていた — `ligand_features.sites[]` の
+    `fdef_available` に `ZnBinder1`（SG,CB）、
+    `families_available_not_used_for_points` に `ZnBinder` が出る。実測で
+    インスリン A+B の CYS7.B と CYS19.B の 2 部位に出ていた。
+
+    `used_for_points: false` は「採点に使っていない」としか言わないので、
+    **利用可能な特徴の一覧を読んだ人には 2 部位とも金属結合候補に見える。**
+    分割前の分子では硫黄にフィーチャが 1 件も当たらないので、これは分割の
+    産物であって化学ではない。
+    """
+    from pathlib import Path
+
+    from kagigata.analysis.feature_record import _fdef_inventory
+    from kagigata.analysis.molecules import load_templates
+
+    pdb = Path(__file__).resolve().parents[1] / "data" / "complex_touching.pdb"
+    templates = load_templates(pdb)
+
+    for chain, template in sorted(templates.by_chain.items()):
+        assert template.severed_atoms, f"鎖 {chain} に切られた原子が無い（前提が崩れた）"
+        inventory = _fdef_inventory(template)
+        leaked = {
+            atom: entries
+            for atom, entries in inventory.items()
+            for _family, _type, atoms in entries
+            if template.severed_atoms.intersection(atoms)
+        }
+        assert leaked == {}, f"鎖 {chain} の特徴一覧に切られた原子が出ている: {leaked}"

@@ -115,6 +115,7 @@ def write_query(
     input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
     icode_trusted: bool = True,
     report: dict[str, Any] | None = None,
+    coord_tolerance_a: float | None = None,
 ) -> tuple[Path, int]:
     """クエリ CSV と**対応表**を書く。返すのは (パス, 書いた点の数)。
 
@@ -132,6 +133,7 @@ def write_query(
         input_atoms=input_atoms,
         icode_trusted=icode_trusted,
         report=report,
+        coord_tolerance_a=coord_tolerance_a,
     )
     with atomic_write(target, newline="") as handle:
         writer = csv.writer(handle)
@@ -419,6 +421,9 @@ def write_queries_per_mode(
     analysis_version: str = "",
     frames_by_mode: dict[str, dict[str, int]] | None = None,
     frames_by_run: dict[str, int] | None = None,
+    #: 点群が無い成果物で共起の照合に使う許容幅（`snapshot.coord_tolerance_a`）。
+    #: `r68` が空の行にだけ効く。
+    coord_tolerance_a: float | None = None,
 ) -> list[dict[str, Any]]:
     """**結合モードごとに** kagiana のクエリを出す。
 
@@ -502,6 +507,10 @@ def write_queries_per_mode(
             # **帰属を直す前の版の挿入コードは信用しない**（レビュー指摘 [P1]）。
             icode_trusted=recent,
             report=selection,
+            # **割り当ての段にも宣言半径を渡す**（レビュー指摘 2 巡目 [P2]）。
+            # 下の `_cooccurrence_report` だけに渡していたので、絵には届くのに
+            # **検索クエリの共起判定が 1.5 Å のまま**だった。
+            coord_tolerance_a=coord_tolerance_a,
         )
         # **選んだ点を照合できたかで判定する**（レビュー指摘）。
         verified, missing, conflicts = _verification_of(cooccurrence, selection)
@@ -563,6 +572,7 @@ def write_queries_per_mode(
                         cooccurrence,
                         chosen_points,
                         frames_per_point=frames_per_point,
+                        coord_tolerance_a=coord_tolerance_a,
                     ),
                     missing,
                     [str(run) for run in (support.get("missing_runs") or ())],

@@ -88,11 +88,34 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
         # 上がるのは嘘である（レビュー指摘 [P2]: 版 30 の CSV に掛けると
         # ヘッダが 31 になり、再解析したように見えた）。
         version = read_analysis_version(row_output.csv_path)
-        scored: list[tuple[dict[str, Any], dict[str, Any], float, str]] = []
+        scored: list[tuple[dict[str, Any], dict[str, Any], float | None, str]] = []
         for row in rows:
             metrics = _metrics_from_row(row)
             score, components = score_of(metrics, config)
             scored.append((row, components, score, tier_of(metrics, config)))
+
+        # **複合値を出せない成果物は書き換えない。**
+        #
+        # `score_of` が `None` を返すのは持続性の分母（`md_ns_per_run`）が
+        # 無いときである。そのまま進むと `round(None, 6)` で落ちるか、
+        # 0 点として並べ替えて**測っていない順位**を書き戻すことになる。
+        # 触らずに理由を言う（`candidate_parent_unknown` と同じ扱い）。
+        if any(entry[2] is None for entry in scored):
+            skipped.append(
+                {
+                    "row_id": row_output.row_id,
+                    "reason": "score_not_computable",
+                    "n_rows": sum(1 for entry in scored if entry[2] is None),
+                    "analysis_version": version,
+                    "hint": (
+                        "この成果物は軌道長（`md_ns_per_run` 列）を持たないので、"
+                        "複合スコアの持続性成分が計算できない。MD を流していない"
+                        "成果物（`source_mode=snapshot`）では複合スコアそのものが"
+                        "定義されないため、`kagigata rank` の対象ではない"
+                    ),
+                }
+            )
+            continue
 
         # **結合モードごとに採番する。**
         #

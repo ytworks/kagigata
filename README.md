@@ -36,10 +36,22 @@ binding hypothesis, runs MD on each, and ranks the interactions it sees.
 **Protein–protein.** A CSV row gives a complex PDB and which chains to treat as the ligand. There
 is one pose, so the pipeline starts at MD. Everything from MD onward is shared.
 
+**Snapshot (no MD).** A CSV row gives a complex — or a receptor plus an already-posed ligand — and
+no simulation is run. kagigata adds hydrogens, moves no heavy atom, and reads that single structure
+as one frame through the same tail. **No GPU, seconds per row.** What it cannot claim is the point:
+occupancy, confidence intervals, lifetimes, reproducibility, tiers and `score` are all **blank, and
+blank means "not measured", not zero**. Importance comes from a separate geometric score with its
+own version constant, and the CSV header carries a different claims paragraph.
+
 | Mode | Required columns | Optional columns |
 |---|---|---|
 | `--mode small-molecule` | `ID,PDB,SMILES,X,Y,Z,DX,DY,DZ` | `CHAIN,REF_LIGAND,COFACTOR,N_POSES,MD_NS,REPLICAS,NOTES` |
 | `--mode ppi` | `ID,PDB,LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,MD_NS,REPLICAS,NOTES` |
+| `--mode snapshot` | `ID,PDB` ＋ `LIGAND_SDF` **or** `LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,NOTES` |
+
+`--mode snapshot` runs no MD, so it takes none of the MD columns — writing `MD_NS`, `REPLICAS`,
+`N_POSES`, `CHAIN` or `SMILES` is refused rather than ignored, and exactly one of `LIGAND_SDF`
+(a posed ligand outside the input PDB) or `LIGAND_CHAINS` (a chain inside it) is required.
 
 `X,Y,Z` is the centre of the docking box and `DX,DY,DZ` its edge lengths, in Å. `--mode` is always
 required — it is never guessed from the header. `kagigata validate` reports every problem in a CSV

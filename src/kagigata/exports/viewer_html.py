@@ -43,9 +43,10 @@ from pathlib import Path
 from typing import Any
 
 from ..files import atomic_write, sha256_of
-from ..io.schema import CLAIMS, COORD_FRAME
-from ..io.vocabulary import TIERS
+from ..io.schema import CLAIMS, COORD_FRAME, SNAPSHOT_CLAIMS
+from ..io.vocabulary import SNAPSHOT_MODE, TIERS
 from .colours import COLOURS, FALLBACK, opacity_of
+from .cooccurrence import DEFAULT_COORD_TOLERANCE_A
 from .ligand_atoms import normalise_pdb_chain, residue_label, text_of
 from .viewer_page import render_page
 
@@ -78,6 +79,17 @@ VERDICT_NOTES = {
         "frame_verdict が記録されていない。参照座標系の品質を確かめられないので、"
         "**座標をそのまま設計の制約に使う前に `local_frame_rmsd` 列を見ること。**"
     ),
+    # **投入構造 1 つ。** `UNKNOWN` を出してはいけない — あの注記は
+    # 「`local_frame_rmsd` 列を見ること」と言うが、その列も空なので**循環する**
+    # （実測でそうなった）。ここでは言葉でより強い真を言う。
+    "SINGLE_FRAME": (
+        "**投入した 1 つの構造をそのまま解析している（MD なし）。** 座標は入力 PDB の"
+        "座標そのもので、重ね合わせをしていないので frame_verdict と "
+        "local_frame_rmsd は空である — 0 でも GREEN でもない。球の半径も測定では"
+        "ない（点群が無いので r68 は空。検索クエリが使う宣言値で描いてある）。"
+        "占有率・寿命・再現性・信頼区間・ティアの列は空で、**ポーズが動かなかった"
+        "ことの証拠ではない**。"
+    ),
 }
 
 #: 点 1 つに持たせる列。**使う列だけを埋め込む**（全 107 列を入れるとページが
@@ -93,6 +105,9 @@ _POINT_COLUMNS = (
     "point_definition",
     "mean_distance_a",
     "mean_lifetime_ns",
+    "snapshot_score",
+    "Q_strict",
+    "contact_buried_a2",
     "ligand_atom_names",
     "binding_mode_id",
     "candidate_of",
@@ -156,13 +171,25 @@ def _direction_of(row: dict[str, Any]) -> list[float] | None:
     return [float(value) for value in components]  # type: ignore[arg-type]
 
 
+def _localized_of(row: dict[str, Any]) -> bool | None:
+    """`localized` の三値。空は `None`（検めていない）。"""
+    text = text_of(row.get("localized")).strip().lower()
+    if text in ("true", "false"):
+        return text == "true"
+    return None
+
+
 def _point_of(index: int, row: dict[str, Any], label: str) -> dict[str, Any] | None:
     """1 行を点にする。座標が無い行は `None`（描けない）。"""
     centre = [_float_or_none(row.get(axis)) for axis in ("x", "y", "z")]
     if any(value is None for value in centre):
         return None
     occupancy = _float_or_none(row.get("occupancy"))
+    # **順位は `rank` か `snapshot_rank`。** 投入構造 1 つでは前者が空で、
+    # 0 のまま並べると表の既定の並びが崩れる。
     rank = _float_or_none(row.get("rank"))
+    if rank is None:
+        rank = _float_or_none(row.get("snapshot_rank"))
     return {
         "id": index,
         "x": centre[0],
@@ -179,8 +206,15 @@ def _point_of(index: int, row: dict[str, Any], label: str) -> dict[str, Any] | N
         "occupancy": occupancy,
         "distance": _float_or_none(row.get("mean_distance_a")),
         "lifetime": _float_or_none(row.get("mean_lifetime_ns")),
+        # **投入構造 1 つで測った列。** MD の行では空になる（表には出ない）。
+        "score": _float_or_none(row.get("snapshot_score")),
+        "strict": _float_or_none(row.get("Q_strict")),
+        "buried": _float_or_none(row.get("contact_buried_a2")),
         "atoms": text_of(row.get("ligand_atom_names")),
-        "localized": text_of(row.get("localized")).lower() == "true",
+        # **空は `None`（「多峰性を検めていない」）。** `False` に畳むと、
+        # 1 点しか無い成果物の全点が「平均点に意味が無い」として小さく薄く描かれ、
+        # 検めた結果のように見える。
+        "localized": _localized_of(row),
         # **方向の種類。** `axial`（環の法線）は正負が等価な軸なので、矢印を
         # 片側だけに出すと環の一方の面が選ばれたように見える（レビュー指摘 [P2]）。
         "dir_kind": text_of(row.get("dir_kind")),
@@ -255,6 +289,7 @@ def build_data(
     analysis_version: str = "",
     ranking_version: str = "",
     expected_sha256: frozenset[str] = frozenset(),
+    coord_tolerance_a: float | None = None,
 ) -> dict[str, Any]:
     """ページに埋め込む JSON。**鍵は `viewer_assets.DATA_KEYS` と 1 対 1。**
 
@@ -394,8 +429,9 @@ def build_data(
     # **ポーズは行と埋め込んだ SDF の和にする**（レビュー指摘 [P2]）。
     # 点が 1 つも出なかったポーズでも、どの位置のリガンドを解析したかは見たい。
     poses = sorted({point["pose"] for point in points} | set(ligands)) or ["pose_0"]
-    verdict = _worst_verdict(rows)
-    fit_rmsd = _worst_fit_rmsd(rows)
+    single_frame = source_mode == SNAPSHOT_MODE
+    verdict = "SINGLE_FRAME" if single_frame else _worst_verdict(rows)
+    fit_rmsd = None if single_frame else _worst_fit_rmsd(rows)
     note = VERDICT_NOTES.get(verdict, "")
     if fit_rmsd is not None:
         note += f"（記録された local_frame_rmsd の最大は {fit_rmsd:.4f} Å）"
@@ -406,11 +442,23 @@ def build_data(
         # **その成果物を作った版を出す。** 現在の定数を書くと、古い CSV から
         # 作ったページが新しい版を自称する（レビュー指摘 [P2]）。
         "analysis_version": analysis_version or "不明",
-        "ranking_version": ranking_version or "不明",
+        # **順位付けの版は、順位を出していない成果物では名乗らない。**
+        "ranking_version": ("なし" if single_frame else (ranking_version or "不明")),
+        # **点群が無い成果物では、検索クエリが使う宣言値で球を描く。**
+        # 0.5 Å の予備値だと「許容半径はこれ」という読みと食い違う。
+        # **設定の許容半径を使う**（レビュー指摘 [P2]: `snapshot.coord_tolerance_a`
+        # を 3.0 にしても絵は 1.5 のままだった。設定が効かない設定は、
+        # 効くと読まれるぶん無いより悪い）。
+        "default_radius_a": (
+            (DEFAULT_COORD_TOLERANCE_A if coord_tolerance_a is None else float(coord_tolerance_a))
+            if single_frame
+            else 0.5
+        ),
+        "single_frame": single_frame,
         "frame_verdict": verdict,
         "verdict_note": note,
         "local_frame_rmsd": fit_rmsd,
-        "claims": CLAIMS,
+        "claims": SNAPSHOT_CLAIMS if single_frame else CLAIMS,
         "reference": {
             "text": pdb_text,
             "source": str(reference) if text_of(reference_pdb) else "",
@@ -445,6 +493,7 @@ def write_viewer_html(
     analysis_version: str = "",
     ranking_version: str = "",
     expected_sha256: frozenset[str] = frozenset(),
+    coord_tolerance_a: float | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """自己完結の HTML を書く。返すのは `(パス, 記録)`。"""
     directory = Path(exports_dir)
@@ -458,6 +507,7 @@ def write_viewer_html(
         analysis_version=analysis_version,
         ranking_version=ranking_version,
         expected_sha256=expected_sha256,
+        coord_tolerance_a=coord_tolerance_a,
     )
     target = directory / VIEWER_NAME
     with atomic_write(target) as handle:

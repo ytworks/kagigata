@@ -39,12 +39,19 @@ def _rank_of(row: dict[str, Any]) -> int:
     `run` の経路では int、`report` の経路では CSV 由来の文字列で来る。
     **どちらでも同じ順序になる必要がある** — 文字列のまま並べると辞書順になり、
     1〜13 位の表で上位 4 点が 1・10・11・12 位になった（レビュー指摘 [P2]）。
+
+    **`rank` が空なら `snapshot_rank` を読む。** 投入構造 1 つの成果物は順位を
+    出さない（`score` が無い）が、`output.kagiana_top_k` は全順序を要求するので、
+    読まないと上位 K が「CSV の先頭 K 行」に静かに変わる。
     """
-    value = row.get("rank")
-    try:
-        return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return 10**9
+    for name in ("rank", "snapshot_rank"):
+        try:
+            return int(row.get(name))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+    # **ここに落ちると上位 K が「CSV の先頭 K 行」になる。** 順位を出さない
+    # 成果物では `snapshot_rank` が選択順を持つので、そちらを読む。
+    return 10**9
 
 
 def input_atoms_of(
@@ -253,6 +260,9 @@ def select_points(
     input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
     icode_trusted: bool = True,
     report: dict[str, Any] | None = None,
+    #: `r68` が空の行に使う宣言半径（`snapshot.coord_tolerance_a`）。
+    #: **割り当ての段に渡す** — ここが共起の判定を決める。
+    coord_tolerance_a: float | None = None,
 ) -> list[dict[str, Any]]:
     """クエリに出す点を選ぶ。
 
@@ -311,7 +321,7 @@ def select_points(
         # 依らなくなる（同じ座標の 2 本目の接触が、別座標との共通フレームを
         # 持っていても見落とされていた）。
         kept_here: list[Place] = []
-        places = places_of(rows_of_key)
+        places = places_of(rows_of_key, coord_tolerance_a=coord_tolerance_a)
         # 段 1: 暫定の割り当てで同一性を決める。
         attribute(places, cooccurrence)
         for place in places:

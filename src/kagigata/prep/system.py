@@ -221,6 +221,9 @@ def prepare_protein(
     site_chains: Sequence[str] = (),
     site_points: Sequence[Sequence[float]] = (),
     cofactor_resnames: Sequence[str] = (),
+    seed: int | None = None,
+    force_cpu: bool = False,
+    align_planar_nh: bool = False,
 ) -> tuple[Any, Any, dict[str, Any]]:
     """PDBFixer で水素を付け、欠けた原子を補う。
 
@@ -237,12 +240,45 @@ def prepare_protein(
 
     `site_chains` / `site_points` は切断端を中性キャップにするかの判定に使う
     基準で、**同じ入力に対してはどの入口からでも同じものを渡すこと**。
+
+    ## `seed` — **水素の位置は乱数で決まる**（実測、レビュー指摘 [P1]）
+
+    OpenMM の `Modeller.addHydrogens` は水素を**乱数の位置に置いてから**局所
+    最小化で直す（`openmm/app/modeller.py` の `delta = Vec3(random.random(), …)`）。
+    乱数は Python 標準の `random` のグローバル状態から来るので、種を固定しないと
+    **同じ入力から違う構造が出る**。実測: 付属のインスリン例を 3 回流すと
+    検出が 32 / 32 / 31 行になり、4 点クエリの 1 点が Donor と Hydrophobe の
+    あいだで変わった。
+
+    `seed` を渡すと、呼び出しの前後で `random` の状態を保存・復元した上でその種を
+    使う（**呼び手のグローバル状態を汚さない**）。使った種は
+    `prep_info["hydrogen_seed"]` に出る。
+
+    **種だけでは足りない**（実測）。種は乱数の初期配置を支配し、違う種では水素が
+    2.1 Å 動く（ロータマーが変わる。これがレビューの見た検出の揺れ）。しかし
+    そのあとの局所最小化が CPU プラットフォームの**スレッド数ぶん非決定的**で、
+    同じ種でも 10 pm 級の差が残った。だから `seed` を渡したときは**スレッド数も
+    1 に固定する**（保存・復元する）。実測で差が 0.0 nm になる。50 歩の最小化
+    なので遅くならない。
+
+    ## `force_cpu` — **プラットフォームを明示する**（レビュー指摘 [P2]）
+
+    同じ最小化のために `Context` を作るが、`platform=None` だと OpenMM は
+    **いちばん速いプラットフォームを自動選択する**（CUDA があれば CUDA）。
+    GPU を使わないと宣言した run が GPU を使い得るので、そういう経路では
+    `force_cpu=True` を渡して CPU に固定する。MD の経路は従来どおり自動選択に
+    任せる（あちらは GPU を使うと宣言している）。
     """
     import io
 
     from pdbfixer import PDBFixer
 
     from .conditioning import condition_pdb
+
+    # **別名で入れる。** 引数が `align_planar_nh` なので、同じ名前で import すると
+    # **引数を上書きする**（一度そうなって、MD の経路でも向きを直していた）。
+    from .hydrogens import align_planar_nh as realign_nh
+    from .hydrogens import deterministic_placement, hydrogen_identities, openmm_seed
 
     conditioned = condition_pdb(
         pdb_path,
@@ -252,8 +288,14 @@ def prepare_protein(
         cofactor_resnames=cofactor_resnames,
     )
     not_built = _survey_unobserved_residues(pdb_path)
+    platform = None
+    if force_cpu:
+        from openmm import Platform
+
+        platform = Platform.getPlatformByName("CPU")
+
     try:
-        fixer = PDBFixer(pdbfile=io.StringIO(conditioned.text))
+        fixer = PDBFixer(pdbfile=io.StringIO(conditioned.text), platform=platform)
         fixer.findMissingResidues()
         fixer.missingResidues = {}
         fixer.findNonstandardResidues()
@@ -265,8 +307,35 @@ def prepare_protein(
         fixer.findMissingAtoms()
         # **何を建てるかを先に覚える。** `addMissingAtoms` はトポロジを作り直す。
         planned = _planned_atoms(fixer)
-        fixer.addMissingAtoms()
-        fixer.addMissingHydrogens(config.prep.ph)
+        # **重原子の補完も固定する**（レビュー指摘 5 巡目 [P2]）。
+        #
+        # `addMissingAtoms` は近接した補完原子を緩和するときに確率的な積分を
+        # 使うので、固定しないと**同じ入力・同じ種でも重原子が動く**。実測
+        # （GLP-1R–チルゼパチド、同じ行 ID・既定シードで新規の出力先に 2 回）—
+        # 解析用 PDB の重原子 139 個が 0.1 Å 以上ずれ、R:GLN112 の NE2 は
+        # **6.262 Å** ずれた。価のエラーで止まる残基も実行ごとに違った。
+        #
+        # **`with` を 2 つに分けるのが要点。** 1 つにまとめると
+        # `addMissingHydrogens` が乱数列の続きを使うので、**既存の水素の位置が
+        # 動く**。別の `with` にすれば各呼び出しが同じ種から始まり、水素の側は
+        # 従来どおりになる（実測で付属 2 例の CSV が byte 一致）。
+        # **`seed` を渡す。** `addMissingAtoms` は近接した補完原子を Langevin
+        # 積分器で緩和するので、積分器の乱数種を設定しないと結果が動く。
+        # `_deterministic_hydrogens` だけでは足りなかった（実測で 139 原子・
+        # 最大 6.09 Å ずれたまま）— あちらが固定するのは Python の `random` と
+        # CPU のスレッド数で、OpenMM の積分器の種は別である。
+        with deterministic_placement(seed):
+            fixer.addMissingAtoms(seed=None if seed is None else openmm_seed(seed))
+        # **入力にあった水素を先に覚える。** `addMissingHydrogens` はトポロジを
+        # 作り直すので番号では追えない。入力の水素は測った値なので、下の
+        # 向き直しから外す（レビュー指摘 7 巡目 [P2]）。
+        given_hydrogens = hydrogen_identities(fixer.topology)
+        with deterministic_placement(seed):
+            fixer.addMissingHydrogens(config.prep.ph)
+        # **平面の N–H の向きを化学で決める**（`align_planar_nh`。下の関数に経緯）。
+        realigned = (
+            realign_nh(fixer.topology, fixer.positions, given_hydrogens) if align_planar_nh else []
+        )
     except Exception as error:
         raise SystemBuildError(
             ErrorCode.SYSTEM_BUILD_FAILED,
@@ -286,6 +355,10 @@ def prepare_protein(
     clashes = _built_atom_clashes(fixer.topology, fixer.positions, planned)
     provenance = {
         "ph": config.prep.ph,
+        # **水素の位置を決めた種。** `None` なら固定していない（同じ入力から
+        # 違う構造が出得る。`prepare_protein` の docstring に実測）。
+        "hydrogen_seed": seed,
+        "hydrogen_platform": "CPU" if force_cpu else "auto",
         "keep_waters": config.prep.keep_waters,
         "n_titratable_residues": len(titratable),
         "titratable_residues": titratable[:50],
@@ -293,6 +366,10 @@ def prepare_protein(
         "residues_not_built": not_built,
         "nonstandard_replaced": replaced,
         "disulfides": _disulfide_labels(fixer.topology),
+        # **向きを直した平面の N–H。** 直したことを残す — 位置は測ったものではなく
+        # 化学から決めたものである（調製が置いたものも同じだが、こちらは
+        # 「環平面の外角二等分線」という明示の規則で置いている）。
+        "planar_nh_realigned": realigned,
         "n_atoms_built": len(planned),
         "n_built_atom_clashes": len(clashes),
         "built_atom_clashes": clashes[:50],

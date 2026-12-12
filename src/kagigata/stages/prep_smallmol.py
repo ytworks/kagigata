@@ -30,15 +30,17 @@ from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, KagigataError
 from ..inputs.rows import SmallMoleculeRow
+from ..prep.chains import receptor_chains_of
+from ..prep.ligand_topology import (
+    ANCHOR_NPY,
+    LIGAND_CHAIN_ID,
+    LIGAND_RESNAME,
+    LIGAND_SDF,
+    add_ligand,
+    save_ligand_sdf,
+)
 from ..prep.store import SYSTEM_DIRNAME
 from ..specs import LigandSpec, PoseSpec
-
-#: 配位子の鎖 ID。**受容体と衝突しない値にする。** 解析は鎖で切り出すので、
-#: 受容体のどれかと同じだと配位子が受容体に混ざる。
-LIGAND_CHAIN_ID = "X"
-
-#: 配位子の残基名。
-LIGAND_RESNAME = "LIG"
 
 
 class SmallMoleculePrepError(KagigataError):
@@ -208,7 +210,7 @@ def _build_pose(
     topology, positions = receptor_topology, receptor_positions
     # **配位子を受容体のトポロジに足す。** 鎖 ID と残基名を固定するので、
     # 解析が鎖で切り出せる（`analysis/molecules.py` は鎖でテンプレートを作る）。
-    combined_topology, combined_positions = _add_ligand(topology, positions, posed)
+    combined_topology, combined_positions = add_ligand(topology, positions, posed)
     frame = build_input_frame(topology, row.pdb_path)
 
     offmol = _openff_molecule(posed, charge_cache=charge_cache)
@@ -243,8 +245,8 @@ def _build_pose(
     # テンプレートに無いので距離だけの単結合で組まれ、実測でベンザミジンが
     # `NC(N)C1CCCCC1`（電荷なし・芳香性なし・二重結合なし）になった。
     # その状態では `Cationic` / `Aromatic` / `PosIonizable` が原理的に検出されない。
-    # 原子の順序は `_add_ligand` が `posed.GetAtoms()` の順に置くので一致する。
-    _save_ligand_sdf(posed, system_dir)
+    # 原子の順序は `add_ligand` が `posed.GetAtoms()` の順に置くので一致する。
+    save_ligand_sdf(posed, system_dir)
     # **ドッキングポーズの座標を入力 PDB の座標系で残す。**
     #
     # 低分子は入力 PDB に存在しないので、残さないと解析でリガンドの参照座標が
@@ -277,55 +279,9 @@ def _build_pose(
     )
 
 
-#: ドッキングポーズの座標（入力 PDB の座標系）。剛直コアの選択に要る。
-ANCHOR_NPY = "anchor_positions.npy"
-
-#: 配位子の化学を残すファイル名。解析がこれを読む。
-LIGAND_SDF = "ligand.sdf"
-
-
-def _save_ligand_sdf(posed: Any, system_dir: Path) -> Path:
-    """ポーズの分子を SDF で置く。**水素と電荷と結合次数を保つ。**"""
-    from rdkit import Chem
-
-    path = system_dir / LIGAND_SDF
-    temporary = path.with_suffix(".sdf.tmp")
-    writer = Chem.SDWriter(str(temporary))
-    try:
-        writer.write(posed)
-    finally:
-        writer.close()
-    temporary.replace(path)
-    return path
-
-
 def _receptor_chains(row: SmallMoleculeRow, topology: Any) -> tuple[str, ...]:
-    """受容体側の鎖。`CHAIN` が空なら**配位子以外の全鎖**。
-
-    空のまま下流に渡してはいけない。解析は鎖で分子を切り出すので、空だと
-    受容体側のテンプレートが作れない（実測で、解析のずっと先で
-    `'NoneType' object has no attribute 'GetNumAtoms'` になった）。
-    """
-    present = tuple(dict.fromkeys(str(chain.id or "A").strip() for chain in topology.chains()))
-    if row.receptor_chains:
-        wanted = tuple(chain.strip() for chain in row.receptor_chains)
-        missing = [chain for chain in wanted if chain not in present]
-        if missing:
-            raise SmallMoleculePrepError(
-                ErrorCode.INVALID_CHAINS,
-                f"CHAIN の鎖 {', '.join(missing)} が調製後の構造に無い"
-                f"（ある鎖: {', '.join(present)}）",
-                "入力 PDB の鎖 ID を確かめること",
-            )
-        return wanted
-    receptor = tuple(chain for chain in present if chain != LIGAND_CHAIN_ID)
-    if not receptor:
-        raise SmallMoleculePrepError(
-            ErrorCode.INVALID_CHAINS,
-            f"受容体側の鎖が無い（ある鎖: {', '.join(present)}）",
-            "入力 PDB にタンパク質の鎖があるか確かめること",
-        )
-    return receptor
+    """受容体側の鎖。規約は `prep/chains.py` が持つ（4 つの頭部で共有）。"""
+    return receptor_chains_of(row.receptor_chains, topology, ligand_chain_id=LIGAND_CHAIN_ID)
 
 
 def _spec(
@@ -373,45 +329,6 @@ def _spec(
             "box_size": list(row.box.size),
         },
     )
-
-
-def _add_ligand(topology: Any, positions: Any, posed: Any) -> tuple[Any, Any]:
-    """受容体のトポロジに配位子を 1 残基として足す。
-
-    `posed` は **水素まで戻したポーズの分子**（`engines/poses.pose_to_rdkit`）。
-    PDBQT の座標をそのまま使うと水素が欠け、力場の割り当てが通らない
-    （実測で「ポーズの原子数 12 が配位子の重原子数 9 と合わない」で落ちた）。
-
-    **鎖 ID と残基名を固定する**（`LIGAND_CHAIN_ID` / `LIGAND_RESNAME`）。解析は
-    鎖で分子を切り出すので、ここが受容体の鎖と衝突すると配位子が受容体に混ざる。
-    """
-    from openmm import Vec3, app, unit
-
-    conformer = posed.GetConformer()
-    modeller = app.Modeller(topology, positions)
-    ligand_topology = app.Topology()
-    chain = ligand_topology.addChain(LIGAND_CHAIN_ID)
-    residue = ligand_topology.addResidue(LIGAND_RESNAME, chain)
-    for index, atom in enumerate(posed.GetAtoms()):
-        element = app.Element.getByAtomicNumber(atom.GetAtomicNum())
-        ligand_topology.addAtom(f"{atom.GetSymbol()}{index + 1}", element, residue)
-    ligand_atoms = list(ligand_topology.atoms())
-    for bond in posed.GetBonds():
-        ligand_topology.addBond(
-            ligand_atoms[bond.GetBeginAtomIdx()], ligand_atoms[bond.GetEndAtomIdx()]
-        )
-
-    # RDKit は Å、OpenMM は nm。
-    ligand_positions = [
-        Vec3(
-            conformer.GetAtomPosition(index).x / 10.0,
-            conformer.GetAtomPosition(index).y / 10.0,
-            conformer.GetAtomPosition(index).z / 10.0,
-        )
-        for index in range(posed.GetNumAtoms())
-    ]
-    modeller.add(ligand_topology, ligand_positions * unit.nanometer)
-    return modeller.topology, modeller.positions
 
 
 def _openff_molecule(posed: Any, charge_cache: dict[str, Any] | None = None) -> Any:
@@ -464,7 +381,13 @@ def _openff_molecule(posed: Any, charge_cache: dict[str, Any] | None = None) -> 
     return molecule
 
 
+#: 配位子トポロジの規約は `prep/ligand_topology.py` に移した（両頭部で共有する。
+#: `stages/*` は互いを import しないため）。**ここから再公開し続ける** —
+#: `runner/restore.py` / `runner/viewer.py` と単体テストが
+#: `stages.prep_smallmol` から引いているので、`__all__` に入れておかないと
+#: ruff が「未使用の import」として削る。
 __all__ = [
+    "ANCHOR_NPY",
     "LIGAND_CHAIN_ID",
     "LIGAND_RESNAME",
     "LIGAND_SDF",

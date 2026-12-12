@@ -1,15 +1,22 @@
 """ステージの定義。
 
-2つのユースケースは**頭部だけが違い、尾部を共有する**:
+3つのユースケースは**頭部だけが違い、解析の段を共有する**:
 
     A:  prep_receptor → prep_ligand → dock → select_poses ─┐
-                                                            ├→ build_systems → md
-    B:  prep_complex → split_chains → single_pose ─────────┘    → fingerprint → rank
-                                                                 → pharmacophore → report
+                                                            ├→ build_systems → md ─┐
+    B:  prep_complex → split_chains → single_pose ─────────┘                        │
+                                                                                    ├→ fingerprint
+    C:  prep_snapshot → single_frame ──────────────────────────────────────────────┘  → rank
+                                                                                      → pharmacophore
+                                                                                      → report
 
-接合が綺麗なのは、両頭部が `list[PoseSpec]` を出し、下流がどちらが走ったか知らない
+接合が綺麗なのは、どの頭部も `list[PoseSpec]` を出し、下流がどれが走ったか知らない
 からである。DAG を制御フローではなくデータとして持つのも同じ理由で、
-「尾部を共有する」が構造として見えるようにしてある。
+「解析の段を共有する」が構造として見えるようにしてある。
+
+**C（スナップショット）は `build_systems` と `md` を通らない。** MD を流さないので
+GPU を使うステージが 1 つも無く、`stages_for` もそれを返さない — 返すと `status` が
+永遠に来ないステージを「未了」として見せ続ける。
 
 各ステージは**どの設定ブロックに依存するか**を宣言する。これが再開判定の基礎になる
 （`manifest.py`）。ここで大事なのは `resources` がどのステージの依存にも入っていない
@@ -83,8 +90,23 @@ _HEAD_PPI: Final[tuple[Stage, ...]] = (
     ),
 )
 
-#: 両モード共通の尾部。**未証明の設計はここに集まっている。**
-_TAIL: Final[tuple[Stage, ...]] = (
+#: スナップショットモードの頭部。**MD も溶媒化も最小化もしない。**
+_HEAD_SNAPSHOT: Final[tuple[Stage, ...]] = (
+    Stage(
+        "prep_snapshot",
+        "受容体に水素を付け、配置済みの配位子と 1 つのトポロジにまとめる"
+        "（溶媒化も力場も箱も最小化も無い。重原子は 1 原子も動かさない）",
+        ("prep",),
+    ),
+    Stage(
+        "single_frame",
+        "そのトポロジを 1 フレームの軌道として扱う",
+        ("prep",),
+    ),
+)
+
+#: MD を流すモードだけが通る段。
+_TAIL_MD: Final[tuple[Stage, ...]] = (
     Stage(
         "build_systems",
         "溶媒化して力場を割り当て、OpenMM の系を作る",
@@ -96,6 +118,10 @@ _TAIL: Final[tuple[Stage, ...]] = (
         ("prep", "md"),
         uses_gpu=True,
     ),
+)
+
+#: 全モード共通の解析の段。**未証明の設計はここに集まっている。**
+_TAIL_ANALYSIS: Final[tuple[Stage, ...]] = (
     Stage(
         "fingerprint",
         "参照座標系に重ね合わせ、ProLIF で相互作用を拾ってフレーム単位の記録を作る",
@@ -119,20 +145,32 @@ _TAIL: Final[tuple[Stage, ...]] = (
     ),
 )
 
+#: MD を流すモードの尾部。**この並びは変えない**（既存のテストが固定している）。
+_TAIL: Final[tuple[Stage, ...]] = _TAIL_MD + _TAIL_ANALYSIS
+
 
 def stages_for(mode: Mode) -> tuple[Stage, ...]:
-    """そのモードで走るステージを順に返す。"""
+    """そのモードで走るステージを順に返す。
+
+    **スナップショットは `build_systems` も `md` も返さない。** 返すと `status` が
+    永遠に来ない GPU のステージを「未了」として見せ続けることになる。
+    """
+    if mode == "snapshot":
+        return _HEAD_SNAPSHOT + _TAIL_ANALYSIS
     head = _HEAD_SMALL_MOLECULE if mode == "small-molecule" else _HEAD_PPI
     return head + _TAIL
 
 
-#: 名前 → ステージ。両モードの全ステージ。
+#: 名前 → ステージ。全モードの全ステージ。
 STAGES: Final[dict[str, Stage]] = {
-    stage.name: stage for stage in (*_HEAD_SMALL_MOLECULE, *_HEAD_PPI, *_TAIL)
+    stage.name: stage for stage in (*_HEAD_SMALL_MOLECULE, *_HEAD_PPI, *_HEAD_SNAPSHOT, *_TAIL)
 }
 
 #: 尾部のステージ名。「共有されている」ことをテストで固定するために公開する。
 TAIL_STAGE_NAMES: Final[tuple[str, ...]] = tuple(stage.name for stage in _TAIL)
+
+#: 解析の段のステージ名。**スナップショットもここは同じものを通る。**
+ANALYSIS_TAIL_STAGE_NAMES: Final[tuple[str, ...]] = tuple(stage.name for stage in _TAIL_ANALYSIS)
 
 
 def downstream_of(mode: Mode, name: str) -> tuple[str, ...]:
@@ -148,6 +186,7 @@ def downstream_of(mode: Mode, name: str) -> tuple[str, ...]:
 
 
 __all__ = [
+    "ANALYSIS_TAIL_STAGE_NAMES",
     "STAGES",
     "TAIL_STAGE_NAMES",
     "Stage",

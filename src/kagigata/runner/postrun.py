@@ -29,13 +29,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..analysis.snapshot import is_snapshot_row
 from ..exports import write_pymol
 from ..exports.kagiana_query import write_queries_per_mode
+from ..io.vocabulary import SNAPSHOT_MODE
 from ..prep.reference import check_reference_unchanged
+from ..prep.snapshot_reuse import PREP_STAGE
 
 # **行の場所と CSV の読み方は `rows.py`、再順位付けは `rerank.py` が持つ**
 # （1 モジュール 600 行の上限）。ここから再公開して、呼び出し側がどちらを
 # import しても同じものを指すようにする。
+from .recorded import (
+    declared_frames_of,
+    declared_runs_of,
+    frame_records_of,
+    recorded_config_of,
+    recorded_coord_tolerance,
+    recorded_reference_pdb,
+    row_coord_tolerance,
+)
 from .rerank import rerank
 
 # **掃除は `retention.py` が持つ。** ここから再公開して、呼び出し側が
@@ -54,6 +66,7 @@ from .rows import (
     find_rows,
     read_analysis_version,
     read_rows,
+    read_versions,
 )
 
 
@@ -78,8 +91,29 @@ def report(
     使う設計にすると、ここでは軌道を読み直すことになっていた。
     """
     written: list[dict[str, Any]] = []
+    # **記録された設定から宣言半径を読む。** 読まないと `report` が書き直した
+    # 絵だけ設定と違う半径になる（レビュー指摘 [P2]）。設定が無い（この仕組みより
+    # 前の）run では `None` にして、受け手側の既定に委ねる — ここで現在の既定を
+    # 埋めると、別の設定で作られた成果物に今の値を書き込むことになる。
+    run_coord_tolerance_a = recorded_coord_tolerance(Path(run_dir))
+
     for row_output in find_rows(run_dir):
         rows = read_rows(row_output.csv_path)
+        # **行が 0 件でもモードを復元する**（レビュー指摘 2 巡目 [P2]）。
+        # ヘッダは成果物の自己記述なので、行が無くても残っている。
+        header = read_versions(row_output.csv_path)
+        single_frame = is_snapshot_row(rows[0]) if rows else header.get("mode", "") == SNAPSHOT_MODE
+        # **宣言半径は投入構造 1 つの行にだけ使う**（レビュー指摘 3 巡目 [P2]）。
+        # MD の行に渡すと、`r68` と `r90` がどちらも 0 の点がこの値を採り、
+        # 共有の設定ファイルに書いた snapshot の項目が MD の共起判定に入る。
+        #
+        # **行の来歴を優先する。** `resolved_config.yaml` は run の最後の設定なので、
+        # 1 行だけ作り直した run では残りの行に他人の値を当てることになる。
+        coord_tolerance_a = (
+            (row_coord_tolerance(row_output.exports_dir) or run_coord_tolerance_a)
+            if single_frame
+            else None
+        )
         entry: dict[str, Any] = {"row_id": row_output.row_id, "n_interactions": len(rows)}
         # **フレーム記録は要るときに 1 回だけ読む**（レビュー指摘 [P2]）。
         # Parquet 全体を観測ごとの辞書に展開するので、`--viewer` だけや PPI の
@@ -87,7 +121,7 @@ def report(
         loaded_records: list[dict[str, Any]] | None = None
 
         if query:
-            loaded_records = _frame_records_of(row_output.exports_dir) or []
+            loaded_records = frame_records_of(row_output.exports_dir) or []
             # **`run` と同じ選択処理を通す。** レビュー指摘 [P1]: `run` は
             # 結合モードごとに出すのに、`report --query` は全ポーズの行を
             # 1 つの `write_query` に渡していた。順位はポーズごとに 1 から
@@ -110,10 +144,11 @@ def report(
                 # **照合の基準は同梱の網羅性の記録から取る**（レビュー指摘 [P2]）。
                 # 記録から数え直すと、記録が欠けたときに分母も縮んで欠落が
                 # 見えない（`rep1` の 1 フレームを抜くと 23/23 になった）。
-                frames_by_mode=_declared_frames_of(row_output.exports_dir),
+                frames_by_mode=declared_frames_of(row_output.exports_dir),
                 # **旧形式の宣言も渡す。** ポーズの対応が無くても、各ポーズの
                 # 行が名指す run に当てれば分母を失わない（レビュー指摘 [P2]）。
-                frames_by_run=_declared_runs_of(row_output.exports_dir),
+                frames_by_run=declared_runs_of(row_output.exports_dir),
+                coord_tolerance_a=coord_tolerance_a,
             )
             entry["query"] = {
                 "path": written_queries[0]["path"] if written_queries else "",
@@ -121,16 +156,32 @@ def report(
                 "top_k": top_k,
                 "per_mode": written_queries,
             }
+        # 接触が 1 件も無い行（`LIGAND_RESID_RANGE` で範囲を絞ったときなど）は
+        # 正常に完了するが行が無い。参照 PDB も行から取れないので空になり、
+        # `report --pymol` が `load , receptor` という**参照の無いスクリプト**を
+        # 書いていた（レビュー指摘 2 巡目 [P2]）。来歴は行が無くても残っている。
         reference = str(rows[0].get("reference_pdb", "")) if rows else ""
+        if not reference:
+            reference = recorded_reference_pdb(row_output.exports_dir)
         if pymol:
-            path = write_pymol(row_output.exports_dir / PYMOL_NAME, rows, reference)
+            # **行が名乗るモードから `single_frame` を決める。** 渡し忘れると
+            # `report --pymol` で絵が静かに MD の約束に戻る（レビュー指摘 [P2]:
+            # 球の半径が宣言値 1.500 Å から予備値 0.500 Å に変わり、見出しが
+            # 「半径は r68」「透明度はティア」と言い直した。どちらも空の列である）。
+            # ビューアが同じ行から `source_mode` を取っているのと同じ決め方。
+            path = write_pymol(
+                row_output.exports_dir / PYMOL_NAME,
+                rows,
+                reference,
+                single_frame=single_frame,
+                coord_tolerance_a=coord_tolerance_a,
+            )
             entry["pymol"] = {"path": str(path), "reference_pdb": reference}
         # **行が 0 でもビューアは作る**（レビュー指摘 [P2]）。ヘッダだけの CSV と
         # 2 ポーズの SDF を置くと `n_interactions=0` だけで HTML が出なかった。
         # リガンド構造が残っている run ならポーズは見せられるし、復元できない
         # 項目（参照・判定・版）は「不明」と出せばよい。
         if viewer or lignetwork:
-            from .rows import read_versions
             from .viewer import (
                 discover_ligand_sdfs,
                 recorded_reference_shas,
@@ -145,7 +196,7 @@ def report(
             ligand_sdfs = discover_ligand_sdfs(row_dir)
             # 2D 図を出す対象が無ければ記録は要らない（PPI はここで止まる）。
             if lignetwork and ligand_sdfs and loaded_records is None:
-                loaded_records = _frame_records_of(row_output.exports_dir) or []
+                loaded_records = frame_records_of(row_output.exports_dir) or []
             entry.update(
                 write_viewer_outputs(
                     row_output.exports_dir,
@@ -155,7 +206,9 @@ def report(
                     # **ポーズの仕様を読まない。** CSV だけで動ける経路にして
                     # あるので、系の記録が掃除されていても SDF を拾える。
                     ligand_sdfs=ligand_sdfs,
-                    source_mode=str(rows[0].get("source_mode", "")) if rows else "",
+                    source_mode=(
+                        str(rows[0].get("source_mode", "")) if rows else header.get("mode", "")
+                    ),
                     row_id=row_output.row_id,
                     viewer=viewer,
                     lignetwork=lignetwork,
@@ -169,7 +222,10 @@ def report(
                     frame_records=loaded_records,
                     # **分母を宣言と照合する**（レビュー指摘 [P2]: 記録から
                     # 不成立の末尾フレームが欠けると 3/12 が 3/6 になった）。
-                    expected_frames=_declared_frames_of(row_output.exports_dir),
+                    expected_frames=declared_frames_of(row_output.exports_dir),
+                    # **設定の宣言半径を渡す。** 渡さないと `report --viewer` で
+                    # 書き直した絵だけが既定の 1.5 Å に戻る（実測）。
+                    coord_tolerance_a=coord_tolerance_a,
                 )
             )
         written.append(entry)
@@ -188,101 +244,6 @@ class _FrameSha:
     """
 
     input_pdb_sha256: str
-
-
-def _declared_frames_of(exports_dir: Path) -> dict[str, dict[str, int]] | None:
-    """`frames_coverage.json` が宣言する**ポーズごと**の解析フレーム数。
-
-    **照合対象（`frames.parquet`）とは独立した記録**である。無ければ `None`
-    （そのときは記録から数えるしかなく、run まるごとの欠落しか見えない）。
-
-    `runs_by_mode` を持たない旧記録では、`runs`（全 run）を**単一ポーズの
-    宣言として**扱う。ポーズが 1 つなら同じものだからで、複数ポーズの旧成果物
-    では分母が広くなる（その場合は再解析すれば正しくなる）。
-    """
-    from ..io.frames import COVERAGE_NAME, read_coverage
-
-    path = exports_dir / COVERAGE_NAME
-    if not path.exists():
-        return None
-    try:
-        coverage = read_coverage(path)
-    except (OSError, ValueError):
-        return None
-
-    def counts(raw: Any) -> dict[str, int]:
-        found: dict[str, int] = {}
-        for name, count in (raw or {}).items():
-            try:
-                found[str(name)] = int(count)
-            except (TypeError, ValueError):
-                continue
-        return found
-
-    by_mode = coverage.get("runs_by_mode")
-    if isinstance(by_mode, dict) and by_mode:
-        found = {str(mode): counts(runs) for mode, runs in by_mode.items()}
-        return {mode: runs for mode, runs in found.items() if runs} or None
-    runs = counts(coverage.get("runs"))
-    if not runs:
-        return None
-    # **旧記録（形式 8 以前）はポーズの対応を持たない。** ここでは `None` を
-    # 返し、ポーズごとの割り当ては `_declared_runs_of` の全 run 宣言と
-    # **各ポーズの行**から書き出し側が決める（`_declared_for`）。
-    #
-    # レビュー指摘 [P2] 2 巡: 最初は推測で全ポーズに全 run を割り当てたので
-    # 別ポーズのフレームが分母に入り（各 12/12 が 12/24）、次に記録から所属を
-    # 復元して確定できない run を**落としたら**、後段が残った記録から分母を
-    # 作り直して誤った値を検証済みと報告した。**行は記録が欠けても残る**ので、
-    # 所属は行から取るのが正しい。
-    del runs
-    return None
-
-
-def _declared_runs_of(exports_dir: Path) -> dict[str, int] | None:
-    """`frames_coverage.json` が宣言する run ごとの解析フレーム数（全ポーズ分）。
-
-    ポーズの対応は持たないので、書き出し側が**各ポーズの行**と突き合わせる。
-    """
-    from ..io.frames import COVERAGE_NAME, read_coverage
-
-    path = exports_dir / COVERAGE_NAME
-    if not path.exists():
-        return None
-    try:
-        coverage = read_coverage(path)
-    except (OSError, ValueError):
-        return None
-    found: dict[str, int] = {}
-    for name, count in (coverage.get("runs") or {}).items():
-        try:
-            found[str(name)] = int(count)
-        except (TypeError, ValueError):
-            continue
-    return found or None
-
-
-def _frame_records_of(exports_dir: Path) -> list[dict[str, Any]] | None:
-    """その行のフレーム記録。無ければ `None`（共起は未検証になる）。
-
-    `None` のときは `select_points` が共起を確かめずに選ぶ（記録を書く前に
-    作られた run のため）。記録があるのに読めないときも `None` に倒すが、
-    その場合は `gc` が軌道を消さないので再解析で作り直せる。
-
-    **ポーズごとの絞り込みは `write_queries_per_mode` が行う**（記録の
-    `binding_mode_id` を見る）。ここで表に畳むとポーズ間で流用される。
-    """
-    from ..io.frames import FRAMES_NAME, read_frames
-
-    path = exports_dir / FRAMES_NAME
-    if not path.exists():
-        path = path.with_suffix(".csv")
-    if not path.exists():
-        return None
-    try:
-        return read_frames(path)
-    except Exception:  # pragma: no cover - 読めない記録は使わない
-        return None
 
 
 def _rows_by_mode(rows: list[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
@@ -328,7 +289,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
     無いので、推測で埋めずに名指しで落ちる（どの鎖がリガンドか、SDF がどれか、
     ドッキングのスコアが何だったかは推測では復元できない）。
     """
-    from ..config.load import load_recorded_config
+    from ..config.load import load_recorded_config, recorded_config_from
     from ..inputs import validate_file
     from .manifest import Manifest
     from .pipeline import (
@@ -374,8 +335,11 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 f"（記録 {manifest.input_sha256[:12]}… / 現在 {actual[:12]}…）。"
                 "軌道は記録時の入力から作られているので、"
                 "**新しい入力の結果として説明することになる**",
-                "別の出力先を指定するか、入力を元に戻すこと。"
-                "意図して作り直すなら `kagigata run --force-rerun prep` を使うこと",
+                # **`--force-rerun` を案内しない**（レビュー指摘 12 巡目 [P3]）。
+                # 入力の同一性の検査は `--force-rerun` より前に走るので、どの
+                # ステージを指定しても直らない（実測で snapshot では `prep` が
+                # 無く終了コード 2、在る `prep_snapshot` でも同じ拒否になる）。
+                "直し方は 2 つある: (1) 変更後の入力を**新しい出力先**で走らせる（`--output` に別のディレクトリを渡す）。(2) 入力を**元に戻して**この出力先を再解析する。**`--force-rerun` では直らない** — あれはステージの選択で、入力の同一性の検査はその前に走る",
             )
 
     report = validate_file(manifest.input_path, manifest.mode)
@@ -388,6 +352,17 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
         )
 
     directory = RunDir(path=root)
+    # **ヒントに出すステージ名はモードで違う**（レビュー指摘 11・13 巡目 [P3]）。
+    #
+    # snapshot には打てるステージがある（`prep_snapshot`）。**MD には無い** —
+    # `--force-rerun` は `md` 以外を黙って無視するので、保存した系は同じ出力先では
+    # 作り直せない。`None` を渡して「別の出力先を使う」だけを案内させる。
+    #
+    # 13 巡目: 11 巡目にここへ `"prep"` と書き、12 巡目に共有関数の既定を `None` に
+    # 変えたが、**明示した `"prep"` がその既定を上書きしていた**。`src/` の文字列を
+    # 走査するテストは**変数から組み立てるヒントを見られない**ので、MD の公開
+    # 再解析が返すヒント自体を検めるテストを足した。
+    rebuild_stage = PREP_STAGE if manifest.mode == SNAPSHOT_MODE else None
     analysed: list[dict[str, Any]] = []
     for row in rows:
         md_dir = directory.row_dir(row.row_id) / "md"
@@ -412,6 +387,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 (pose.provenance or {}).get("input_pdb") or row.pdb_path,
                 row_id=row.row_id,
                 what="保存した軌道と原子対応",
+                rebuild_stage=rebuild_stage,
             )
             # (b) **いまの CSV が指す PDB**が、記録した構造と同じか。
             #
@@ -423,12 +399,65 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 row.pdb_path,
                 row_id=row.row_id,
                 what="保存した軌道と原子対応（CSV の参照先が指す構造）",
+                rebuild_stage=rebuild_stage,
             )
 
-        # **ジョブの状態は読むだけ。** `md_jobs_for` は書く側なので呼ばない
-        # （再解析がジョブ記録を触るのは筋が違う）。
-        jobs = md_jobs_of(poses, row, config, directory)
-        inputs = trajectory_inputs(poses, jobs, config)
+        # **採点にはその行が記録した設定を使う**（レビュー指摘 3 巡目 [P1]）。
+        #
+        # `resolved_config.yaml` は run に 1 つしか無く、最後に走らせた設定を
+        # 持つ。`run --rows ben1` で 1 行だけ別の重みや半径で作り直すと、
+        # そのあとの `analyze --reanalyze --row ben2` が**他の行の設定で ben2 を
+        # 採点していた**（実測で 48 行中 28 行のスコアと 48 行すべての順位が
+        # 変わり、シードでも再現した）。
+        #
+        # `reanalyze` は `--config` を取らないので、**行の来歴が唯一の正しい
+        # 出所**である。引けないときは run の設定に後退し、下の門で保存構造との
+        # 食い違いを検める。
+        row_exports = directory.row_dir(row.row_id) / "exports"
+        recorded_settings = recorded_config_of(row_exports)
+        row_config = config
+        if recorded_settings is not None:
+            row_config = recorded_config_from(
+                recorded_settings, source=str(row_exports / "provenance.json")
+            )
+
+        if manifest.mode == SNAPSHOT_MODE:
+            # **軌道が無いのは正常である。** `trajectory_inputs` は完了した MD
+            # ジョブを探すので、スナップショットでは必ず空になり
+            # 「軌道が捨てられている」という嘘の診断が出る（実測）。
+            from .snapshot_records import check_recorded_formula, check_snapshot_reanalyzable
+            from .snapshot_run import SNAPSHOT_MD_SUMMARY, snapshot_inputs
+
+            # **常に残っている記録と照合する**（レビュー指摘 5 巡目 [P2]）。
+            # 「復元できたか」で飛ばすと、`provenance.config.snapshot` だけが
+            # 欠けた記録で**欠けた項目が既定値で埋まって「復元済み」になり**、
+            # 既定の採点で上書きしていた。記録が完全なら自明に一致する。
+            check_recorded_formula(row_exports, row_config, row_id=row.row_id)
+            check_snapshot_reanalyzable(poses, row_config, row_id=row.row_id)
+            inputs = snapshot_inputs(poses, row)
+            summary: dict[str, Any] = {
+                **SNAPSHOT_MD_SUMMARY,
+                "reanalyzed": True,
+                "note": "投入構造 1 つをもう一度解析しただけ（MD は元から無い）",
+            }
+        else:
+            # **ジョブの状態は読むだけ。** `md_jobs_for` は書く側なので呼ばない
+            # （再解析がジョブ記録を触るのは筋が違う）。
+            # **軌道の列挙にも行ごとの設定を使う**（レビュー指摘 4 巡目 [P1]）。
+            #
+            # `REPLICAS` を CSV で上書きしていない行では、`md_jobs_of` が
+            # `config.md.replicas` で**保存軌道の探索本数**を決める。採点と来歴を
+            # 行ごとの設定にしたのに列挙だけ run の設定のままだったので、別の行の
+            # 実行で共有設定が 1 本になっていると、**2 本とも完了済みの行を
+            # 再解析しても 2 本目を黙って除外していた**（実測: 軌道ファイルは
+            # 同一で、取り込んだ本数 2 → 1、特徴表 153 → 114 行。来歴は
+            # `config.md.replicas=2` なのに `qc.n_runs_analyzed=1`）。
+            #
+            # **これは私が 3 巡目に入れた食い違いである。** 採点だけを行ごとに
+            # 変えて、同じ設定から導く列挙を揃えなかった。
+            jobs = md_jobs_of(poses, row, row_config, directory)
+            inputs = trajectory_inputs(poses, jobs, row_config)
+            summary = {"reanalyzed": True, "note": "既にある軌道から解析だけをやり直した"}
         if not inputs:
             raise PostRunError(
                 "no_trajectories",
@@ -437,18 +466,28 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 "`kagigata status --output DIR` でジョブの状態を見る。"
                 "`gc --level results` で軌道を捨てていないか確かめること",
             )
-        result = analyse_and_export(
-            row,
-            poses,
-            inputs,
-            config,
-            directory,
-            # **MD はやり直していない**ことを記録に残す。
-            {"reanalyzed": True, "note": "既にある軌道から解析だけをやり直した"},
-        )
+        # **採点はその行が記録した設定で行う**（上で決めた row_config）。
+        result = analyse_and_export(row, poses, inputs, row_config, directory, summary)
         analysed.append({"row_id": row.row_id, "n_poses": len(poses), **result})
 
     return {"reanalyzed": analysed, "n_rows": len(analysed)}
+
+
+def _histogram(rows: list[dict[str, Any]], column: str) -> dict[str, int]:
+    """列の値の内訳。**空の値は数えない。**
+
+    空文字を鍵にすると、投入構造 1 つの成果物で `{"": 48}` が出る（実測）。
+    あれは読んだ側にはデータの壊れに見えるし、情報を 1 つも運ばない
+    （「全行でこの列が空である」は `empty_columns` が既に言っている）。
+    内訳が空になったことは `notes` で言う。
+    """
+    found: dict[str, int] = {}
+    for row in rows:
+        key = str(row.get(column) or "").strip()
+        if not key:
+            continue
+        found[key] = found.get(key, 0) + 1
+    return found
 
 
 def collect(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]:
@@ -462,15 +501,18 @@ def collect(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]
         if row_id is not None and row_output.row_id != row_id:
             continue
         rows = read_rows(row_output.csv_path)
-        tiers: dict[str, int] = {}
-        types: dict[str, int] = {}
-        verdicts: dict[str, int] = {}
-        for row in rows:
-            tiers[row.get("tier", "")] = tiers.get(row.get("tier", ""), 0) + 1
-            key = row.get("interaction_type", "")
-            types[key] = types.get(key, 0) + 1
-            verdict = row.get("frame_verdict", "")
-            verdicts[verdict] = verdicts.get(verdict, 0) + 1
+        tiers = _histogram(rows, "tier")
+        types = _histogram(rows, "interaction_type")
+        verdicts = _histogram(rows, "frame_verdict")
+        notes = [
+            f"{name} は空（この成果物では出していない）"
+            for name, found in (
+                ("tier", tiers),
+                ("interaction_type", types),
+                ("frame_verdict", verdicts),
+            )
+            if not found and rows
+        ]
         # **空の列を数えて出す。** 「列はあるが中身が無い」を見えるようにする。
         empty = sorted(
             name
@@ -485,6 +527,7 @@ def collect(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]
                 "interaction_types": types,
                 "frame_verdicts": verdicts,
                 "empty_columns": empty,
+                "notes": notes,
                 "csv": str(row_output.csv_path),
             }
         )

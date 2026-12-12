@@ -143,6 +143,12 @@ class Place:
     centre: tuple[float, float, float]
     rows: list[dict[str, Any]] = field(default_factory=list)
     by_frame: dict[tuple[str, int], frozenset[str]] = field(default_factory=dict)
+    #: `r68` が空の行に使う宣言半径（`snapshot.coord_tolerance_a`）。
+    #: **ここが共起の判定そのものを決める**ので、絵だけに届けても足りない
+    #: （レビュー指摘 2 巡目 [P2]: HTML と PyMOL には 3.0 Å が届くのに、
+    #: 検索クエリは 1.5 Å のままだった。実測で、点の記録を 2.0 Å 動かすと
+    #: 1.5 でも 3.0 でも共起 0/1 になる）。
+    coord_tolerance_a: float | None = None
 
     @property
     def frames(self) -> set[tuple[str, int]]:
@@ -151,8 +157,8 @@ class Place:
 
     @property
     def radius(self) -> float:
-        """この座標の広がり（`r68`、無ければ既定）。"""
-        return max(_tolerance_of(self.rows[0]), 0.0)
+        """この座標の広がり（`r68`、無ければ**設定の宣言半径**）。"""
+        return max(_tolerance_of(self.rows[0], self.coord_tolerance_a), 0.0)
 
     def absorb(self, other: Place) -> None:
         """同じフィーチャと判定した座標を畳む。**行だけを引き継ぐ。**
@@ -172,7 +178,7 @@ class Place:
         self.rows.extend(other.rows)
 
 
-def places_of(rows: list[dict[str, Any]]) -> list[Place]:
+def places_of(rows: list[dict[str, Any]], *, coord_tolerance_a: float | None = None) -> list[Place]:
     """同じ鍵の行たちを**座標ごと**にまとめる（記録はまだ見ない）。
 
     `rows` は 1 つの点同一性キー（族 + リガンド側の残基）に属する適格な行で、
@@ -188,7 +194,7 @@ def places_of(rows: list[dict[str, Any]]) -> list[Place]:
                 place.rows.append(row)
                 break
         else:
-            places.append(Place(centre=centre, rows=[row]))
+            places.append(Place(centre=centre, rows=[row], coord_tolerance_a=coord_tolerance_a))
     return places
 
 

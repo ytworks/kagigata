@@ -71,6 +71,39 @@ def _looks_bimodal(values: np.ndarray) -> bool:
     return bool(largest >= BIMODAL_FLOOR_A and largest > BIMODAL_GAP_RATIO * typical)
 
 
+def not_superposed(n_frames: int) -> dict[str, object]:
+    """重ね合わせをしなかった run の診断。**判定を出さない。**
+
+    座標が既に入力 PDB の座標系にあるとき（MD を流していない経路）は、戻す
+    手続きが無いのでフィット RMSD が存在しない。
+
+    **`GREEN` を出してはいけない。** あの判定の意味は「入力座標系の復元が
+    信頼できる」であり、**復元という手続きが行われ、失敗し得た**ことを前提に
+    した合格証である。失敗し得ないものへの合格証は、検査が無いより悪い。
+    恒等変換の RMSD 0.0 も、算術的には真で認識的には空である。
+
+    **`RED` も出してはいけない**（`summarise([])` はそう返す）。あれは
+    「座標を信じてはいけない」という強い主張で、ここでは逆のことが言える。
+
+    だから `verdict` は `None` にして、言葉で理由を置く。語彙
+    （`FRAME_VERDICTS`）は閉じたまま保つ — モードごとに語を増やすと、
+    MD の成果物と並べたときに同じ語が違うものを指すようになる。
+    """
+    return {
+        "n_frames": int(n_frames),
+        "mean_a": None,
+        "max_a": None,
+        "verdict": None,
+        "possibly_bimodal": False,
+        "superposed": False,
+        "note": (
+            "座標は入力 PDB のものそのままで、重ね合わせをしていない"
+            "（MD を流していないので戻す必要が無い）。"
+            "フィット RMSD は 0 ではなく**存在しない**"
+        ),
+    }
+
+
 def summarise(
     fit_rmsds: list[float] | np.ndarray,
     green_below: float = 1.0,
@@ -108,4 +141,9 @@ def summarise(
     }
 
 
-__all__ = ["FrameVerdict", "summarise", "verdict_for"]
+__all__ = [
+    "FrameVerdict",
+    "not_superposed",
+    "summarise",
+    "verdict_for",
+]

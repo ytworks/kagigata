@@ -21,6 +21,11 @@ from __future__ import annotations
 
 from typing import Final
 
+# **CSS とページの骨組みは `viewer_skin.py` にある**（行数の上限で切り出した。
+# 線は「データ契約を持つか」で、`DATA_KEYS` と JS は対なのでここに残す）。
+# ここから再公開し続ける — `viewer_page.py` が `assets.CSS` / `assets.PAGE` で引く。
+from .viewer_skin import CSS, PAGE
+
 #: 3Dmol.js の取得元。**版を固定する**（描画と選択の意味が版で動く）。
 THREEDMOL_URL: Final[str] = "https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.4.2/3Dmol-min.js"
 
@@ -29,6 +34,11 @@ THREEDMOL_URL: Final[str] = "https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.4.2/
 DATA_KEYS: Final[tuple[str, ...]] = (
     "row_id",
     "source_mode",
+    # **点の半径の予備値（Å）。** 点群が無い成果物では `r68` が空なので、
+    # 検索クエリが使う宣言値をページが持って描く。
+    "default_radius_a",
+    # **投入構造 1 つか。** 表の列と帯の文言がこれで変わる。
+    "single_frame",
     "coord_frame",
     "analysis_version",
     "ranking_version",
@@ -51,82 +61,6 @@ DATA_KEYS: Final[tuple[str, ...]] = (
     "notes",
     "lignetwork",
 )
-
-CSS: Final[str] = """\
-:root {
-  --bg: #ffffff; --fg: #1a1a1a; --muted: #666; --line: #d8d8d8;
-  --panel: #f6f6f6; --accent: #2b6cb0;
-  --green: #2f855a; --amber: #b7791f; --red: #c53030;
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0; background: var(--bg); color: var(--fg);
-  font: 14px/1.6 -apple-system, "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
-}
-header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
-h1 { font-size: 17px; margin: 0 0 4px; }
-.meta { color: var(--muted); font-size: 12px; }
-.meta code { background: var(--panel); padding: 1px 4px; border-radius: 3px; }
-.banner { padding: 10px 16px; font-size: 13px; border-bottom: 1px solid var(--line); }
-.banner.GREEN { background: #f0fff4; color: var(--green); }
-.banner.AMBER { background: #fffaf0; color: var(--amber); }
-.banner.RED { background: #fff5f5; color: var(--red); font-weight: 600; }
-nav { display: flex; gap: 2px; padding: 8px 16px 0; border-bottom: 1px solid var(--line); }
-nav button {
-  border: 1px solid var(--line); border-bottom: none; background: var(--panel);
-  padding: 6px 14px; cursor: pointer; font: inherit; border-radius: 4px 4px 0 0;
-}
-nav button[aria-selected="true"] { background: var(--bg); font-weight: 600; }
-.tab { display: none; padding: 16px; }
-.tab.active { display: block; }
-.layout { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
-.controls { width: 250px; flex: 0 0 250px; }
-.controls fieldset {
-  border: 1px solid var(--line); border-radius: 5px; margin: 0 0 12px; padding: 8px 10px;
-}
-.controls legend { font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 4px; }
-.controls label { display: block; font-size: 13px; cursor: pointer; }
-.swatch {
-  display: inline-block; width: 11px; height: 11px; border-radius: 50%;
-  vertical-align: -1px; margin-right: 4px; border: 1px solid rgba(0,0,0,.25);
-}
-#stage { flex: 1 1 520px; min-width: 420px; }
-#viewer {
-  width: 100%; height: 620px; position: relative;
-  border: 1px solid var(--line); border-radius: 5px; background: #fbfbfb;
-}
-#fallback { padding: 24px; color: var(--red); font-size: 13px; display: none; }
-.actions { margin-top: 8px; display: flex; gap: 8px; align-items: center; }
-button.action {
-  font: inherit; padding: 5px 12px; cursor: pointer;
-  border: 1px solid var(--line); border-radius: 4px; background: var(--panel);
-}
-#count { color: var(--muted); font-size: 12px; }
-table { border-collapse: collapse; width: 100%; font-size: 12px; }
-th, td { border-bottom: 1px solid var(--line); padding: 4px 6px; text-align: left; }
-th { background: var(--panel); cursor: pointer; white-space: nowrap; }
-tbody tr { cursor: pointer; }
-tbody tr:hover { background: #eef5fb; }
-tbody tr.on { background: #ddeaf6; }
-.num { text-align: right; font-variant-numeric: tabular-nums; }
-.faint { color: var(--muted); }
-.claims { max-width: 62em; color: var(--muted); font-size: 12px; }
-iframe.net { width: 100%; height: 620px; border: 1px solid var(--line); border-radius: 5px; }
-ul.notes { max-width: 62em; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #15171a; --fg: #e8e8e8; --muted: #9aa0a6; --line: #343840;
-    --panel: #1e2126; --accent: #7cb3e8;
-    --green: #68d391; --amber: #f6c667; --red: #fc8181;
-  }
-  :root:not([data-theme="light"]) #viewer { background: #1a1d21; }
-  :root:not([data-theme="light"]) .banner.GREEN { background: #16251c; }
-  :root:not([data-theme="light"]) .banner.AMBER { background: #2a2113; }
-  :root:not([data-theme="light"]) .banner.RED { background: #2d1718; }
-  :root:not([data-theme="light"]) tbody tr:hover { background: #22303d; }
-  :root:not([data-theme="light"]) tbody tr.on { background: #2b3f52; }
-}
-"""
 
 JS: Final[str] = """\
 "use strict";
@@ -163,12 +97,19 @@ function selectedPoints() {
   var showUnobserved = byId("unobserved").checked;
   return DATA.points.filter(function (point) {
     if (point.pose !== pose) { return false; }
-    if (tiers.indexOf(point.tier) < 0) { return false; }
+    // **測っていない値では濾さない。** 空のティアを「どのティアでもない」と
+    // 読むと、投入構造 1 つの成果物では全点が消える（実測で空ページになった）。
+    // MD の成果物にとっても改善で、ティアの記録が無い行が静かに消えなくなる。
+    if (point.tier && tiers.indexOf(point.tier) < 0) { return false; }
     if (types.indexOf(point.type) < 0) { return false; }
     if (!showCandidates && point.candidate) { return false; }
-    var occupancy = point.occupancy === null ? 0 : point.occupancy;
-    if (!showUnobserved && occupancy <= 0) { return false; }
-    if (occupancy < minOcc) { return false; }
+    // **`null` は「測っていない」。** 0 と同じに畳むと、占有率の無い点が
+    // 「一度も成立しなかった候補」の扱いで隠れる（真実と逆の意味の箱を
+    // 押させることになる）。
+    if (point.occupancy !== null) {
+      if (!showUnobserved && point.occupancy <= 0) { return false; }
+      if (point.occupancy < minOcc) { return false; }
+    }
     return true;
   });
 }
@@ -237,14 +178,19 @@ function draw() {
     var colour = colourOf(point);
     var opacity = DATA.opacity[point.tier];
     if (opacity === undefined) { opacity = 0.3; }
-    var radius = point.r68 > 0 ? point.r68 : 0.5;
+    // **半径の予備値はページが持つ。** 点群が無い成果物（投入構造 1 つ）では
+    // `r68` が空なので、検索クエリが使う宣言値を描く — 0.5 Å の予備値だと
+    // 「許容半径はこれ」という読みと食い違う。
+    var radius = point.r68 > 0 ? point.r68 : DATA.default_radius_a;
     var chosen = selectedId === point.id;
     shapes.push(viewer.addSphere({
       center: {x: point.x, y: point.y, z: point.z},
-      // localized が false の点は平均点に意味が無いので小さく薄く描く。
-      radius: point.localized ? Math.max(radius, 0.25) : 0.2,
+      // **`false` だけを「平均点に意味が無い」と読む。** `null` は
+      // 「多峰性を検めていない」（1 点では検査が走らない）なので、小さく薄く
+      // 描くと検めた結果のように見える。
+      radius: point.localized === false ? 0.2 : Math.max(radius, 0.25),
       color: chosen ? "#ff00ff" : colour,
-      opacity: point.localized ? opacity : Math.min(opacity, 0.25)
+      opacity: point.localized === false ? Math.min(opacity, 0.25) : opacity
     }));
     if (point.direction) {
       // **軸（環の法線）は両側に出す。** `dir_kind=axial` は正負が等価な軸で、
@@ -321,7 +267,11 @@ function resetView() {
 var sortKey = "rank";
 var sortAsc = true;
 
-var COLUMNS = [
+// **空の列を表に出さない。** 投入構造 1 つでは占有率・寿命・ティア・r68 が
+// すべて空なので、そのまま出すと 4 列が空欄の表になる（読み手は壊れたと思う）。
+// 代わりに測った列を出す。**どちらの並びも `DATA.points` の鍵だけを使う**
+// （新しい測定を増やさない）。
+var MD_COLUMNS = [
   {key: "rank", title: "順位", num: true},
   {key: "tier", title: "ティア"},
   {key: "type", title: "種"},
@@ -333,6 +283,20 @@ var COLUMNS = [
   {key: "lifetime", title: "寿命 (ns)", num: true, digits: 2},
   {key: "atoms", title: "リガンド原子"}
 ];
+
+var SNAPSHOT_COLUMNS = [
+  {key: "rank", title: "選択順", num: true},
+  {key: "type", title: "種"},
+  {key: "residue", title: "相手残基"},
+  {key: "interaction", title: "相互作用"},
+  {key: "score", title: "幾何スコア", num: true, digits: 3},
+  {key: "strict", title: "strict 充足", num: true, digits: 2},
+  {key: "buried", title: "覆った面積 (Å²)", num: true, digits: 1},
+  {key: "distance", title: "距離 (Å)", num: true, digits: 2},
+  {key: "atoms", title: "リガンド原子"}
+];
+
+var COLUMNS = DATA.single_frame ? SNAPSHOT_COLUMNS : MD_COLUMNS;
 
 function renderTable(points) {
   var sorted = points.slice().sort(function (a, b) {
@@ -476,125 +440,4 @@ window.addEventListener("load", start);
 
 #: ページの骨。`%(name)s` を `viewer_html.py` が埋める。
 #: **`%` は書式指定なので、CSS と JS の中に素の `%` を置かないこと。**
-PAGE: Final[str] = """\
-<!doctype html>
-<html lang="ja">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>%(title)s</title>
-<style>
-%(css)s
-</style>
-</head>
-<body>
-<header>
-  <h1>%(heading)s</h1>
-  <div class="meta">
-    行 <code>%(row_id)s</code> ・ %(source_mode)s ・
-    座標系 <code>%(coord_frame)s</code>（入力 PDB の座標系） ・
-    解析版 %(analysis_version)s ・ 順位付け版 %(ranking_version)s ・
-    参照 <code>%(reference_source)s</code>
-  </div>
-</header>
-
-<div class="banner %(frame_verdict)s">%(verdict_note)s</div>
-
-<nav>
-  <button data-tab="three" aria-selected="true">3D</button>
-  <button data-tab="net">2D 相互作用図</button>
-  <button data-tab="about">記録と但し書き</button>
-</nav>
-
-<section id="tab-three" class="tab active">
-  <div class="layout">
-    <div class="controls">
-      <fieldset>
-        <legend>結合モード</legend>
-        <select id="pose">%(pose_options)s</select>
-        <p class="meta">順位はモードの中でだけ意味がある。重ねると別の仮説が混ざる。</p>
-      </fieldset>
-      <fieldset>
-        <legend>ティア</legend>
-%(tier_boxes)s
-      </fieldset>
-      <fieldset>
-        <legend>ファーマコフォアの種</legend>
-%(type_boxes)s
-      </fieldset>
-      <fieldset>
-        <legend>絞り込み</legend>
-        <label>占有率 &ge; <output id="occval">0.00</output><br>
-          <input type="range" id="occ" min="0" max="1" step="0.05" value="0" style="width:100%%">
-        </label>
-        <label><input type="checkbox" id="candidates" checked>
-          同じ接触の別の座標定義も出す</label>
-        <label><input type="checkbox" id="unobserved">
-          一度も成立しなかった候補も出す</label>
-        <label><input type="checkbox" id="labels"> ラベルを全点に出す</label>
-      </fieldset>
-    </div>
-    <div id="stage">
-      <div id="viewer"></div>
-      <div id="fallback">
-        <strong>3Dmol.js を読み込めなかったので 3D が出ない。</strong>
-        3D は表示のときに <code>%(threedmol_url)s</code> を読む。
-        <strong>下の表は読める</strong>（点と指標はページに埋め込んである）。
-        <strong>2D 図は別の依存先</strong>（vis-network）なので、こちらが
-        読めなくても 2D は出ることがある。2D タブを見ること。
-      </div>
-      <div class="actions">
-        <button class="action" id="reset">全体に戻す</button>
-        <button class="action" id="png">PNG で保存</button>
-        <span id="count"></span>
-      </div>
-    </div>
-  </div>
-  <p class="meta" style="margin-top:12px">
-    <strong>点がポケットの中にあるかを見ること。</strong>
-    外に飛んでいれば参照座標系の復元が壊れている（数値では気付けない壊れ方で、
-    だからこの絵がある）。表の行を押すとその点に寄る。
-  </p>
-  <table><thead id="thead"></thead><tbody id="tbody"></tbody></table>
-</section>
-
-<section id="tab-net" class="tab">
-  <div id="net-offline" class="banner AMBER" style="display:none">
-    <strong>2D 図を描けていない。</strong>
-    2D は描画のときに <code>unpkg.com</code> から vis-network を読む
-    （3D の 3Dmol.js とは<strong>別の依存先</strong>）。オフラインの端末で
-    初めて開くと、表と 3D は出ても 2D だけが出ない。
-  </div>
-%(network)s
-</section>
-
-<section id="tab-about" class="tab">
-  <h2>この絵の限界</h2>
-  <ul class="notes">
-    <li><strong>骨組みは入力構造で、MD の代表フレームではない。</strong>
-      ファーマコフォアの座標は MD 全体の統計だが、受容体として描いているのは入力 PDB、
-      低分子として描いているのは<strong>投入したドッキングポーズ</strong>である。
-      MD 中にどれだけ動いたかは <code>ligand_rmsd_from_start_a</code> 列で見ること。</li>
-    <li><strong><code>localized</code> が false の点は平均点に意味が無い</strong>
-      （多峰の雲を平均すると、フィーチャが一度も存在しない座標が出る）。
-      小さく薄い球で描いてある。</li>
-    <li><strong>占有率 0 の行は一度も成立しなかった候補。</strong>
-      既定では出さない。出すときは<strong>測っていない制約</strong>だと知って見ること。</li>
-  </ul>
-  <h2>記録</h2>
-  %(notes)s
-  <h2>スコアが主張できること、できないこと</h2>
-  <p class="claims">%(claims)s</p>
-</section>
-
-<script src="%(threedmol_url)s"></script>
-<script>window.KAGIGATA_DATA = %(data)s;</script>
-<script>
-%(js)s
-</script>
-</body>
-</html>
-"""
-
-
 __all__ = ["CSS", "DATA_KEYS", "JS", "PAGE", "THREEDMOL_URL"]

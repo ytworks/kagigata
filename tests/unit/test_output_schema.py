@@ -156,6 +156,19 @@ FROZEN: tuple[str, ...] = (
     "n_poses",
     "n_replicas",
     "reference_pdb",
+    # **投入構造 1 つのときだけ埋まる列。** MD の行では空である
+    # （`io/single_frame.py` が各列の扱いを持つ）。末尾に足すことで
+    # 既存の 110 列の位置が動かない。
+    "snapshot_detected",
+    "snapshot_score",
+    "snapshot_score_profile",
+    "snapshot_rank",
+    "snapshot_rank_within_type",
+    "Q_geom",
+    "Q_strict",
+    "Q_burial",
+    "contact_buried_a2",
+    "n_pair_observations",
 )
 
 
@@ -317,26 +330,31 @@ def _without_emphasis(text: str) -> str:
     return re.sub(r"\s+", "", stripped)
 
 
-def test_claims_text_appears_in_the_protocol_document() -> None:
+@pytest.mark.parametrize("constant", ["CLAIMS", "SNAPSHOT_CLAIMS"])
+def test_claims_text_appears_in_the_protocol_document(constant: str) -> None:
     """**「主張できないこと」の本文が文書とコードで同じであること。**
 
     `CLAIMS` は本プロダクトで最も重要な文章である。利用者は `score` を因果的に
     読むので、「これは結合自由エネルギーの測定ではない」が出力と文書の両方に
     同じ言葉で載っている必要がある。片方だけ直すと、もう片方が嘘になる。
 
+    **本文は 2 つある。** `SNAPSHOT_CLAIMS` は MD を流していない成果物のもので、
+    同じ理由で同じ検査を当てる。
+
     強調記号（`**`）と空白は無視する。文書では読みやすさのために強調を入れる。
     """
     from pathlib import Path
 
-    from kagigata.io.schema import CLAIMS
+    from kagigata.io import schema
 
+    claims = getattr(schema, constant)
     document = Path(__file__).resolve().parents[2] / "docs" / "protocol.md"
     assert document.exists(), f"{document} が無い"
     text = _without_emphasis(document.read_text(encoding="utf-8"))
 
     missing = [
         sentence
-        for sentence in CLAIMS.split("。")
+        for sentence in claims.split("。")
         if len(sentence) > 12 and _without_emphasis(sentence) not in text
     ]
     assert not missing, (

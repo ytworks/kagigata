@@ -484,32 +484,6 @@ def count_atoms_in_box(
     return int(np.count_nonzero(np.all(delta <= half, axis=1)))
 
 
-def count_interface_contacts(
-    info: StructureInfo,
-    left: tuple[str, ...],
-    right: tuple[str, ...],
-    cutoff_a: float = 5.0,
-) -> int:
-    """2つの鎖集合のあいだの重原子接触の数。
-
-    0 に近いなら、その2つは界面を作っていない。MD を流し終えてから
-    「相互作用ゼロ」として気付くより、ここで落とす。
-    """
-    a = info.heavy_atoms(left)
-    b = info.heavy_atoms(right)
-    if a.size == 0 or b.size == 0:
-        return 0
-    try:
-        from scipy.spatial import cKDTree
-    except ImportError:  # pragma: no cover - 環境の問題
-        # scipy が無ければ素朴に数える。入力検証なので速度より通ることを優先。
-        distances = np.linalg.norm(a[:, None, :] - b[None, :, :], axis=-1)
-        return int(np.count_nonzero(distances <= cutoff_a))
-
-    neighbours = cKDTree(a).query_ball_tree(cKDTree(b), r=cutoff_a)
-    return int(sum(len(hits) for hits in neighbours))
-
-
 def titratable_near(
     info: StructureInfo,
     center: tuple[float, float, float],
@@ -542,14 +516,31 @@ def titratable_near(
     return tuple(sorted(found))
 
 
+# **接触の数え方は `inputs/contacts` に移したが、ここからも引けるようにしておく。**
+# `count_interface_contacts` は長くこのモジュールの入口だったので、移したことを
+# 外から `ImportError` で知らされるのは筋が悪い（計画が他の 2 件の移動で
+# 「再公開して既存の入口を壊さない」と決めている規約でもある）。
+# 新しく書くものは `inputs/contacts` から直接引くこと。
+from .contacts import (  # noqa: E402  (末尾に置くのは再公開であることを示すため)
+    DEFAULT_CONTACT_CUTOFF_A,
+    MIN_INTERFACE_CONTACTS,
+    count_contacts_near,
+    count_interface_contacts,
+    min_distance_to,
+)
+
 __all__ = [
+    "DEFAULT_CONTACT_CUTOFF_A",
     "METAL_ELEMENTS",
+    "MIN_INTERFACE_CONTACTS",
     "TITRATABLE_RESIDUES",
     "ChainInfo",
     "StructureInfo",
     "StructureReadError",
     "count_atoms_in_box",
+    "count_contacts_near",
     "count_interface_contacts",
+    "min_distance_to",
     "modres_parents",
     "read_structure",
     "terminated_residue_indices",
