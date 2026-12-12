@@ -46,7 +46,7 @@ from ..frame.inputframe import build_input_frame
 from ..frame.subset import SUBSET_ATOMS_JSON, write_frame_pdb
 from ..inputs.ligand_file import PosedLigand, read_posed_ligand
 from ..inputs.rows import SnapshotRow
-from ..io.versions import ANALYSIS_VERSION
+from ..io.versions import ANALYSIS_VERSION, PREP_CONDITIONING_VERSION
 from ..prep.chains import chain_atom_indices, receptor_chains_of, resolve_complex_chains
 from ..prep.ligand_topology import ANCHOR_NPY, add_ligand, save_ligand_sdf
 from ..prep.snapshot_reuse import (
@@ -320,6 +320,11 @@ def _write_structure(
             # 101.11° で検出下限を割っていた）。使い回すと、新しい版の成果物に
             # 古い向きの構造から出た結果が載る。埋没度の版と同じ扱いにする。
             "planar_nh_aligned": True,
+            # **整形の版を残す。** 真偽値では世代が区別できなかった
+            # （レビュー指摘 8 巡目 [P2]: 入力の水素も動かしていた世代も
+            # `planar_nh_aligned: true` を記録するので、新しい版が「現行の構造」
+            # として使い回し、旧い水素座標のまま成功した）。
+            "conditioning_version": PREP_CONDITIONING_VERSION,
             # **調製の種を構造の隣に残す。** 再利用のときにこれを引き継ぐので、
             # 2 回目の `PoseSpec` も 1 回目と同じ種を名乗る。
             "hydrogen_seed": prep_info.get("hydrogen_seed"),

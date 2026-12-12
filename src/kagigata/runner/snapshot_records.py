@@ -21,7 +21,7 @@ from typing import Any
 
 from ..config.schema import Config
 from ..files import read_json
-from ..io.versions import ANALYSIS_VERSION
+from ..io.versions import ANALYSIS_VERSION, PREP_CONDITIONING_VERSION
 from ..prep.reference import check_snapshot_conditions_unchanged
 from ..prep.snapshot_reuse import check_snapshot_reusable_seed
 from .recorded import recorded_burial_of
@@ -152,12 +152,15 @@ def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str
         # `analyze --reanalyze` は 59 行のまま成功し、両方が解析版 45 を名乗った）。
         #
         # こちらは作り直せないので、名指しで拒否して再調製を案内する。
-        if not (stored_meta or used).get("snapshot", {}).get("planar_nh_aligned"):
+        conditioning = str(
+            (stored_meta or used).get("snapshot", {}).get("conditioning_version") or ""
+        )
+        if conditioning != str(PREP_CONDITIONING_VERSION):
             raise PostRunError(
                 "stale_hydrogens",
-                f"行 {row_id} の保存した構造は、平面の N–H の向きを化学で決める前に"
-                "作られている。**既知の水素結合が検出下限を割ったままの構造**を"
-                "新しい版の結果として出すことになる",
+                f"行 {row_id} の保存した構造は整形の版 {conditioning or '不明'} で"
+                f"作られていて、いまの版は {PREP_CONDITIONING_VERSION} である。"
+                "**別の整形で作った構造**を新しい版の結果として出すことになる",
                 "`kagigata run --mode snapshot --force-rerun prep_snapshot` で"
                 "構造を作り直すこと（数秒で終わる）",
             )

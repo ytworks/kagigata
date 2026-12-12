@@ -1384,14 +1384,21 @@ def test_both_known_donors_of_mdm2_are_detected(
     assert any("PHE19" in name for name in realigned), "主鎖アミドを直していない"
 
 
-def test_an_old_structure_without_aligned_hydrogens_is_rebuilt(
+def test_a_structure_from_another_conditioning_version_is_rebuilt(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """**向きを揃える前に作った構造を使い回さない**（レビュー指摘 5 巡目 [P1]）。
+    """**別の整形の版で作った構造を使い回さない**（レビュー指摘 5・8 巡目）。
 
-    整形の仕方が変わったので、それより前に作った構造は古い水素の向きを持つ。
-    使い回すと、新しい版の成果物に古い向きの構造から出た結果が載る。
-    埋没度の版と同じ扱いにして、`run` は作り直す（数秒）。
+    整形の仕方が変わったので、それより前に作った構造は古い水素座標を持つ。
+    使い回すと、新しい版の成果物に古い構造から出た結果が載る。
+
+    **真偽値では世代を区別できなかった**（8 巡目 [P2]）。入力の水素も動かして
+    いた世代も `planar_nh_aligned: true` を記録するので、新しい版が「現行の
+    構造」として使い回し、通常再開も再解析も旧い水素座標のまま成功した
+    （3INS の B:Leu6 が 139.65° のはずが 160.41°、順位 7 のはずが 3 で検索点に
+    入った）。だから**版**で判定する。
+
+    ここでは**その世代をそのまま模す**（版を外し、真偽値だけ残す）。
     """
     pytest.importorskip("prolif")
 
@@ -1401,20 +1408,25 @@ def test_an_old_structure_without_aligned_hydrogens_is_rebuilt(
     assert _run(tmp_path, out) == ExitCode.OK
     capsys.readouterr()
 
+    from kagigata.io.versions import PREP_CONDITIONING_VERSION
+
     meta_path = next(out.glob("rows/*/md/pose_0/system/system.json"))
     stored = json.loads(meta_path.read_text(encoding="utf-8"))
-    assert stored["snapshot"]["planar_nh_aligned"] is True
-    stored["snapshot"].pop("planar_nh_aligned")
+    assert stored["snapshot"]["conditioning_version"] == PREP_CONDITIONING_VERSION
+    stored["snapshot"].pop("conditioning_version")
+    # **前の世代は真偽値を残す。** これがあるだけでは使い回してはいけない。
+    stored["snapshot"]["planar_nh_aligned"] = True
     meta_path.write_text(json.dumps(stored), encoding="utf-8")
 
     jsonio.reset_for_tests()
     assert _run(tmp_path, out) == ExitCode.OK
     stderr = capsys.readouterr().err
 
-    assert "prep_snapshot_rebuild_old_hydrogens" in stderr, "古い構造を使い回している"
+    assert "prep_snapshot_rebuild_old_conditioning" in stderr, "古い構造を使い回している"
     assert "prep_snapshot_reuse" not in stderr
     assert (
-        json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["planar_nh_aligned"] is True
+        json.loads(meta_path.read_text(encoding="utf-8"))["snapshot"]["conditioning_version"]
+        == PREP_CONDITIONING_VERSION
     )
 
 
@@ -1471,10 +1483,10 @@ def test_a_recorded_bond_missed_by_the_guess_is_restored(
     assert after.GetBondBetweenAtoms(left, right) is not None, "抜いた結合が戻っていない"
 
 
-def test_reanalyze_refuses_old_hydrogen_placement(
+def test_reanalyze_refuses_another_conditioning_version(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """**再解析も調製の仕方を検めること**（レビュー指摘 6 巡目 [P2]）。
+    """**再解析も整形の版を検めること**（レビュー指摘 6・8 巡目 [P2]）。
 
     `run` の再開は構造の記録の `planar_nh_aligned` を見て作り直すが、再解析は
     埋没度の版しか見ていなかった。**古い記録にも版 45 がある**ので素通りし、
@@ -1497,16 +1509,19 @@ def test_reanalyze_refuses_old_hydrogen_placement(
     assert main(["analyze", "--reanalyze", "--output", str(out)]) == ExitCode.OK
     capsys.readouterr()
 
-    # **両方の記録から外す。** 採点が読むのは `pose.json` の側である。
+    # **両方の記録を前の世代にする。** 採点が読むのは `pose.json` の側である。
+    # 真偽値だけを残すのが「入力の水素も動かしていた世代」の形である。
     meta_path = next(out.glob("rows/*/md/pose_0/system/system.json"))
     stored = json.loads(meta_path.read_text(encoding="utf-8"))
-    stored["snapshot"].pop("planar_nh_aligned", None)
+    stored["snapshot"].pop("conditioning_version", None)
+    stored["snapshot"]["planar_nh_aligned"] = True
     meta_path.write_text(json.dumps(stored), encoding="utf-8")
     pose_path = meta_path.parent.parent / "pose.json"
     spec = json.loads(pose_path.read_text(encoding="utf-8"))
     snapshot = ((spec.get("provenance") or {}).get("system") or {}).get("snapshot")
     assert isinstance(snapshot, dict)
-    snapshot.pop("planar_nh_aligned", None)
+    snapshot.pop("conditioning_version", None)
+    snapshot["planar_nh_aligned"] = True
     pose_path.write_text(json.dumps(spec), encoding="utf-8")
     csv_before = next(out.glob("rows/*/exports/pharmacophores.csv")).read_bytes()
 

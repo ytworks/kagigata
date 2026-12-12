@@ -24,7 +24,7 @@ from ..errors import ErrorCode
 from ..files import read_json
 from ..inputs.ligand_file import PosedLigand
 from ..inputs.rows import SnapshotRow
-from ..io.versions import ANALYSIS_VERSION
+from ..io.versions import ANALYSIS_VERSION, PREP_CONDITIONING_VERSION
 from ..seeds import seed_for
 from .reference import ReferenceChanged
 from .store import META_JSON
@@ -111,13 +111,20 @@ def check_snapshot_reusable(
     if not stored.get("ligand_chains") and not stored.get("receptor_chains"):
         # この仕組みより前の記録（鎖を残していない）。確認できないので使い回さない。
         return None
-    if not stored.get("planar_nh_aligned"):
-        # **平面の N–H の向きを化学で決める前に作った構造。** 水素の向きが古いので
-        # 使い回さない（レビュー指摘 5 巡目 [P1]）。作り直しは数秒である。
+    if str(stored.get("conditioning_version") or "") != str(PREP_CONDITIONING_VERSION):
+        # **整形の版が違う構造は使い回さない。** 作り直しは数秒である。
+        #
+        # 真偽値（`planar_nh_aligned`）で見ていたときは**世代を区別できなかった**
+        # （レビュー指摘 8 巡目 [P2]: 入力の水素も動かしていた世代もあれを `true` に
+        # するので、新しい版が「現行の構造」として使い回し、通常再開も再解析も
+        # 旧い水素座標のまま成功した。3INS の B:Leu6 が 139.65° のはずが 160.41°、
+        # 順位 7 のはずが 3 で検索点に入った）。
         jsonio.progress(
-            "prep_snapshot_rebuild_old_hydrogens",
+            "prep_snapshot_rebuild_old_conditioning",
             row=row.row_id,
-            note="平面の N–H の向きを揃える前に作った構造なので、作り直す",
+            stored=stored.get("conditioning_version"),
+            current=PREP_CONDITIONING_VERSION,
+            note="別の整形の版で作った構造なので、作り直す",
         )
         return None
     if str(stored.get("burial_analysis_version") or "") != str(ANALYSIS_VERSION):
