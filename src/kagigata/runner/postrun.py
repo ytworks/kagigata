@@ -469,6 +469,15 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
             # **これは私が 3 巡目に入れた食い違いである。** 採点だけを行ごとに
             # 変えて、同じ設定から導く列挙を揃えなかった。
             jobs = md_jobs_of(poses, row, row_config, directory)
+            if row.cofactor_resnames:
+                from ..prep.cofactors import check_cofactors_reusable
+                from ..prep.store import SYSTEM_DIRNAME
+
+                for job in jobs:
+                    if job.read_state().get("state") == "done":
+                        check_cofactors_reusable(
+                            row, job.job_dir.parent / SYSTEM_DIRNAME, job_dir=job.job_dir
+                        )
             inputs = trajectory_inputs(poses, jobs, row_config)
             summary = {"reanalyzed": True, "note": "既にある軌道から解析だけをやり直した"}
         if not inputs:

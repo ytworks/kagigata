@@ -86,8 +86,8 @@ class ChainBreak:
     chain: str
     upstream: str
     downstream: str
-    #: 実測した C(i)–N(i+1) 距離（Å）。
-    distance_a: float
+    #: 実測した C(i)–N(i+1) 距離（Å）。TER 境界で原子が欠けたら None。
+    distance_a: float | None
     #: 切断端からリガンド・部位までの最短距離（Å）。基準が無ければ None。
     site_distance_a: float | None
     #: `neutral_caps` または `charged_termini`。
@@ -99,19 +99,18 @@ class ChainBreak:
     cap_clearance_a: float | None = None
 
     def as_record(self) -> dict[str, Any]:
+        def measured(value: float | None, digits: int) -> float | None:
+            return round(value, digits) if value is not None and math.isfinite(value) else None
+
         return {
             "chain": self.chain,
             "upstream": self.upstream,
             "downstream": self.downstream,
-            "distance_a": round(self.distance_a, 3),
-            "site_distance_a": (
-                None if self.site_distance_a is None else round(self.site_distance_a, 2)
-            ),
+            "distance_a": measured(self.distance_a, 3),
+            "site_distance_a": measured(self.site_distance_a, 2),
             "treatment": self.treatment,
             "reason": self.reason,
-            "cap_clearance_a": (
-                None if self.cap_clearance_a is None else round(self.cap_clearance_a, 2)
-            ),
+            "cap_clearance_a": measured(self.cap_clearance_a, 2),
         }
 
 
@@ -297,10 +296,9 @@ def condition_pdb(
             continue  # 鎖 ID が変わる = ふつうの末端。OpenMM が鎖を分ける
         declared.append((left_index, left_index + 1))
 
-    found = [
-        (left, right, distance)
-        for left, right, distance in find_chain_breaks(kept, config.prep.chain_break_a)
-    ]
+    found: list[tuple[int, int, float | None]] = list(
+        find_chain_breaks(kept, config.prep.chain_break_a)
+    )
     # 距離で見つけた切断と、入力が宣言した境界を合わせる（重複は距離側を採る）。
     by_distance = {left for left, _right, _distance in found}
     for left_index, right_index in declared:
@@ -311,7 +309,7 @@ def condition_pdb(
         distance = (
             float(np.linalg.norm(carbon - nitrogen))
             if carbon is not None and nitrogen is not None
-            else float("nan")
+            else None
         )
         found.append((left_index, right_index, distance))
     found.sort(key=lambda item: item[0])

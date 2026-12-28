@@ -307,7 +307,8 @@ def run(
     config = load_config(config_path, overrides)
     typed_mode = cast("Mode", mode)
 
-    if typed_mode != "snapshot" and force_rerun not in (None, "md"):
+    stages = {s.strip() for s in (force_rerun or "").split(",") if s.strip()}
+    if typed_mode != "snapshot" and force_rerun is not None and stages != {"md"}:
         raise UsageError(
             ErrorCode.INVALID_ARGUMENT,
             f"--mode {typed_mode} で強制再実行できないステージ: {force_rerun!r}",
@@ -384,14 +385,14 @@ def run(
             )
             return
 
-        force = not resume or force_rerun == "md"
+        force = not resume or "md" in stages
         from .runner.decimation import decimate_after_success, reuse_decimated
 
         check_md_reusable(report.rows, config, directory, force=force)
         check_run_disk(directory, config, plan, force=force)
         if not force:
             for row in report.rows:
-                reuse_decimated(directory.row_dir(row.row_id), config)
+                reuse_decimated(directory.row_dir(row.row_id), config, row)
         directory.prepare()
         directory.write_resolved_config(config)
         atomic_write_json(directory.plan_path, plan.to_payload())
@@ -416,7 +417,7 @@ def run(
             force=force,
             max_runtime_s=max_runtime,
         )
-        decimate_after_success(directory.path, config, payload, code, fresh=fresh)
+        decimate_after_success(directory.path, config, payload, code, fresh=fresh, rows=report.rows)
         # **部分失敗でも形は同じ。** 呼び出し側は `n_failed` と `failed[]` を読む。
         # CLI または YAML で明示したときだけ、解析後に gc と同じ掃除をする。
         if "keep" in config.output.model_fields_set:

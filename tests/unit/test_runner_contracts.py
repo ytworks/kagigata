@@ -43,7 +43,15 @@ def _arguments(tmp_path: Path, mode: str = "ppi") -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("force", [["--no-resume"], ["--force-rerun", "md"]])
+@pytest.mark.parametrize(
+    "force",
+    [
+        ["--no-resume"],
+        ["--force-rerun", "md"],
+        ["--force-rerun", " md "],
+        ["--force-rerun", " md, md, "],
+    ],
+)
 def test_force_does_not_change_the_next_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: list[str]
 ) -> None:
@@ -67,6 +75,8 @@ def test_force_does_not_change_the_next_resume(
     [
         ("ppi", ["--force-rerun", "md,other"]),
         ("ppi", ["--force-rerun", "bogus"]),
+        ("ppi", ["--force-rerun", " , "]),
+        ("small-molecule", ["--force-rerun", " md , other "]),
         ("ppi", ["--max-runtime", "inf"]),
         ("snapshot", ["--no-mps"]),
         ("snapshot", ["--keep", "results"]),

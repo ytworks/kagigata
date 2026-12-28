@@ -53,7 +53,8 @@ from typing import Final
 #: `planar_nh_aligned: true` を持つので、新しい版が「現行の構造」として使い回し、
 #: 通常再開も再解析も旧い水素座標のまま成功した）。
 # 3: 入力モデル・鎖・末端と水素配置を統一。
-PREP_CONDITIONING_VERSION: Final = "3"
+# 4: 入力由来の補因子の名前と原子対応を統一。保持金属を鎖と軌道に含める。
+PREP_CONDITIONING_VERSION: Final = "4"
 
 #: 解析の版。フレームから指標を作る過程が変わって数値が動いたら上げる。
 #:
@@ -488,7 +489,8 @@ PREP_CONDITIONING_VERSION: Final = "3"
 #:
 # 46: 共通コア、run 等重み、相関、サブサイト別幾何。
 # 47: 二峰の定義点と接触原子の代替点を、由来が混ざらないように割り当てる。
-ANALYSIS_VERSION: Final = "47"
+# 48: 定数 run の物理時間、二峰の谷、打ち切り中央値、方向・角度と二座候補の集計。
+ANALYSIS_VERSION: Final = "48"
 
 #: 順位付けの版。スコア式・重み・ティアの境界が変わったら上げる。
 #:

@@ -86,6 +86,37 @@ def prepared(tmp_path):
     return config, payload, row, job, paths
 
 
+def test_decimated_reuse_compares_effective_pose_count(tmp_path, prepared):
+    from dataclasses import replace
+
+    from kagigata.inputs.rows import SmallMoleculeRow
+
+    config, payload, row, job, _ = prepared
+    payload["mode"] = "small-molecule"
+    request = SmallMoleculeRow(2, "r", tmp_path / "r.pdb", n_poses=1)
+    decimate_after_success(tmp_path, config, payload, ExitCode.OK, fresh=True, rows=[request])
+    assert read_json(job / RECORD)["conditions"]["config"]["docking"]["top_n"] == 1
+    other = Config.model_validate({"docking": {"top_n": 3, "workers": 2}})
+    assert reuse_decimated(row, other, request)["reused"]
+    with pytest.raises(RunDirConflict):
+        reuse_decimated(row, other, replace(request, n_poses=2))
+
+
+def test_decimated_data_survives_rejected_analysis_upgrade(tmp_path, prepared):
+    config, payload, row, job, _ = prepared
+    decimate_after_success(tmp_path, config, payload, ExitCode.OK, fresh=True)
+    cached = read_json(job / RECORD)
+    cached["conditions"]["analysis"] = "47"
+    cached["conditions"]["config"]["docking"] = config.docking.model_dump(mode="json")
+    atomic_write_json(job / RECORD, cached)
+    files = [job / REDUCED, job / RECORD, job / "job.json", *(row / "exports").glob("*")]
+    before = {path: path.read_bytes() for path in files}
+    with pytest.raises(RunDirConflict) as error:
+        reuse_decimated(row, config)
+    assert "--force-rerun md" in error.value.hint
+    assert {path: path.read_bytes() for path in files} == before
+
+
 def test_decimation_respects_boundaries_and_resume(tmp_path, prepared):
     from mdtraj.formats import XTCTrajectoryFile
 
@@ -102,6 +133,9 @@ def test_decimation_respects_boundaries_and_resume(tmp_path, prepared):
     np.testing.assert_allclose(xyz[:, 0, 0], [0, 10, 20])
     np.testing.assert_allclose(box[:, 2, 2], 1)
     assert reuse_decimated(row, Config())["reused"]
+    assert reuse_decimated(row, Config.model_validate({"docking": {"workers": 2}}))["reused"]
+    with pytest.raises(RunDirConflict):
+        reuse_decimated(row, Config.model_validate({"docking": {"scoring": "vinardo"}}))
     with pytest.raises(RunDirConflict, match="保存間隔"):
         require_originals(job)
     with pytest.raises(RunDirConflict):

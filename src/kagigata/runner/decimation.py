@@ -5,23 +5,32 @@ from __future__ import annotations
 import math
 import os
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from ..config.schema import Config
 from ..errors import ErrorCode, ExitCode, RunDirConflict
 from ..files import atomic_write_json, read_json, sha256_of
+from ..inputs.rows import PpiRow, SmallMoleculeRow, SnapshotRow
 from ..io.frames import COVERAGE_NAME, frame_records_path, segment_identity
 from ..io.versions import ANALYSIS_VERSION, RANKING_VERSION
+from ..prep.reference import docking_identity
 
 REDUCED = "reduced.xtc"
 RECORD = "decimation.json"
 FACTOR = 10
 
 
-def _conditions(config: Config) -> dict[str, Any]:
+Row = PpiRow | SmallMoleculeRow | SnapshotRow
+
+
+def _conditions(config: Config, row: Row | None = None) -> dict[str, Any]:
     data = config.model_dump(mode="json", exclude={"retention", "resources"})
     data["output"].pop("keep")
+    data["docking"] = docking_identity(data["docking"])
+    if isinstance(row, SmallMoleculeRow) and row.n_poses is not None:
+        data["docking"]["top_n"] = row.n_poses
     return {"analysis": ANALYSIS_VERSION, "ranking": RANKING_VERSION, "config": data}
 
 
@@ -93,11 +102,39 @@ def reduced_problems(row: Path, coverage: dict[str, Any]) -> list[str]:
     return problems
 
 
-def reuse_decimated(row_dir: Path, config: Config) -> dict[str, Any] | None:
+def reuse_decimated(row_dir: Path, config: Config, row: Row | None = None) -> dict[str, Any] | None:
     """同一設定で全成果物を確認できた場合だけ既存の結果を再利用する。"""
+    from .jobs import pending_resets
+
     jobs = _jobs(row_dir)
-    if not any((p / RECORD).exists() or (p / REDUCED).exists() for p in jobs.values()):
+    reduced = {run for run, p in jobs.items() if (p / RECORD).exists() or (p / REDUCED).exists()}
+    if not reduced:
         return None
+    try:
+        pending = pending_resets(jobs)
+        if pending:
+            # 強制再計算の途中。新しい軌道はそのまま、待機中の旧試行だけを投入時に退避する。
+            # 指示の記録途中で止まった場合、新旧の結果を混ぜず、強制再計算を案内する。
+            runs = read_json(row_dir / "exports" / COVERAGE_NAME)["runs"].keys()
+            if not reduced <= pending or not reduced <= runs <= jobs.keys():
+                raise ValueError("間引いたジョブと退避の指示が一致しない")
+            for run in reduced:
+                job = jobs[run]
+                if (job / RECORD).exists() and read_json(job / RECORD)["run_id"] != run:
+                    raise ValueError(f"{run}: 間引きの記録が別のジョブのもの")
+                if row is None:
+                    continue
+                replica = int(job.name.removeprefix("rep_"))
+                if (
+                    row.row_id != row_dir.name
+                    or job.name != f"rep_{replica}"
+                    or not 0 <= replica < (row.replicas or config.md.replicas)
+                    or (isinstance(row, PpiRow) and job.parent.name != "pose_0")
+                ):
+                    raise ValueError("今回の対象外に間引いたジョブがある")
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise _conflict(row_dir, f"退避対象を検証できない（{error}）") from error
     try:
         # 全原本があるなら、公開と原本削除の間で止まっただけ。通常の解析ができる。
         for job in jobs.values():
@@ -110,12 +147,14 @@ def reuse_decimated(row_dir: Path, config: Config) -> dict[str, Any] | None:
         coverage = read_json(exports / COVERAGE_NAME)
         if jobs.keys() != coverage["runs"].keys():
             raise ValueError("解析した run が一致しない")
+        expected = _conditions(config, row)
         first = None
         for run, job in jobs.items():
             record = _verify_record(job, run, coverage)
-            if read_json(job / "job.json")["state"] != "done" or record[
-                "conditions"
-            ] != _conditions(config):
+            stored = record["conditions"]
+            settings = stored["config"]
+            settings["docking"] = docking_identity(settings["docking"])
+            if read_json(job / "job.json")["state"] != "done" or stored != expected:
                 raise ValueError("ジョブの状態または解析の設定が違う")
             if first is None:
                 first = record
@@ -198,7 +237,7 @@ def _shrink(job: Path, paths: list[Path], count: int, interval: float) -> dict[s
 
 
 def _prepare(
-    row: Path, result: dict[str, Any], config: Config
+    row: Path, result: dict[str, Any], config: Config, request: Row | None
 ) -> list[tuple[Path, dict[str, Any], list[Path]]]:
     from .retention import _frame_record_problems
 
@@ -246,14 +285,20 @@ def _prepare(
             segments=coverage["segments"][run],
             exports=digests,
             result=result,
-            conditions=_conditions(config),
+            conditions=_conditions(config, request),
         )
         pending.append((job, info, paths))
     return pending
 
 
 def decimate_after_success(
-    root: Path, config: Config, payload: dict[str, Any], code: ExitCode, *, fresh: bool
+    root: Path,
+    config: Config,
+    payload: dict[str, Any],
+    code: ExitCode,
+    *,
+    fresh: bool,
+    rows: Iterable[Row] = (),
 ) -> None:
     """新規の明示指定だけで実行する。全縮小版と記録を確定後にだけ原本を消す。"""
     from .retention import PostRunError
@@ -274,10 +319,12 @@ def decimate_after_success(
             "reason": "新規 MD・全行成功・keep=analysis・解析 stride=1 の場合のみ間引く",
         }
         return
+    requests = {row.row_id: row for row in rows}
     pending = []
     try:
         for result in payload["rows"]:
-            pending.extend(_prepare(root / "rows" / result["row_id"], result, config))
+            row_id = result["row_id"]
+            pending.extend(_prepare(root / "rows" / row_id, result, config, requests.get(row_id)))
         for job, info, _ in pending:
             if _originals(job) != info["segments"] or sha256_of(job / REDUCED) != info["sha256"]:
                 raise ValueError(f"{job}: 間引き中に軌道が変わった")

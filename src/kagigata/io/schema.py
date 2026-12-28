@@ -431,9 +431,8 @@ _METRICS: Final[tuple[Column, ...]] = (
         "median_lifetime_ns",
         "float",
         "metrics",
-        "寿命の中央値（Kaplan-Meier）。**生存曲線が 0.5 に届かなければ空欄**"
-        "（打ち切りが多い＝強い相互作用ほど届かない。空欄は「測れなかった」で、"
-        "0 とは違う）",
+        "寿命の中央値（Kaplan-Meier）。生存率 0.5 の区間は両端の時刻の中点。"
+        "観測終了までに 0.5 未満に下がらなければ空欄",
         "ns",
         nullable=True,
     ),

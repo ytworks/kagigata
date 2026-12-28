@@ -22,6 +22,7 @@ def check_md_reusable(
 ) -> None:
     """全対象行を先に見る。強制実行で作り直せるのは MD だけである。"""
     from ..frame.inputframe import FRAME_JSON, InputFrame
+    from ..prep.cofactors import check_cofactors_reusable
     from ..prep.store import META_JSON, SYSTEM_DIRNAME
 
     for row in rows:
@@ -46,6 +47,7 @@ def check_md_reusable(
                     frame, row.pdb_path, row_id=row.row_id, what="保存した系と原子対応"
                 )
                 check_prep_conditions_unchanged(None, config, row_id=row.row_id, meta=meta)
+                check_cofactors_reusable(row, system)
             elif any(md.glob("pose_0/rep_*/job.json")):
                 raise _unreadable(system)
         for path in md.glob("pose_*/rep_*/job.json"):
@@ -61,6 +63,10 @@ def check_md_reusable(
             # 旧版の強制実行は時刻しか残さない。run 全体の最新設定からは
             # 個々のジョブの設定を復元できないため、勝手に退避して再計算しない。
             has_progress = state.get("completed_ns") or state.get("state") == "done"
+            if has_progress and row.cofactor_resnames:
+                check_cofactors_reusable(
+                    row, path.parent.parent / SYSTEM_DIRNAME, job_dir=path.parent
+                )
             valid = (
                 isinstance(stored, dict)
                 and set(stored) == {"md", "prep", "membrane", "seed"}

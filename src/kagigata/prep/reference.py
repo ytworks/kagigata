@@ -444,11 +444,19 @@ __all__ = [
 ]
 
 
+def docking_identity(docking: dict[str, Any]) -> dict[str, Any]:
+    """保存済みのポーズを比較する。実行資源と入力検査の上限は比較から外す。"""
+    execution = {"workers", "cpu_budget", "threads_per_worker", "max_box_volume_a3"}
+    if not isinstance(docking, dict):
+        raise ValueError("ドッキング条件の形式が違う")
+    return {key: value for key, value in docking.items() if key not in execution}
+
+
 def smallmol_conditions(row: Any, config: Any) -> dict[str, Any]:
     """ポーズと受容体の同一性を決める条件。全行共通の既定より行別の指定を優先する。"""
     from ..files import sha256_of
 
-    docking = config.docking.model_dump(mode="json")
+    docking = docking_identity(config.docking.model_dump(mode="json"))
     docking["top_n"] = row.n_poses or config.docking.top_n
     return {
         "version": 1,
@@ -468,7 +476,9 @@ def check_smallmol_reusable(row: Any, config: Any, pose_root: str | Path) -> lis
     """ドッキングを始める前に保存済みの全ポーズと調製条件を一括照合する。"""
     from ..files import read_json, sha256_of
     from ..frame.inputframe import FRAME_JSON, InputFrame
+    from ..inputs.rows import normalized_cofactors
     from ..specs import PoseSpec
+    from .cofactors import check_cofactors_reusable
     from .ligand_topology import ANCHOR_NPY, LIGAND_SDF
     from .store import META_JSON, POSITIONS_NPY, SYSTEM_DIRNAME, SYSTEM_XML, TOPOLOGY_PDB
 
@@ -480,7 +490,14 @@ def check_smallmol_reusable(row: Any, config: Any, pose_root: str | Path) -> lis
     try:
         cached = read_json(record)
         poses = [PoseSpec.from_payload(item) for item in cached["poses"]]
-        if not poses or cached["conditions"] != smallmol_conditions(row, config):
+        # 版 1 の初期の記録には実行資源も含まれる。記録は読み取り専用。
+        conditions = dict(cached["conditions"])
+        conditions["docking"] = docking_identity(conditions["docking"])
+        cofactors = conditions["cofactors"]
+        if not isinstance(cofactors, list) or not all(isinstance(s, str) for s in cofactors):
+            raise ValueError("補因子の記録の形式が違う")
+        conditions["cofactors"] = list(normalized_cofactors(cofactors))
+        if not poses or conditions != smallmol_conditions(row, config):
             raise ValueError("ドッキング条件または参照構造が違う")
         if {f"pose_{pose.pose_index}" for pose in poses} != existing or len(poses) != len(existing):
             raise ValueError("保存したポーズの一覧と実体が一致しない")
@@ -508,6 +525,7 @@ def check_smallmol_reusable(row: Any, config: Any, pose_root: str | Path) -> lis
             check_prep_conditions_unchanged(
                 None, config, row_id=row.row_id, meta=read_json(directory / META_JSON)
             )
+            check_cofactors_reusable(row, directory)
             spec = directory.parent / "pose.json"
             if spec.exists() and read_json(spec) != pose.to_payload():
                 raise ValueError(f"{spec} がドッキング記録と一致しない")

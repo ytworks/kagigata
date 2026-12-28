@@ -8,7 +8,7 @@ import pytest
 
 from kagigata.config.schema import Config
 from kagigata.engines.vina_engine import DockedPose, DockingResult
-from kagigata.files import sha256_of
+from kagigata.files import atomic_write_json, read_json, sha256_of
 from kagigata.frame.inputframe import InputFrame
 from kagigata.inputs.rows import SmallMoleculeRow
 from kagigata.prep.ligand_topology import ANCHOR_NPY, LIGAND_SDF
@@ -20,7 +20,7 @@ from kagigata.runner.rundir import RunDir
 from kagigata.specs import LigandSpec, PoseSpec
 
 
-@pytest.mark.parametrize("requested", [1, 2])
+@pytest.mark.parametrize("requested", [None, 1, 2])
 def test_pose_count_and_reuse_in_the_actual_head(tmp_path, monkeypatch, requested):
     pdb = tmp_path / "receptor.pdb"
     pdb.write_text("END\n")
@@ -78,10 +78,45 @@ def test_pose_count_and_reuse_in_the_actual_head(tmp_path, monkeypatch, requeste
         "kagigata.prep.reference.check_prep_conditions_unchanged", lambda *a, **k: None
     )
     poses = head_poses(row, config, directory)
-    assert len(poses) == len(plan.jobs) == requested
+    expected = 4 if requested is None else requested
+    assert len(poses) == len(plan.jobs) == expected
     assert head_poses(row, config, directory) == poses
     assert len(calls) == 1 and calls[0]["chains"] == ("A",) and calls[0]["seed"] > 0
-    assert len(built) == requested
+    assert len(built) == expected
+    different_host = Config.model_validate(
+        {
+            "docking": {
+                "workers": 1,
+                "threads_per_worker": 2,
+                "cpu_budget": 2,
+                "max_box_volume_a3": 50000,
+            }
+        }
+    )
+    assert head_poses(row, different_host, directory) == poses
+    assert len(calls) == 1
+    # 初期の版 1 は実行資源まで記録していた。過去の記録を改変せずに読み取る。
+    cache = directory.row_dir("r") / "md" / "docking.json"
+    saved = read_json(cache)
+    docking = saved["conditions"]["docking"]
+    docking.update(workers=8, cpu_budget=32, threads_per_worker=4, max_box_volume_a3=64000)
+    atomic_write_json(cache, saved)
+    before = cache.read_bytes()
+    assert head_poses(row, different_host, directory) == poses
+    assert cache.read_bytes() == before
+    exhausted = docking.pop("exhaustiveness")
+    atomic_write_json(cache, saved)
+    with pytest.raises(ReferenceChanged):
+        head_poses(row, different_host, directory)
+    docking["exhaustiveness"] = exhausted
+    atomic_write_json(cache, saved)
+    with pytest.raises(ReferenceChanged):
+        head_poses(row, Config.model_validate({"docking": {"scoring": "vinardo"}}), directory)
+    if requested is not None:
+        assert head_poses(row, Config.model_validate({"docking": {"top_n": 3}}), directory) == poses
+    else:
+        with pytest.raises(ReferenceChanged):
+            head_poses(row, Config.model_validate({"docking": {"top_n": 3}}), directory)
     with pytest.raises(ReferenceChanged):
         head_poses(replace(row, smiles="N"), config, directory)
     (poses[-1].system_dir / LIGAND_SDF).write_text("changed")

@@ -217,8 +217,10 @@ def run_row(
 ) -> dict[str, Any]:
     """1 行を端から端まで通す。例外は呼び出し側が行の失敗として扱う。"""
     started = time.perf_counter()
-    if not force and (previous := reuse_decimated(run_dir.row_dir(row.row_id), config)) is not None:
-        return previous
+    if not force:
+        previous = reuse_decimated(run_dir.row_dir(row.row_id), config, row)
+        if previous is not None:
+            return previous
     poses = (
         docking.poses(row)
         if docking and isinstance(row, SmallMoleculeRow)

@@ -123,7 +123,8 @@ class DockingBatches:
             if (
                 i
                 and not self.force
-                and reuse_decimated(self.directory.row_dir(row.row_id), self.config) is not None
+                and reuse_decimated(self.directory.row_dir(row.row_id), self.config, row)
+                is not None
             ):
                 continue
             selected.append(row)

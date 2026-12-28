@@ -25,7 +25,11 @@ from ..inputs.ligand_file import read_posed_ligand
 from ..inputs.rows import SnapshotRow
 from ..io.versions import ANALYSIS_VERSION, PREP_CONDITIONING_VERSION
 from ..prep.reference import check_snapshot_conditions_unchanged
-from ..prep.snapshot_reuse import check_snapshot_reusable_seed, check_snapshot_selection
+from ..prep.snapshot_reuse import (
+    check_snapshot_reusable_seed,
+    check_snapshot_selection,
+    compatible_snapshot_versions,
+)
 from .recorded import recorded_burial_of
 from .retention import PostRunError
 
@@ -157,10 +161,17 @@ def check_snapshot_reanalyzable(
         # `analyze --reanalyze` は 59 行のまま成功し、両方が解析版 45 を名乗った）。
         #
         # こちらは作り直せないので、名指しで拒否して再調製を案内する。
-        conditioning = str(
-            (stored_meta or used).get("snapshot", {}).get("conditioning_version") or ""
-        )
-        if conditioning != str(PREP_CONDITIONING_VERSION):
+        snapshot = (stored_meta or used).get("snapshot", {})
+        conditioning = str(snapshot.get("conditioning_version") or "")
+        pose_conditioning = str((used.get("snapshot") or {}).get("conditioning_version") or "")
+        if pose_conditioning != conditioning:
+            raise PostRunError(
+                "conditioning_records_disagree",
+                f"行 {row_id} の整形版が pose.json と system.json で一致しない",
+                "run --mode snapshot --force-rerun prep_snapshot で再調製すること",
+            )
+        structure_ok, burial_ok = compatible_snapshot_versions(row, snapshot)
+        if not structure_ok:
             raise PostRunError(
                 "stale_hydrogens",
                 f"行 {row_id} の保存した構造は整形の版 {conditioning or '不明'} で"
@@ -169,7 +180,7 @@ def check_snapshot_reanalyzable(
                 "`kagigata run --mode snapshot --force-rerun prep_snapshot` で"
                 "構造を作り直すこと（数秒で終わる）",
             )
-        if was != str(ANALYSIS_VERSION):
+        if not burial_ok:
             raise PostRunError(
                 "stale_burial",
                 f"行 {row_id} の保存した埋没度は解析版 {was or '不明'} で"

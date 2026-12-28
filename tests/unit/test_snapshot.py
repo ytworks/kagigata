@@ -605,7 +605,9 @@ def test_the_geometric_score_orders_the_rows(finished_smallmol: dict[str, Any]) 
     primaries = [row for row in rows if not row["candidate_of"]]
     assert primaries
 
-    ranks = sorted(int(row["snapshot_rank"]) for row in primaries)
+    all_ranks = [int(row["snapshot_rank"]) for row in rows if row["snapshot_rank"]]
+    assert all_ranks == sorted(all_ranks)
+    ranks = [int(row["snapshot_rank"]) for row in primaries]
     assert ranks == sorted(set(ranks)), "順位が重複している"
     assert min(ranks) == 1
 
@@ -1391,6 +1393,53 @@ def test_both_known_donors_of_mdm2_are_detected(
     realigned = prepared["preparation"]["pose_0"]["planar_nh_realigned"]
     assert any("TRP23" in name for name in realigned), realigned
     assert any("PHE19" in name for name in realigned), "主鎖アミドを直していない"
+
+
+def test_unaffected_snapshot_from_conditioning_3_and_analysis_47_can_resume(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("prolif")
+    from kagigata import jsonio
+
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+    pose = next(out.glob("rows/*/md/pose_0"))
+    meta_path, spec_path = pose / "system/system.json", pose / "pose.json"
+    meta, spec = json.loads(meta_path.read_text()), json.loads(spec_path.read_text())
+    for stored in (meta, spec["provenance"]["system"]):
+        stored["snapshot"].update(conditioning_version="3", burial_analysis_version="47")
+        stored["prep"].pop("cofactor_resnames", None)
+    meta_path.write_text(json.dumps(meta))
+    spec_path.write_text(json.dumps(spec))
+    table = pose.parents[1] / "exports/pharmacophores.csv"
+    original = table.read_bytes()
+    before = meta_path.read_bytes()
+    # 2 記録のうち一方が古い世代の水素配置なら再解析を許可しない。
+    original_spec = spec_path.read_bytes()
+    spec["provenance"]["system"]["snapshot"]["conditioning_version"] = "2"
+    spec_path.write_text(json.dumps(spec))
+    jsonio.reset_for_tests()
+    assert main(["analyze", "--output", str(out), "--reanalyze"]) != ExitCode.OK
+    assert "conditioning_records_disagree" in capsys.readouterr().err
+    assert table.read_bytes() == original
+    spec_path.write_bytes(original_spec)
+    # 移行可否よりも元の参照と鎖選択の照合が先。通常再開で上書きしない。
+    meta["snapshot"]["selection"]["ligand_chains"] = ["Q"]
+    meta_path.write_text(json.dumps(meta))
+    altered = meta_path.read_bytes()
+    assert _run(tmp_path, out) != ExitCode.OK
+    assert "manifest_mismatch" in capsys.readouterr().err
+    assert meta_path.read_bytes() == altered and table.read_bytes() == original
+    meta_path.write_bytes(before)
+    jsonio.reset_for_tests()
+    code, _ = cli(capsys, "analyze", "--output", str(out), "--reanalyze")
+    assert code == ExitCode.OK
+    assert table.read_bytes() == original
+    assert _run(tmp_path, out) == ExitCode.OK
+    assert "prep_snapshot_reuse" in capsys.readouterr().err
+    assert meta_path.read_bytes() == before
+    assert table.read_bytes() == original
 
 
 def test_a_structure_from_another_conditioning_version_is_rebuilt(
