@@ -46,6 +46,11 @@ CSV のヘッダには別の但し書きが入る。
 | `--mode ppi` | `ID,PDB,LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,MD_NS,REPLICAS,NOTES` |
 | `--mode snapshot` | `ID,PDB` ＋ `LIGAND_SDF` **か** `LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,NOTES` |
 
+`COFACTOR` の残基名は大文字・小文字を区別しない。鎖 ID は区別する。入力構造で指定した
+金属は軌道に残し、溶媒化で加えた同名イオンは除外する。旧軌道から指定金属が抜けていたら、
+調製済みの系に金属がある場合は元の `run` に `--force-rerun md` を付けて再計算する。
+調製時点で抜けていた場合は新しい出力先で調製からやり直す。
+
 `--mode snapshot` は MD を流さないので MD 関係の列を 1 つも取らない —— `MD_NS` / `REPLICAS` /
 `N_POSES` / `CHAIN` / `SMILES` は**無視せず拒否する**。`LIGAND_SDF`（入力 PDB の外にある配置済みの
 配位子）と `LIGAND_CHAINS`（中にある鎖）の**ちょうど一方**が要る。
@@ -256,7 +261,7 @@ kagigata [--format json|text] [--progress none|jsonl|text] [--debug] [--no-color
 [`CONTRIBUTING.md`](CONTRIBUTING.md)（英語）と [`CONTRIBUTING.ja.md`](CONTRIBUTING.ja.md) にある。
 
 ```bash
-scripts/in_docker.sh python -m pytest -q          # tests/unit。929 件、CPU のみ、MD を流さない
+scripts/in_docker.sh python -m pytest -q          # tests/unit。GPU 不要
 scripts/in_docker.sh --gpus 6,7 python -m pytest tests/gpu -q
 scripts/lint.sh
 ```

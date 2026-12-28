@@ -46,6 +46,12 @@ own version constant, and the CSV header carries a different claims paragraph.
 | `--mode ppi` | `ID,PDB,LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,MD_NS,REPLICAS,NOTES` |
 | `--mode snapshot` | `ID,PDB` ＋ `LIGAND_SDF` **or** `LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,NOTES` |
 
+Residue names in `COFACTOR` are case-insensitive. Chain IDs are case-sensitive. Trajectories
+retain selected metals from the input structure and exclude ions added during solvation.
+If an older trajectory is missing a selected metal and the prepared system still contains it,
+repeat the original `run` with `--force-rerun md`. If the prepared system is also missing the
+metal, start in a new output directory.
+
 `--mode snapshot` runs no MD, so it takes none of the MD columns — writing `MD_NS`, `REPLICAS`,
 `N_POSES`, `CHAIN` or `SMILES` is refused rather than ignored, and exactly one of `LIGAND_SDF`
 (a posed ligand outside the input PDB) or `LIGAND_CHAINS` (a chain inside it) is required.
@@ -264,7 +270,7 @@ ones. [`CONTRIBUTING.md`](CONTRIBUTING.md) has the house rules, the test policy 
 constraints CI enforces.
 
 ```bash
-scripts/in_docker.sh python -m pytest -q          # tests/unit: 929 tests, CPU only, no MD
+scripts/in_docker.sh python -m pytest -q          # tests/unit, no GPU required
 scripts/in_docker.sh --gpus 6,7 python -m pytest tests/gpu -q
 scripts/lint.sh
 ```
