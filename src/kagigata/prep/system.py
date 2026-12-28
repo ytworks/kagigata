@@ -206,7 +206,8 @@ def _solvate_or_name_the_failure(call: Any, *args: Any, **kwargs: Any) -> Any:
         raise SystemBuildError(
             ErrorCode.SYSTEM_BUILD_FAILED,
             f"力場を割り当てられない: {type(error).__name__}: {error}",
-            "当たらなかった残基を入力から除くか、COFACTOR 列で明示すること。"
+            "COFACTOR 列は補因子を保持する。補因子用の力場テンプレートは生成しないため、"
+            "使う力場で扱える残基か確かめること。"
             "**配位子のパラメータを作れないなら `prep.ligand_forcefield` を"
             "もう一方に変えて試すこと**（黙ってもう一方に落ちることはしない）。"
             "キャップ残基（ACE / NME / NH2）と鎖の切断の扱いは "
@@ -221,6 +222,7 @@ def prepare_protein(
     site_chains: Sequence[str] = (),
     site_points: Sequence[Sequence[float]] = (),
     cofactor_resnames: Sequence[str] = (),
+    chains: Sequence[str] = (),
     seed: int | None = None,
     force_cpu: bool = False,
     align_planar_nh: bool = False,
@@ -286,6 +288,7 @@ def prepare_protein(
         site_chains=site_chains,
         site_points=site_points,
         cofactor_resnames=cofactor_resnames,
+        chains=chains,
     )
     not_built = _survey_unobserved_residues(pdb_path)
     platform = None
@@ -299,6 +302,9 @@ def prepare_protein(
         fixer.findMissingResidues()
         fixer.missingResidues = {}
         fixer.findNonstandardResidues()
+        fixer.nonstandardResidues = [
+            pair for pair in fixer.nonstandardResidues if pair[0].name not in cofactor_resnames
+        ]
         replaced = sorted(
             f"{residue.chain.id}:{residue.name}{residue.id} -> {new_name}"
             for residue, new_name in fixer.nonstandardResidues
@@ -509,12 +515,10 @@ def build_system(
     # 副産物として、同じ系を両バックエンドで流せる。
     stock = StockOpenMM()
     barostat = (
-        stock.make_membrane_barostat(
-            1.0 * unit.bar, config.md.temperature_k * unit.kelvin, 25, config.seed
-        )
+        stock.make_membrane_barostat(1.0 * unit.bar, config.md.temperature_k * unit.kelvin, 25, 1)
         if config.membrane.enabled
         else stock.make_isotropic_barostat(
-            1.0 * unit.bar, config.md.temperature_k * unit.kelvin, 25, config.seed
+            1.0 * unit.bar, config.md.temperature_k * unit.kelvin, 25, 1
         )
     )
     system.addForce(barostat)

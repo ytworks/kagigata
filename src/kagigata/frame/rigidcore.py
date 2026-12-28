@@ -78,6 +78,9 @@ def rigid_core_from_reference(
     chain_ids: list[str],
     residue_numbers: list[int],
     residue_keys: list[str] | None = None,
+    residue_names: list[str] | None = None,
+    receptor_chains: tuple[str, ...] = (),
+    allowed_indices: set[int] | None = None,
     elements: list[str],
     pocket_centre: np.ndarray | None = None,
     ligand_indices: np.ndarray | None = None,
@@ -119,6 +122,14 @@ def rigid_core_from_reference(
             raise ValueError(f"{name} の長さ {len(values)} が原子数 {n_atoms} と合わない")
 
     candidate = has_position.copy()
+    if allowed_indices is not None:
+        candidate &= np.array([i in allowed_indices for i in range(n_atoms)], dtype=bool)
+    if residue_names is not None:
+        from ..inputs.structure import AMINO_ACID_NAMES
+
+        candidate &= np.array([name.strip().upper() in AMINO_ACID_NAMES for name in residue_names])
+    if receptor_chains:
+        candidate &= np.array([(chain.strip() or "A") in receptor_chains for chain in chain_ids])
 
     # 水素を外す。位置の決まりが悪く、重ね合わせの土台にならない。
     candidate &= np.array([element.strip().upper() != "H" for element in elements])
@@ -159,21 +170,6 @@ def rigid_core_from_reference(
             candidate &= distances.min(axis=1) <= cutoff_a
 
     indices = np.flatnonzero(candidate)
-    if len(indices) < MIN_CORE_ATOMS and backbone_only:
-        # 主鎖だけで足りないなら重原子全体に緩める。小さな系やペプチドで起きる。
-        # 緩めたことは記録する（側鎖が入るとフィットの意味が少し変わる）。
-        relaxed = has_position.copy()
-        relaxed &= np.array([element.strip().upper() != "H" for element in elements])
-        if ligand_indices is not None and len(ligand_indices) > 0:
-            relaxed[np.asarray(ligand_indices, dtype=int)] = False
-        if anchor is not None:
-            distances = np.linalg.norm(positions[:, None, :] - anchor[None, :, :], axis=-1)
-            with np.errstate(invalid="ignore"):
-                relaxed &= distances.min(axis=1) <= cutoff_a
-        if int(relaxed.sum()) >= MIN_CORE_ATOMS:
-            indices = np.flatnonzero(relaxed)
-            backbone_only = False
-
     residues = tuple(
         dict.fromkeys(
             (
@@ -198,6 +194,28 @@ def rigid_core_from_reference(
             "n_atoms_with_reference_coordinates": int(has_position.sum()),
         },
     )
+
+
+def shared_indices(runs: list[Any]) -> set[int] | None:
+    """全 run に共通する入力原子を最初の run のローカル番号で返す。"""
+    frames = [run.input_frame for run in runs]
+    if len(frames) < 2 or all(frame is None for frame in frames):
+        return None
+    first = frames[0]
+    if any(frame is None for frame in frames) or any(
+        frame.input_pdb_sha256 != first.input_pdb_sha256
+        or len(set(frame.atom_map.values())) != len(frame.atom_map)
+        for frame in frames
+    ):
+        raise RigidCoreError(
+            ErrorCode.REFERENCE_FRAME_UNRELIABLE,
+            "全 run に共通の参照構造・原子対応がない",
+            "同じ参照構造と一対一の原子対応を持つ run だけをまとめること",
+        )
+    common = set(first.atom_map.values())
+    for frame in frames[1:]:
+        common.intersection_update(frame.atom_map.values())
+    return {int(i) for i, source in first.atom_map.items() if source in common}
 
 
 def core_for_run(core: RigidCore, first_run: Any, run: Any) -> RigidCore:
@@ -238,11 +256,11 @@ def core_for_run(core: RigidCore, first_run: Any, run: Any) -> RigidCore:
             continue
         wanted.append(found)
         reference.append(core.reference[position])
-    if len(wanted) < MIN_CORE_ATOMS:
+    if len(wanted) != len(core.indices):
         raise RigidCoreError(
             ErrorCode.REFERENCE_FRAME_UNRELIABLE,
             f"{run.run_id}: 先頭レプリカと共通の基準原子が {len(wanted)} 個しかない"
-            f"（{MIN_CORE_ATOMS} 個以上必要）。軌道に残した原子がレプリカ間で違う",
+            f"（{len(core.indices)} 個すべてが必要）。軌道に残した原子がレプリカ間で違う",
             "レプリカの保存範囲を揃えるか、`--force-rerun md` で作り直すこと",
             locus={"run": run.run_id},
         )

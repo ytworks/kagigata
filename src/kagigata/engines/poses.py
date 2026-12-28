@@ -158,6 +158,7 @@ def select_poses(
                 molecules.get(pose.pose_index), molecules.get(taken.pose_index)
             )
             if not corrected:
+                symmetry_used = False
                 # **対称性を畳めないなら素朴な RMSD に落ちる。** 落ちたことは
                 # `symmetry_corrected` で報告する（黙って畳めたふりをしない）。
                 left, right = pose_coordinates(pose.pdbqt), pose_coordinates(taken.pdbqt)

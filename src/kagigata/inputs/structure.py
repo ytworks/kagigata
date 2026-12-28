@@ -19,9 +19,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import numpy as np
+
+from .pdb_atoms import altloc_priority, selected_atoms
 
 #: 金属とみなす元素。ポケット内にあると通常の非結合パラメータでは扱えず、
 #: 金属が流れ出して目的の相互作用の幾何が壊れるので、検証で警告する。
@@ -182,11 +184,28 @@ def read_structure(path: str | Path) -> StructureInfo:
     同じファイルを複数行が参照することは普通にあるので（同一受容体に複数の SMILES）、
     結果をキャッシュする。
     """
-    return _read_cached(str(Path(path).resolve()))
+    resolved = Path(path).resolve()
+    try:
+        stat = resolved.stat()
+    except OSError as error:
+        raise StructureReadError(str(error)) from error
+    return _read_cached(str(resolved), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+
+
+def _atoms_of(residue: Any) -> list[Any]:
+    """gemmi が読む PDB と mmCIF でも調製時と同じ代替位置を選ぶ。"""
+    chosen: dict[str, Any] = {}
+    for atom in residue:
+        old = chosen.get(atom.name)
+        if old is None or altloc_priority(atom.occ, atom.altloc) < altloc_priority(
+            old.occ, old.altloc
+        ):
+            chosen[atom.name] = atom
+    return list(chosen.values())
 
 
 @lru_cache(maxsize=32)
-def _read_cached(resolved: str) -> StructureInfo:
+def _read_cached(resolved: str, _mtime_ns: int, _ctime_ns: int, _size: int) -> StructureInfo:
     try:
         import gemmi
     except ImportError as error:  # pragma: no cover - 環境の問題
@@ -222,7 +241,7 @@ def _read_cached(resolved: str) -> StructureInfo:
                 n_polymer_residues += 1
             elif resname not in WATER_RESIDUES:
                 hetero.add(resname)
-            for atom in residue:
+            for atom in _atoms_of(residue):
                 element = atom.element.name.strip().upper()
                 if element == "H":
                     continue
@@ -308,11 +327,8 @@ def parse_residues(lines: Sequence[str]) -> tuple[list[SourceResidue], int]:
     n_models = sum(1 for line in lines if line.startswith("MODEL "))
     residues: list[SourceResidue] = []
     index: dict[tuple[str, int, str], SourceResidue] = {}
-    for position, line in enumerate(lines):
-        if line.startswith("ENDMDL"):
-            break
-        if not line.startswith(("ATOM  ", "HETATM")):
-            continue
+    for position in selected_atoms(lines):
+        line = lines[position]
         try:
             seq = int(line[22:26])
         except ValueError:
@@ -508,7 +524,7 @@ def titratable_near(
             resname = residue.name.strip().upper()
             if resname not in TITRATABLE_RESIDUES:
                 continue
-            for atom in residue:
+            for atom in _atoms_of(residue):
                 point = np.array([atom.pos.x, atom.pos.y, atom.pos.z])
                 if float(np.linalg.norm(point - origin)) <= radius_a:
                     found.add(f"{resname}{residue.seqid.num}.{chain.name}")

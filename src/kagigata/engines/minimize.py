@@ -11,12 +11,15 @@ from typing import Any, Final
 import numpy as np
 
 from .. import jsonio
+from .md_state import simulation_for
 
 #: 最小化の反復上限。
 MINIMIZE_ITERATIONS: Final = 5000
 
 
-def minimize(simulation: Any, built: Any, stock_system: Any | None) -> None:
+def minimize(
+    simulation: Any, built: Any, stock_system: Any | None, *, precision: str = "mixed"
+) -> None:
     """最小化する。`stock_system` が `None` ならその場のバックエンドで。
 
     理由（すべて実測、222,614 原子の GPCR + 膜の系）:
@@ -41,7 +44,7 @@ def minimize(simulation: Any, built: Any, stock_system: Any | None) -> None:
     最大の系で 3.3 秒。**つまり速さを捨てずに落ちなくなる。**
     """
     import openmm as mm
-    from openmm import app, unit
+    from openmm import unit
 
     def energy_of(context: Any) -> float:
         return float(
@@ -70,7 +73,20 @@ def minimize(simulation: Any, built: Any, stock_system: Any | None) -> None:
     )
     helper_integrator = mm.VerletIntegrator(1.0 * unit.femtosecond)
     helper_integrator.setConstraintTolerance(1e-6)
-    helper = app.Simulation(built.topology, stock_system, helper_integrator)
+    platform = simulation.context.getPlatform()
+    if platform.getName() == "Reference":
+        # 小系の照合でも走行側と同じプラットフォームを使う。
+        from openmm import app
+
+        helper = app.Simulation(built.topology, stock_system, helper_integrator, platform)
+    else:
+        helper = simulation_for(
+            built.topology,
+            stock_system,
+            helper_integrator,
+            precision,
+            cpu=platform.getName() == "CPU",
+        )
     helper.context.setPositions(start * unit.nanometer)
     helper.minimizeEnergy(maxIterations=MINIMIZE_ITERATIONS)
     state = helper.context.getState(getPositions=True, getEnergy=True)

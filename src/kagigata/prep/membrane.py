@@ -28,10 +28,11 @@ import numpy as np
 from .. import jsonio
 from ..config.schema import Config
 from ..errors import ErrorCode, KagigataError
+from ..frame.subset import NON_SOLUTE_RESIDUES
 from ..inputs.structure import LIPID_RESNAMES
 
 #: 水・イオンの残基名（脂質ではないが、これも出力の対象にしない）。
-SOLVENT_RESNAMES = frozenset({"HOH", "WAT", "TIP3", "SOL", "NA", "CL", "K", "MG", "ZN", "CA"})
+SOLVENT_RESNAMES = NON_SOLUTE_RESIDUES
 
 
 class MembraneError(KagigataError):

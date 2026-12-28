@@ -209,7 +209,7 @@ def _grid(n: int = 40, spacing: float = 2.0) -> dict[str, object]:
             ("CG", "C", 2.0),
             ("HA", "H", 0.2),
         ):
-            positions.append([base + offset, 0.0, 0.0])
+            positions.append([base + offset, offset % 0.7, 0.0])
             names.append(name)
             chains.append("A")
             resids.append(index + 1)
@@ -289,15 +289,14 @@ def test_too_small_a_core_is_refused() -> None:
         rigid_core_from_reference(**_grid(n=1))  # type: ignore[arg-type]
 
 
-def test_a_small_system_relaxes_to_heavy_atoms() -> None:
-    """主鎖だけで足りない小さな系では重原子全体に緩める。緩めたことを記録する。
-
-    2 残基では主鎖 8 原子で最小の 12 に足りないが、重原子なら 12 で足りる。
-    """
+def test_a_small_system_requires_explicit_sidechain_opt_in() -> None:
+    """主鎖 8 原子のとき、暗黙に側鎖を使ってはいけない。"""
     grid = _grid(n=2)
-    core = rigid_core_from_reference(**grid)  # type: ignore[arg-type]
+    with pytest.raises(RigidCoreError):
+        rigid_core_from_reference(**grid)  # type: ignore[arg-type]
+    core = rigid_core_from_reference(backbone_only=False, **grid)  # type: ignore[arg-type]
     assert len(core) >= MIN_CORE_ATOMS
-    assert core.selection["backbone_only"] is False, "緩めたことが記録されていない"
+    assert core.selection["backbone_only"] is False
 
 
 def test_core_refuses_mismatched_metadata() -> None:
@@ -487,7 +486,7 @@ def test_the_fast_path_checks_the_mapping_not_the_atom_count() -> None:
     straight = {index: index for index in range(n)}
     # **原子数は同じ（n 個）だが、前半と後半が入れ替わっている。**
     half = n // 2
-    swapped = {index: (index + half if index < half else index - half) for index in range(n)}
+    swapped = {index: ((index - half) % n) for index in range(n)}
     first = _Run("rep0", straight)
     same_count = _Run("rep1", swapped)
 

@@ -61,6 +61,7 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
     )
     from ..prep.store import META_JSON, load_built, save_built
     from ..prep.system import build_system, prepare_protein
+    from ..seeds import seed_for
 
     system_dir = Path(system_dir)
     if (system_dir / META_JSON).exists() and (system_dir / FRAME_JSON).exists():
@@ -99,13 +100,15 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
         config,
         site_chains=row.ligand_chains,
         cofactor_resnames=row.cofactor_resnames,
+        seed=seed_for(config.seed, row.row_id, POSE_INDEX, 0, stage="prep_complex"),
+        force_cpu=True,
     )
     ligand_chains, receptor_chains = resolve_chains(topology, row)
 
     # **原子対応は溶媒化の前に取る。** 溶媒化すると水が加わって原子番号が伸びるが、
     # 溶質側の番号は変わらないので、どちらで取っても同じ写像になる。先に取るのは、
     # 失敗したときに重い溶媒化を無駄にしないため。
-    frame = build_input_frame(topology, row.pdb_path)
+    frame = build_input_frame(topology, row.pdb_path, cofactor_resnames=row.cofactor_resnames)
 
     built = build_system(topology, positions, config, get_backend(config.md.backend))
     ligand_indices = chain_atom_indices(built.topology, ligand_chains)
@@ -120,7 +123,13 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
     # **溶媒化後のトポロジで対応を取り直す。** 溶質の番号は変わらないが、
     # `n_topology_atoms` を溶媒化後の値にしておかないと `reference_positions()` の
     # 長さが軌道と合わない。
-    frame = build_input_frame(built.topology, row.pdb_path, sha256=frame.input_pdb_sha256)
+    frame = build_input_frame(
+        built.topology,
+        row.pdb_path,
+        sha256=frame.input_pdb_sha256,
+        cofactor_resnames=row.cofactor_resnames,
+        original_atom_count=topology.getNumAtoms(),
+    )
     frame.save(system_dir)
 
     jsonio.progress(

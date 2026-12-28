@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from ..errors import ErrorCode, KagigataError
+from ..frame.subset import excluded_from_trajectory
 
 
 class ChainResolutionError(KagigataError):
@@ -35,7 +36,14 @@ def chains_present(topology: Any) -> tuple[str, ...]:
     （`frame/inputframe.py`）と同じ規則にしておかないと、鎖欄が空の単鎖 PDB で
     片方だけが `A` を名乗って突き合わせが外れる。
     """
-    return tuple(dict.fromkeys(str(chain.id or "A").strip() for chain in topology.chains()))
+    return tuple(
+        dict.fromkeys(
+            str(chain.id or "").strip() or "A"
+            for chain in topology.chains()
+            if not hasattr(chain, "residues")
+            or any(not excluded_from_trajectory(residue.name) for residue in chain.residues())
+        )
+    )
 
 
 def chain_atom_indices(topology: Any, chains: tuple[str, ...]) -> np.ndarray:
@@ -45,7 +53,8 @@ def chain_atom_indices(topology: Any, chains: tuple[str, ...]) -> np.ndarray:
         [
             atom.index
             for atom in topology.atoms()
-            if str(atom.residue.chain.id or "A").strip() in wanted
+            if (str(atom.residue.chain.id or "").strip() or "A") in wanted
+            and not excluded_from_trajectory(atom.residue.name)
         ],
         dtype=int,
     )

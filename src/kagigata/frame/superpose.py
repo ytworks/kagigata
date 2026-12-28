@@ -33,13 +33,18 @@ def kabsch(mobile: np.ndarray, reference: np.ndarray) -> tuple[np.ndarray, np.nd
             "点が少ないと回転が一意に決まらない"
         )
 
+    if not (np.isfinite(mobile).all() and np.isfinite(reference).all()):
+        raise ValueError("基準原子の座標が有限でない")
     mobile_centre = mobile.mean(axis=0)
     reference_centre = reference.mean(axis=0)
     centred_mobile = mobile - mobile_centre
     centred_reference = reference - reference_centre
 
     correlation = centred_mobile.T @ centred_reference
-    left, _singular, right = np.linalg.svd(correlation)
+    left, singular, right = np.linalg.svd(correlation)
+    # 同一平面上でも回転は決まるが、共線な点では軸周りの回転が決まらない。
+    if singular[1] <= singular[0] * 1e-12:
+        raise ValueError("基準原子が共線または同一点のため回転が決まらない")
 
     # 反射を潰す。分子では鏡像は別の分子なので det=+1 でなければならない。
     sign = np.sign(np.linalg.det(right.T @ left.T))

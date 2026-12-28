@@ -226,8 +226,8 @@ def test_serial_numbers_never_overflow_their_column() -> None:
 
     assert _serial_field(1) == "    1"
     assert _serial_field(99999) == "99999"
-    assert len(_serial_field(100000)) == 5
-    assert len(_serial_field(250001)) == 5
+    with pytest.raises(ValueError, match="5 桁"):
+        _serial_field(100000)
 
 
 def test_the_record_says_what_was_done(tmp_path: Path) -> None:

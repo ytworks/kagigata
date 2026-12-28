@@ -13,10 +13,11 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 
 import pytest
 
-from kagigata.errors import ExitCode, ResourceRefused, UsageError
+from kagigata.errors import EnvironmentNotReady, ExitCode, ResourceRefused, UsageError
 from kagigata.gpu import (
     GpuProcess,
     MachineGpu,
@@ -165,6 +166,22 @@ def test_pool_resolves_free_gpus(machine: list[MachineGpu], clean_env: dict[str,
     assert [p.uuid for p in pool] == [machine[6].uuid, machine[7].uuid]
 
 
+@pytest.mark.parametrize("allow_busy", [False, True])
+def test_pool_refuses_two_aliases_for_the_same_gpu(
+    machine: list[MachineGpu], allow_busy: bool
+) -> None:
+    uuid = machine[6].uuid
+    for spec in (f"6,{uuid}", f"{uuid[:12]},{uuid}", "6,06"):
+        with pytest.raises(UsageError, match="重複"):
+            resolve_pool(spec, machine=machine, environ={}, allow_busy=allow_busy)
+
+
+def test_pool_requires_a_uuid_to_bind_the_worker() -> None:
+    machine = [replace(_gpu(0), uuid="UNKNOWN-0")]
+    with pytest.raises(EnvironmentNotReady, match="UUID"):
+        resolve_pool("0", machine=machine, environ={})
+
+
 def test_pool_refuses_a_gpu_owned_by_another_job(
     machine: list[MachineGpu], clean_env: dict[str, str]
 ) -> None:
@@ -258,16 +275,12 @@ def test_resolve_pool_sets_pci_bus_order(machine: list[MachineGpu]) -> None:
 
 
 def test_resolve_pool_refuses_a_foreign_device_order(machine: list[MachineGpu]) -> None:
-    from kagigata.errors import EnvironmentNotReady
-
     env = {"CUDA_DEVICE_ORDER": "FASTEST_FIRST"}
     with pytest.raises(EnvironmentNotReady, match="CUDA_DEVICE_ORDER"):
         resolve_pool("6", machine=machine, environ=env)
 
 
 def test_resolve_pool_refuses_when_no_gpu_can_be_seen(clean_env: dict[str, str]) -> None:
-    from kagigata.errors import EnvironmentNotReady
-
     with pytest.raises(EnvironmentNotReady, match="1枚も見つけられなかった"):
         resolve_pool("0", machine=[], environ=clean_env)
 

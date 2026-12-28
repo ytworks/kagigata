@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from .rows import Mode, PpiRow, SmallMoleculeRow
+from .rows import Mode, PpiRow, SmallMoleculeRow, SnapshotRow
 
 Severity = Literal["error", "warning"]
 
@@ -63,7 +63,7 @@ class ValidationReport:
     path: Path
     n_rows: int = 0
     issues: list[Issue] = field(default_factory=list)
-    rows: list[SmallMoleculeRow | PpiRow] = field(default_factory=list)
+    rows: list[SmallMoleculeRow | PpiRow | SnapshotRow] = field(default_factory=list)
     strict: bool = False
 
     @property

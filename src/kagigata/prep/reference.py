@@ -14,10 +14,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ..errors import ErrorCode, KagigataError
+from ..errors import ErrorCode, RunDirConflict
 
 
-class ReferenceChanged(KagigataError):
+class ReferenceChanged(RunDirConflict):
     """参照構造が変わっている。系も軌道も使い回せない。"""
 
 
@@ -32,7 +32,7 @@ def check_reference_unchanged(
     """保存した系・軌道を使う前に、参照構造が同じであることを確かめる。
 
     `frame` は `InputFrame`（または `input_pdb_sha256` を持つもの）。
-    sha を残す前に作られた run は素通しする（古い run を壊さない）。
+    sha を残す前に作られた run は入力同一性を証明できない。
 
     `rebuild_stage` は**その経路で実際に打てる `--force-rerun` のステージ名**。
     無ければ `None`（そのときは「別の出力先を使う」だけを案内する）。
@@ -50,12 +50,22 @@ def check_reference_unchanged(
     from ..files import sha256_of
 
     recorded = str(getattr(frame, "input_pdb_sha256", "") or "")
-    if not recorded:
-        return
     try:
         actual = sha256_of(pdb_path)
-    except OSError:
-        return  # 読めないなら、ここでは判断しない（別の経路が名指しして落ちる）。
+    except OSError as error:
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 参照構造 {pdb_path} を読み取れない",
+            "記録された元の PDB を復元すること",
+            locus={"row": row_id, "pdb": str(pdb_path)},
+        ) from error
+    if not recorded:
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row_id}: 参照 PDB のハッシュの記録が無い",
+            "入力を確認して別の出力先で作り直すこと",
+            locus={"row": row_id, "pdb": str(pdb_path)},
+        )
     if actual == recorded:
         return
     raise ReferenceChanged(
@@ -399,7 +409,14 @@ def check_snapshot_conditions_unchanged(
         source = _dig(source_meta, where)
         was = (source or {}).get(key) if isinstance(source, dict) else None
         now = _setting_value(config, dotted)
-        if was is None or _same_value(was, now):
+        if was is None:
+            raise ReferenceChanged(
+                ErrorCode.MANIFEST_MISMATCH,
+                f"{row_id}: 保存構造に {dotted} の記録が無い",
+                "run --mode snapshot --force-rerun prep_snapshot で構造を作り直すこと",
+                locus={"row": row_id, "setting": dotted},
+            )
+        if _same_value(was, now):
             continue
         raise ReferenceChanged(
             ErrorCode.MANIFEST_MISMATCH,
@@ -425,3 +442,80 @@ __all__ = [
     "check_reference_unchanged",
     "check_snapshot_conditions_unchanged",
 ]
+
+
+def smallmol_conditions(row: Any, config: Any) -> dict[str, Any]:
+    """ポーズと受容体の同一性を決める条件。全行共通の既定より行別の指定を優先する。"""
+    from ..files import sha256_of
+
+    docking = config.docking.model_dump(mode="json")
+    docking["top_n"] = row.n_poses or config.docking.top_n
+    return {
+        "version": 1,
+        "row_id": row.row_id,
+        "pdb_sha256": sha256_of(row.pdb_path),
+        "smiles": row.smiles,
+        "box_center": list(row.box.center),
+        "box_size": list(row.box.size),
+        "chains": list(row.receptor_chains),
+        "cofactors": list(row.cofactor_resnames),
+        "docking": docking,
+        "seed": config.seed,
+    }
+
+
+def check_smallmol_reusable(row: Any, config: Any, pose_root: str | Path) -> list[Any] | None:
+    """ドッキングを始める前に保存済みの全ポーズと調製条件を一括照合する。"""
+    from ..files import read_json, sha256_of
+    from ..frame.inputframe import FRAME_JSON, InputFrame
+    from ..specs import PoseSpec
+    from .ligand_topology import ANCHOR_NPY, LIGAND_SDF
+    from .store import META_JSON, POSITIONS_NPY, SYSTEM_DIRNAME, SYSTEM_XML, TOPOLOGY_PDB
+
+    root = Path(pose_root)
+    record = root / "docking.json"
+    existing = {path.name for path in root.glob("pose_*") if path.is_dir()}
+    if not existing and not record.exists():
+        return None
+    try:
+        cached = read_json(record)
+        poses = [PoseSpec.from_payload(item) for item in cached["poses"]]
+        if not poses or cached["conditions"] != smallmol_conditions(row, config):
+            raise ValueError("ドッキング条件または参照構造が違う")
+        if {f"pose_{pose.pose_index}" for pose in poses} != existing or len(poses) != len(existing):
+            raise ValueError("保存したポーズの一覧と実体が一致しない")
+        for pose in poses:
+            directory = root / f"pose_{pose.pose_index}" / SYSTEM_DIRNAME
+            if pose.row_id != row.row_id or pose.system_dir.resolve() != directory.resolve():
+                raise ValueError("ポーズの行または保存先が違う")
+            for filename in (
+                META_JSON,
+                FRAME_JSON,
+                SYSTEM_XML,
+                TOPOLOGY_PDB,
+                POSITIONS_NPY,
+                ANCHOR_NPY,
+                LIGAND_SDF,
+            ):
+                if (
+                    sha256_of(directory / filename)
+                    != cached["files"][directory.parent.name][filename]
+                ):
+                    raise ValueError(f"{directory / filename} の中身が変わった")
+            check_reference_unchanged(
+                InputFrame.load(directory), row.pdb_path, row_id=row.row_id, what="保存したポーズ"
+            )
+            check_prep_conditions_unchanged(
+                None, config, row_id=row.row_id, meta=read_json(directory / META_JSON)
+            )
+            spec = directory.parent / "pose.json"
+            if spec.exists() and read_json(spec) != pose.to_payload():
+                raise ValueError(f"{spec} がドッキング記録と一致しない")
+        return poses
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row.row_id}: 保存したポーズを再利用できない（{error}）",
+            "元の条件と保存ファイルを復元するか、別の出力先で実行すること",
+            locus={"row": row.row_id},
+        ) from error

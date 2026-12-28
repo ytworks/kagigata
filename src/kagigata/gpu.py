@@ -356,12 +356,24 @@ def resolve_pool(
             "CUDA_VISIBLE_DEVICES の設定を外すか、使う GPU を含めること",
         )
 
-    by_uuid = {gpu.uuid: gpu for gpu in rows}
     visible_by_uuid = {gpu.uuid: gpu for gpu in visible}
 
     pool: list[PooledGpu] = []
     for item in requested:
         machine_gpu = _match_requested(item, rows)
+        if not machine_gpu.uuid.startswith("GPU-"):
+            raise EnvironmentNotReady(
+                ErrorCode.NO_GPU,
+                f"GPU {item} の UUID を取得できない",
+                "NVML の権限とドライバを確かめてから実行し直すこと",
+            )
+        # 番号と UUID の併記で同じ GPU に 2 スロットを作らない。
+        if any(gpu.uuid == machine_gpu.uuid for gpu in pool):
+            raise UsageError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"GPU {item} ({machine_gpu.uuid}) の指定が重複している",
+                "1 枚の GPU につき番号または UUID のどちらかを 1 回だけ指定すること",
+            )
         seen = visible_by_uuid.get(machine_gpu.uuid)
         if seen is None:
             mask = (os.environ if environ is None else environ).get("CUDA_VISIBLE_DEVICES")
@@ -384,7 +396,7 @@ def resolve_pool(
     if not allow_busy:
         check_pool_is_free(
             pool,
-            machine=rows if machine is not None else list(by_uuid.values()),
+            machine=rows,
             min_free_vram_gb=min_free_vram_gb,
             max_foreign_utilization_pct=max_foreign_utilization_pct,
             mps_enabled=mps_enabled,

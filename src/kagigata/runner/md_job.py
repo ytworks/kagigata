@@ -16,7 +16,7 @@
 
 1. `job.json` から再開地点（`completed_ns`）と目標と種を読む
 2. 系をポーズ単位のディレクトリから読む（`prep/store.py`。レプリカ間で共有する）
-3. SIGTERM を `SystemExit` に変えて、チェックポイントを書く経路に入れる
+3. SIGTERM を記録し、次のフレーム境界で停止する
 4. 結果に応じて `job.json` を `done` / `interrupted` / `failed` にする
 
 **状態を書くのはここ。** `run_md` は MD だけを見る。両方が `job.json` を書くと、
@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import signal
 import time
 from collections.abc import Callable
@@ -34,10 +35,12 @@ from typing import Any
 
 from .. import jsonio
 from ..config.schema import Config
-from ..errors import ErrorCode, ExitCode, KagigataError
-from ..files import quarantine_attempt, read_json
+from ..engines.md_state import PREVIOUS, restore_committed
+from ..errors import ErrorCode, ExitCode, KagigataError, RunDirConflict
+from ..files import quarantine_attempt, read_json, sha256_of
 from ..prep.store import SYSTEM_DIRNAME
 from ..stages.md import run_md
+from .jobs import ensure_job_compatible
 from .rundir import RunDir
 from .supervisor import JobState, MDJob
 
@@ -114,22 +117,9 @@ def _heartbeat_writer(job: MDJob) -> Callable[[int, float], None]:
     return write
 
 
-def _install_sigterm_handler() -> None:
-    """SIGTERM を `SystemExit` に変える。
-
-    スーパーバイザは中断時に SIGTERM を送り、120 秒だけ待つ。既定の SIGTERM は
-    プロセスを即座に殺すので、**チェックポイントを書く経路に入らない**。
-    `SystemExit` にすると `run_md` の中断経路が走り、実績が記録される。
-    """
-
-    def handler(signum: int, _frame: Any) -> None:
-        jsonio.progress("md_signal", signal=int(signum), action="チェックポイントして終了する")
-        raise SystemExit(ExitCode.INTERRUPTED)
-
-    signal.signal(signal.SIGTERM, handler)
-
-
-def _trajectory_time_span(job_dir: Path, save_interval_ps: float) -> tuple[float, str]:
+def _trajectory_time_span(
+    job_dir: Path, save_interval_ps: float, *, through: int | None = None
+) -> tuple[float, str]:
     """この試行の軌道が**連続して覆っている時間**（ns）と、その説明。
 
     読めない・連続していないときは `(0.0, 理由)` を返す。
@@ -173,10 +163,14 @@ def _trajectory_time_span(job_dir: Path, save_interval_ps: float) -> tuple[float
         try:
             import mdtraj
 
-            times = [float(value) for value in mdtraj.load(str(path), top=str(topology)).time]
+            times = [
+                float(value)
+                for chunk in mdtraj.iterload(str(path), top=str(topology), chunk=128)
+                for value in chunk.time
+            ]
         except (OSError, ValueError, ImportError, RuntimeError) as error:
             return 0.0, f"{path.name} が読めない（{type(error).__name__}）"
-        if not times:
+        if not times or not all(map(math.isfinite, times)):
             return 0.0, f"{path.name} にフレームが無い"
         # 隣り合うフレームの間隔。
         steps = [b - a for a, b in itertools.pairwise(times)]
@@ -192,7 +186,12 @@ def _trajectory_time_span(job_dir: Path, save_interval_ps: float) -> tuple[float
             first_time = times[0]
         last_time = times[-1]
         total_frames += len(times)
+        # 強制終了直前に書いた未確定の末尾は再開の裏付けに使わない。
+        if through is not None and total_frames >= through:
+            break
 
+    if through is not None and total_frames != through:
+        return 0.0, f"確定済みフレーム数が記録 {through} と実物 {total_frames} で違う"
     if first_time is None or last_time is None:
         return 0.0, "軌道が読めない"
     covered_ns = (last_time - first_time + save_interval_ps) / 1000.0
@@ -229,8 +228,20 @@ def _analysis_covers(job_dir: Path, planned: int) -> bool:
     except (OSError, ValueError, IndexError):
         return False
     try:
+        sampling = coverage.get("sampling")
+        if sampling is not None and sampling != {}:
+            if not isinstance(sampling, dict) or not isinstance(sampling.get(run_id), dict):
+                return False
+            record = sampling[run_id]
+            stride = record.get("stride")
+            if type(stride) is not int or stride <= 0 or record.get("source_count") != planned:
+                return False
+            expected = list(range(0, planned, stride))
+            if record.get("source_indices") != expected:
+                return False
+            planned = len(expected)
         declared = int((coverage.get("runs") or {}).get(run_id) or 0)
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return False
     if declared < planned:
         return False
@@ -328,9 +339,12 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
         job_dir=run_dir.md_dir(row_id, pose, replica),
     )
 
+    ensure_job_compatible(job, config)
     state = job.read_state()
     target_ns = float(state.get("target_ns") or config.md.ns)
-    seed = int(state.get("seed") or 0)
+    from ..seeds import seed_for
+
+    seed = int(state.get("seed") or seed_for(config.seed, row_id, pose, replica))
     resume_from_ns = float(state.get("completed_ns") or 0.0)
 
     # **丸め誤差で照合に入らないようにする。** レビュー指摘 [P2]: 0.04 ps 間隔で
@@ -375,7 +389,32 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
 
     built, ligand_indices, _meta = load_built(system_dir_for(run_dir, row_id, pose))
 
-    _install_sigterm_handler()
+    checkpoint = job.job_dir / "state.xml.gz"
+    if resume_from_ns > 0:
+        digest = state.get("checkpoint_sha256")
+        restore_committed(checkpoint, digest)
+        if checkpoint.is_file():
+            interval = config.md.save_interval_ps
+            covered, reason = _trajectory_time_span(
+                job.job_dir, interval, through=round(resume_from_ns * 1000 / interval)
+            )
+            if abs(covered - resume_from_ns) > interval / 2000:
+                raise RunDirConflict(
+                    ErrorCode.RESUME_STATE_MISSING,
+                    f"{job_id}: 確定済みの軌道を照合できない（{reason}）",
+                    "確定済みの全区間を復元するか、run --force-rerun md で再計算すること",
+                )
+        if not digest and checkpoint.is_file():
+            # 旧形式から最初に再開する際も、次の書き込みに先立ち確定状態を識別する。
+            job.write_state(checkpoint_sha256=sha256_of(checkpoint))
+
+    stopping = False
+
+    def stop(_signum: int, _frame: Any) -> None:
+        nonlocal stopping
+        stopping = True
+
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
     started = time.perf_counter()
     heartbeat = _heartbeat_writer(job)
     try:
@@ -388,6 +427,7 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
             ligand_indices=ligand_indices,
             resume_from_ns=resume_from_ns,
             on_frame=heartbeat,
+            stop_requested=lambda: stopping,
         )
     except BaseException as error:
         # **失敗も状態として書く。** 書かずに落ちると、スーパーバイザは
@@ -400,14 +440,19 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
         )
         raise
 
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     final = JobState.INTERRUPTED if output.interrupted else JobState.DONE
     job.write_state(
         state=str(final),
         completed_ns=output.completed_ns,
         n_frames=output.n_frames,
         backend=output.backend,
+        checkpoint_sha256=sha256_of(output.checkpoint),
         seconds=round(output.seconds, 2),
     )
+    output.checkpoint.with_name(PREVIOUS).unlink(missing_ok=True)
     payload = {"job_id": job_id, "state": str(final), **output.to_payload()}
     if output.interrupted:
         # 中断は失敗ではない。再開できることを呼び出し側に伝える。

@@ -33,6 +33,7 @@ import numpy as np
 from .. import jsonio
 from ..config.schema import Config
 from ..engines.backend import Backend, StockOpenMM, resolve_backend
+from ..engines.md_state import load_state, save_state, seed_barostats, simulation_for
 from ..engines.minimize import minimize
 from ..errors import KagigataError
 from ..files import atomic_write_json, quarantine_attempt, read_json
@@ -151,9 +152,10 @@ def run_md(
     resume_from_ns: float = 0.0,
     backend: Backend | None = None,
     on_frame: Callable[[int, float], None] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> MDOutput:
     """1 run を走らせる。`resume_from_ns` から続ける。"""
-    from openmm import app, unit
+    from openmm import unit
 
     job_dir.mkdir(parents=True, exist_ok=True)
     engine, reason = (
@@ -170,6 +172,11 @@ def run_md(
     # 理由は `engines/minimize.py`（プラグインは建てた側鎖の重なりから
     # 最小化できない）。stock バックエンドでは要らない。複製は最大の系で
     # 3.3 秒、run に 1 回。使い終わったら手放す（下）。
+    from ..seeds import seed_for
+
+    seed = seed or 1
+    barostat_seed = seed_for(seed, "barostat", 0, 0, stage="barostat")
+    seed_barostats(built.system, barostat_seed)
     stock_system = copy.deepcopy(built.system) if engine.name != StockOpenMM.name else None
     system = engine.prepare_system(built.system)
 
@@ -191,7 +198,13 @@ def run_md(
     #
     # 足すだけなら害は無い（力定数 0 で恒等）。本番に入る前に必ず 0 にする。
     restraint = _add_position_restraint(system, built)
-    simulation = app.Simulation(built.topology, system, integrator)
+    simulation = simulation_for(
+        built.topology,
+        system,
+        integrator,
+        engine.precision,
+        cpu=backend is not None and isinstance(engine, StockOpenMM) and not engine.available()[0],
+    )
 
     checkpoint = job_dir / "state.xml.gz"
     started = time.perf_counter()
@@ -266,19 +279,21 @@ def run_md(
         resume_from_ns = 0.0
 
     if resume_from_ns > 0 and checkpoint.exists():
-        simulation.loadState(str(checkpoint))
+        load_state(simulation, checkpoint)
         jsonio.progress("md_resume", from_ns=resume_from_ns)
         # **再開でも拘束は 0 にしておく。** state が平衡化途中の値を持って
         # いる可能性を残さない（本番は拘束なしで走る）。
         _set_restraint_strength(simulation, restraint, 0.0)
     else:
         simulation.context.setPositions(built.positions)
-        minimize(simulation, built, stock_system)
+        minimize(simulation, built, stock_system, precision=engine.precision)
         # **拘束の参照を最小化後の座標に移す。** 移さないと、最小化が解いた
         # 重なりを拘束が引き戻して `Particle coordinate is NaN` で落ちる
         # （`_retarget_restraint` に実測の経緯）。
         _retarget_restraint(simulation, restraint)
         _equilibrate(simulation, built, config, seed, restraint)
+        # レポーターの位相を本番開始に合わせる。絶対時刻は保持する。
+        simulation.currentStep = 0
 
     # **系の複製を抱えたまま本番を走らせない。** 最小化が済めば用は無い。
     stock_system = None
@@ -286,7 +301,7 @@ def run_md(
     # 部分集合のトポロジを書く。**解析はこれを読む。**（`subset` は上で決めた）
     subset_topology = job_dir / "subset_topology.pdb"
     if not subset_topology.exists():
-        _write_subset_topology(subset_topology, simulation, subset)
+        _write_subset_topology(subset_topology, simulation, subset, ligand_indices)
     # **「XTC 内番号 → 全系の原子番号」を残す。** PDB では復元できない情報が
     # あるので、鍵で引き直してはいけない（`SUBSET_ATOMS_JSON` の説明）。
     _write_subset_atoms(job_dir / SUBSET_ATOMS_JSON, subset, built.topology)
@@ -317,12 +332,14 @@ def run_md(
     # 記録してはいけない。記録と軌道が食い違うと、再開が既に書いた区間をもう一度
     # 書き、解析は `traj.*.xtc` を全部読むので**フレームを二重に数える**。
     # 静かに誤った軌道になる、という計画のリスク 5 がまさにこれ。
-    frames_written = 0
     interrupted = False
     try:
         for _frame in range(n_frames):
+            if stop_requested and stop_requested():
+                interrupted = True
+                break
             simulation.step(steps_per_frame)
-            frames_written += 1
+            frames_written = reporter.frames_written
             if on_frame is not None:
                 # **走行中の進捗を外に出す。** これが無いと `job.json` の
                 # `updated_at` が起動時刻で止まり、長い run が
@@ -342,7 +359,10 @@ def run_md(
 
     # **チェックポイントを置いてから `completed_ns` を記録する。** 順序を逆にすると、
     # 再開が「終わっていない計算を終わったこと」にしてしまう。
-    simulation.saveState(str(checkpoint))
+    frames_written = reporter.frames_written
+    if not frames_written:
+        segment.unlink(missing_ok=True)
+    save_state(simulation, checkpoint)
     completed = resume_from_ns + frames_written * config.md.save_interval_ps / 1000.0
     atomic_write_json(
         job_dir / "md_result.json",
@@ -353,6 +373,12 @@ def run_md(
             "interrupted": interrupted,
             "backend": engine.name,
             "backend_reason": reason,
+            "barostat_seed": barostat_seed,
+            "platform": simulation.context.getPlatform().getName(),
+            "precision": engine.precision
+            if simulation.context.getPlatform().getName() == "CUDA"
+            else None,
+            "production_step": simulation.currentStep,
             "subset_atoms": len(subset),
             "steps_per_frame": steps_per_frame,
             # **連結し直さなかった分子の数。** 書き出さない分子（水・脂質）は
@@ -415,9 +441,9 @@ def _restrained_indices(built: Any) -> list[int]:
     水を拘束すると溶媒が緩和できず、平衡化の意味が無くなる。脂質も同じで、
     膜の面積が落ち着かないまま本番に入る。
     """
-    from ..prep.membrane import LIPID_RESNAMES
+    from ..prep.membrane import LIPID_RESNAMES, SOLVENT_RESNAMES
 
-    solvent = {"HOH", "WAT", "TIP3", "NA", "CL", "K", "MG", "ZN"} | set(LIPID_RESNAMES)
+    solvent = SOLVENT_RESNAMES | LIPID_RESNAMES
     return [
         int(atom.index)
         for atom in built.topology.atoms()

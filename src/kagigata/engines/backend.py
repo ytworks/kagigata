@@ -42,6 +42,7 @@ class Backend(Protocol):
     """
 
     name: str
+    precision: str
 
     def available(self) -> tuple[bool, str]:
         """使えるか。使えない理由も返す。"""

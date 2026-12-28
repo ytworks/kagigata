@@ -49,6 +49,8 @@ import numpy as np
 
 from ..errors import ErrorCode, KagigataError
 from ..files import atomic_write_json
+from ..inputs.pdb_atoms import selected_atoms
+from ..inputs.structure import AMINO_ACID_NAMES, CAP_RESIDUES, WATER_RESIDUES, is_hydrogen
 
 #: `frame.json` の名前。ポーズ単位で置く。
 FRAME_JSON = "frame.json"
@@ -140,13 +142,12 @@ AtomIdentity = tuple[str, int, str, str, str]
 def atom_identities_of_pdb(pdb_path: str | Path) -> list[AtomIdentity]:
     """入力 PDB の ATOM/HETATM を**同定の組**にする。固定幅で読む。
 
-    `_atoms_of_pdb` の鍵には残基名が入らない（対応を取るのに要らない）。
-    出力に載せる同定にはそれでは足りないので別に読む。
+    対応を作るときと同じモデル・代替位置を使い、残基名を含めて返す。
     """
     found: list[AtomIdentity] = []
-    for line in Path(pdb_path).read_text(encoding="utf-8").splitlines():
-        if not line.startswith(("ATOM", "HETATM")):
-            continue
+    lines = Path(pdb_path).read_text(encoding="utf-8").splitlines()
+    for index in selected_atoms(lines):
+        line = lines[index]
         found.append(
             (
                 (line[21:22].strip() or "A"),
@@ -173,6 +174,19 @@ def identities_by_topology_atom(frame: Any) -> dict[int, AtomIdentity]:
     入力の `-1` が出力で `9999` になる。同定は**入力 PDB から取る**。
     """
     identities = atom_identities_of_pdb(frame.input_pdb)
+    # 旧 frame.json は altloc を含む未選択の全行で番号を振っていた。
+    if len(identities) != len(frame.input_positions):
+        identities = [
+            (
+                line[21:22].strip() or "A",
+                int(line[22:26]),
+                line[26:27].strip(),
+                line[17:20].strip(),
+                line[12:16].strip(),
+            )
+            for line in Path(frame.input_pdb).read_text(encoding="utf-8").splitlines()
+            if line.startswith(("ATOM", "HETATM"))
+        ]
     found: dict[int, AtomIdentity] = {}
     for topology_index, input_index in frame.atom_map.items():
         if 0 <= int(input_index) < len(identities):
@@ -189,9 +203,9 @@ def _atoms_of_pdb(pdb_path: str | Path) -> tuple[list[tuple[str, int, str, str]]
     """PDB の ATOM/HETATM を鍵と座標にする。**固定幅で読む**（桁が正）。"""
     keys: list[tuple[str, int, str, str]] = []
     coordinates: list[list[float]] = []
-    for line in Path(pdb_path).read_text(encoding="utf-8").splitlines():
-        if not line.startswith(("ATOM", "HETATM")):
-            continue
+    lines = Path(pdb_path).read_text(encoding="utf-8").splitlines()
+    for index in selected_atoms(lines):
+        line = lines[index]
         keys.append(
             _key_of(
                 chain=line[21:22],
@@ -221,7 +235,13 @@ def _atoms_of_topology(topology: Any) -> list[tuple[str, int, str, str]]:
 
 
 def build_input_frame(
-    topology: Any, input_pdb: str | Path, *, sha256: str | None = None
+    topology: Any,
+    input_pdb: str | Path,
+    *,
+    sha256: str | None = None,
+    chains: tuple[str, ...] = (),
+    cofactor_resnames: tuple[str, ...] = (),
+    original_atom_count: int | None = None,
 ) -> InputFrame:
     """調製後トポロジと入力 PDB の対応を作る。**調製時に 1 回だけ呼ぶ。**
 
@@ -234,39 +254,55 @@ def build_input_frame(
     input_keys, input_positions = _atoms_of_pdb(input_pdb)
     topology_keys = _atoms_of_topology(topology)
 
-    # 同じ鍵が複数あったら（重複した原子名）最初のものを使い、記録する。
-    by_key: dict[tuple[str, int, str, str], int] = {}
-    duplicates = 0
-    for index, key in enumerate(input_keys):
-        if key in by_key:
-            duplicates += 1
+    lines = input_pdb.read_text(encoding="utf-8").splitlines()
+    source = [lines[index] for index in selected_atoms(lines)]
+    by_key: dict[tuple[str, int, str, str, str], int] = {}
+    heavy: set[int] = set()
+    retained = AMINO_ACID_NAMES | CAP_RESIDUES | set(cofactor_resnames)
+    for index, (key, line) in enumerate(zip(input_keys, source, strict=True)):
+        name = line[17:20].strip().upper()
+        if name in WATER_RESIDUES or (chains and key[0] not in chains):
             continue
-        by_key[key] = index
+        if line.startswith("HETATM") and name not in retained:
+            continue
+        identity = (*key, name)
+        if identity in by_key:
+            raise InputFrameError(
+                ErrorCode.REFERENCE_FRAME_UNRELIABLE,
+                f"入力 PDB の原子が重複している: {identity}",
+                "鎖・番号・挿入コード・残基名・原子名を一意にすること",
+            )
+        by_key[identity] = index
+        if not is_hydrogen(key[3], line[76:78].strip()):
+            heavy.add(index)
 
     atom_map: dict[int, int] = {}
+    seen: set[int] = set()
     unmapped_heavy = 0
     unmapped_hydrogen = 0
-    for topology_index, key in enumerate(topology_keys):
-        found = by_key.get(key)
+    for topology_index, (key, atom) in enumerate(zip(topology_keys, topology.atoms(), strict=True)):
+        name = str(atom.residue.name).strip().upper()
+        found = by_key.get((*key, name))
+        if original_atom_count is not None and topology_index >= original_atom_count:
+            found = None  # 調製後に足した水・イオン・配位子
         if found is None:
-            if key[3].startswith("H") or key[3][:1].isdigit():
+            symbol = str(getattr(getattr(atom, "element", None), "symbol", "") or "")
+            if is_hydrogen(key[3], symbol):
                 unmapped_hydrogen += 1
             else:
                 unmapped_heavy += 1
             continue
+        if found in seen:
+            raise InputFrameError(
+                ErrorCode.REFERENCE_FRAME_UNRELIABLE,
+                f"複数の原子が同じ入力原子を指す: {key} {name}",
+                "鎖・番号・挿入コード・残基名・原子名を一意にすること",
+            )
+        seen.add(found)
         atom_map[topology_index] = found
 
-    n_input_heavy = sum(
-        1 for key in input_keys if not (key[3].startswith("H") or key[3][:1].isdigit())
-    )
-    mapped_heavy = sum(
-        1
-        for topology_index in atom_map
-        if not (
-            topology_keys[topology_index][3].startswith("H")
-            or topology_keys[topology_index][3][:1].isdigit()
-        )
-    )
+    n_input_heavy = len(heavy)
+    mapped_heavy = len(heavy & seen)
     fraction = (mapped_heavy / n_input_heavy) if n_input_heavy else 0.0
     if fraction < MIN_MAPPED_FRACTION:
         raise InputFrameError(
@@ -298,8 +334,8 @@ def build_input_frame(
             # 補われた原子は観測値ではない。`rebuilt_region` の元になる。
             "n_unmapped_heavy": unmapped_heavy,
             "n_unmapped_hydrogen": unmapped_hydrogen,
-            "n_duplicate_input_keys": duplicates,
-            "key": "(鎖, 残基番号, 挿入コード, 原子名)",
+            "n_duplicate_input_keys": 0,
+            "key": "(鎖, 残基番号, 挿入コード, 原子名, 残基名)",
             "note": (
                 "重ね合わせの参照座標は入力 PDB から取る。調製後トポロジの座標は "
                 "addSolvent が溶質を箱中心へ移しているので参照にならない"

@@ -23,6 +23,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from ..config.schema import Config
+from ..errors import ErrorCode, RunDirConflict
 from ..files import atomic_write_json, quarantine_attempt, read_json
 from ..gpu import PooledGpu
 
@@ -132,7 +134,37 @@ def build_slots(pool: list[PooledGpu], jobs_per_gpu: int) -> list[Slot]:
     return [Slot(gpu=gpu, index=index) for gpu in pool for index in range(jobs_per_gpu)]
 
 
-def needs_running(job: MDJob, made_from: dict[str, Any]) -> tuple[bool, str]:
+def md_made_from(config: Config) -> dict[str, Any]:
+    """科学的な条件だけを保存形式に正規化する。強制実行は一回限りの指示。"""
+    return config.model_dump(mode="json", include={"md", "prep", "membrane", "seed"})
+
+
+def ensure_job_compatible(job: MDJob, config: Config) -> None:
+    """単独で起動した stage でも他の設定の続きから計算しない。"""
+    state = job.read_state()
+    stored = state.get("made_from")
+    expected = md_made_from(config)
+    if stored == expected:
+        return
+    if stored is None and not state.get("completed_ns") and state.get("state") != "done":
+        if job.job_dir.is_dir():
+            job.write_state(made_from=expected)
+        return
+    # Supervisor が指示したバックエンドの代替は元の投入条件を保つ。
+    if state.get("fallback_backend") == config.md.backend:
+        expected["md"]["backend"] = "cupotential"
+        if stored == expected:
+            return
+    raise RunDirConflict(
+        ErrorCode.MANIFEST_MISMATCH,
+        f"{job.job_id}: 保存された MD の実行条件を照合できない",
+        "元の設定に戻すか、再計算するなら run --force-rerun md を使うこと",
+    )
+
+
+def needs_running(
+    job: MDJob, made_from: dict[str, Any], *, force: bool = False
+) -> tuple[bool, str]:
     """このジョブを走らせる必要があるか。
 
     **`done` かつ設定が一致するときだけ飛ばす。** mtime は見ない。
@@ -142,7 +174,7 @@ def needs_running(job: MDJob, made_from: dict[str, Any]) -> tuple[bool, str]:
     current = str(state.get("state", JobState.PENDING))
 
     if current == str(JobState.DONE):
-        if state.get("made_from") == made_from:
+        if not force and state.get("made_from") == made_from:
             return False, "完了していて設定も一致する"
         return True, "完了しているが設定が変わった"
 

@@ -41,34 +41,33 @@ def verdict_for(
 #: これ未満の差は数値の揺れであって、別の構造状態ではない。
 BIMODAL_FLOOR_A = 0.5
 
-#: 「飛び抜けた隙間」とみなす倍率。並びの中で最大の隙間が、他の隙間の
-#: 典型値のこの倍を超えたら 2 群に分かれていると見る。
-BIMODAL_GAP_RATIO = 5.0
+
+def bimodal_split(values: list[float] | np.ndarray, min_fraction: float = 0.2) -> float | None:
+    """1 次元の最小二乗 2 群分割。両側に十分な質量と群内幅に比べ明瞭な隔たりを要求。"""
+    x = np.sort(np.asarray(values, dtype=float))
+    n = len(x)
+    if n < 6 or not np.isfinite(x).all():
+        return None
+    # 各切断位置での群間平方和を一度に評価する。外れ値だけの群を棄却するため
+    # 制約なしの最適分割を先に求め、小群なら強引に近隣の点を引き込まない。
+    k = np.arange(1, n)
+    sums = np.cumsum(x)
+    left = sums[:-1] / k
+    right = (sums[-1] - sums[:-1]) / (n - k)
+    gain = k * (n - k) * (right - left) ** 2
+    index = int(np.argmax(gain))
+    count = index + 1
+    if min(count, n - count) < max(2, n * min_fraction):
+        return None
+    separation = right[index] - left[index]
+    width = max(np.std(x[:count]), np.std(x[count:]))
+    if separation < BIMODAL_FLOOR_A or separation < 3.0 * width:
+        return None
+    return float((left[index] + right[index]) / 2)
 
 
-def _looks_bimodal(values: np.ndarray) -> bool:
-    """並べ替えた値の「最大の隙間」で二峰性を疑う。
-
-    平均や標準偏差で見る素朴な判定は使えない。きれいに2群に分かれたとき
-    （隙間 = 標準偏差の約 2 倍）と、一様に散らばったとき（約 1.7 倍）が
-    近すぎて、閾値を置く場所が無いためである。
-
-    並びの隙間なら両者ははっきり違う: 2 群なら 1 箇所だけ飛び抜けた隙間ができ、
-    一様ならどの隙間も似た大きさになる。
-
-    これは「分けるべきかもしれない」という合図にすぎない。きちんとした判定は
-    `stats/cluster.py` が行う。
-    """
-    if values.size < 6:
-        return False
-    gaps = np.diff(np.sort(values))
-    if gaps.size < 3:
-        return False
-    largest_at = int(np.argmax(gaps))
-    largest = float(gaps[largest_at])
-    others = np.delete(gaps, largest_at)
-    typical = float(np.median(others))
-    return bool(largest >= BIMODAL_FLOOR_A and largest > BIMODAL_GAP_RATIO * typical)
+def _looks_bimodal(values: np.ndarray, min_fraction: float = 0.2) -> bool:
+    return bimodal_split(values, min_fraction) is not None
 
 
 def not_superposed(n_frames: int) -> dict[str, object]:
@@ -108,6 +107,7 @@ def summarise(
     fit_rmsds: list[float] | np.ndarray,
     green_below: float = 1.0,
     amber_below: float = 2.0,
+    min_fraction: float = 0.2,
 ) -> dict[str, object]:
     """run 全体のフィット品質をまとめる。
 
@@ -116,9 +116,9 @@ def summarise(
     `pocket_state_id` で分ける）。ここでは「分けるべきかもしれない」という合図だけを出す。
     """
     values = np.asarray(fit_rmsds, dtype=float)
-    if values.size == 0:
+    if values.size == 0 or not np.isfinite(values).all():
         return {
-            "n_frames": 0,
+            "n_frames": int(values.size),
             "mean_a": None,
             "max_a": None,
             "verdict": str(FrameVerdict.RED),
@@ -127,15 +127,16 @@ def summarise(
 
     mean = float(values.mean())
     worst = float(values.max())
-    verdict = verdict_for(mean, green_below, amber_below)
+    p95 = float(np.percentile(values, 95))
+    verdict = verdict_for(max(mean, p95), green_below, amber_below)
 
-    possibly_bimodal = _looks_bimodal(values)
+    possibly_bimodal = _looks_bimodal(values, min_fraction)
 
     return {
         "n_frames": int(values.size),
         "mean_a": round(mean, 4),
         "max_a": round(worst, 4),
-        "p95_a": round(float(np.percentile(values, 95)), 4),
+        "p95_a": round(p95, 4),
         "verdict": str(verdict),
         "possibly_bimodal": possibly_bimodal,
     }
@@ -143,6 +144,7 @@ def summarise(
 
 __all__ = [
     "FrameVerdict",
+    "bimodal_split",
     "not_superposed",
     "summarise",
     "verdict_for",

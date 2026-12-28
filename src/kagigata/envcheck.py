@@ -21,8 +21,9 @@ from pathlib import Path
 from typing import Any, Final
 
 from . import PROGRAM_NAME, __version__
+from .errors import KagigataError
 from .files import free_disk_gb
-from .gpu import MachineGpu, free_gpus, query_machine_gpus
+from .gpu import MachineGpu, free_gpus, query_machine_gpus, resolve_pool, visible_gpus
 
 #: 版数を報告するライブラリ。import できなければその理由を載せる。
 #: ここに並ぶものが揃っていなければ、このツールは動かない。
@@ -173,7 +174,17 @@ def check_gpus(machine: list[MachineGpu] | None = None) -> Check:
             summary="GPU を1枚も見つけられなかった（NVML が応答しない、またはドライバが無い）",
             detail={"gpus": [], "free": []},
         )
-    idle = free_gpus(rows)
+    # NVML は CUDA_VISIBLE_DEVICES で隠した GPU も返す。run に渡せる空きだけを示す。
+    try:
+        visible = {g.machine_index: g.cuda_index for g in visible_gpus(rows)}
+    except KagigataError as error:
+        return Check(
+            name="gpus",
+            ok=False,
+            summary=error.message,
+            detail={"gpus": [g.to_payload() for g in rows], "free": [], **error.to_payload()},
+        )
+    idle = [g for g in free_gpus(rows) if g.index in visible and g.uuid.startswith("GPU-")]
     blackwell = [g for g in rows if g.compute_capability == BLACKWELL_CAPABILITY]
     return Check(
         name="gpus",
@@ -182,10 +193,10 @@ def check_gpus(machine: list[MachineGpu] | None = None) -> Check:
             f"GPU {len(rows)} 枚、うち空き {len(idle)} 枚"
             f"（{', '.join(str(g.index) for g in idle)}）"
             if idle
-            else f"GPU {len(rows)} 枚、空きは無い（全てに他ジョブが載っている）"
+            else f"GPU {len(rows)} 枚、可視範囲に空きは無い"
         ),
         detail={
-            "gpus": [g.to_payload() for g in rows],
+            "gpus": [{**g.to_payload(), "cuda_index": visible.get(g.index)} for g in rows],
             "free": [g.index for g in idle],
             "free_uuids": [g.uuid for g in idle],
             "suggested_gpu_ids": ",".join(str(g.index) for g in idle) or None,
@@ -222,6 +233,11 @@ def check_openmm_platform(platform_name: str = "CUDA", device_index: str | None 
     payload: dict[str, Any]
     try:
         payload = json.loads(completed.stdout.strip().splitlines()[-1])
+        if not isinstance(payload, dict) or not isinstance(payload.get("ok"), bool):
+            raise ValueError("探針の出力が不正")
+        # 終了時に CUDA の後始末で異常終了した場合も、直前の成功 JSON を信用しない。
+        if payload["ok"] and completed.returncode != 0:
+            raise ValueError("探針が成功報告の後に異常終了した")
     except (ValueError, IndexError):
         # 探針がクラッシュして JSON を出せなかった。これ自体が答え。
         return Check(
@@ -235,7 +251,23 @@ def check_openmm_platform(platform_name: str = "CUDA", device_index: str | None 
             },
         )
 
-    if payload.get("ok"):
+    if (
+        payload["ok"]
+        and platform_name == "CUDA"
+        and (
+            payload.get("platform") != "CUDA"
+            or payload.get("precision") != "mixed"
+            or not payload.get("device_index")
+            or (device_index is not None and payload["device_index"] != device_index)
+        )
+    ):
+        return Check(
+            name="openmm_cuda",
+            ok=False,
+            summary="探針の報告から要求した GPU と混合精度を確認できない",
+            detail=payload,
+        )
+    if payload["ok"]:
         return Check(
             name=f"openmm_{platform_name.lower()}",
             ok=True,
@@ -350,6 +382,24 @@ def check_executables() -> Check:
     )
 
 
+def _check_cuda(machine: list[MachineGpu], gpus: Check, gpu_ids: str | None) -> Check:
+    """run と同じ指定を、コンテナ内で実際に見える CUDA の番号に直す。"""
+    if gpu_ids is None:
+        # NVML が応答しない場合も、空きを確認できない GPU に自動配置しない。
+        if not gpus.ok:
+            return Check("openmm_cuda", False, gpus.summary, {"stage": "selection"})
+        gpu_ids = str(gpus.detail["free"][0])
+    try:
+        pool = resolve_pool(gpu_ids, machine=machine)
+    except KagigataError as error:
+        return Check(
+            "openmm_cuda", False, error.message, {"stage": "selection", **error.to_payload()}
+        )
+    check = check_openmm_platform("CUDA", ",".join(str(g.cuda_index) for g in pool))
+    check.detail["gpu_uuids"] = [g.uuid for g in pool]
+    return check
+
+
 def doctor_report(
     *,
     require_cuda: bool = False,
@@ -362,15 +412,10 @@ def doctor_report(
     `require_cuda` が真のときだけ CUDA 検査の失敗を全体の失敗とみなす。偽のときも
     検査自体は走らせて結果を載せる（GPU の無い CI でも報告の形が変わらないように）。
     """
-    checks: list[Check] = [check_modules(), check_gpus()]
-
-    device_index: str | None = None
-    if gpu_ids:
-        # DeviceIndex は CUDA device 番号で指定する。プール解決を通さずに渡された
-        # 値をそのまま使うのは doctor が診断用であるため（run 側は resolve_pool を通す）。
-        device_index = gpu_ids.replace(" ", "")
-
-    cuda_check = check_openmm_platform("CUDA", device_index)
+    machine = query_machine_gpus()
+    gpus = check_gpus(machine)
+    checks: list[Check] = [check_modules(), gpus]
+    cuda_check = _check_cuda(machine, gpus, gpu_ids)
     checks.append(cuda_check)
     checks.append(check_cupotential())
     if not cuda_check.ok:

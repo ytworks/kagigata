@@ -41,6 +41,7 @@ from typing import Any, Final
 import numpy as np
 
 from ..config.schema import Config
+from ..inputs.pdb_atoms import selected_atoms
 from ..inputs.structure import (
     CAP_RESIDUES,
     SourceResidue,
@@ -168,9 +169,11 @@ def _serial_field(serial: int) -> str:
 
     **桁をあふれさせてはいけない。** 6 桁になると以降の列が全部ずれ、座標が
     別の桁から読まれる（黙って壊れる形）。PDB の 99,999 を超える入力では
-    番号を巡回させる — CONECT を落としてあるので番号は参照されない。
+    CONECT の参照を一意に保つため処理を止める。
     """
-    return f"{serial % 100000:5d}"
+    if not 1 <= serial <= 99999:
+        raise ValueError("PDB の 5 桁で原子番号を一意に表せない")
+    return f"{serial:5d}"
 
 
 def _format_atom(
@@ -205,12 +208,11 @@ def _free_sequence_numbers(
     衝突するとキャップの座標が入力の原子に当たる。
     """
     used = {item.seq for item in residues if item.chain == chain}
-    candidate = (max(used) if used else 0) + 1
-    picked: list[int] = []
-    while len(picked) < how_many and candidate < MAX_CAP_SEQUENCE:
-        if candidate not in used:
-            picked.append(candidate)
-        candidate += 1
+    start = max(used, default=0) + 1
+    candidates = [*range(max(start, 1), MAX_CAP_SEQUENCE), *range(1, min(start, MAX_CAP_SEQUENCE))]
+    picked = [number for number in candidates if number not in used][:how_many]
+    if len(picked) != how_many:
+        raise ValueError(f"鎖 {chain} にキャップ用の空き残基番号がない")
     return picked
 
 
@@ -221,6 +223,7 @@ def condition_pdb(
     site_chains: Sequence[str] = (),
     site_points: Sequence[Sequence[float]] = (),
     cofactor_resnames: Sequence[str] = (),
+    chains: Sequence[str] = (),
 ) -> Conditioned:
     """PDBFixer に渡すテキストを作る。
 
@@ -230,6 +233,14 @@ def condition_pdb(
     基準を渡すこと**（片方だけだとトポロジが黙って違うものになる）。
     """
     lines = Path(pdb_path).read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    # 同じ原子の代替位置を一つに絞ってから重原子補完と参照座標に渡す。
+    selected = set(selected_atoms(lines))
+    for position, line in enumerate(lines):
+        if position in selected:
+            chain = line[21:22].strip() or "A"
+            lines[position] = line[:16] + " " + line[17:21] + chain + line[22:]
+        elif line.startswith(("ATOM  ", "HETATM")):
+            lines[position] = ""
     residues, n_models = parse_residues(lines)
     keepable = keepable_residue_names(config.prep.keep_waters, cofactor_resnames)
 
@@ -246,7 +257,7 @@ def condition_pdb(
     removed: dict[str, int] = {}
     kept: list[SourceResidue] = []
     for residue in residues:
-        if residue.name in keepable:
+        if residue.name in keepable and (not chains or residue.chain in chains):
             kept.append(residue)
         else:
             removed[residue.name] = removed.get(residue.name, 0) + 1
@@ -366,6 +377,8 @@ def _try_caps(
     そうなった）。外すのは**その残基だけ**で、他の原子との重なりは引き続き見る。
     """
     left, right = kept[left_index], kept[right_index]
+    if "OXT" in left.atoms:
+        return "charged_termini", "cap_fallback_existing_oxt", None
     nme = nme_atoms(left)
     ace_candidates = [ace_atoms(right, float(torsion)) for torsion in ACE_TORSIONS]
     if nme is None or any(item is None for item in ace_candidates):
@@ -379,7 +392,7 @@ def _try_caps(
     if nme_clearance < CAP_CLASH_A:
         return "charged_termini", "cap_fallback_clash", nme_clearance
 
-    ace_others = others(right_index)
+    ace_others = np.concatenate((others(right_index), np.asarray(list(nme.values()))))
     best, best_clearance = None, -math.inf
     for candidate in ace_candidates:
         assert candidate is not None
@@ -432,8 +445,7 @@ def _emit(
 
     def emit_cap(resname: str, chain: str, atoms: dict[str, np.ndarray]) -> None:
         nonlocal serial
-        pool = pools.get(chain) or []
-        seq = pool.pop(0) if pool else MAX_CAP_SEQUENCE
+        seq = pools[chain].pop(0)
         for name, position in atoms.items():
             serial += 1
             body.append(_format_atom(serial, name, resname, chain, seq, position, name[0]))
@@ -512,7 +524,7 @@ def _conect_lines(lines: Sequence[str], renumbered: dict[int, int]) -> list[str]
                 partners.append(new)
         if not partners:
             continue  # 相手が 1 つも残っていない
-        fields = "".join(f"{value:5d}" for value in [base, *partners[:4]])
+        fields = "".join(_serial_field(value) for value in [base, *partners[:4]])
         out.append(f"CONECT{fields}\n")
     return out
 

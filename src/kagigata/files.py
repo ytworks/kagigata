@@ -133,6 +133,10 @@ def quarantine_attempt(job_dir: str | Path) -> Path | None:
         path
         for name in (
             "state.xml.gz",
+            "state.previous.xml.gz",
+            "reduced.xtc",
+            "decimation.json",
+            "md_result.json",
             "checkpoint.chk",
             ".traj.000.xtc_offsets.npz",
             # **部分集合のトポロジと対応表も一緒に退避する。**

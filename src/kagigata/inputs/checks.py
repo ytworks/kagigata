@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -134,7 +135,7 @@ def check_pdb(
 
 #: 数値の任意列と、その条件。(列名, 変換, 条件, 条件の説明)
 _NUMERIC_OPTIONAL: tuple[tuple[str, Callable[[str], Any], Callable[[Any], bool], str], ...] = (
-    ("MD_NS", float, lambda v: v > 0, "正の値"),
+    ("MD_NS", float, lambda v: np.isfinite(v) and v > 0, "正の有限な値"),
     ("REPLICAS", int, lambda v: v >= 1, "1 以上の整数"),
     ("N_POSES", int, lambda v: v >= 1, "1 以上の整数"),
 )
@@ -233,23 +234,42 @@ def warn_about_metals(
     )
 
 
-def check_disk(config: Config, n_rows: int, report: ValidationReport) -> None:
+def check_disk(
+    config: Config,
+    n_rows: int,
+    report: ValidationReport,
+    *,
+    estimated_gb: float | None = None,
+    output: str | Path = ".",
+) -> None:
     """投入前にディスクを見る。
 
     run の開始時だけでは足りない（共有ファイルシステムなので途中で消える）ので、
     MD ジョブ側でも検査する。ここはあくまで入口の確認。
     """
-    runs = n_rows * config.docking.top_n * config.md.replicas
-    needed = runs * PER_RUN_GB
+    needed = estimated_gb
+    if needed is None:
+        needed = n_rows * config.docking.top_n * config.md.replicas * PER_RUN_GB
+    if needed > config.retention.max_project_gb:
+        report.add(
+            Issue(
+                ErrorCode.DISK_BUDGET_EXCEEDED,
+                f"見積り {needed:.4g} GB が retention.max_project_gb を超える",
+                "出力先を分けるか、計画を縮小すること",
+            )
+        )
+    directory = Path(output).resolve()
+    while not directory.exists() and directory != directory.parent:
+        directory = directory.parent
     try:
-        free = free_disk_gb(Path.cwd())
+        free = free_disk_gb(directory)
     except OSError:
         return
     if free - needed < config.retention.min_free_gb:
         report.add(
             Issue(
                 ErrorCode.DISK_SPACE_LOW,
-                f"見積り {needed:.1f} GB（{runs} run）に対し空きが {free:.1f} GB しかない"
+                f"見積り {needed:.1f} GB（{n_rows} 行）に対し空きが {free:.1f} GB しかない"
                 f"（下限 {config.retention.min_free_gb:.1f} GB を確保できない）",
                 "空きを作るか、docking.top_n か md.replicas を下げるか、"
                 "output.keep を results にすること",
@@ -504,10 +524,8 @@ def check_resid_range(
     raw = (record.get("LIGAND_RESID_RANGE") or "").strip()
     if not raw:
         return None
-    parts = raw.replace("..", "-").split("-")
-    try:
-        first, last = int(parts[0]), int(parts[1])
-    except (ValueError, IndexError):
+    match = re.fullmatch(r"([+-]?\d+)\s*(?:-|\.\.)\s*([+-]?\d+)", raw)
+    if match is None:
         report.add(
             Issue(
                 ErrorCode.INPUT_ROW_INVALID,
@@ -519,6 +537,7 @@ def check_resid_range(
             )
         )
         return None
+    first, last = map(int, match.groups())
     if first > last:
         report.add(
             Issue(

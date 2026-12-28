@@ -193,18 +193,27 @@ def probe(platform_name: str = "CUDA", device_index: str | None = None) -> dict[
                 properties["DeviceIndex"] = device_index
 
         context = openmm.Context(system, integrator, platform, properties)
+        # 指定値の復唱では検査にならない。実際にできたコンテキストに問い合わせる。
+        actual = context.getPlatform()
+        if actual.getName() != platform_name:
+            raise RuntimeError(f"要求した {platform_name} と実効 {actual.getName()} が異なる")
+        used_device = None
+        precision = None
+        if platform_name == "CUDA":
+            precision = actual.getPropertyValue(context, "Precision")
+            if precision != properties["Precision"]:
+                raise RuntimeError(f"CUDA の実効精度が mixed でない: {precision}")
+            used_device = actual.getPropertyValue(context, "DeviceIndex").replace(" ", "")
+            if not used_device or (device_index is not None and used_device != device_index):
+                raise RuntimeError(
+                    f"CUDA の実効 DeviceIndex が要求と異なる: {used_device!r} (要求 {device_index!r})"
+                )
+
         context.setPositions(positions)
         context.setVelocitiesToTemperature(300 * unit.kelvin, 1)
         integrator.step(N_STEPS)
         state = context.getState(getEnergy=True)
         energy = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
-
-        used_device = None
-        if platform_name == "CUDA":
-            try:
-                used_device = platform.getPropertyValue(context, "DeviceIndex")
-            except Exception:
-                used_device = None
 
         if not math.isfinite(energy):
             return {
@@ -215,12 +224,13 @@ def probe(platform_name: str = "CUDA", device_index: str | None = None) -> dict[
             }
         return {
             "ok": True,
-            "platform": platform_name,
+            "platform": actual.getName(),
             "openmm_version": version,
             "n_particles": system.getNumParticles(),
             "n_steps": N_STEPS,
             "potential_kj_per_mol": round(float(energy), 6),
             "device_index": used_device,
+            "precision": precision,
             # どのカーネルを通したか。doctor の報告に載り、探針の網羅性が
             # 成果物の中で自己文書化される（小さすぎる探針で2回誤診したため）。
             "kernels": [

@@ -30,6 +30,7 @@ OpenMM は分子ごとに箱の中へ畳む。**別々の分子は独立に畳�
 from __future__ import annotations
 
 from collections.abc import Callable
+from itertools import product
 from typing import Any
 
 import numpy as np
@@ -73,6 +74,53 @@ def bond_graph(topology: Any) -> dict[int, list[int]]:
     return adjacency
 
 
+def _nearest_shift(delta: np.ndarray, box: np.ndarray, inverse: np.ndarray) -> np.ndarray:
+    """整数丸めから始め、より短い像があり得る逆格子座標の範囲を全探索する。"""
+    coarse = np.rint(delta @ inverse)
+    shift = coarse @ box
+    if not np.any(np.triu(box, 1)) and not np.any(np.tril(box, -1)):
+        return shift
+    residual = delta - shift
+    best = np.sum(residual**2, axis=-1)
+    # 残差が最短の面間隔の半分未満なら他の像は改善しない。
+    norms = np.linalg.norm(inverse, axis=0)
+    radius = np.sqrt(np.max(best))
+    if radius * norms.max() < 0.5:
+        return shift
+    bounds = np.floor(radius * norms + 0.5 + 1e-12).astype(int)
+    for offset in product(*(range(-b, b + 1) for b in bounds)):
+        if not any(offset):
+            continue
+        displacement = offset @ box
+        distance = np.sum((residual - displacement) ** 2, axis=-1)
+        improves = distance < best
+        shift = np.where(improves[..., None], coarse @ box + displacement, shift)
+        best = np.minimum(best, distance)
+    return shift
+
+
+def _best_shift(
+    members: np.ndarray,
+    anchors: np.ndarray,
+    box: np.ndarray,
+    inverse: np.ndarray,
+    approach: Callable[[np.ndarray], float],
+) -> tuple[float, np.ndarray]:
+    """長い成分にも対応する。現在の最短距離を改善し得る整数シフトだけを調べる。"""
+    shift = _nearest_shift(members.mean(axis=0) - anchors.mean(axis=0), box, inverse)
+    best = approach(members - shift)
+    mobile, fixed = members @ inverse, anchors @ inverse
+    margin = best * np.linalg.norm(inverse, axis=0)
+    lower = np.ceil(mobile.min(axis=0) - fixed.max(axis=0) - margin).astype(int)
+    upper = np.floor(mobile.max(axis=0) - fixed.min(axis=0) + margin).astype(int)
+    for offset in product(*(range(a, b + 1) for a, b in zip(lower, upper, strict=True))):
+        candidate = offset @ box
+        distance = approach(members - candidate)
+        if distance < best - 1e-9:
+            best, shift = distance, candidate
+    return best, shift
+
+
 def make_whole(
     positions: np.ndarray,
     box: np.ndarray,
@@ -97,14 +145,20 @@ def make_whole(
     """
     fixed = np.array(positions, dtype=float, copy=True)
     inverse = np.linalg.inv(box)
+    rectangular = not np.any(np.triu(box, 1)) and not np.any(np.tril(box, -1))
+
+    def displacement(delta: np.ndarray) -> np.ndarray:
+        if rectangular:
+            return np.rint(delta @ inverse) @ box
+        return _nearest_shift(delta, box, inverse)
+
     for members in molecules:
         if len(members) < 2:
             continue
         if adjacency is None:
             anchor = fixed[members[0]].copy()
             for index in members[1:]:
-                shift = np.round((fixed[index] - anchor) @ inverse)
-                fixed[index] -= shift @ box
+                fixed[index] -= displacement(fixed[index] - anchor)
                 # 基準を更新する。長い分子で基準から離れすぎないようにする。
                 anchor = fixed[index]
             continue
@@ -118,16 +172,12 @@ def make_whole(
             for neighbour in adjacency.get(current, ()):  # 結合した原子だけ
                 if neighbour in seen or neighbour not in inside:
                     continue
-                shift = np.round((fixed[neighbour] - fixed[current]) @ inverse)
-                if np.any(shift != 0):
-                    fixed[neighbour] -= shift @ box
+                fixed[neighbour] -= displacement(fixed[neighbour] - fixed[current])
                 seen.add(neighbour)
                 queue.append(neighbour)
         # 結合が無くて辿れなかった原子（孤立した原子）は起点に寄せる。
         for index in sorted(inside - seen):
-            shift = np.round((fixed[index] - fixed[start]) @ inverse)
-            if np.any(shift != 0):
-                fixed[index] -= shift @ box
+            fixed[index] -= displacement(fixed[index] - fixed[start])
     return fixed
 
 
@@ -147,16 +197,8 @@ def image_near(
         return fixed
     inverse = np.linalg.inv(box)
     centre = fixed[mobile].mean(axis=0)
-    shift = np.round((centre - reference_centre) @ inverse)
-    if np.any(shift != 0):
-        fixed[mobile] -= shift @ box
+    fixed[mobile] -= _nearest_shift(centre - reference_centre, box, inverse)
     return fixed
-
-
-#: 近傍イメージの候補（各軸 -1 / 0 / +1）。重心で選んだあとの詰めに使う。
-_NEIGHBOUR_SHIFTS: np.ndarray = np.array(
-    [(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)], dtype=float
-)
 
 
 def _closest_approach(right: np.ndarray) -> Callable[[np.ndarray], float]:
@@ -164,7 +206,7 @@ def _closest_approach(right: np.ndarray) -> Callable[[np.ndarray], float]:
 
     素朴な全対は `(n_left, n_right, 3)` の配列を作る。成分がポケット周辺だけの
     頃は小さかったが、**タンパク質を全部保存するようにしたら 1 フレーム
-    29.5 秒になった**（実測、222k 原子の膜系。成分 6,700 原子 × 隣接 27 像 ×
+    29.5 秒になった**（実測、222k 原子の膜系。成分 6,700 原子 × 到達可能な像 ×
     Prim の反復で、1 回の呼び出しが 400 MB 超の一時配列を作る）。その間 GPU は
     0% で、**本番が積分ではなく像選びで律速していた**。
 
@@ -217,7 +259,7 @@ def image_components_near(
     基準に加える**ので、受容体との接触と成分間の配置の両方が再現される。
 
     選び方は 2 段。まず重心で近いイメージへ寄せ（何箱離れていても戻る）、
-    次に隣接 27 イメージの中から**最接近距離が最小**のものを採る（重心だけでは、
+    次に到達可能なイメージの中から**最接近距離が最小**のものを採る（重心だけでは、
     端で接触している細長い鎖で取り違える）。
     """
     fixed = np.array(positions, dtype=float, copy=True)
@@ -230,22 +272,11 @@ def image_components_near(
         if len(anchors) == 0:
             placed.append(np.asarray(members, dtype=int))
             continue
-        # 1 段目: 重心で近いイメージへ。
-        reference = fixed[anchors].mean(axis=0)
-        centre = fixed[members].mean(axis=0)
-        fixed[members] -= np.round((centre - reference) @ inverse) @ box
-        # 2 段目: 隣接イメージの中で最接近が最小のものを採る。
         reference_atoms = fixed[anchors]
-        best_shift = None
-        best_distance = float("inf")
-        approach = _closest_approach(reference_atoms)
-        for shift in _NEIGHBOUR_SHIFTS:
-            candidate = fixed[members] - shift @ box
-            distance = approach(candidate)
-            if distance < best_distance - 1e-9:
-                best_distance, best_shift = distance, shift
-        if best_shift is not None and np.any(best_shift != 0):
-            fixed[members] -= best_shift @ box
+        _, shift = _best_shift(
+            fixed[members], reference_atoms, box, inverse, _closest_approach(reference_atoms)
+        )
+        fixed[members] -= shift
         placed.append(np.asarray(members, dtype=int))
     return fixed
 
@@ -257,6 +288,8 @@ def fix_frame(
     ligand_indices: np.ndarray,
     receptor_indices: np.ndarray,
     adjacency: dict[int, list[int]] | None = None,
+    *,
+    lipid_indices: set[int] | None = None,
 ) -> np.ndarray:
     """1 フレームの後始末。分子を連結し、**全成分を接触の近い順に**置き直す。
 
@@ -292,10 +325,17 @@ def fix_frame(
     if len(components) < 2:
         return whole
 
-    # **成分数が多い系（膜の脂質など）は上位だけを一緒に解く。** 接触として
-    # 意味があるのは大きい成分（鎖・配位子）で、残りは置いた側へ 1 つずつ寄せる。
-    # 全対を毎フレーム解くと脂質数百成分で現実的な速度にならない。
-    jointly, remaining = components[:_JOINT_COMPONENT_LIMIT], components[_JOINT_COMPONENT_LIMIT:]
+    # 脂質は界面の基準にしない。分子の大きさでリガンドを押し出さない。
+    lipids = lipid_indices or set()
+    ligand = set(map(int, ligand_indices))
+    jointly, remaining = [], []
+    for members in components:
+        if not ligand.isdisjoint(members) or (
+            not all(int(i) in lipids for i in members) and len(jointly) < _JOINT_COMPONENT_LIMIT
+        ):
+            jointly.append(members)
+        else:
+            remaining.append(members)
     fixed = _place_by_closest_contact(whole, box, jointly)
     if remaining:
         placed = np.concatenate(jointly)
@@ -312,7 +352,7 @@ def _place_by_closest_contact(
 ) -> np.ndarray:
     """**最小像距離が最も近い成分から**順に、その像へ置く。
 
-    最初に置くのは最大成分（決定的）。以後は、未配置の成分 × 隣接 27 像の中で
+    最初に置くのは最大成分（決定的）。以後は、未配置の成分 × 到達可能な像の中で
     「置いた側への最小距離」が最小の組を選んで確定する。接触は最短距離なので、
     入力にあった接触が順に再現される。
     """
@@ -323,19 +363,13 @@ def _place_by_closest_contact(
     while pending:
         best = (float("inf"), 0, None)  # (距離, 候補の添字, シフト)
         anchors = fixed[np.concatenate(placed)]
-        # **木は置いた側に対して 1 度だけ作る。** 27 像 × 未配置の成分ぶん
+        # **木は置いた側に対して 1 度だけ作る。** 各像 × 未配置の成分ぶん
         # 作り直すと、作る費用が測る費用を超える。
         approach = _closest_approach(anchors)
-        anchor_centre = anchors.mean(axis=0)
         for order, members in enumerate(pending):
-            # まず重心で寄せる（何箱離れていても戻る）。その近傍 27 像を見る。
-            centre = fixed[members].mean(axis=0)
-            coarse = np.round((centre - anchor_centre) @ inverse) @ box
-            for shift in _NEIGHBOUR_SHIFTS:
-                candidate = fixed[members] - coarse - shift @ box
-                distance = approach(candidate)
-                if distance < best[0] - 1e-9:
-                    best = (distance, order, coarse + shift @ box)
+            distance, shift = _best_shift(fixed[members], anchors, box, inverse, approach)
+            if distance < best[0] - 1e-9:
+                best = (distance, order, shift)
         _distance, order, shift = best
         members = pending.pop(order)
         if shift is not None and np.any(shift != 0):
@@ -355,10 +389,7 @@ def minimum_image_distances(left: np.ndarray, right: np.ndarray, box: np.ndarray
         return np.full(len(left), np.inf)
     inverse = np.linalg.inv(box)
     delta = np.asarray(left, dtype=float)[:, None, :] - np.asarray(right, dtype=float)[None, :, :]
-    # 箱の基底に移して -0.5〜0.5 に畳み、戻してから距離を取る。
-    fractional = delta @ inverse
-    fractional -= np.round(fractional)
-    wrapped = fractional @ box
+    wrapped = delta - _nearest_shift(delta, box, inverse)
     return np.min(np.linalg.norm(wrapped, axis=-1), axis=1)
 
 

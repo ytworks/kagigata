@@ -109,22 +109,25 @@ def align_planar_nh(
             continue
         hydrogens = hydrogen_of.get(atom.index) or []
         neighbours = heavy_of.get(atom.index) or []
-        # **判定は幾何だけで行う。重原子 2 つ・水素 1 つ。**
-        #
-        # はじめは残基と原子名の表（`TRP:NE1`, `HIS:ND1` …）で平面の N–H だけを
-        # 選んでいたが、**主鎖アミドの N–H が漏れた**（レビュー指摘 6 巡目 [P1]:
-        # 1YCR の p53 Phe19 の主鎖 NH → MDM2 Gln72 側鎖 O が、補完した H が
-        # ペプチド平面から 0.598 Å 外れて N–H…O が 114.51°。検出下限 130° を
-        # 割って出なかった）。
-        #
-        # この形（重原子 2・水素 1）の窒素は sp2 で平面にあり、2 つの重原子が
-        # なす角の外側を二等分する向きを取る。主鎖アミド・Trp NE1・His ND1/NE2・
-        # Arg NE がすべてこれで、**名前の表より広く、しかも推測が少ない**。
-        #
-        # 水素 2 つの窒素（Arg NH1/NH2・Asn ND2・Gln NE2）は回転の自由度が
-        # あるので二等分線では決まらない。触らない。
-        # プロリンの主鎖 N は水素 0 なので外れる。
         if len(hydrogens) != 1 or len(neighbours) != 2:
+            continue
+        # 隣接数だけでは sp3 二級アミンも一致する。ペプチド結合と
+        # 共役した環・グアニジニウムの窒素に限る。
+        peptide = atom.name == "N" and any(
+            by_index[index].name == "C" and by_index[index].residue is not atom.residue
+            for index in neighbours
+        )
+        conjugated = (atom.residue.name, atom.name) in {
+            ("TRP", "NE1"),
+            ("HIS", "ND1"),
+            ("HIS", "NE2"),
+            ("ARG", "NE"),
+            ("HID", "ND1"),
+            ("HIE", "NE2"),
+            ("HIP", "ND1"),
+            ("HIP", "NE2"),
+        }
+        if not (peptide or conjugated):
             continue
         # **入力 PDB にあった水素は動かさない。** あれは測った値である
         # （中性子・X 線で精密化した構造を水素ごと渡す利用者がいる）。

@@ -44,6 +44,46 @@ REPLICA_INDEX = 0
 FRAME_PDB = "subset_topology.pdb"
 
 
+def snapshot_selection(row: SnapshotRow) -> dict[str, Any]:
+    """埋没度と調製に渡した選択。SDF の合成後に付く鎖名は含めない。"""
+    return {
+        "ligand_chains": list(row.ligand_chains),
+        "receptor_chains": list(row.receptor_chains),
+        "ligand_resid_range": list(row.ligand_resid_range) if row.ligand_resid_range else None,
+        "cofactor_resnames": list(row.cofactor_resnames),
+    }
+
+
+def check_snapshot_selection(
+    row: SnapshotRow, posed: PosedLigand | None, stored: dict[str, Any]
+) -> None:
+    """構造の選択と SDF は再開・再解析で同じものを要求する。"""
+    expected = snapshot_selection(row)
+    selection = stored.get("selection")
+    comparisons = [
+        ("selection", selection, expected),
+        ("shape", stored.get("shape"), "chains" if posed is None else "posed_ligand"),
+    ]
+    for key in ("receptor_chains", "ligand_chains"):
+        if expected[key]:
+            comparisons.append((key, stored.get(key), expected[key]))
+    if posed is not None:
+        ligand = stored.get("ligand") or {}
+        for key in ("sha256", "canonical_smiles"):
+            comparisons.append((key, ligand.get(key), posed.record.get(key)))
+    for key, was, now in comparisons:
+        if was is not None and was == now:
+            continue
+        raise ReferenceChanged(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{row.row_id}: 保存構造の {key} と現在の入力が一致しない",
+            "元の入力を復元するか、別の出力先で実行すること。入力 CSV が同じなら "
+            "run --mode snapshot --force-rerun prep_snapshot で作り直すこともできる",
+            locus={"row": row.row_id},
+            details={"field": key, "stored": was, "requested": now},
+        )
+
+
 def check_snapshot_reusable_seed(meta: dict[str, Any], config: Config, *, row_id: str) -> None:
     """保存した構造の調製シードが、いまの設定から出る値と同じか。
 
@@ -58,10 +98,8 @@ def check_snapshot_reusable_seed(meta: dict[str, Any], config: Config, *, row_id
     """
     stored = dict((meta or {}).get("snapshot") or {})
     was_seed = stored.get("hydrogen_seed")
-    if was_seed is None:
-        return
     now_seed = seed_for(config.seed, row_id, POSE_INDEX, REPLICA_INDEX, stage="prep_snapshot")
-    if int(was_seed) == int(now_seed):
+    if was_seed is not None and int(was_seed) == int(now_seed):
         return
     raise ReferenceChanged(
         ErrorCode.MANIFEST_MISMATCH,
@@ -101,7 +139,6 @@ def check_snapshot_reusable(
     """
     from ..frame.inputframe import FRAME_JSON, InputFrame
     from ..prep.reference import (
-        ReferenceChanged,
         check_reference_unchanged,
         check_snapshot_conditions_unchanged,
     )
@@ -166,28 +203,9 @@ def check_snapshot_reusable(
     # 検索クエリまで変わる（使われた調製シードは再開 416897684 / 新規 665185151）。
     check_snapshot_reusable_seed(meta, config, row_id=row.row_id)
 
-    shape = "chains" if posed is None else "posed_ligand"
-    if stored.get("shape") != shape:
-        raise ReferenceChanged(
-            ErrorCode.MANIFEST_MISMATCH,
-            f"{row.row_id}: 保存した構造は {stored.get('shape')!r} の形で作られているが、"
-            f"いまの入力は {shape!r} の形である",
-            "同じ形の列を渡すか、別の出力先を指定するか、`--no-resume` で作り直すこと",
-            locus={"row": row.row_id},
-        )
-
-    if posed is not None:
-        stored_ligand = dict(stored.get("ligand") or {})
-        for key, label in (("sha256", "SDF の内容"), ("canonical_smiles", "配位子の化学")):
-            was, now = stored_ligand.get(key), posed.record.get(key)
-            if was is not None and was != now:
-                raise ReferenceChanged(
-                    ErrorCode.MANIFEST_MISMATCH,
-                    f"{row.row_id}: 保存した構造と {label} が違う（保存 {was!r} / いま {now!r}）",
-                    "同じ SDF を渡すか、別の出力先を指定するか、`--no-resume` で作り直すこと",
-                    locus={"row": row.row_id},
-                    details={"field": key, "stored": was, "requested": now},
-                )
+    if "selection" not in stored:
+        return None  # 旧版には範囲と補因子が無い。通常再開では再調製できる。
+    check_snapshot_selection(row, posed, stored)
     return meta
 
 
@@ -198,4 +216,6 @@ __all__ = [
     "REPLICA_INDEX",
     "check_snapshot_reusable",
     "check_snapshot_reusable_seed",
+    "check_snapshot_selection",
+    "snapshot_selection",
 ]
