@@ -20,12 +20,9 @@ The command line is built for programs rather than people: one JSON object per i
 stdout, everything else on stderr, stable exit codes, no interactive prompts, and a `schema`
 command that prints the whole contract.
 
-> **Status.** Both pipelines run end to end, and five validation systems were run at the
-> production length of 100 ns with **every required criterion passing** — each known answer came
-> out in the top tier ([`docs/validation.md`](docs/validation.md)). This is research code: the CLI
-> contract and exit codes are stable, the output columns and score formula are versioned and still
-> move. **Read the coordinates together with `frame_verdict`** — on two of those five systems it
-> came out RED, meaning the exported positions are off by over 2 Å.
+> **Validation status.** The three new controls cover nine 100 ns trajectories saved
+> every 10 ps. The older study covered five protein–protein systems saved every 500 ps.
+> Two had RED coordinate diagnostics. See [validation details](docs/validation.md).
 
 ## What it does
 
@@ -124,13 +121,14 @@ salt bridge is reported as a hydrogen bond instead — protonation is an assumpt
 
 ## Output
 
-Results land **per row** in `runs/tryp/rows/<ID>/exports/`. `pharmacophores.csv` is the table: one
-row per interaction, ordered by tier and then score, 110 columns, with the versions in its header
-so a consumer can refuse a file it does not understand.
+Each input row writes to `runs/tryp/rows/<ID>/exports/`. The 120 columns in
+`pharmacophores.csv` describe one interaction and subsite per row. MD rows follow
+`rank`, snapshot rows follow `snapshot_rank`, and alternatives follow their primary.
+`flags` is a JSON array. `occupancy_per_run` is a JSON object for MD and blank for snapshots.
 
 ```text
 # kagigata pharmacophores.csv
-# analysis_version=42 ranking_version=3
+# analysis_version=46 ranking_version=4
 # coord_frame=input_pdb
 ```
 
@@ -153,8 +151,9 @@ so a consumer can refuse a file it does not understand.
 Alongside it: `provenance.json` (versions, seeds, every cutoff, the score formula),
 `pharmacophores.pml` (a PyMOL script that drops the features onto the input PDB — the fastest way
 to see the coordinates landed in the pocket), `pharmacophores.html`, `kagiana_query.csv` and
-`query_map.csv` (mapping each query point back to its contact, residue and atoms), and
-`frames.parquet`, from which every statistic can be recomputed without re-running MD.
+`query_map.csv`. The four query columns are `feature_type,X,Y,Z`. The map links each point
+to its source and carries the tolerance in Å and direction, when available.
+`frames.parquet` records contacts. Repeating detection requires the original trajectories.
 
 ### Looking at it
 
@@ -166,7 +165,8 @@ alone. Structures and points are embedded, so it survives moving or sending `exp
 switch tiers and families off and on, drag the occupancy threshold, sort and click through the
 table. `frame_verdict` is a banner across the top, so a RED run says so before you read anything
 else. For small molecules the page also carries a LigPlot-style 2D diagram from ProLIF's
-`LigNetwork`, one edge per primary CSV row with its width the occupancy.
+`LigNetwork`. Edges group contacts by residue, interaction and displayed ligand atom or ring.
+Width represents measured or estimated occupancy for MD and is constant for snapshots.
 
 Both are written by `run`, and can be added to a finished run without re-reading any trajectory:
 
@@ -187,9 +187,17 @@ tier and a rank within type, ships every input metric as its own column, and ver
 
 ## Validation
 
-Five systems at the defaults (100 ns, one replica, cuPotential), with the required criteria fixed
-in `scripts/compare_validation.py` before the results were looked at. All five passed with zero
-failures; the expected values and their sources are in [`docs/validation.md`](docs/validation.md).
+At the default 10 ps interval, the trypsin positive control recovered the Asp189 salt bridge
+in pose 0 at rank 1 (`core`, occupancy 1.000, lower 95% confidence bound 0.741134).
+The mapped point was 2.89 Å from Asp189 OD1. None of the four neutral benzamide poses
+produced that salt bridge. The negative PPI control had 53 primary rows and no `core` contacts.
+Each pose had one 100 ns trajectory. See [measurements and limitations](docs/validation.md#controls-10ps).
+
+These historical PPI results used one 100 ns replica and **500 ps between frames**
+(200 frames, 50 times the default interval). The original checks covered contact recovery.
+The updated checks also require the correct chemistry and 3D geometry. The historical
+summary omits the GIPR Gln19 result. Full-length controls at 10 ps are listed in
+[the validation protocol](docs/validation.md).
 
 | System | Known answer | Measured | `frame_verdict` |
 |---|---|---|---|

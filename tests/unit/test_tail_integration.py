@@ -171,10 +171,20 @@ def test_ppi_rows_carry_the_ligand_residue(rows: list[dict[str, Any]]) -> None:
         assert row["ligand_group"] != ""
 
 
-def test_small_molecule_mode_leaves_ppi_columns_empty(analysed: Any) -> None:
+def test_small_molecule_mode_leaves_ppi_columns_empty() -> None:
     """1 つのスキーマで両モードを賄うので、PPI 専用列は低分子で空になる。"""
     from kagigata.exports import rows_for
+    from kagigata.stages.analyze import TrajectoryInput, analyze
 
+    run = TrajectoryInput(
+        run_id="lig",
+        topology=TOPOLOGY,
+        trajectory=TRAJECTORY,
+        ligand_chains=("B",),
+        protein_chains=("A",),
+        ligand_is_protein=False,
+    )
+    analysed = analyze([run], Config(), md_ns_per_run=20)
     rows = rows_for(
         analysed.ranked,
         source_mode="small-molecule",
@@ -183,9 +193,16 @@ def test_small_molecule_mode_leaves_ppi_columns_empty(analysed: Any) -> None:
         n_replicas=3,
         row_id="L1",
     )
-    # 束は PPI 由来なので extra は入っているが、列の存在自体を確かめる
+    assert rows
     for row in rows:
-        assert "ligand_resname" in row
+        for key in (
+            "ligand_resname",
+            "ligand_chain",
+            "ligand_resseq",
+            "ligand_icode",
+            "ligand_group",
+        ):
+            assert row[key] == ""
         assert row["source_mode"] == "small-molecule"
 
 
@@ -432,19 +449,20 @@ def test_the_ligand_side_atoms_are_reported(analysed: Any) -> None:
         )
 
 
-def test_atom_names_from_every_run_are_kept(analysed: Any) -> None:
-    """**run をまたいで原子名を合流させること。**
+def test_atom_names_from_every_run_are_kept() -> None:
+    from kagigata.analysis.groups import GroupedObservations
+    from kagigata.analysis.merge import merge_into
 
-    束を run ごとに作って合流させるとき、原子名の集合を union して
-    いなかったので、**2 本目以降の run でだけ関与した原子が落ちていた**
-    （`protein_atoms` も同じ）。ここでは 1 run のフィクスチャなので
-    「落ちていない」ことしか見られないが、合流の経路自体は
-    `_merge` が通る形で固定しておく。
-    """
-    for item in analysed.ranked:
-        assert item.metrics["protein_atoms"] or item.metrics["ligand_atom_names"], (
-            f"どちらの原子名も空: {item.metrics['interaction_type']}"
-        )
+    merged = {}
+    for run, protein, ligand in (("r0", "OD1", "N1"), ("r1", "OD2", "N2")):
+        group = GroupedObservations("A", 8, "ASP", "HBDonor", "f1")
+        group.series_by_run[run] = np.ones(2, dtype=bool)
+        group.protein_atom_names.add(protein)
+        group.ligand_atom_names.add(ligand)
+        merge_into(merged, [group])
+    (item,) = merged.values()
+    assert item.protein_atom_names == {"OD1", "OD2"}
+    assert item.ligand_atom_names == {"N1", "N2"}
 
 
 def test_every_output_column_is_either_filled_or_structurally_empty(
@@ -471,6 +489,7 @@ def test_every_output_column_is_either_filled_or_structurally_empty(
         "flags",  # フラグなし
         "occupancy_ci95_lo",  # n_eff < 10 の行がある
         "occupancy_ci95_hi",
+        "occupancy_between_run_sd",
         "sigma_between_run",  # 1 run なので run 間σは出さない
         "r68",
         "r90",
@@ -840,7 +859,7 @@ def test_a_drifting_run_still_produces_rows_in_importance_order(
     assert str(first["ligand_rmsd_second_half_a"]).strip(), "後半 RMSD が空"
 
     # **報告用の閾値を超えたことは印で伝える。**
-    assert all("pose_drifted" in str(row["flags"]) for row in rows), first["flags"]
+    assert all("pose_drifted" in str(row["flags"]) for row in primaries), first["flags"]
 
 
 def test_the_modal_secondary_structure_does_not_depend_on_the_hash_seed() -> None:

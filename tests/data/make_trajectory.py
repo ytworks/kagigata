@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""合成軌道のフィクスチャを作る。出力はコミットする。**CI では走らせない。**
+"""合成軌道のフィクスチャを作る。既存のファイルを再生成するときだけ main を実行する。
 
     python tests/data/make_trajectory.py
 
@@ -32,7 +32,8 @@
 - **占有率 0.5 の接触**: 前半だけ近づけ、後半は離す。
 - **ちらつく接触**: 1 フレームおきに近づける。フリッカーフィルタを検査する。
 
-真値は `synthetic_truth.json` に書き、テストがそれと照合する。
+既存の `synthetic_complex.xtc` と `synthetic_truth.json` は前半だけの例を使う。
+単体テストは同じ水素付きトポロジから 3 種の軌道を一時ディレクトリに作る。
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -66,7 +68,8 @@ def _write_trajectory(path: Path, universe: object, frames: list[np.ndarray]) ->
     import MDAnalysis as mda
 
     with mda.Writer(str(path), n_atoms=len(universe.atoms)) as writer:  # type: ignore[attr-defined]
-        for coordinates in frames:
+        for index, coordinates in enumerate(frames):
+            universe.trajectory.ts.time = 10.0 * index  # type: ignore[attr-defined]
             universe.atoms.positions = coordinates  # type: ignore[attr-defined]
             writer.write(universe.atoms)  # type: ignore[attr-defined]
 
@@ -132,10 +135,17 @@ def make_rigid(here: Path) -> dict[str, object]:
 
 def make_complex(here: Path) -> dict[str, object]:
     """2 本鎖の軌道。鎖 B を動かして占有率を仕込む。"""
+    topology = protonate(here / "complex_touching.pdb", here / "synthetic_complex_topology.pdb")
+    return make_complex_trajectory(topology, here / "synthetic_complex.xtc", pattern="half")
+
+
+def make_complex_trajectory(
+    topology: Path, trajectory: Path, *, pattern: Literal["always", "half", "alternating"]
+) -> dict[str, object]:
+    """剛体運動に指定した接触の時系列を重ねる。水素付きのトポロジをそのまま使う。"""
     import MDAnalysis as mda
 
-    protonate(here / "complex_touching.pdb", here / "synthetic_complex_topology.pdb")
-    universe = mda.Universe(str(here / "synthetic_complex_topology.pdb"))
+    universe = mda.Universe(str(topology))
     reference = universe.atoms.positions.copy()
     try:
         ligand = universe.select_atoms("chainID B")
@@ -155,12 +165,13 @@ def make_complex(here: Path) -> dict[str, object]:
     axis = np.array([0.2, 0.5, 0.84])
 
     frames: list[np.ndarray] = []
-    expected_close: list[bool] = []
-    for index in range(N_FRAMES):
+    expected_close = {
+        "always": [True] * N_FRAMES,
+        "half": [index < N_FRAMES // 2 for index in range(N_FRAMES)],
+        "alternating": [index % 2 == 0 for index in range(N_FRAMES)],
+    }[pattern]
+    for index, close in enumerate(expected_close):
         coordinates = reference.copy()
-        # **占有率の仕込み**: 前半は近く、後半は遠く。
-        close = index < N_FRAMES // 2
-        expected_close.append(close)
         if not close:
             coordinates[ligand_indices] += away * (FAR_A - CLOSE_A)
 
@@ -171,10 +182,10 @@ def make_complex(here: Path) -> dict[str, object]:
         frames.append(((coordinates - centre) @ rotation.T + centre + shift).astype(np.float32))
 
     universe.atoms.positions = reference
-    _write_trajectory(here / "synthetic_complex.xtc", universe, frames)
+    _write_trajectory(trajectory, universe, frames)
 
     print(
-        f"書いた: synthetic_complex.xtc（{N_FRAMES} フレーム, "
+        f"書いた: {trajectory.name}（{N_FRAMES} フレーム, "
         f"{len(universe.atoms)} 原子, リガンド鎖 {len(ligand)} 原子）"
     )
     return {
@@ -185,11 +196,15 @@ def make_complex(here: Path) -> dict[str, object]:
         "n_close_frames": int(sum(expected_close)),
         "expected_occupancy": round(sum(expected_close) / N_FRAMES, 4),
         "close_frames": [index for index, close in enumerate(expected_close) if close],
-        "note": (
-            "鎖 B を前半だけ受容体の近くに置いた。接触する相互作用の占有率は "
-            "0.5 になるはずで、区間は 1 つ（前半の連続）。剛体運動も重ねてあるので、"
-            "重ね合わせが効いていなければ占有率も座標も壊れる"
-        ),
+        "note": {
+            "always": "鎖 B を常に近くに置いた。全フレームで接触が続く。",
+            "half": (
+                "鎖 B を前半だけ受容体の近くに置いた。接触する相互作用の占有率は "
+                "0.5 になるはずで、区間は 1 つ（前半の連続）。剛体運動も重ねてあるので、"
+                "重ね合わせが効いていなければ占有率も座標も壊れる"
+            ),
+            "alternating": "鎖 B を偶数フレームだけ近くに置いた。最後の 1 フレームは離れる。",
+        }[pattern],
     }
 
 

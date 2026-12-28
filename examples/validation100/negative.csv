@@ -1,0 +1,2 @@
+ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS
+negative,tests/data/crystal_contact.pdb,B,A
