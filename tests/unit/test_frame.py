@@ -28,7 +28,7 @@ from kagigata.frame import (
     superpose,
     verdict_for,
 )
-from kagigata.frame.diagnostics import summarise
+from kagigata.frame.diagnostics import bimodal_split, summarise
 from kagigata.frame.rigidcore import MIN_CORE_ATOMS, RigidCoreError
 from kagigata.frame.superpose import apply_transform
 
@@ -343,6 +343,61 @@ def test_summarise_flags_possible_bimodality() -> None:
 
     bimodal = summarise([0.2, 0.21, 0.19, 0.2, 3.0, 3.01, 2.99, 3.0])
     assert bimodal["possibly_bimodal"] is True
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        np.linspace(0.5, 2.0, 6),
+        np.linspace(0.5, 2.0, 1000),
+        np.random.default_rng(13).uniform(0.5, 2.0, 1000),
+        np.r_[np.random.default_rng(13).normal(1, 0.15, 500), 10000],
+        np.r_[np.ones(81), np.full(19, 3)],
+        np.r_[np.ones(50), np.full(50, 1.4999)],
+    ],
+)
+def test_pocket_states_require_a_gap_and_two_populated_modes(values: np.ndarray) -> None:
+    from kagigata.analysis.residue_metrics import _pocket_states
+    from kagigata.config import Config
+
+    assert summarise(values)["possibly_bimodal"] is False
+    result = _pocket_states(values.tolist(), Config())
+    assert result["n_states"] == 1
+    assert result["threshold_a"] is None
+    assert set(result["state_of_frame"].values()) == {0}
+
+
+def test_single_outlier_does_not_mask_two_modes_or_disappear_from_diagnostics() -> None:
+    from kagigata.analysis.residue_metrics import _pocket_states
+    from kagigata.config import Config
+
+    values = np.r_[10000.0, np.tile([1.0, 3.0], 500)]
+    report = summarise(values)
+    assert report["possibly_bimodal"] is True
+    assert report["max_a"] == 10000
+    assert report["mean_a"] == round(12000 / 1001, 4)
+    assert report["verdict"] == "RED"
+    result = _pocket_states(values.tolist(), Config())
+    assert result["n_states"] == 2
+    assert result["threshold_a"] == 2.0
+    assert result["fraction_above"] == round(501 / 1001, 4)
+    assert list(result["state_of_frame"].values()) == [1] + [0, 1] * 500
+
+
+def test_bimodal_split_uses_gap_midpoint_and_inclusive_cutoffs() -> None:
+    assert bimodal_split([1.0] * 4 + [1.25] + [3.0] * 5) == 2.125
+    assert bimodal_split([0.2] * 20 + [0.7] * 80, 0.2) == pytest.approx(0.45)
+    assert bimodal_split([0.2] * 20 + [0.7] * 80, 0.21) is None
+    assert bimodal_split([1.0] * 3 + [3.0] * 2) is None
+    assert bimodal_split([1.0] * 3 + [3.0] * 3 + [np.nan]) is None
+
+
+def test_bimodal_split_chooses_highest_gain_among_valid_cuts() -> None:
+    # 1 と 2 の間は利得 31.104 だが、中心差 1.44 は上側の 3σ に届かない。
+    # 2 と 3.1 の間は利得 30.72 で中心差 1.6、下側の 3σ = 1.5 を超える。
+    assert bimodal_split([1.0] * 3 + [2.0] * 3 + [3.1] * 2) == pytest.approx(2.55)
+    # 両方が有効な場合は群間平方和で選ぶ。
+    assert bimodal_split([1.0] * 4 + [2.0] * 2 + [3.2] * 4) == pytest.approx(2.6)
 
 
 def test_summarise_handles_no_frames() -> None:

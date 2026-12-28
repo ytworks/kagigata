@@ -117,7 +117,7 @@ def _constant_series_interval(
     # **独立標本数は呼び出し側が物理時間から決める。** フレーム数から数えると
     # 保存間隔を細かくするだけで下限が 1 に近づく（レビュー指摘 [P1]: 全期間 ON の
     # 10 ns 軌道を 10 ps 保存で n_eff=100、95% 下限 0.970。物理は何も変わって
-    # いない）。渡されないときは 1 と見る（= 区間を出さない）。
+    # いない）。渡されないときは 1 と見る（片側 95% 下限は 0.05）。
     n_blocks = max(1.0, float(n_independent if n_independent is not None else 1.0))
     alpha = 1.0 - confidence
     bound = float(alpha ** (1.0 / n_blocks))
@@ -340,7 +340,8 @@ def occupancy_with_ci_by_run(
     で全 4 通りを測ると、区間が真値を含むのは 2/4 — 95% 区間として機能して
     いない。**2 本では run 間のばらつきの精度を評価できない。**
 
-    そこで `min_runs_for_between_run`（既定 5）本以上あるときだけ
+    全 run が同一の定数なら、本数にかかわらず総物理時間に基づく片側の限界を使う。
+    それ以外で `min_runs_for_between_run`（既定 5）本以上あるときだけ
     「run 間を含む区間」と称し、それ未満では**run 内の時間ブロックに基づく
     区間**として出す（`ci_basis` が `within_run_time_blocks…`）。どちらかは
     `ci_basis` 列で区別でき、run 間の情報は `occupancy_per_run` と
@@ -372,8 +373,13 @@ def occupancy_with_ci_by_run(
 
     per_run = {name: float(series.mean()) for name, series in usable.items()}
     occupancy = float(np.mean(list(per_run.values())))
-    total_ns = sum(series.size for series in usable.values()) * frame_interval_ns
-    n_time_blocks = max(1.0, total_ns / independent_block_ns) if independent_block_ns > 0 else 1.0
+
+    def physical_blocks(n_frames: int) -> float:
+        if independent_block_ns <= 0:
+            return 1.0
+        return max(1.0, n_frames * frame_interval_ns / independent_block_ns)
+
+    n_time_blocks = physical_blocks(sum(series.size for series in usable.values()))
 
     # 自己相関は run ごとに推定し、**最も相関の強い run**を代表に取る（楽観側に
     # 寄せない）。定数列しか無い場合は τ を推定できないので None。
@@ -484,8 +490,10 @@ def occupancy_with_ci_by_run(
     else:
         # run 平均を等重みで合わせた平均の有効標本数。長い run が短い run の
         # 情報不足を覆い隠さないよう、各 run の有効数の調和平均を使う。
+        # τ が測れない定数 run は、その run 自身の物理時間から独立数を求める。
         independent = [
-            effective_sample_size(x) if not _is_constant(x) else x.size for x in usable.values()
+            physical_blocks(x.size) if _is_constant(x) else effective_sample_size(x)
+            for x in usable.values()
         ]
         n_eff = min(n_time_blocks, len(independent) ** 2 / sum(1 / n for n in independent))
         # **名前どおりの計算になっている**（run は固定、ブロックだけ振る）。

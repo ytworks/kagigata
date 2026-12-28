@@ -99,19 +99,18 @@ def kaplan_meier_median(
     系統的に短く見せる（打ち切られた長い事象を「その長さで終わった」と
     数えるため）。
 
-    `None` を返すのは「測れなかった」の意味で、0 とは違う。出力では空欄にする。
+    S = 0.5 の水平区間があれば、その両端の中点を使う。打ち切りで右端が
+    観測できなければ `None` を返し、出力では空欄にする。
     """
     xs, ys = kaplan_meier_curve(durations, censored)
-    if xs.size == 0:
+    # 生存確率は積で求めるため、例えば 24 件中の 12 件目で 0.5000000000000001
+    # になる。水平区間の両端を同じ絶対許容差で判定する。
+    tol = 1e-12
+    below = np.flatnonzero(ys < 0.5 - tol)
+    if not below.size:
         return None
-    reached = np.flatnonzero(ys <= 0.5)
-    if not reached.size:
-        return None
-    first = reached[0]
-    below = np.flatnonzero(ys < 0.5 - 1e-12)
-    if np.isclose(ys[first], 0.5) and below.size:
-        return float((xs[first] + xs[below[0]]) / 2)
-    return float(xs[first])
+    first = np.flatnonzero(ys <= 0.5 + tol)[0]
+    return float((xs[first] + xs[below[0]]) / 2)
 
 
 def kaplan_meier_mean(

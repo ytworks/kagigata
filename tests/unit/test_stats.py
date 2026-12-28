@@ -26,7 +26,14 @@ from kagigata.stats.bootstrap import (
     occupancy_with_ci,
 )
 from kagigata.stats.cluster import LOCALIZED_SPREAD_A, SPLIT_GAIN, split_point_cloud
-from kagigata.stats.lifetimes import debounce, episodes, kaplan_meier_mean, lifetime_stats
+from kagigata.stats.lifetimes import (
+    debounce,
+    episodes,
+    kaplan_meier_mean,
+    kaplan_meier_median,
+    lifetime_stats,
+    lifetimes_across_runs,
+)
 
 
 def correlated_series(n: int = 2000, rho: float = 0.95, seed: int = 0) -> np.ndarray:
@@ -178,7 +185,75 @@ def test_an_always_absent_contact_gets_an_upper_bound() -> None:
     )
     assert result["occupancy"] == pytest.approx(0.0)
     assert result["ci_lo"] == pytest.approx(0.0)
-    assert 0.0 < float(result["ci_hi"]) < 0.5, result["ci_hi"]
+    assert result["ci_hi"] == pytest.approx(1 - 0.05**0.1)
+
+
+@pytest.mark.parametrize("interval", [0.01, 0.1])
+@pytest.mark.parametrize(
+    ("runs", "constant_ns", "expected_n_eff"),
+    [(2, 100, 8.366), (2, 1, 2.902), (3, 1, 5.124), (4, 1, 7.496), (3, 100, 10.511)],
+)
+def test_mixed_runs_count_constant_evidence_in_physical_time(
+    interval: float, runs: int, constant_ns: int, expected_n_eff: float
+) -> None:
+    """100 ns の単一遷移は約 2.645 標本。定数 run は 100 ns で 10、1 ns で 1 標本。"""
+    from kagigata.analysis.rank import GroupedObservations, rank_groups
+    from kagigata.config import Config
+
+    group = GroupedObservations("A", 1, "ALA", "Hydrophobic", "c1")
+    group.series_by_run["constant"] = np.ones(round(constant_ns / interval), dtype=bool)
+    for index in range(runs - 1):
+        group.series_by_run[str(index)] = np.arange(round(100 / interval)) < round(50 / interval)
+    row = rank_groups([group], Config(), frame_interval_ns=interval, md_ns_per_run=100)[0]
+    assert row.metrics["occupancy"] == pytest.approx((1 + 0.5 * (runs - 1)) / runs)
+    assert row.metrics["n_eff"] == pytest.approx(expected_n_eff)
+    assert row.metrics["ci_basis"] == "within_run_time_blocks_insufficient_runs"
+    if expected_n_eff < 10:
+        assert row.metrics["occupancy_ci95_lo"] is row.metrics["occupancy_ci95_hi"] is None
+        assert row.tier == "supporting"
+    else:
+        # 区間には個々の run の占有率 0.5 と 1 を含める。
+        assert 0 < row.metrics["occupancy_ci95_lo"] <= 0.5
+        assert row.metrics["occupancy_ci95_hi"] == 1
+
+
+def test_five_short_identical_runs_use_one_sided_total_time_bound() -> None:
+    """全 ON なら合計 5 ns で 1 標本。1 フレームでも異なれば 5 run で推定する。"""
+    from kagigata.analysis.rank import GroupedObservations, rank_groups
+    from kagigata.config import Config
+
+    group = GroupedObservations("A", 1, "ALA", "Hydrophobic", "c1")
+    group.series_by_run = {str(i): np.ones(100, dtype=bool) for i in range(5)}
+    row = rank_groups([group], Config(), frame_interval_ns=0.01, md_ns_per_run=1)[0]
+    assert row.metrics["ci_basis"] == "zero_failure_exact"
+    assert row.metrics["ci_method"] == "exact_bound"
+    assert row.metrics["n_eff"] == row.metrics["n_time_blocks"] == 1
+    assert row.metrics["occupancy_ci95_lo"] == pytest.approx(0.05)
+    assert row.metrics["occupancy_ci95_hi"] == 1
+    assert row.tier == "supporting"
+
+    group.series_by_run["0"][50] = False
+    varied = rank_groups([group], Config(), frame_interval_ns=0.01, md_ns_per_run=1)[0]
+    assert varied.metrics["ci_basis"] == "nested_run_then_block"
+    assert varied.metrics["n_eff"] == 5
+    assert varied.metrics["occupancy_ci95_lo"] > 0.9
+    assert varied.tier == "core"
+
+
+def test_degenerate_nonconstant_interval_is_two_sided() -> None:
+    """どの時間ブロックも半数が ON。10 標本中 5 成功の両側 95% 二項区間と比較。"""
+    from kagigata.stats.bootstrap import occupancy_with_ci_by_run
+
+    pytest.importorskip("scipy.stats")
+    result = occupancy_with_ci_by_run(
+        {"r0": np.tile([0, 1], 5000)},
+        frame_interval_ns=0.01,
+        independent_block_ns=10,
+        n_resamples=20,
+    )
+    assert result["ci_method"] == "exact_binomial_degenerate_resample"
+    assert result["ci_lo"] == pytest.approx(0.18708603)
+    assert result["ci_hi"] == pytest.approx(0.81291397)
 
 
 def test_short_series_does_not_crash() -> None:
@@ -391,6 +466,30 @@ def test_always_on_interaction_is_one_censored_episode() -> None:
     assert stats["censored_fraction"] == pytest.approx(1.0)
     assert stats["lifetime_is_lower_bound"] is True
     assert stats["max_lifetime_ns"] == pytest.approx(1.0)  # 100 × 0.01 ns
+
+
+def test_kaplan_meier_median_uses_both_ends_of_the_half_survival_plateau() -> None:
+    # 非打ち切りなら標本中央値と一致する。24 件では S(12) が 0.5 をわずかに超える。
+    for count in (1, 2, 5, 24):
+        durations = np.arange(1, count + 1, dtype=float)
+        assert kaplan_meier_median(durations, [False] * count) == np.median(durations)
+    # 同時刻の解離で S(1) = 0.5 に達し、時刻 2 の打ち切りでは下がらない。
+    assert kaplan_meier_median([1, 1, 2, 4], [False, False, True, False]) == 2.5
+    assert kaplan_meier_median([1, 2], [False, True]) is None
+    assert kaplan_meier_median([1, 2], [True, True]) is None
+    assert kaplan_meier_median([], []) is None
+
+
+def test_unfinished_median_plateau_is_blank_for_single_and_pooled_runs() -> None:
+    single = lifetime_stats([True, False, False, True, True], frame_interval_ns=1)
+    pooled = lifetimes_across_runs(
+        {"a": np.array([True, False]), "b": np.array([True, True])}, frame_interval_ns=1
+    )
+    for stats in (single, pooled):
+        assert stats["n_events"] == 2
+        assert stats["censored_fraction"] == 0.5
+        assert stats["median_lifetime_ns"] == ""
+        assert stats["mean_lifetime_ns"] == 1.5
 
 
 def test_half_occupancy_block_has_a_known_lifetime() -> None:
