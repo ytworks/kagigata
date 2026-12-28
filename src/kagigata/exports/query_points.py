@@ -13,8 +13,8 @@ from __future__ import annotations
 from typing import Any
 
 from ..io.schema import PHARMACOPHORE_TYPES
-from .attribution import Place, attribute, places_of
-from .cooccurrence import _is_true
+from .attribution import Place, attribute, centre_of, places_of
+from .cooccurrence import Occupancy, _is_true
 from .support import (
     cooccurrence_support,
     frames_supporting,
@@ -47,7 +47,7 @@ def _rank_of(row: dict[str, Any]) -> int:
     for name in ("rank", "snapshot_rank"):
         try:
             return int(row.get(name))  # type: ignore[arg-type]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     # **ここに落ちると上位 K が「CSV の先頭 K 行」になる。** 順位を出さない
     # 成果物では `snapshot_rank` が選択順を持つので、そちらを読む。
@@ -110,10 +110,12 @@ def _side_exists_in_input(
     占有率もその誤った帰属の下で計算されているので、案内するのは再解析である。
     """
     try:
-        number = int(str(resseq or "0"))
+        number = int(str(resseq))
     except (TypeError, ValueError):
-        return True  # 番号が無い（低分子側など）。この関数の対象ではない。
-    chain_id = str(chain or "").strip() or "A"
+        return False
+    chain_id = str(chain or "").strip()
+    if not chain_id:
+        return False  # 入力 PDB の空欄の正規化は CSV の欠測には使わない。
     wanted_resname = str(resname or "").strip().upper()
     # **水素は入力 PDB に実在することを要求しない。**
     #
@@ -183,7 +185,7 @@ def _atoms_exist_in_input(
     ):
         return False
     # **PPI ではリガンド側も照合する**（リガンド側残基が出ている行だけ）。
-    if str(row.get("ligand_resseq") or "").strip():
+    if any(row.get(name) not in (None, "") for name in ("ligand_resseq", "ligand_chain")):
         return _side_exists_in_input(
             input_atoms,
             row.get("ligand_chain"),
@@ -199,7 +201,7 @@ def _atoms_exist_in_input(
 def _unusable_reason(
     row: dict[str, Any],
     *,
-    input_atoms: dict[tuple[str, int, str], set[str]] | None,
+    input_atoms: dict[tuple[str, int, str], tuple[str, set[str]]] | None,
     icode_trusted: bool,
 ) -> str | None:
     """この行を**検索点にできない**理由。できるなら `None`。
@@ -207,8 +209,8 @@ def _unusable_reason(
     ここで見るのは**消費側の形式が要求する条件だけ**で、緩められない。
     緩められる条件（同一フィーチャの重複・共起）は `select_points` 側で扱う。
     """
-    if row.get("x") in ("", None):
-        return "座標が無い"
+    if centre_of(row) is None:
+        return "座標が無いか有限値でない"
     if str(row.get("pharmacophore_type", "")) not in PHARMACOPHORE_TYPES:
         return "族名が kagiana の語彙に無い"
     # **fdef の定義から出せなかった点は出さない。**
@@ -244,7 +246,7 @@ def _unusable_reason(
     #
     # これで点が空になることはない（候補の行は主の行に**足した**ものなので）。
     flags = str(row.get("flags") or "")
-    if "candidate_not_observed" in flags:
+    if "candidate_not_observed" in flags or str(row.get("snapshot_detected")).lower() == "false":
         return "一度も観測されていない候補"
     if "alternative_point_definition" in flags:
         return "同じ接触の別の座標定義（代表を 1 つ出す）"
@@ -254,10 +256,9 @@ def _unusable_reason(
 def select_points(
     rows: list[dict[str, Any]],
     top_k: int,
-    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]
-    | None = None,
+    cooccurrence: Occupancy | None = None,
     min_cooccurring_frames: int = 1,
-    input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
+    input_atoms: dict[tuple[str, int, str], tuple[str, set[str]]] | None = None,
     icode_trusted: bool = True,
     report: dict[str, Any] | None = None,
     #: `r68` が空の行に使う宣言半径（`snapshot.coord_tolerance_a`）。
@@ -280,10 +281,8 @@ def select_points(
       （サブサイト分割の `subsite_index` / `n_subsites` が代表点を持つ）。
       列はそのまま出すので、多峰であることは読み手に伝わる。
 
-    **空にしない**（オーナーの要求仕様 2026-12-01）。形式の条件を通った行が
-    あるのに、重複や共起の条件で全部落ちたときは、**最上位の 1 点を出す**
-    （1 点なら共起の問いが立たない。同じ考え方が `write_queries_per_mode` の
-    `top_k if verified else 1` に既にある）。
+    同一フィーチャをまとめてから順位順に選ぶ。共起は採用した点集合の診断として
+    記録し、未検証の点もクエリに残す。
 
     `report` を渡すと、**何点が条件を満たし、どの理由で何点落ちたか**を書き戻す。
     呼び出し側はそれを `points_note` に出す（残した数だけでなく、落とした数も言う）。
@@ -326,9 +325,7 @@ def select_points(
         attribute(places, cooccurrence)
         for place in places:
             for kept in kept_here:
-                if same_place(
-                    kept, place, by_definition=same_definition(kept.rows[0], place.rows[0])
-                ):
+                if same_place(kept, place, by_definition=same_definition(kept, place)):
                     # **畳んだ行も支持接触として残す**（共起はそれ全部で数える）。
                     kept.absorb(place)
                     break
@@ -387,6 +384,7 @@ def select_points(
                 # `cooccurrence_support["frames_per_point"]` は**この順と同じ**
                 # （同じループで積む）ので、添字で対応する。
                 "chosen": list(chosen),
+                "radii_a": [place.radius for place in chosen_places],
                 "cooccurrence_support": support,
             }
         )

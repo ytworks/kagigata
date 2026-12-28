@@ -17,7 +17,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from .attribution import Place, centre_of, is_hydrogen_name, places_of, single_atom_definition
+from ..io.vocabulary import SNAPSHOT_MODE
+from .attribution import (
+    Place,
+    centre_of,
+    defining_atoms,
+    definitions_of,
+    is_hydrogen_name,
+    places_of,
+)
 from .cooccurrence import Occupancy, _row_key
 
 #: 占有率の軸が時間ブロックのときの区切り（`<run_id>:block<N>`）。
@@ -93,32 +101,7 @@ def _axis_runs(row: dict[str, Any], *, positive_only: bool) -> set[str]:
     return found
 
 
-def definitions_of(row: dict[str, Any]) -> set[frozenset[str]]:
-    """その行の `point_atoms` が挙げる**フィーチャ定義**の集合。
-
-    `|` は「この座標を担い得た定義の選択肢」、`+` は**1 つの定義**の構成原子。
-    レビュー指摘 [P2]: 両方を潰して 1 つの原子集合にしていたので、**融合環が
-    1 点に潰れた** — インドールの 5 員環と 6 員環は 2 原子を共有するので、
-    原子の和集合で見ると素にならない。定義ごとの集合として持つ。
-
-    `point_atoms` 列を持たない旧成果物では、**単原子フィーチャに限って**
-    接触原子名（`ligand_atom_names`）から定義を復元する（`_single_atom_of`）。
-    """
-    label = str(row.get("point_atoms") or "")
-    found: set[frozenset[str]] = set()
-    for definition in label.split("|"):
-        atoms = frozenset(name for name in definition.split("+") if name.strip())
-        if atoms:
-            found.add(atoms)
-    if found:
-        return found
-    # 旧成果物: `point_atoms` が無いので、**単原子の定義に限って**接触原子名から
-    # 復元する（`attribution.single_atom_definition` に理由）。
-    recovered = single_atom_definition(row, str(row.get("ligand_atom_names") or "").split(";"))
-    return {recovered} if recovered else set()
-
-
-def same_definition(left: dict[str, Any], right: dict[str, Any]) -> bool | None:
+def same_definition(left: dict[str, Any] | Place, right: dict[str, Any] | Place) -> bool | None:
     """2 行が**同じフィーチャ定義**を挙げているか。判定できなければ `None`。
 
     記録からフレームごとの定義原子が取れないとき（旧形式の記録、記録そのものが
@@ -145,11 +128,15 @@ def same_place(left: Place, right: Place, *, by_definition: bool | None) -> bool
     見直されなかった** — 反転するヒドロキノンで左右が 1 点に潰れ、共起 2/12 が
     報告されなかった）。`places_of` は鍵の全行から 1 回で作る。
     """
-    for at in sorted(left.frames & right.frames):
+    matched = False
+    for at in left.frames & right.frames:
         here, there = left.by_frame.get(at), right.by_frame.get(at)
         if here and there:
-            return here == there
-    return True if by_definition is None else by_definition
+            # 一度でも異なる原子が同時に担えば、二つの場所が必要。
+            if here != there:
+                return False
+            matched = True
+    return matched or by_definition is not False
 
 
 def frames_supporting(
@@ -180,11 +167,28 @@ def frames_supporting(
     """
     missing: list[tuple[str, str]] = []
     conflicts: dict[str, frozenset[str]] = {}
-    definitions = definitions_of(place.rows[0])
+    definitions = definitions_of(place)
     for other in place.rows:
         name = str(other.get("interaction_id") or "")
         key = _row_key(other)
         observed = runs_observed(other)
+        if other.get("source_mode") == SNAPSHOT_MODE:
+            # 1 構造では occupancy_per_run は空欄。網羅性の宣言を直接照合する。
+            observed = set(occupancy.analysed)
+            if len(observed) != 1 or any(
+                not run or occupancy.analysed[run] != 1 for run in observed
+            ):
+                missing.append((name, ""))
+                conflicts.update(occupancy.conflicts(observed))
+                continue
+            if not occupancy.conflicts(observed):
+                # 二座の片方が消えた場合、同じ鍵のもう一方で補わない。
+                entries = occupancy.entries(key) or []
+                expected = definitions_of(other)
+                found = {defining_atoms(entry, other) for entry in entries}
+                if not entries or (any(found) and not expected.issubset(found)):
+                    missing.append((name, next(iter(observed))))
+                    continue
         # **所属が矛盾する run は別の理由。** 記録は揃っているので「欠落」では
         # ない（レビュー指摘 [P3]）。
         conflicts.update(occupancy.conflicts(observed))
@@ -194,7 +198,7 @@ def frames_supporting(
             # 酢酸の二座観測で O2 の座標を空にすると O1 の点まで未検証になる／
             # 逆に O1 の座標が読めるので O2 の点が検証済みになる、の両方を避ける）。
             missing.extend(
-                (name, run) for run in occupancy.runs_with_gaps(key, observed, definitions)
+                (name, run) for run in occupancy.runs_with_gaps(key, observed, definitions or None)
             )
         elif occupancy.entries(key) is None:
             # 記録がまるごと無く、run の単位でも判定できない（旧成果物）。

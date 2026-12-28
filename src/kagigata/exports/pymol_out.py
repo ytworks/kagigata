@@ -7,14 +7,18 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 from typing import Any
 
 from ..files import atomic_write
+from .attribution import centre_of
 from .colours import COLOURS as COLOUR_TABLE
 from .colours import TRANSPARENCY as TRANSPARENCY_TABLE
 from .colours import colour_of, transparency_of
 from .cooccurrence import DEFAULT_COORD_TOLERANCE_A
+from .ligand_atoms import float_of, text_of
 
 #: ファーマコフォア種ごとの PyMOL の色名。**表そのものは `colours.py` が持つ**
 #: （ノートブックの py3Dmol が別の色で同じ点を描くと、どちらが正しいか読み手に
@@ -34,10 +38,7 @@ _UNRANKED_TRANSPARENCY = 0.35
 
 def _radius_of(row: dict[str, Any], default: float) -> float:
     """球の半径。`r68` が空なら宣言値。"""
-    try:
-        measured = float(row.get("r68") or 0.0)
-    except (TypeError, ValueError):  # pragma: no cover - 数値で入る
-        measured = 0.0
+    measured = float_of(row.get("r68")) or 0.0
     return measured if measured > 0.0 else default
 
 
@@ -60,6 +61,9 @@ def write_pymol(
     # 3.0 にしても球は 1.5 のままだった）。見出しも同じ値を名乗る。
     declared = DECLARED_RADIUS_A if coord_tolerance_a is None else float(coord_tolerance_a)
     default_radius = declared if single_frame else 0.5
+    source = str(reference_pdb)
+    if not re.fullmatch(r"[\w./-]+", source):
+        source = json.dumps(source, ensure_ascii=False)
     lines: list[str] = [
         "# kagigata が出したファーマコフォア。入力 PDB に重ねて目視で確かめる。",
         "#",
@@ -69,7 +73,7 @@ def write_pymol(
             [
                 "# **半径は測定ではない。** 投入構造 1 つなので点群が無く r68 は空で、",
                 f"# 全ての球を宣言値 {declared} Å（検索クエリが使う許容半径）で",
-                "# 描いてある。ティアも無いので透明度は一定。色だけがファーマコフォアの種。",
+                "# 描いてある。検出済みの点は同じ濃さで描き、未観測の候補は隠している。",
             ]
             if single_frame
             else [
@@ -85,18 +89,22 @@ def write_pymol(
             else ["# 復元が壊れている（出力の local_frame_rmsd と frame_verdict も見る）。"]
         ),
         "",
-        f"load {reference_pdb}, receptor",
+        f"load {source}, receptor",
         "hide everything",
         "show cartoon, receptor",
         "show sticks, receptor and not polymer",
+        "show spheres, receptor and metals",
         "color grey80, receptor",
         "set sphere_transparency, 0.3",
         "",
     ]
 
     selections: dict[str, list[str]] = {}
+    hidden: set[str] = set()
+    first_label: str | None = None
+    poses = {text_of(row.get("binding_mode_id")) or "pose_0" for row in rows}
     for index, row in enumerate(rows):
-        if row.get("x") in ("", None):
+        if centre_of(row) is None:
             continue
         name = _object_name(row, index)
         # **知らない種は白にしない。** 実測で `LumpedHydrophobe` が表に無く、
@@ -109,6 +117,26 @@ def write_pymol(
         # 言う**ことになる。測っていないものは中間の濃さにする。
         tier = str(row.get("tier") or "").strip()
         transparency = transparency_of(tier) if tier else _UNRANKED_TRANSPARENCY
+        unobserved = (
+            "candidate_not_observed" in text_of(row.get("flags"))
+            or text_of(row.get("snapshot_detected")).lower() == "false"
+            or float_of(row.get("occupancy")) == 0
+        )
+        label = f"tier_{tier}" if tier else "pharmacophores"
+        if unobserved:
+            label, transparency = "unobserved", 0.8
+        elif text_of(row.get("localized")).lower() == "false":
+            label, radius, transparency = "unlocalized", 0.2, 0.75
+        if len(poses) > 1:
+            pose = text_of(row.get("binding_mode_id")) or "pose_0"
+            label = f"{pose}_{label}"
+        label = re.sub(r"[^a-zA-Z0-9_]", "_", label)
+        objects = selections.setdefault(label, [])
+        objects.append(name)
+        if unobserved:
+            hidden.add(label)
+        elif first_label is None and not row.get("candidate_of"):
+            first_label = name
 
         lines.extend(
             [
@@ -121,19 +149,24 @@ def write_pymol(
             ]
         )
         # 方向がある種は矢印の代わりに2つ目の疑似原子で向きを示す。
-        direction = _direction(row)
-        if direction is not None:
-            tip = f"{name}_dir"
+        signs = (1, -1) if row.get("dir_kind") == "axial" else (1,)
+        for sign in signs:
+            direction = _direction(row, length=2.0 * sign)
+            if direction is None:
+                continue
+            suffix = "_reverse" if sign < 0 else ""
+            tip = f"{name}_dir{suffix}"
+            axis = f"{name}_axis{suffix}"
+            objects.extend((tip, axis))
             lines.extend(
                 [
                     f"pseudoatom {tip}, pos=[{direction[0]:.3f}, "
                     f"{direction[1]:.3f}, {direction[2]:.3f}]",
-                    f"distance {name}_axis, {name}, {tip}",
-                    f"color {colour}, {name}_axis",
-                    f"hide labels, {name}_axis",
+                    f"distance {axis}, {name}, {tip}",
+                    f"color {colour}, {axis}",
+                    f"hide labels, {axis}",
                 ]
             )
-        selections.setdefault(tier, []).append(name)
 
         # 相手の残基を選択しておく。どの残基と話しているかが分かる。
         resseq = row.get("protein_resseq")
@@ -142,27 +175,41 @@ def write_pymol(
         # 目視確認が別の残基を指す（レビュー指摘 [P1]）。PyMOL は `resi 113A`
         # の形で挿入コードを受ける。
         icode = str(row.get("protein_icode") or "").strip()
-        if resseq not in ("", None):
+        if re.fullmatch(r"-?\d+", str(resseq)):
+            resseq = str(resseq).replace("-", r"\-")
             chain_part = f" and chain {chain}" if chain else ""
             lines.append(f"select {name}_partner, receptor and resi {resseq}{icode}{chain_part}")
-            lines.append(f"show sticks, {name}_partner")
+            if not unobserved:
+                lines.append(f"show sticks, {name}_partner")
 
-    for tier, names in selections.items():
-        if not names:
-            continue
-        # **ティアが無いなら `tier_` という名前の群を作らない。**
-        label = f"tier_{tier}" if tier else "pharmacophores"
+    for label, names in selections.items():
         lines.append(f"group {label}, {' '.join(names)}")
+        if label in hidden:
+            lines.append(f"disable {label}")
 
-    lines.extend(
-        [
-            "",
-            "set label_size, 14",
-            "set label_color, black",
-            "orient receptor",
-            "zoom receptor, 3",
-        ]
-    )
+    # 全行のラベルを同時に描くとポケット全体が文字で隠れる。
+    # 文字列は各点に残すので、PyMOL から個別に再表示できる。
+    if selections:
+        lines.extend(
+            [
+                "",
+                "# 観測した主の点の先頭だけにラベルを表示。追加は show labels, オブジェクト名",
+                "hide labels, ph*",
+                "set label_size, 14",
+                "set label_color, front",
+                "set label_outline_color, back",
+                "set float_labels, on",
+            ]
+        )
+        if first_label:
+            lines.extend(
+                [
+                    f"set label_position, [0, 9, 5], {first_label}",
+                    f"set label_connector, on, {first_label}",
+                    f"show labels, {first_label}",
+                ]
+            )
+    lines.extend(["orient receptor", "zoom receptor, 3"])
 
     with atomic_write(target) as handle:
         handle.write("\n".join(lines) + "\n")
@@ -179,7 +226,7 @@ def _object_name(row: dict[str, Any], index: int) -> str:
     """
     # 挿入コードも入れる（`LEU113` と `LEU113A` で名前が衝突しないように）。
     base = (
-        f"ph{index}_{row.get('rank') or 0}_"
+        f"ph{index}_{row.get('rank') or row.get('snapshot_rank') or 'unranked'}_"
         f"{row.get('pharmacophore_type', 'X')}_"
         f"{row.get('protein_resname', '')}{row.get('protein_resseq', '')}"
         f"{str(row.get('protein_icode') or '').strip()}"
@@ -190,10 +237,12 @@ def _object_name(row: dict[str, Any], index: int) -> str:
 
 
 def _label(row: dict[str, Any]) -> str:
-    occupancy = row.get("occupancy")
-    occupancy_text = f" occ={float(occupancy):.2f}" if occupancy not in ("", None) else ""
+    occupancy = float_of(row.get("occupancy"))
+    occupancy_text = f" occ={occupancy:.2f}" if occupancy is not None else ""
+    rank = row.get("rank") or row.get("snapshot_rank")
+    prefix = f"#{rank} " if rank else ""
     return (
-        f"#{row.get('rank')} {row.get('pharmacophore_type')} "
+        f"{prefix}{row.get('pharmacophore_type')} "
         f"{row.get('protein_resname')}{row.get('protein_resseq')}"
         f"{str(row.get('protein_icode') or '').strip()}{occupancy_text}"
     )
@@ -201,8 +250,8 @@ def _label(row: dict[str, Any]) -> str:
 
 def _direction(row: dict[str, Any], length: float = 2.0) -> tuple[float, float, float] | None:
     """方向ベクトルの先端の座標。方向が無ければ None。"""
-    components = [row.get(f"direction_{axis}") for axis in ("x", "y", "z")]
-    if any(value in ("", None) for value in components):
+    components = [float_of(row.get(f"direction_{axis}")) for axis in ("x", "y", "z")]
+    if any(value is None for value in components):
         return None
     origin = [float(row[axis]) for axis in ("x", "y", "z")]
     vector = [float(value) for value in components]  # type: ignore[arg-type]

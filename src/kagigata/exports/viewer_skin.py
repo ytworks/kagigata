@@ -97,6 +97,24 @@ ul.notes { max-width: 62em; }
 """
 
 
+SNAPSHOT_ABOUT: Final[str] = """
+    <li>入力構造の座標と、そこで検出した接触を重ねている。時間変化は測っていない。</li>
+    <li>球の半径は共起の照合に使う許容幅。表の選択順は幾何スコアから決める。</li>
+    <li>未観測の候補は既定で隠している。表示すると薄い球になる。</li>
+"""
+
+MD_ABOUT: Final[str] = """
+    <li><strong>骨組みは入力構造で、MD の代表フレームではない。</strong>
+      ファーマコフォアの座標は MD 全体の統計だが、受容体として描いているのは入力 PDB、
+      低分子として描いているのは<strong>投入したドッキングポーズ</strong>である。
+      MD 中にどれだけ動いたかは <code>ligand_rmsd_from_start_a</code> 列で見ること。</li>
+    <li><strong><code>localized</code> が false の点は平均点に意味が無い</strong>
+      （多峰の雲を平均すると、フィーチャが一度も存在しない座標が出る）。
+      小さく薄い球で描いてある。</li>
+    <li><strong>占有率 0 の行は一度も成立しなかった候補。</strong>
+      既定では出さない。出すときは<strong>測っていない制約</strong>だと知って見ること。</li>
+"""
+
 PAGE: Final[str] = """\
 <!doctype html>
 <html lang="ja">
@@ -114,7 +132,7 @@ PAGE: Final[str] = """\
   <div class="meta">
     行 <code>%(row_id)s</code> ・ %(source_mode)s ・
     座標系 <code>%(coord_frame)s</code>（入力 PDB の座標系） ・
-    解析版 %(analysis_version)s ・ 順位付け版 %(ranking_version)s ・
+    解析版 %(analysis_version)s ・ %(score_version)s ・
     参照 <code>%(reference_source)s</code>
   </div>
 </header>
@@ -135,7 +153,7 @@ PAGE: Final[str] = """\
         <select id="pose">%(pose_options)s</select>
         <p class="meta">順位はモードの中でだけ意味がある。重ねると別の仮説が混ざる。</p>
       </fieldset>
-      <fieldset>
+      <fieldset%(hide_md)s>
         <legend>ティア</legend>
 %(tier_boxes)s
       </fieldset>
@@ -145,9 +163,9 @@ PAGE: Final[str] = """\
       </fieldset>
       <fieldset>
         <legend>絞り込み</legend>
-        <label>占有率 &ge; <output id="occval">0.00</output><br>
+        <div%(hide_md)s><label>占有率 &ge; <output id="occval">0.00</output><br>
           <input type="range" id="occ" min="0" max="1" step="0.05" value="0" style="width:100%%">
-        </label>
+        </label></div>
         <label><input type="checkbox" id="candidates" checked>
           同じ接触の別の座標定義も出す</label>
         <label><input type="checkbox" id="unobserved">
@@ -173,8 +191,7 @@ PAGE: Final[str] = """\
   </div>
   <p class="meta" style="margin-top:12px">
     <strong>点がポケットの中にあるかを見ること。</strong>
-    外に飛んでいれば参照座標系の復元が壊れている（数値では気付けない壊れ方で、
-    だからこの絵がある）。表の行を押すとその点に寄る。
+    表の行を押すとその点に寄る。
   </p>
   <table><thead id="thead"></thead><tbody id="tbody"></tbody></table>
 </section>
@@ -192,15 +209,7 @@ PAGE: Final[str] = """\
 <section id="tab-about" class="tab">
   <h2>この絵の限界</h2>
   <ul class="notes">
-    <li><strong>骨組みは入力構造で、MD の代表フレームではない。</strong>
-      ファーマコフォアの座標は MD 全体の統計だが、受容体として描いているのは入力 PDB、
-      低分子として描いているのは<strong>投入したドッキングポーズ</strong>である。
-      MD 中にどれだけ動いたかは <code>ligand_rmsd_from_start_a</code> 列で見ること。</li>
-    <li><strong><code>localized</code> が false の点は平均点に意味が無い</strong>
-      （多峰の雲を平均すると、フィーチャが一度も存在しない座標が出る）。
-      小さく薄い球で描いてある。</li>
-    <li><strong>占有率 0 の行は一度も成立しなかった候補。</strong>
-      既定では出さない。出すときは<strong>測っていない制約</strong>だと知って見ること。</li>
+%(about)s
   </ul>
   <h2>記録</h2>
   %(notes)s
@@ -217,4 +226,4 @@ PAGE: Final[str] = """\
 </html>
 """
 
-__all__ = ["CSS", "PAGE"]
+__all__ = ["CSS", "MD_ABOUT", "PAGE", "SNAPSHOT_ABOUT"]

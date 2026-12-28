@@ -23,9 +23,11 @@ from typing import Any, Final
 
 from ..files import atomic_write
 from ..io.versions import ANALYSIS_VERSION
+from ..io.vocabulary import SNAPSHOT_MODE
 from .cooccurrence import (
     ATTRIBUTION_FIXED_IN,
     DEFAULT_COORD_TOLERANCE_A,
+    Occupancy,
     _cooccurrence_report,
     _records_have_modes,
     _records_have_residue_ids,
@@ -83,6 +85,12 @@ MAP_COLUMNS: Final[tuple[str, ...]] = (
     # 点は出るが座標はその分だけ疑わしい。
     "local_frame_rmsd",
     "frame_verdict",
+    "coord_tolerance_a",
+    "dir_kind",
+    "direction_x",
+    "direction_y",
+    "direction_z",
+    "dir_cone_halfangle_deg",
 )
 
 #: 対応表の名前の先頭。**検索 CSV と同じ名前で始めない。**
@@ -110,9 +118,8 @@ def write_query(
     path: str | Path,
     rows: list[dict[str, Any]],
     top_k: int = 4,
-    cooccurrence: dict[tuple[str, ...], list[tuple[str, int, tuple[float, float, float]]]]
-    | None = None,
-    input_atoms: dict[tuple[str, int, str], set[str]] | None = None,
+    cooccurrence: Occupancy | None = None,
+    input_atoms: dict[tuple[str, int, str], tuple[str, set[str]]] | None = None,
     icode_trusted: bool = True,
     report: dict[str, Any] | None = None,
     coord_tolerance_a: float | None = None,
@@ -126,13 +133,14 @@ def write_query(
     何点落ちたか）が書き戻る。呼び出し側はそれを `points_note` に出す。
     """
     target = Path(path)
+    selection = report if report is not None else {}
     chosen = select_points(
         rows,
         top_k,
         cooccurrence,
         input_atoms=input_atoms,
         icode_trusted=icode_trusted,
-        report=report,
+        report=selection,
         coord_tolerance_a=coord_tolerance_a,
     )
     with atomic_write(target, newline="") as handle:
@@ -158,7 +166,12 @@ def write_query(
                     f"{float(row['x']):.3f}",
                     f"{float(row['y']):.3f}",
                     f"{float(row['z']):.3f}",
-                    *(row.get(column, "") for column in MAP_COLUMNS[5:]),
+                    *(
+                        selection["radii_a"][number - 1]
+                        if column == "coord_tolerance_a"
+                        else row.get(column, "")
+                        for column in MAP_COLUMNS[5:]
+                    ),
                 ]
             )
     return target, len(chosen)
@@ -401,6 +414,8 @@ def _declared_for(
         return dict(declared)
     if not frames_by_run:
         return None
+    if rows and rows[0].get("source_mode") == SNAPSHOT_MODE:
+        return dict(frames_by_run)  # 1 ポーズのみ。occupancy_per_run は常に空。
     named: set[str] = set()
     for row in rows:
         # **占有率 0 の run も名前は挙がる。** 接触が 0 回だった正常なレプリカを
@@ -479,12 +494,6 @@ def write_queries_per_mode(
             )
         # `verified` は書き出した点を照合したあとに決める（`_verification_of`）。
         # **表が作れたことと、選んだ点を照合できたことは別である。**
-        # **共起を確かめられないなら、複数の必須点を出さない。**
-        #
-        # レビュー指摘 [P1]: 旧形式（ポーズ列や挿入コード列が無い記録）でも
-        # 2 必須点を出していた。クエリは全点一致を要求するので、同時に
-        # 成立しているか確かめられない組を必須にしてはいけない。1 点なら
-        # 共起の問いが立たないので出せる。
         # **入力 PDB の原子表。** 行の `reference_pdb` が入力を指している。
         # 読めないときは `None`（照合しない）。
         input_atoms = input_atoms_of(str(rows[0].get("reference_pdb") or ""))

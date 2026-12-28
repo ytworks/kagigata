@@ -5,13 +5,34 @@
 kagiana のクエリは**全点一致**を要求するので、同時に成立していない点を並べると
 どの分子も満たせない。だから「同じフレームで一緒に出ていたか」を記録から
 確かめる。確かめられない記録（結合モードや挿入コードの列が無い、帰属を直す前の
-解析版）では**未検証に倒す** — 黙って複数点を出してはいけない。
+解析版）では順位順に出した点について未検証と明記する。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Any, NamedTuple
+
+from .ligand_atoms import float_of
+
+
+def frame_number(value: Any) -> int | None:
+    """フレーム番号。**有限で整数を表す値だけを受ける。** それ以外は `None`。
+
+    レビュー指摘 [P3]: `int(float(...))` で丸めていたので、番号を
+    `[0, 1, 2, 3.5]` にして 0 と 3.5 に成立記録を置くと **3.5 が 3 に変わり**、
+    4 フレームの宣言と一致した扱いになって CSV の 25% が実測 50% になった。
+    `inf` を混ぜると `OverflowError: cannot convert float infinity to integer` で
+    `report` ごと停止した。
+
+    **丸めない。落としもしない。** 落とすと数が変わるので、呼び出し側は
+    「記録を信用しない」（推定に倒す）という扱いにする。
+    """
+    number = float_of(value)
+    if number is None or not isfinite(number) or not float(number).is_integer():
+        return None
+    return int(number)
 
 
 def _is_true(value: Any) -> bool:
@@ -52,6 +73,8 @@ class Occupied(NamedTuple):
     #: 残っているのに読んでいなかったので、反転するリガンドの Donor が 1 点に
     #: 潰れた）。
     contact_atoms: frozenset[str] = frozenset()
+    #: 現行記録の空欄は接触原子の重心。列自体の無い旧記録と区別する。
+    contact_centroid: bool = False
 
 
 @dataclass(frozen=True)
@@ -262,10 +285,9 @@ def cooccurrence_from_records(
             if mode is None or str(mode) != binding_mode_id:
                 continue
         key = _record_key(record)
-        run_id = str(record.get("run_id", ""))
-        try:
-            frame = int(record.get("frame"))
-        except (TypeError, ValueError):
+        run_id = str(record.get("run_id") or "").strip()
+        frame = frame_number(record.get("frame"))
+        if frame is None:
             continue
         # **宣言はそのポーズの run を定める。** 宣言にある run だけを見る
         # （レビュー指摘 [P2]: 1 本の run に矛盾したポーズ名が付いた成果物で、
@@ -293,7 +315,14 @@ def cooccurrence_from_records(
         # 成立して座標も読めた = そのフレームのことは分かっている。
         recorded.setdefault((key, run_id), set()).add(frame)
         occupied.setdefault(key, []).append(
-            Occupied(run_id, frame, point, atoms, _atoms_of(record.get("ligand_atoms")))
+            Occupied(
+                run_id,
+                frame,
+                point,
+                atoms,
+                _atoms_of(record.get("ligand_atoms")),
+                contact_centroid="point_atoms" in record and not atoms,
+            )
         )
     return Occupancy(
         occupied=occupied,
@@ -317,10 +346,9 @@ def _remember_any_mode(
     判定は `recorded` と同じ（不成立は照合済み、成立して座標が有限なら照合済み、
     座標が読めない成立は数えない）。モードだけを見ない。
     """
-    run_id = str(record.get("run_id", ""))
-    try:
-        frame = int(record.get("frame"))
-    except (TypeError, ValueError):
+    run_id = str(record.get("run_id") or "").strip()
+    frame = frame_number(record.get("frame"))
+    if frame is None:
         return
     total = declared.get(run_id)
     if declared and run_id not in declared:
@@ -355,13 +383,11 @@ def _finite_point(record: dict[str, Any]) -> tuple[float, float, float] | None:
     レビュー指摘 [P2]: `float("nan")` は変換に成功するので、`x` を NaN にした
     対照が「検証済み・23/24」になった。
     """
-    import math
-
     try:
         point = (float(record.get("x")), float(record.get("y")), float(record.get("z")))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return point if all(math.isfinite(value) for value in point) else None
+    return point if all(isfinite(value) for value in point) else None
 
 
 def _atoms_of(value: Any) -> frozenset[str]:
@@ -372,7 +398,7 @@ def _atoms_of(value: Any) -> frozenset[str]:
     """
     if value is None:
         return frozenset()
-    return frozenset(name for name in str(value).split(";") if name)
+    return frozenset(name.strip() for name in str(value).split(";") if name.strip())
 
 
 def _cooccurrence_report(
@@ -517,9 +543,11 @@ def _tolerance_of(row: dict[str, Any], default: float | None = None) -> float:
             radius = float(value)  # type: ignore[arg-type]
         except (TypeError, ValueError):
             continue
-        if radius > 0.0:
+        if isfinite(radius) and radius > 0.0:
             return radius
-    return DEFAULT_COORD_TOLERANCE_A if default is None else float(default)
+    if default is not None and isfinite(default) and default > 0:
+        return float(default)
+    return DEFAULT_COORD_TOLERANCE_A
 
 
 #: 共起の照合キー。**鎖を含める。**

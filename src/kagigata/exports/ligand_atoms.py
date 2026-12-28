@@ -34,6 +34,7 @@ prolif 2.2.3 の `HBAcceptor` の SMARTS は
 from __future__ import annotations
 
 from functools import cache
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -99,7 +100,7 @@ def float_of(value: Any) -> float | None:
         number = float(text)
     except ValueError:
         return None
-    return None if number != number else number  # NaN は「測っていない」
+    return number if isfinite(number) else None
 
 
 def normalise_pdb_chain(chain: Any) -> str:

@@ -43,11 +43,12 @@ from pathlib import Path
 from typing import Any
 
 from ..files import atomic_write, sha256_of
+from ..inputs.pdb_atoms import selected_atoms
 from ..io.schema import CLAIMS, COORD_FRAME, SNAPSHOT_CLAIMS
 from ..io.vocabulary import SNAPSHOT_MODE, TIERS
 from .colours import COLOURS, FALLBACK, opacity_of
 from .cooccurrence import DEFAULT_COORD_TOLERANCE_A
-from .ligand_atoms import normalise_pdb_chain, residue_label, text_of
+from .ligand_atoms import float_of, normalise_pdb_chain, residue_label, text_of
 from .viewer_page import render_page
 
 #: 成果物の名前。
@@ -92,7 +93,7 @@ VERDICT_NOTES = {
     ),
 }
 
-#: 点 1 つに持たせる列。**使う列だけを埋め込む**（全 107 列を入れるとページが
+#: 点 1 つに持たせる列。**使う列だけを埋め込む**（全列を入れるとページが
 #: 重くなり、何を読んでいるかも曖昧になる）。
 _POINT_COLUMNS = (
     "rank",
@@ -106,12 +107,31 @@ _POINT_COLUMNS = (
     "mean_distance_a",
     "mean_lifetime_ns",
     "snapshot_score",
+    "snapshot_rank",
+    "snapshot_detected",
     "Q_strict",
     "contact_buried_a2",
     "ligand_atom_names",
     "binding_mode_id",
     "candidate_of",
 )
+
+
+def _reference_model(pdb_text: str) -> str:
+    """3Dmol の既定の altloc 選択に依存せず、解析に使った位置を表示する。"""
+    lines = pdb_text.splitlines(keepends=True)
+    selected = set(selected_atoms(lines))
+    model = []
+    for index, line in enumerate(lines):
+        if line.startswith("ENDMDL"):
+            model.append(line)
+            break
+        if line.startswith(("ATOM  ", "HETATM")):
+            if index not in selected:
+                continue
+            line = line[:16] + " " + line[17:]
+        model.append(line)
+    return "".join(model)
 
 
 def atom_serials_by_residue(pdb_text: str) -> tuple[dict[str, list[int]], int]:
@@ -153,27 +173,16 @@ def atom_serials_by_residue(pdb_text: str) -> tuple[dict[str, list[int]], int]:
     return serials, unreadable
 
 
-def _float_or_none(value: Any) -> float | None:
-    text = text_of(value)
-    if not text:
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    return None if number != number else number
-
-
 def _direction_of(row: dict[str, Any]) -> list[float] | None:
-    components = [_float_or_none(row.get(f"direction_{axis}")) for axis in ("x", "y", "z")]
+    components = [float_of(row.get(f"direction_{axis}")) for axis in ("x", "y", "z")]
     if any(value is None for value in components):
         return None
     return [float(value) for value in components]  # type: ignore[arg-type]
 
 
-def _localized_of(row: dict[str, Any]) -> bool | None:
-    """`localized` の三値。空は `None`（検めていない）。"""
-    text = text_of(row.get("localized")).strip().lower()
+def _boolean(value: Any) -> bool | None:
+    """空は None（検めていない）。"""
+    text = text_of(value).lower()
     if text in ("true", "false"):
         return text == "true"
     return None
@@ -181,22 +190,27 @@ def _localized_of(row: dict[str, Any]) -> bool | None:
 
 def _point_of(index: int, row: dict[str, Any], label: str) -> dict[str, Any] | None:
     """1 行を点にする。座標が無い行は `None`（描けない）。"""
-    centre = [_float_or_none(row.get(axis)) for axis in ("x", "y", "z")]
+    centre = [float_of(row.get(axis)) for axis in ("x", "y", "z")]
     if any(value is None for value in centre):
         return None
-    occupancy = _float_or_none(row.get("occupancy"))
+    occupancy = float_of(row.get("occupancy"))
     # **順位は `rank` か `snapshot_rank`。** 投入構造 1 つでは前者が空で、
     # 0 のまま並べると表の既定の並びが崩れる。
-    rank = _float_or_none(row.get("rank"))
+    rank = float_of(row.get("rank"))
     if rank is None:
-        rank = _float_or_none(row.get("snapshot_rank"))
+        rank = float_of(row.get("snapshot_rank"))
+    rank_label = f"#{int(rank)} " if rank is not None else ""
+    detected = _boolean(row.get("snapshot_detected"))
+    if detected is None and "candidate_not_observed" in text_of(row.get("flags")):
+        detected = False
     return {
         "id": index,
         "x": centre[0],
         "y": centre[1],
         "z": centre[2],
-        "r68": _float_or_none(row.get("r68")) or 0.0,
-        "rank": int(rank) if rank is not None else 0,
+        "r68": float_of(row.get("r68")) or 0.0,
+        "rank": int(rank) if rank is not None else None,
+        "snapshot_detected": detected,
         "tier": text_of(row.get("tier")),
         "type": text_of(row.get("pharmacophore_type")),
         "interaction": text_of(row.get("interaction_type")),
@@ -204,24 +218,24 @@ def _point_of(index: int, row: dict[str, Any], label: str) -> dict[str, Any] | N
         "residue": label,
         "pose": text_of(row.get("binding_mode_id")) or "pose_0",
         "occupancy": occupancy,
-        "distance": _float_or_none(row.get("mean_distance_a")),
-        "lifetime": _float_or_none(row.get("mean_lifetime_ns")),
+        "distance": float_of(row.get("mean_distance_a")),
+        "lifetime": float_of(row.get("mean_lifetime_ns")),
         # **投入構造 1 つで測った列。** MD の行では空になる（表には出ない）。
-        "score": _float_or_none(row.get("snapshot_score")),
-        "strict": _float_or_none(row.get("Q_strict")),
-        "buried": _float_or_none(row.get("contact_buried_a2")),
+        "score": float_of(row.get("snapshot_score")),
+        "strict": float_of(row.get("Q_strict")),
+        "buried": float_of(row.get("contact_buried_a2")),
         "atoms": text_of(row.get("ligand_atom_names")),
         # **空は `None`（「多峰性を検めていない」）。** `False` に畳むと、
         # 1 点しか無い成果物の全点が「平均点に意味が無い」として小さく薄く描かれ、
         # 検めた結果のように見える。
-        "localized": _localized_of(row),
+        "localized": _boolean(row.get("localized")),
         # **方向の種類。** `axial`（環の法線）は正負が等価な軸なので、矢印を
         # 片側だけに出すと環の一方の面が選ばれたように見える（レビュー指摘 [P2]）。
         "dir_kind": text_of(row.get("dir_kind")),
         "candidate": bool(text_of(row.get("candidate_of"))),
         "direction": _direction_of(row),
         "label": (
-            f"#{text_of(row.get('rank'))} {text_of(row.get('pharmacophore_type'))} {label}"
+            f"{rank_label}{text_of(row.get('pharmacophore_type'))} {label}"
             + (f" occ={occupancy:.2f}" if occupancy is not None else "")
         ),
     }
@@ -269,7 +283,7 @@ def _worst_verdict(rows: list[dict[str, Any]]) -> str:
 
 def _worst_fit_rmsd(rows: list[dict[str, Any]]) -> float | None:
     """記録された `local_frame_rmsd` の最大値。**実測値を帯に出すため。**"""
-    values = [_float_or_none(row.get("local_frame_rmsd")) for row in rows]
+    values = [float_of(row.get("local_frame_rmsd")) for row in rows]
     measured = [value for value in values if value is not None]
     return max(measured) if measured else None
 
@@ -288,6 +302,7 @@ def build_data(
     lignetwork: dict[str, Any] | None = None,
     analysis_version: str = "",
     ranking_version: str = "",
+    snapshot_score_version: str = "",
     expected_sha256: frozenset[str] = frozenset(),
     coord_tolerance_a: float | None = None,
 ) -> dict[str, Any]:
@@ -355,7 +370,7 @@ def build_data(
             }
         )
     else:
-        pdb_text = reference.read_text(encoding="utf-8", errors="replace")
+        pdb_text = _reference_model(reference.read_text(encoding="utf-8", errors="replace"))
     serials, unreadable = atom_serials_by_residue(pdb_text)
     if unreadable:
         notes.append(
@@ -444,6 +459,7 @@ def build_data(
         "analysis_version": analysis_version or "不明",
         # **順位付けの版は、順位を出していない成果物では名乗らない。**
         "ranking_version": ("なし" if single_frame else (ranking_version or "不明")),
+        "snapshot_score_version": (snapshot_score_version or "不明") if single_frame else None,
         # **点群が無い成果物では、検索クエリが使う宣言値で球を描く。**
         # 0.5 Å の予備値だと「許容半径はこれ」という読みと食い違う。
         # **設定の許容半径を使う**（レビュー指摘 [P2]: `snapshot.coord_tolerance_a`
@@ -492,6 +508,7 @@ def write_viewer_html(
     lignetwork: dict[str, Any] | None = None,
     analysis_version: str = "",
     ranking_version: str = "",
+    snapshot_score_version: str = "",
     expected_sha256: frozenset[str] = frozenset(),
     coord_tolerance_a: float | None = None,
 ) -> tuple[Path, dict[str, Any]]:
@@ -506,6 +523,7 @@ def write_viewer_html(
         lignetwork=lignetwork,
         analysis_version=analysis_version,
         ranking_version=ranking_version,
+        snapshot_score_version=snapshot_score_version,
         expected_sha256=expected_sha256,
         coord_tolerance_a=coord_tolerance_a,
     )
@@ -536,6 +554,8 @@ def write_viewer_html(
             "読むので、読めない環境では 3D が出ない（表と 2D 図は出る）"
         ),
     }
+    if data["single_frame"]:
+        record["snapshot_score_version"] = data["snapshot_score_version"]
     return target, record
 
 

@@ -1196,20 +1196,15 @@ def test_the_table_is_built_without_innerhtml(tmp_path: Path) -> None:
     assert "textContent" in viewer_assets.JS
 
     # **CSV 由来の文字列は埋め込み JSON の中だけに在る**（本文に素で出ない）。
-    # JSON の中では `<` は普通の文字で、閉じ得る綴り（`</` と `<!--`）だけを
-    # 逃がしてある。本文に出ていなければ、ブラウザはマークアップとして読まない。
+    # JSON の特殊文字の綴りに依存せず、復号後に元の文字列が得られることを見る。
     (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES, encoding="utf-8")
     page, _record = _write_page(
         tmp_path,
         [_row(ligand_atom_names="<img src=x onerror=alert(1)>", x=1.0, y=2.0, z=3.0)],
     )
     text = page.read_text(encoding="utf-8")
-    marker = "window.KAGIGATA_DATA = "
-    start = text.index(marker)
-    end = text.index(";</script>", start)
-    outside = text[:start] + text[end:]
-    assert "<img src=x" not in outside, "CSV の文字列が本文に素で入っている"
-    assert "<img src=x" in text[start:end], "JSON に値が入っていない（検査が空振り）"
+    assert "<img src=x" not in text, "CSV の文字列が本文に素で入っている"
+    assert "<img src=x" in _embedded_data(page)["points"][0]["atoms"]
 
 
 def test_the_offline_guidance_separates_3d_from_2d(tmp_path: Path) -> None:
@@ -2484,3 +2479,196 @@ def test_an_infinite_frame_number_does_not_crash(ligand_sdf: Path) -> None:
     )
     assert drawn.edges[0]["weight"] == pytest.approx(0.25)
     assert drawn.estimated_occupancy is True
+
+
+def test_snapshot_page_preserves_rank_visibility_and_safe_text(tmp_path: Path) -> None:
+    network = tmp_path / "edges.html"
+    network.write_text("<p>2D</p>")
+    (tmp_path / "reference.pdb").write_text(_PDB_WITH_ICODES)
+    base = _row(
+        source_mode="snapshot",
+        rank="",
+        tier="",
+        occupancy="",
+        x=0,
+        y=1,
+        z=2,
+        mean_distance_a=float("inf"),
+        snapshot_detected=True,
+        snapshot_rank="3",
+    )
+    rows = [
+        base,
+        dict(base, snapshot_detected="False", candidate_of="primary"),
+        dict(base, snapshot_rank="", snapshot_detected="", flags='["candidate_not_observed"]'),
+        dict(base, x=float("inf")),
+    ]
+    page, metadata = _write_page(
+        tmp_path,
+        rows,
+        source_mode="snapshot",
+        row_id="P & <Q>",
+        snapshot_score_version="42",
+        lignetwork={"pose_0": {"path": str(network)}},
+    )
+    text = page.read_text()
+    data = _embedded_data(page)
+    assert "<title>kagigata — P &amp; &lt;Q&gt;</title>" in text
+    assert data["row_id"] == "P & <Q>"
+    assert metadata["snapshot_score_version"] == data["snapshot_score_version"] == "42"
+    assert "幾何スコア版 42" in text and "辺の太さは一定" in text
+    assert "太さは成立フレームの割合" not in text
+    assert "ファーマコフォアの座標は MD 全体の統計" not in text
+    assert "snapshot_rank_within_type" in data["claims"]
+    assert [point["snapshot_detected"] for point in data["points"]] == [True, False, False]
+    assert [point["rank"] for point in data["points"]] == [3, 3, None]
+    assert data["points"][0]["label"].startswith("#3 Hydrophobe ")
+    assert data["points"][0]["distance"] is None
+    assert "!showUnobserved && point.snapshot_detected === false" in viewer_assets.JS
+    assert "opacity = 0.65" in viewer_assets.JS
+    assert '"Zn", "Mg"' in viewer_assets.JS
+
+
+def test_reference_uses_the_analysed_altloc_and_first_model(tmp_path: Path) -> None:
+    atom = _PDB_WITH_ICODES.splitlines()[0]
+    alt_a = atom[:16] + "A" + atom[17:54] + "  0.30" + atom[60:]
+    alt_b = atom[:6] + "    2" + atom[11:16] + "B" + atom[17:54] + "  0.70" + atom[60:]
+    (tmp_path / "reference.pdb").write_text(
+        f"MODEL        1\n{alt_a}\n{alt_b}\nENDMDL\nMODEL        2\n{atom}\nENDMDL\n"
+    )
+    page, _ = _write_page(tmp_path, [_row(protein_resseq=113, x=0, y=1, z=2)])
+    reference = _embedded_data(page)["reference"]["text"]
+    kept = [line for line in reference.splitlines() if line.startswith("ATOM")]
+    assert len(kept) == 1
+    assert int(kept[0][6:11]) == 2 and kept[0][16] == " "
+
+
+def test_pymol_separates_poses_and_uncertainty_and_shows_both_axis_directions(
+    tmp_path: Path,
+) -> None:
+    from kagigata.exports.pymol_out import write_pymol
+
+    base = _row(
+        x=0,
+        y=1,
+        z=2,
+        rank="",
+        snapshot_rank=3,
+        tier="",
+        occupancy="",
+        snapshot_detected=True,
+        protein_resseq=-1,
+        dir_kind="axial",
+        direction_x=1,
+        direction_y=0,
+        direction_z=0,
+    )
+    path = write_pymol(
+        tmp_path / "points.pml",
+        [
+            base,
+            dict(base, binding_mode_id="pose_1", snapshot_detected=False),
+            dict(base, localized="False", dir_kind="polar"),
+            dict(base, z="nan"),
+        ],
+        "data files/ref.pdb",
+        single_frame=True,
+    )
+    script = path.read_text()
+    assert 'load "data files/ref.pdb", receptor' in script
+    assert 'label="#3 Hydrophobe ' in script
+    assert r"resi \-1 and chain A" in script
+    assert "pos=[2.000, 1.000, 2.000]" in script
+    assert "pos=[-2.000, 1.000, 2.000]" in script
+    assert script.count("pos=[-2.000, 1.000, 2.000]") == 2
+    assert "group pose_0_pharmacophores," in script
+    assert "group pose_0_unlocalized," in script
+    assert "disable pose_1_unobserved" in script
+    assert "hide labels, ph*" in script
+    assert "set label_color, front" in script
+    assert [s for s in script.splitlines() if s.startswith("show labels, ")] == [
+        "show labels, ph0_3_Hydrophobe_ASP1"
+    ]
+    assert "nan" not in script
+
+
+@pytest.mark.parametrize("with_records", [False, True])
+def test_snapshot_network_keeps_observed_edges_when_a_ring_cannot_be_drawn(
+    ligand_sdf: Path,
+    tmp_path: Path,
+    with_records: bool,
+) -> None:
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import write_lignetwork
+
+    valid = _row(
+        source_mode="snapshot",
+        occupancy="",
+        snapshot_detected=True,
+        ligand_atom_names="C4",
+        point_atoms="C4",
+        point_from_fdef=True,
+    )
+    invalid = dict(
+        valid,
+        interaction_type="PiStacking",
+        pharmacophore_type="Aromatic",
+        point_atoms="C4+C5+C6+UNKNOWN",
+        point_from_fdef=False,
+    )
+    hidden = dict(valid, protein_resseq=99, snapshot_detected=False)
+    records = _frames(valid, {"C4": [0]}, 1) + _frames(invalid, {"C4;C5;C6;UNKNOWN": [0]}, 1)
+    path, info = write_lignetwork(
+        tmp_path / "edges.html",
+        [valid, invalid, hidden],
+        ligand_sdf,
+        single_frame=True,
+        frame_records=records if with_records else None,
+        expected_frames={"rep0": 1},
+    )
+    assert path and path.is_file()
+    assert info["weight_meaning"] == "constant" and not info["estimated_occupancy"]
+    assert [(edge["interaction"], edge["weight"]) for edge in info["edges"]] == [
+        ("Hydrophobic", 1.0)
+    ]
+    assert any("UNKNOWN" in drop["reason"] for drop in info["dropped"])
+
+
+def test_network_rejects_an_undeclared_run_instead_of_mixing_distances(ligand_sdf: Path) -> None:
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    row = _row(point_atoms="C4", mean_distance_a=3.8)
+    record = dict(_frames(row, {"C4": [0]}, 1)[0], distance_a=3.0)
+    result = records_for(
+        [row],
+        read_ligand(ligand_sdf),
+        frame_records=[record, dict(record, run_id="extra", distance_a=8.0)],
+        expected_frames={"rep0": 1},
+    )
+    assert result.estimated_occupancy
+    assert result.edges[0]["distance"] == 3.8
+    assert any("宣言に無い run" in drop["reason"] for drop in result.dropped)
+
+
+def test_undrawable_pi_contact_does_not_merge_other_snapshot_endpoints(ligand_sdf: Path) -> None:
+    pytest.importorskip("prolif")
+    from kagigata.exports.lignetwork import read_ligand, records_for
+
+    ordinary = _row(
+        source_mode="snapshot", snapshot_detected=True, occupancy="", ligand_atom_names="C4;C5"
+    )
+    ring = dict(
+        ordinary, interaction_type="PiStacking", ligand_atom_names="C4;C5;C6", point_from_fdef=False
+    )
+    records = _frames(ordinary, {"C4": [0], "C5": [0]}, 1)
+    records.extend(_frames(ring, {"": [0]}, 1))
+    drawn = records_for(
+        [ordinary, ring],
+        read_ligand(ligand_sdf),
+        single_frame=True,
+        frame_records=records,
+        expected_frames={"rep0": 1},
+    )
+    assert {edge["atoms"] for edge in drawn.edges} == {(3,), (4,)}
+    assert any("環の重心" in drop["reason"] for drop in drawn.dropped)
