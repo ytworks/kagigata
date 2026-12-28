@@ -25,6 +25,7 @@ import numpy as np
 from ..config.schema import Config
 from ..engines.backend import REQUIRED_EWALD_TOLERANCE, Backend, StockOpenMM
 from ..errors import ErrorCode, KagigataError
+from ..inputs.rows import normalized_cofactors
 from .ligandff import register_ligand
 
 
@@ -276,12 +277,10 @@ def prepare_protein(
     from pdbfixer import PDBFixer
 
     from .conditioning import condition_pdb
-
-    # **別名で入れる。** 引数が `align_planar_nh` なので、同じ名前で import すると
-    # **引数を上書きする**（一度そうなって、MD の経路でも向きを直していた）。
     from .hydrogens import align_planar_nh as realign_nh
     from .hydrogens import deterministic_placement, hydrogen_identities, openmm_seed
 
+    cofactor_resnames = normalized_cofactors(cofactor_resnames)
     conditioned = condition_pdb(
         pdb_path,
         config,
@@ -303,7 +302,9 @@ def prepare_protein(
         fixer.missingResidues = {}
         fixer.findNonstandardResidues()
         fixer.nonstandardResidues = [
-            pair for pair in fixer.nonstandardResidues if pair[0].name not in cofactor_resnames
+            pair
+            for pair in fixer.nonstandardResidues
+            if pair[0].name.strip().upper() not in cofactor_resnames
         ]
         replaced = sorted(
             f"{residue.chain.id}:{residue.name}{residue.id} -> {new_name}"
@@ -366,6 +367,7 @@ def prepare_protein(
         "hydrogen_seed": seed,
         "hydrogen_platform": "CPU" if force_cpu else "auto",
         "keep_waters": config.prep.keep_waters,
+        "cofactor_resnames": list(cofactor_resnames),
         "n_titratable_residues": len(titratable),
         "titratable_residues": titratable[:50],
         "conditioning": conditioned.as_record(),

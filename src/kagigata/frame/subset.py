@@ -69,7 +69,11 @@ def solute_indices(topology: Any) -> np.ndarray:
 
 
 def subset_selection(
-    topology: Any, ligand_indices: np.ndarray, *, keep_lipids: bool = False
+    topology: Any,
+    ligand_indices: np.ndarray,
+    *,
+    keep_lipids: bool = False,
+    retained_metals: frozenset[int] = frozenset(),
 ) -> np.ndarray:
     """軌道に残す原子。**タンパク質とリガンドは全部、水と脂質は出さない。**
 
@@ -98,6 +102,8 @@ def subset_selection(
         keep.extend(atom.index for atom in residue.atoms())
     # リガンドは残基名に関わらず必ず入れる（低分子の `LIG`、金属など）。
     keep.extend(int(index) for index in np_.asarray(ligand_indices, dtype=int))
+    # 溶媒化で同名のイオンが増えても、入力由来の原子だけを例外とする。
+    keep.extend(retained_metals)
     return np_.array(sorted(set(keep)), dtype=int)
 
 

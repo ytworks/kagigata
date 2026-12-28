@@ -37,6 +37,7 @@ from ..prep.ligand_topology import (
     LIGAND_RESNAME,
     LIGAND_SDF,
     add_ligand,
+    check_ligand_ids,
     save_ligand_sdf,
 )
 from ..prep.store import SYSTEM_DIRNAME
@@ -91,15 +92,7 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
         seed=seed_for(config.seed, row.row_id, 0, 0, stage="prep_receptor"),
         force_cpu=True,
     )
-    if any(
-        str(residue.chain.id).strip() == LIGAND_CHAIN_ID or residue.name == LIGAND_RESNAME
-        for residue in topology.residues()
-    ):
-        raise SmallMoleculePrepError(
-            ErrorCode.INVALID_CHAINS,
-            f"{row.row_id}: 配位子の鎖・残基名が衝突する",
-            "受容体の鎖 X または残基 LIG の名前を変更すること",
-        )
+    check_ligand_ids(topology, row.row_id, SmallMoleculePrepError)
     receptor_pdbqt, receptor_info = prepare_receptor_pdbqt(topology, positions, config)
 
     # 受容体の PDBQT はファイルで渡す（Vina の `set_receptor` がパスを取る）。
@@ -191,7 +184,6 @@ def _build_pose(
     from ..prep.system import build_system
 
     anchor = pose_coordinates(pose.pose.pdbqt)
-    receptor_chains = _receptor_chains(row, receptor_topology)
 
     # **系の組み立てには水素まで戻した分子が要る。** PDBQT は重原子＋極性水素しか
     # 持たないので、そのまま使うと力場の割り当てが通らない（実測で
@@ -220,6 +212,9 @@ def _build_pose(
     combined_topology, combined_positions = add_ligand(topology, positions, posed)
     frame = build_input_frame(
         topology, row.pdb_path, chains=row.receptor_chains, cofactor_resnames=row.cofactor_resnames
+    )
+    receptor_chains = _receptor_chains(
+        row, receptor_topology, retained_metals=frame.retained_metals
     )
 
     offmol = _openff_molecule(posed, charge_cache=charge_cache)
@@ -295,9 +290,16 @@ def _build_pose(
     )
 
 
-def _receptor_chains(row: SmallMoleculeRow, topology: Any) -> tuple[str, ...]:
+def _receptor_chains(
+    row: SmallMoleculeRow, topology: Any, *, retained_metals: frozenset[int] = frozenset()
+) -> tuple[str, ...]:
     """受容体側の鎖。規約は `prep/chains.py` が持つ（4 つの頭部で共有）。"""
-    return receptor_chains_of(row.receptor_chains, topology, ligand_chain_id=LIGAND_CHAIN_ID)
+    return receptor_chains_of(
+        row.receptor_chains,
+        topology,
+        ligand_chain_id=LIGAND_CHAIN_ID,
+        retained_metals=retained_metals,
+    )
 
 
 def _spec(

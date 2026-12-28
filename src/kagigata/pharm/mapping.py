@@ -187,14 +187,14 @@ MAPPINGS: Final[tuple[InteractionMapping, ...]] = (
         "ZnBinder",
         PointRule.GROUP_CENTROID,
         DirectionKind.NONE,
-        role="ligand_chelates",
+        role="ligand_chelated",
     ),
     InteractionMapping(
         "MetalAcceptor",
         "ZnBinder",
         PointRule.GROUP_CENTROID,
         DirectionKind.NONE,
-        role="ligand_chelated",
+        role="ligand_chelates",
     ),
 )
 

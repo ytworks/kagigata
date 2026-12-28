@@ -324,6 +324,79 @@ def _completion_evidence(job_dir: Path, target_ns: float, save_interval_ps: floa
     return ""
 
 
+def _stage_cofactors(run_dir: RunDir, job: MDJob, state: dict[str, Any]) -> frozenset[int]:
+    """単独起動でも、完了扱いや進捗の変更より先に COFACTOR を照合する。"""
+    import csv
+
+    from ..frame.inputframe import FRAME_JSON
+    from ..inputs.rows import PpiRow, SmallMoleculeRow, split_chains
+    from ..prep.cofactors import check_cofactors_reusable
+    from ..prep.store import META_JSON
+    from .manifest import Manifest
+
+    system = system_dir_for(run_dir, job.row_id, job.pose)
+    if state.get("reset_pending"):
+        raise RunDirConflict(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{job.job_id}: 旧試行の退避が完了していない",
+            "run を再開して退避を完了すること",
+        )
+    try:
+        manifest = Manifest.load(run_dir.path)
+        if manifest is None:
+            # 入力構造のない単独の系には、CSV 由来の選択がない。
+            meta = read_json(system / META_JSON) if (system / META_JSON).exists() else {}
+            if (
+                not (system / FRAME_JSON).exists()
+                and not (system.parent / "pose.json").exists()
+                and not meta.get("prep", {}).get("cofactor_resnames")
+            ):
+                return frozenset()
+            raise ValueError("manifest.json が無い")
+        # 検証済みの CSV と同じなら、対象行の選択だけを読む。全行の構造検査や
+        # ドッキングボックスの検査をレプリカごとに繰り返さない。
+        if manifest.input_sha256 and sha256_of(manifest.input_path) != manifest.input_sha256:
+            raise ValueError("入力 CSV が変わっている")
+        with Path(manifest.input_path).open(newline="", encoding="utf-8-sig") as handle:
+            records = csv.DictReader(handle)
+            for number, record in enumerate(records, start=2):
+                if record["ID"].strip() != job.row_id:
+                    continue
+                names = split_chains(record.get("COFACTOR") or "")
+                path = Path(record["PDB"].strip())
+                row: PpiRow | SmallMoleculeRow
+                if manifest.mode == "ppi":
+                    row = PpiRow(
+                        number,
+                        job.row_id,
+                        path,
+                        cofactor_resnames=names,
+                        ligand_chains=split_chains(record["LIGAND_CHAINS"]),
+                        receptor_chains=split_chains(record.get("RECEPTOR_CHAINS") or ""),
+                    )
+                elif manifest.mode == "small-molecule":
+                    row = SmallMoleculeRow(
+                        number,
+                        job.row_id,
+                        path,
+                        cofactor_resnames=names,
+                        receptor_chains=split_chains(record.get("CHAIN") or ""),
+                    )
+                else:
+                    raise ValueError("MD の入力ではない")
+                resume = state.get("completed_ns") or state.get("state") == "done"
+                return check_cofactors_reusable(
+                    row, system, job_dir=job.job_dir if resume else None
+                )
+        raise ValueError("入力に行が無い")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, csv.Error) as error:
+        raise RunDirConflict(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{job.job_id}: 元の入力から COFACTOR を確認できない（{error}）",
+            "元の CSV と参照構造、マニフェストを復元すること",
+        ) from error
+
+
 def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[str, Any]:
     """1 ジョブを走らせ、`job.json` を更新して結果を返す。"""
     from ..prep.store import load_built
@@ -339,6 +412,7 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
         job_dir=run_dir.md_dir(row_id, pose, replica),
     )
 
+    retained_metals = _stage_cofactors(run_dir, job, job.read_state())
     ensure_job_compatible(job, config)
     state = job.read_state()
     target_ns = float(state.get("target_ns") or config.md.ns)
@@ -425,6 +499,7 @@ def run_md_job(run_dir_path: str | Path, job_id: str, config: Config) -> dict[st
             target_ns=target_ns,
             seed=seed,
             ligand_indices=ligand_indices,
+            retained_metals=retained_metals,
             resume_from_ns=resume_from_ns,
             on_frame=heartbeat,
             stop_requested=lambda: stopping,

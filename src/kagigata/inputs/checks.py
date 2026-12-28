@@ -23,7 +23,7 @@ from ..errors import ErrorCode
 from ..files import free_disk_gb
 from .contacts import MIN_INTERFACE_CONTACTS, count_interface_contacts
 from .report import Issue, ValidationReport
-from .rows import ID_PATTERN
+from .rows import ID_PATTERN, normalized_cofactors
 from .structure import (
     AMINO_ACID_NAMES,
     StructureInfo,
@@ -317,6 +317,7 @@ def warn_about_preparation(
     except OSError:
         return
 
+    cofactor_resnames = normalized_cofactors(cofactor_resnames)
     keepable = keepable_residue_names(config.prep.keep_waters, cofactor_resnames)
     kept = [residue for residue in residues if residue.name in keepable]
     if site_points is not None and len(site_points):
@@ -373,6 +374,7 @@ def warn_about_preparation(
             for residue in kept
             if residue.name in substitutable_residue_names()
             and residue.name not in AMINO_ACID_NAMES
+            and residue.name not in cofactor_resnames
         }
     )
     if replaced:
@@ -416,11 +418,13 @@ def check_complex_chains(
     row_number: int,
     row_id: str,
     report: ValidationReport,
+    *,
+    cofactor_resnames: tuple[str, ...] = (),
 ) -> tuple[tuple[str, ...], bool]:
     """複合体の鎖を両側に分けて、界面があることまで確かめる。
 
     返すのは (解決した受容体鎖, 全部通ったか)。**`RECEPTOR_CHAINS` が空なら
-    「リガンド以外の全ポリマー鎖」**に解決して返す — 空のまま下流に渡すと、
+    「リガンド以外のポリマー鎖と明示保持した金属の鎖」**に解決する。空のまま下流に渡すと、
     近さの計算で受容体が空集合になり界面が必ず 0 件になる。
 
     PPI と、MD を流さないスナップショットの PPI 形が共有する。**同じ閾値・同じ
@@ -442,10 +446,7 @@ def check_complex_chains(
         ok = False
 
     if structure is not None and not receptor_chains:
-        # 既定は「リガンド以外の全ポリマー鎖」。
-        receptor_chains = tuple(
-            name for name in structure.polymer_chain_names if name not in ligand_chains
-        )
+        receptor_chains = structure.default_receptor_chains(cofactor_resnames, ligand_chains)
 
     overlap = set(ligand_chains) & set(receptor_chains)
     if overlap:

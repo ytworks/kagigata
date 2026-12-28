@@ -33,6 +33,7 @@ def build_row(
     """PPI モードの1行を検査して組み立てる。問題があれば None。"""
     ok = True
     ligand_chains = split_chains(record.get("LIGAND_CHAINS") or "")
+    cofactors = split_chains(record.get("COFACTOR") or "")
     receptor_chains, chains_ok = check_complex_chains(
         ligand_chains,
         split_chains(record.get("RECEPTOR_CHAINS") or ""),
@@ -40,6 +41,7 @@ def build_row(
         row_number,
         row_id,
         report,
+        cofactor_resnames=cofactors,
     )
     if not chains_ok:
         ok = False
@@ -49,7 +51,7 @@ def build_row(
         warn_about_preparation(
             structure.path,
             site_chains=ligand_chains,
-            cofactor_resnames=split_chains(record.get("COFACTOR") or ""),
+            cofactor_resnames=cofactors,
             config=config,
             row_number=row_number,
             row_id=row_id,
@@ -67,7 +69,7 @@ def build_row(
         ligand_chains=ligand_chains,
         receptor_chains=receptor_chains,
         ligand_resid_range=resid_range,
-        cofactor_resnames=split_chains(record.get("COFACTOR") or ""),
+        cofactor_resnames=cofactors,
         md_ns=overrides.get("MD_NS"),
         replicas=overrides.get("REPLICAS"),
         notes=(record.get("NOTES") or "").strip(),

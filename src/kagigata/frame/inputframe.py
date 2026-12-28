@@ -50,7 +50,14 @@ import numpy as np
 from ..errors import ErrorCode, KagigataError
 from ..files import atomic_write_json
 from ..inputs.pdb_atoms import selected_atoms
-from ..inputs.structure import AMINO_ACID_NAMES, CAP_RESIDUES, WATER_RESIDUES, is_hydrogen
+from ..inputs.rows import normalized_cofactors
+from ..inputs.structure import (
+    AMINO_ACID_NAMES,
+    CAP_RESIDUES,
+    METAL_ELEMENTS,
+    WATER_RESIDUES,
+    is_hydrogen,
+)
 
 #: `frame.json` の名前。ポーズ単位で置く。
 FRAME_JSON = "frame.json"
@@ -87,6 +94,11 @@ class InputFrame:
     def mapped_indices(self) -> np.ndarray:
         """入力 PDB に対応が付いたトポロジ原子番号（昇順）。"""
         return np.array(sorted(self.atom_map), dtype=int)
+
+    @property
+    def retained_metals(self) -> frozenset[int]:
+        """入力 PDB から明示保持した金属の全系原子番号。溶媒化で足したイオンは含まない。"""
+        return frozenset(self.provenance.get("retained_metal_indices", ()))
 
     def reference_positions(self) -> np.ndarray:
         """トポロジの各原子に対応する**入力 PDB の座標**。
@@ -258,7 +270,9 @@ def build_input_frame(
     source = [lines[index] for index in selected_atoms(lines)]
     by_key: dict[tuple[str, int, str, str, str], int] = {}
     heavy: set[int] = set()
-    retained = AMINO_ACID_NAMES | CAP_RESIDUES | set(cofactor_resnames)
+    cofactors = set(normalized_cofactors(cofactor_resnames))
+    retained = AMINO_ACID_NAMES | CAP_RESIDUES | cofactors
+    metals: set[int] = set()
     for index, (key, line) in enumerate(zip(input_keys, source, strict=True)):
         name = line[17:20].strip().upper()
         if name in WATER_RESIDUES or (chains and key[0] not in chains):
@@ -273,6 +287,8 @@ def build_input_frame(
                 "鎖・番号・挿入コード・残基名・原子名を一意にすること",
             )
         by_key[identity] = index
+        if name in cofactors and name in METAL_ELEMENTS:
+            metals.add(index)
         if not is_hydrogen(key[3], line[76:78].strip()):
             heavy.add(index)
 
@@ -303,6 +319,12 @@ def build_input_frame(
 
     n_input_heavy = len(heavy)
     mapped_heavy = len(heavy & seen)
+    if metals - seen:
+        raise InputFrameError(
+            ErrorCode.REFERENCE_FRAME_UNRELIABLE,
+            "COFACTOR で指定した金属を調製後の原子に対応付けられない",
+            "入力 PDB と調製後の鎖・残基番号・金属の原子名を確かめること",
+        )
     fraction = (mapped_heavy / n_input_heavy) if n_input_heavy else 0.0
     if fraction < MIN_MAPPED_FRACTION:
         raise InputFrameError(
@@ -329,6 +351,9 @@ def build_input_frame(
             "n_input_heavy": n_input_heavy,
             "n_topology_atoms": len(topology_keys),
             "n_mapped": len(atom_map),
+            "retained_metal_indices": [
+                i for i, source_index in atom_map.items() if source_index in metals
+            ],
             "n_mapped_heavy": mapped_heavy,
             "mapped_heavy_fraction": round(fraction, 4),
             # 補われた原子は観測値ではない。`rebuilt_region` の元になる。

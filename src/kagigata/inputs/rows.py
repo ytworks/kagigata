@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal
@@ -135,6 +136,11 @@ def split_chains(value: str) -> tuple[str, ...]:
     return tuple(seen)
 
 
+def normalized_cofactors(names: Iterable[str]) -> tuple[str, ...]:
+    """残基名だけを大文字に揃える。鎖 ID は大文字と小文字を区別する。"""
+    return tuple(dict.fromkeys(name.strip().upper() for name in names if name.strip()))
+
+
 @dataclass(frozen=True)
 class Box:
     """ドッキングボックス。中心と辺長（Å）。"""
@@ -175,6 +181,9 @@ class _CommonRow:
     md_ns: float | None = None
     replicas: int | None = None
     notes: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "cofactor_resnames", normalized_cofactors(self.cofactor_resnames))
 
 
 @dataclass(frozen=True)
@@ -257,5 +266,6 @@ __all__ = [
     "PpiRow",
     "SmallMoleculeRow",
     "SnapshotRow",
+    "normalized_cofactors",
     "split_chains",
 ]

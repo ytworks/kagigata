@@ -149,6 +149,7 @@ def run_md(
     target_ns: float,
     seed: int,
     ligand_indices: np.ndarray,
+    retained_metals: frozenset[int] = frozenset(),
     resume_from_ns: float = 0.0,
     backend: Backend | None = None,
     on_frame: Callable[[int, float], None] | None = None,
@@ -219,6 +220,7 @@ def run_md(
         built.topology,
         ligand_indices,
         keep_lipids=not config.membrane.exclude_lipid_interactions,
+        retained_metals=retained_metals,
     )
 
     # **選択が変わったら続けない。** レビュー指摘 [P1]: 同じ出力先で
