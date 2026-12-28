@@ -399,7 +399,9 @@ def test_half_occupancy_block_has_a_known_lifetime() -> None:
     stats = lifetime_stats(series, frame_interval_ns=0.01)
     assert stats["n_events"] == 1
     assert stats["max_lifetime_ns"] == pytest.approx(0.5)
-    assert stats["censored_fraction"] == pytest.approx(1.0), "開始が端にかかっている"
+    assert stats["censored_fraction"] == pytest.approx(0.0), (
+        "観測中に解離した接触は右打ち切りではない"
+    )
 
 
 def test_interior_episode_is_not_censored() -> None:

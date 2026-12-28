@@ -105,7 +105,13 @@ def kaplan_meier_median(
     if xs.size == 0:
         return None
     reached = np.flatnonzero(ys <= 0.5)
-    return float(xs[reached[0]]) if reached.size else None
+    if not reached.size:
+        return None
+    first = reached[0]
+    below = np.flatnonzero(ys < 0.5 - 1e-12)
+    if np.isclose(ys[first], 0.5) and below.size:
+        return float((xs[first] + xs[below[0]]) / 2)
+    return float(xs[first])
 
 
 def kaplan_meier_mean(
@@ -192,8 +198,8 @@ def lifetime_stats(
     durations = np.array(
         [(end - start + 1) * frame_interval_ns for start, end in kept], dtype=float
     )
-    # **軌道の端にかかった区間は右打ち切り。** まだ続いていたので、観測長は下限。
-    censored = np.array([start == 0 or end == n_frames - 1 for start, end in kept], dtype=bool)
+    # **観測終了時にも続いている区間だけが右打ち切り。** まだ続いていたので、観測長は下限。
+    censored = np.array([end == n_frames - 1 for start, end in kept], dtype=bool)
 
     mean, is_lower_bound = kaplan_meier_mean(durations, censored)
     median = kaplan_meier_median(durations, censored)
@@ -275,7 +281,7 @@ def lifetimes_across_runs(
         for start, end in episodes(filtered):
             lengths.append((end - start + 1) * frame_interval_ns)
             # **軌道の端にかかった区間は右打ち切り**（まだ続いていた）。
-            censored_flags.append(start == 0 or end == last)
+            censored_flags.append(end == last)
 
     n_events = sum(int(record["n_events"]) for record in per_run)
     # **仕様どおり Kaplan-Meier で集計する。** 以前は run をまたいだ長さの

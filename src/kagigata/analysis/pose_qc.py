@@ -43,46 +43,88 @@ class RunMeasurement:
         }
 
 
+def graph_permutations(molecule: Any, n_heavy: int) -> np.ndarray | None:
+    """立体配置と結合を保つ重原子の置換だけを列挙する。過大な探索では同一対応を使う。"""
+    if molecule is None or not 0 < n_heavy <= 512:
+        return None
+    from rdkit import Chem
+
+    try:
+        graph = Chem.RemoveHs(molecule)
+        if graph.GetNumAtoms() != n_heavy:
+            return None
+        matches = graph.GetSubstructMatches(
+            graph, uniquify=False, useChirality=True, maxMatches=1025
+        )
+    except (RuntimeError, ValueError, TypeError):
+        return None
+    if not matches or len(matches) > 1024:
+        return None
+    return np.asarray(matches, dtype=int)
+
+
+def _submitted_coordinates(
+    submitted: np.ndarray | None, n: int, heavy: np.ndarray | None
+) -> np.ndarray | None:
+    if submitted is None:
+        return None
+    try:
+        xyz = np.asarray(submitted, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    if heavy is not None and heavy.size == n and heavy.any():
+        if xyz.shape == (n, 3):
+            xyz = xyz[heavy]
+        n = int(heavy.sum())
+    return xyz if xyz.shape == (n, 3) and np.isfinite(xyz).all() else None
+
+
+def _second_half(
+    positions: np.ndarray,
+    heavy: np.ndarray | None,
+    classes: np.ndarray | None,
+    permutations: np.ndarray | None,
+    submitted: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    chosen = positions
+    if heavy is not None and heavy.size == positions.shape[1] and heavy.any():
+        chosen = positions[:, heavy, :]
+        if classes is not None:
+            classes = classes[heavy]
+    reference = _submitted_coordinates(submitted, positions.shape[1], heavy)
+    if reference is None:
+        reference = chosen[0]
+    half = chosen[chosen.shape[0] // 2 :]
+    # 旧呼出側が 2 原子だけからなる対を明示したときの互換性。
+    # 多原子分子ではクラスだけから独立な入れ替えを推定しない。
+    if (
+        permutations is None
+        and classes is not None
+        and len(classes) == 2
+        and classes[0] == classes[1]
+    ):
+        permutations = np.array([[0, 1], [1, 0]])
+    if permutations is None or len(permutations) <= 1:
+        return half, reference
+    aligned = np.empty_like(half)
+    for i, frame in enumerate(half):
+        candidates = frame[permutations]
+        aligned[i] = candidates[np.argmin(np.sum((candidates - reference) ** 2, axis=(1, 2)))]
+    return aligned, reference
+
+
 def ligand_rmsd_second_half(
     positions: np.ndarray,
     *,
     heavy: np.ndarray | None = None,
     classes: np.ndarray | None = None,
+    permutations: np.ndarray | None = None,
 ) -> float:
-    """後半 50% の平均リガンド RMSD（Å）。参照は**後半の平均位置**。
-
-    **全体の平均を参照にしてはいけない。** 前半で抜けた run では参照そのものが
-    中間に寄り、RMSD が小さく出る（抜けたのに通ってしまう）。
-
-    **重原子・対称性の扱いは `ligand_rmsd_from_start` と同じにする。**
-    レビュー指摘 [P1]: こちらだけ対称性を補正していなかったので、**等価原子の
-    交換だけで投入配座基準 0 Å・後半 6 Å として棄却された**（偽の棄却）。
-    2 つの判定が同じ量の別の側面を見ているのだから、原子の扱いは揃っていな
-    ければならない。
-    """
-    if positions.ndim != 3 or positions.shape[0] < 2:
+    """後半の揺らぎ。後半先頭の座標に対して原子対応を選び、平均からの RMSD を測る。"""
+    if positions.ndim != 3 or len(positions) < 2:
         return 0.0
-    chosen = positions
-    if heavy is not None and heavy.size == positions.shape[1] and heavy.any():
-        chosen = positions[:, heavy, :]
-        classes = None if classes is None else classes[heavy]
-    half = chosen[chosen.shape[0] // 2 :]
-    if classes is not None and len(set(classes.tolist())) != classes.size:
-        # **平均を取る前に等価原子を代表配座へ対応付ける。**
-        #
-        # レビュー指摘 [P1]: 交換を補正する前にフレーム平均を取っていたので、
-        # **後半の中で等価な 2 原子が入れ替わると両方が中点に置かれ**、
-        # どのフレームも中点から離れて見えた（実測: 交換だけで 3 Å、
-        # レビューの例では 6 Å として棄却された）。
-        #
-        # 代表配座は後半の先頭フレーム。各フレームをそこへクラス内で割り当て
-        # 直してから平均と揺らぎを計算する。
-        aligned = np.stack([_align_to(frame, half[0], classes) for frame in half])
-        reference = aligned.mean(axis=0)
-        return float(np.sqrt(np.mean(np.sum((aligned - reference) ** 2, axis=2), axis=1)).mean())
-    reference = half.mean(axis=0)
-    naive = np.sqrt(np.mean(np.sum((half - reference) ** 2, axis=2), axis=1))
-    return float(naive.mean())
+    half, _ = _second_half(positions, heavy, classes, permutations, positions[len(positions) // 2])
+    return float(np.sqrt(np.mean(np.sum((half - half.mean(axis=0)) ** 2, axis=2), axis=1)).mean())
 
 
 def ligand_rmsd_from_start(
@@ -91,109 +133,13 @@ def ligand_rmsd_from_start(
     heavy: np.ndarray | None = None,
     classes: np.ndarray | None = None,
     submitted: np.ndarray | None = None,
+    permutations: np.ndarray | None = None,
 ) -> float:
-    """**投入したポーズからの**リガンド RMSD（Å）。後半 50% の平均。
-
-    レビュー指摘 [P1]: 基準が後半の自分の平均だけだったので、**別の場所へ
-    12 Å 動いて、そこで安定した run が RMSD 0 Å で合格した**。「落ち着いて
-    いるか」は測れても「投入したポーズに居るか」は測れていなかった。
-    計画 §5 が言う「ポケット局所フィット後の対称性補正済みリガンド重原子
-    RMSD」はこちらである（参照は入力ポーズ）。
-
-    参照は `submitted`（**投入したポーズ**、入力 PDB の座標系）。渡されない
-    ときはフレーム 0 に落ちるが、それは**平衡化を終えたあと**の位置なので、
-    平衡化中に動いた分が見えない — レビュー指摘 [P1]: 投入位置から平衡化中に
-    12 Å 移った run がドリフト 0 Å で合格した。
-
-    **重原子だけを見る**（水素は位置の揺らぎが大きく、情報を薄める）。
-
-    `classes` に対称等価クラスを渡すと**クラス内の置換で最小化する**
-    （計画 §5: 反転するフェニルが 1.5 Å のドリフトに見えて偽の QC 失敗を
-    起こすため、素朴な RMSD は使わない）。置換は RMSD を下げる方向しか
-    動かさないので、素朴な値が閾値を下回っているフレームでは計算しない
-    （1 万フレームの軌道で割り当て問題を毎フレーム解くのは高い）。
-    """
-    if positions.ndim != 3 or positions.shape[0] < 2:
+    """復元座標を再フィットせず、投入ポーズからの後半の平均 RMSD を測る。"""
+    if positions.ndim != 3 or not len(positions):
         return 0.0
-    chosen = positions
-    if heavy is not None and heavy.size == positions.shape[1] and heavy.any():
-        chosen = positions[:, heavy, :]
-        classes = None if classes is None else classes[heavy]
-    reference = chosen[0]
-    if submitted is not None:
-        candidate = np.asarray(submitted, dtype=float)
-        if heavy is not None and candidate.shape[0] == heavy.size:
-            candidate = candidate[heavy]
-        if candidate.shape == reference.shape and np.isfinite(candidate).all():
-            reference = candidate
-    half = chosen[chosen.shape[0] // 2 :]
-    naive = np.sqrt(np.mean(np.sum((half - reference) ** 2, axis=2), axis=1))
-    if classes is None or len(set(classes.tolist())) == classes.size:
-        return float(naive.mean())
-    corrected = np.array(
-        [
-            _symmetry_corrected_rmsd(frame, reference, classes, naive_value)
-            for frame, naive_value in zip(half, naive, strict=True)
-        ]
-    )
-    return float(corrected.mean())
-
-
-#: クラス内の置換で最小化するフレームの下限（Å）。これ未満は素朴な値で足りる
-#: （置換は RMSD を下げる方向しか動かさないので、判定が変わらない）。
-SYMMETRY_CORRECTION_FLOOR_A = 1.0
-
-
-def _align_to(frame: np.ndarray, reference: np.ndarray, classes: np.ndarray) -> np.ndarray:
-    """等価クラスの中で原子を**代表配座へ割り当て直した**座標。
-
-    クラスをまたぐ入れ替えはしない（化学が違う原子を入れ替えるのは意味が
-    無い）。クラス内の最適割り当ては線形割り当て問題で、クラスは小さい。
-
-    これを**平均より前に**かけるのが要点。あとで補正しても、平均そのものが
-    中点に寄ってしまっている（レビュー指摘 [P1]）。
-    """
-    try:
-        from scipy.optimize import linear_sum_assignment
-    except ImportError:  # pragma: no cover - scipy は MDAnalysis が連れてくる
-        return frame
-    aligned = frame.copy()
-    for number in np.unique(classes):
-        members = np.flatnonzero(classes == number)
-        if members.size < 2:
-            continue
-        cost = np.sum((frame[members][:, None, :] - reference[members][None, :, :]) ** 2, axis=2)
-        rows, columns = linear_sum_assignment(cost)
-        # `rows[i]` 番目のフレーム原子が `columns[i]` 番目の参照原子に対応する。
-        for row, column in zip(rows, columns, strict=True):
-            aligned[members[column]] = frame[members[row]]
-    return aligned
-
-
-def _symmetry_corrected_rmsd(
-    frame: np.ndarray, reference: np.ndarray, classes: np.ndarray, naive: float
-) -> float:
-    """対称等価クラスの中で原子を割り当て直した RMSD。
-
-    クラスをまたぐ置換はしない（化学が違う原子を入れ替えるのは意味が無い）。
-    クラス内の最適割り当ては線形割り当て問題で、クラスは小さいので安い。
-    """
-    if naive < SYMMETRY_CORRECTION_FLOOR_A:
-        return float(naive)
-    try:
-        from scipy.optimize import linear_sum_assignment
-    except ImportError:  # pragma: no cover - scipy は MDAnalysis が連れてくる
-        return float(naive)
-    total = 0.0
-    for number in np.unique(classes):
-        members = np.flatnonzero(classes == number)
-        if members.size == 1:
-            total += float(np.sum((frame[members[0]] - reference[members[0]]) ** 2))
-            continue
-        cost = np.sum((frame[members][:, None, :] - reference[members][None, :, :]) ** 2, axis=2)
-        rows, columns = linear_sum_assignment(cost)
-        total += float(cost[rows, columns].sum())
-    return float(np.sqrt(total / classes.size))
+    half, reference = _second_half(positions, heavy, classes, permutations, submitted)
+    return float(np.sqrt(np.mean(np.sum((half - reference) ** 2, axis=2), axis=1)).mean())
 
 
 def centre_excursion(positions: np.ndarray, box_centre: np.ndarray, box_edges: np.ndarray) -> float:
@@ -216,6 +162,7 @@ def measure_run(
     box_edges: np.ndarray | None = None,
     heavy: np.ndarray | None = None,
     symmetry_classes: np.ndarray | None = None,
+    permutations: np.ndarray | None = None,
     submitted_positions: np.ndarray | None = None,
 ) -> RunMeasurement:
     """1 本の run の挙動を測る。**全部の基準を測る。行を消す判定はしない。**
@@ -237,8 +184,13 @@ def measure_run(
         #
         # レビュー指摘 [P1]: 以前は (2) だけだったので、**別の場所へ 12 Å
         # 動いて、そこで安定した run が RMSD 0 Å で合格した**。
+        submitted_positions = _submitted_coordinates(
+            submitted_positions, ligand_positions.shape[1], heavy
+        )
+        measured["rmsd_permutations"] = len(permutations) if permutations is not None else None
         drift = ligand_rmsd_from_start(
             ligand_positions,
+            permutations=permutations,
             heavy=heavy,
             classes=symmetry_classes,
             submitted=submitted_positions,
@@ -257,7 +209,9 @@ def measure_run(
             )
         # (2) **後半で落ち着いているか。** 別の量なので両方出す（投入ポーズの
         # 近くで暴れている run と、別の場所で静止している run は違う）。
-        rmsd = ligand_rmsd_second_half(ligand_positions, heavy=heavy, classes=symmetry_classes)
+        rmsd = ligand_rmsd_second_half(
+            ligand_positions, heavy=heavy, classes=symmetry_classes, permutations=permutations
+        )
         measured["ligand_rmsd_second_half_a"] = round(rmsd, 4)
         if rmsd > config.qc.max_ligand_rmsd_a:
             reasons.append(
@@ -283,6 +237,8 @@ def pose_qc_of(
     restored: dict[int, np.ndarray],
     ligand_template: Any,
     reference_positions: np.ndarray | None = None,
+    *,
+    contact_frames: set[int] | None = None,
 ) -> dict[str, Any]:
     """この run のポーズの挙動を測る。**判定はしない。**
 
@@ -300,7 +256,11 @@ def pose_qc_of(
     if n_frames <= 0:
         return {"measured": {}, "exceeded": [], "note": "フレームが無い"}
 
-    with_contact = {int(observation.frame) for observation in fingerprint.observations}
+    with_contact = (
+        contact_frames
+        if contact_frames is not None
+        else {int(observation.frame) for observation in fingerprint.observations}
+    )
     zero_fraction = 1.0 - len(with_contact) / n_frames
 
     indices = np.asarray(ligand_template.parent_indices, dtype=int)
@@ -313,10 +273,10 @@ def pose_qc_of(
     # （レビュー指摘 [P1]: 本番経路が渡していなかったので値が出ていなかった）。
     box_centre = getattr(inputs, "box_centre", None)
     box_edges = getattr(inputs, "box_edges", None)
-    heavy, symmetry_classes = _ligand_atom_properties(ligand_template)
+    heavy = _heavy_atoms(ligand_template)
     if heavy is not None and heavy.size != indices.size:
         # テンプレートと部分集合の原子数が合わないなら使わない。
-        heavy, symmetry_classes = None, None
+        heavy = None
     # **投入ポーズの座標を基準にする。** 有限でない（低分子で入力 PDB に
     # リガンドが無い）ときは None に落ち、`measure_run` が最初の保存フレームを
     # 使う — そのときは「平衡化中の移動は見えない」と記録に残す。
@@ -351,7 +311,11 @@ def pose_qc_of(
         box_centre=None if box_centre is None else np.asarray(box_centre, dtype=float),
         box_edges=None if box_edges is None else np.asarray(box_edges, dtype=float),
         heavy=heavy,
-        symmetry_classes=symmetry_classes,
+        permutations=graph_permutations(
+            getattr(ligand_template, "molecule", None), int(heavy.sum())
+        )
+        if heavy is not None
+        else None,
     )
     return measurement.to_payload() | {"n_frames": n_frames}
 
@@ -373,30 +337,11 @@ def _submitted_from_conformer(inputs: Any, n_atoms: int) -> np.ndarray | None:
     return values if values.shape[0] == n_atoms else None
 
 
-def _ligand_atom_properties(ligand_template: Any) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """リガンドの (重原子マスク, 対称等価クラス)。引けなければ None。
-
-    どちらも RMSD の測り方を計画どおりにするために要る（重原子だけ・
-    対称性補正済み）。引けないときは素朴な RMSD に落ちるが、**落ちたことが
-    判定を緩める方向にしか効かない**ので安全側である（置換は RMSD を
-    下げる方向にしか動かない）。
-    """
+def _heavy_atoms(ligand_template: Any) -> np.ndarray | None:
     molecule = getattr(ligand_template, "molecule", None)
     if molecule is None:
-        return None, None
-    try:
-        heavy = np.array([atom.GetAtomicNum() > 1 for atom in molecule.GetAtoms()], dtype=bool)
-    except Exception:  # pragma: no cover
-        return None, None
-    try:
-        from ..pharm.symmetry import equivalence_classes
-
-        classes = np.array(equivalence_classes(molecule), dtype=int)
-    except Exception:  # pragma: no cover - 畳めないことは致命ではない
-        classes = None
-    if classes is not None and classes.size != heavy.size:
-        classes = None
-    return heavy, classes
+        return None
+    return np.array([atom.GetAtomicNum() > 1 for atom in molecule.GetAtoms()], dtype=bool)
 
 
 __all__ = [

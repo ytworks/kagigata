@@ -11,7 +11,7 @@ from __future__ import annotations
 from .claims import CLAIMS, SNAPSHOT_CLAIMS
 from .schema import COLUMN_NAMES, COLUMNS, COORD_FRAME, CORE_COLUMN_NAMES
 from .single_frame import payload as single_frame_payload
-from .versions import ANALYSIS_VERSION, RANKING_VERSION
+from .versions import ANALYSIS_VERSION, RANKING_VERSION, SNAPSHOT_SCORE_VERSION
 from .vocabulary import (
     DIRECTION_KINDS,
     FRAME_VERDICTS,
@@ -31,10 +31,12 @@ def output_csv_schema() -> dict[str, object]:
         "title": "kagigata pharmacophores.csv",
         "analysis_version": ANALYSIS_VERSION,
         "ranking_version": RANKING_VERSION,
+        "snapshot_score_version": SNAPSHOT_SCORE_VERSION,
         "coord_frame": COORD_FRAME,
         "row_meaning": (
             "1行 = (結合モード, タンパク質残基, 相互作用の種類, リガンドフィーチャ, サブサイト)。"
-            "ティア順、次にスコア順に並ぶ"
+            "結合モードごとに MD は rank 順、snapshot は snapshot_rank 順。"
+            "同順位では主の行に続けて候補を載せる"
         ),
         "claims": CLAIMS,
         "claims_snapshot": SNAPSHOT_CLAIMS,

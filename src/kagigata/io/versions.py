@@ -52,7 +52,8 @@ from typing import Final
 #: **真偽値では世代を区別できなかった**（レビュー指摘 8 巡目 [P2]: 2 つ目の世代が
 #: `planar_nh_aligned: true` を持つので、新しい版が「現行の構造」として使い回し、
 #: 通常再開も再解析も旧い水素座標のまま成功した）。
-PREP_CONDITIONING_VERSION: Final = "2"
+# 3: 入力モデル・鎖・末端と水素配置を統一。
+PREP_CONDITIONING_VERSION: Final = "3"
 
 #: 解析の版。フレームから指標を作る過程が変わって数値が動いたら上げる。
 #:
@@ -485,7 +486,9 @@ PREP_CONDITIONING_VERSION: Final = "2"
 #: **版 1〜29 の履歴は `io/version_history.py`** にある
 #: （1 モジュール 600 行の上限のため切り出した。消していない）。
 #:
-ANALYSIS_VERSION: Final = "45"
+# 46: 共通コア、run 等重み、相関、サブサイト別幾何。
+# 47: 二峰の定義点と接触原子の代替点を、由来が混ざらないように割り当てる。
+ANALYSIS_VERSION: Final = "47"
 
 #: 順位付けの版。スコア式・重み・ティアの境界が変わったら上げる。
 #:
@@ -508,7 +511,8 @@ ANALYSIS_VERSION: Final = "45"
 #: （`md.replicas: 1` のとき時間ブロックで代用。`analysis/rank.py` の
 #: `replicate_axis`）。式と重みは同じだが**入力の意味が変わる**ので、
 #: 同じ軌道でも `reproducibility` と `sigma_between_run` と順位が動く。
-RANKING_VERSION: Final = "3"
+# 4: core は実測した信頼下限があるときのみ。点の欠測に精度を与えない。
+RANKING_VERSION: Final = "4"
 
 #: **投入構造 1 つの幾何スコアの版。** 式・重み・入力が変わったら上げる。
 #:
@@ -523,7 +527,8 @@ RANKING_VERSION: Final = "3"
 #: ΔSASA を 40 Å² で飽和させた値。**ΔSASA は絶対面積で測る** — 相対値は実測で
 #: 順位を反転させた（元の露出が 6.4 Å² の PHE13 が 1.0000、7 倍の 43.6 Å² を
 #: 覆われた ARG17 が 0.4265）。
-SNAPSHOT_SCORE_VERSION: Final = "1"
+# 2: 角度を名前で照合し、複数の窓を同時に評価。
+SNAPSHOT_SCORE_VERSION: Final = "2"
 
 #: `coord_frame` 列に入る唯一の値。定数を列に持つのはコストがゼロで、
 #: 本プロダクト最大のリスク（座標系の取り違え）が成果物の中で自己文書化されるため。

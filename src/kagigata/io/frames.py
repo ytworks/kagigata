@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,8 @@ FRAME_COLUMNS: tuple[str, ...] = (
     # 幾何。再解析で別のカットオフを当てるのに要る。
     "distance_a",
     "angle_deg",
+    "angles_json",
+    "observation_id",
     # 関与した原子名（`;` 区切り）。**別のカットオフを当てるには、どの原子対が
     # その距離だったのかが要る。**
     "protein_atoms",
@@ -96,7 +99,7 @@ COVERAGE_NAME = "frames_coverage.json"
 #: 4 — フレーム記録に `binding_mode_id` を足した（共起の照合をポーズに絞る）。
 #: 3 — 網羅性の記録に `segments`（解析したセグメントの名前と大きさ）を足した。
 #: 2 — フレーム記録に原子対と幾何の列を足した。
-FRAMES_FORMAT = 9
+FRAMES_FORMAT = 10
 
 #: この列が無い記録は使えない。**再解析に必須の列だけ**を挙げる。
 #: 統計を再計算するには (run, frame) と成立・幾何・関与原子が要る。
@@ -163,6 +166,7 @@ def write_coverage(
     frames_by_run: dict[str, int],
     segments_by_run: dict[str, list[dict[str, Any]]] | None = None,
     runs_by_mode: dict[str, dict[str, int]] | None = None,
+    sampling: dict[str, Any] | None = None,
 ) -> Path:
     """**何を解析したか**を書く。`gc` がこれと記録を突き合わせる。
 
@@ -185,6 +189,7 @@ def write_coverage(
         target,
         {
             "format": FRAMES_FORMAT,
+            "sampling": sampling or {},
             "columns": list(FRAME_COLUMNS),
             "runs": {str(name): int(count) for name, count in frames_by_run.items()},
             # **ポーズごとの run とフレーム数。**
@@ -270,6 +275,12 @@ def frame_rows(groups: list[Any], binding_mode_id: str = "") -> list[dict[str, A
                     "strict": bool(record.strict),
                     "distance_a": _finite(record.distance_a),
                     "angle_deg": _finite(record.angle_deg),
+                    "angles_json": json.dumps(
+                        {key: _finite(value) for key, value in getattr(record, "angles", ())},
+                        sort_keys=True,
+                        allow_nan=False,
+                    ),
+                    "observation_id": getattr(record, "observation_id", None),
                     "protein_atoms": record.protein_atoms,
                     "ligand_atoms": record.ligand_atoms,
                     "point_atoms": record.point_atoms,
@@ -292,6 +303,8 @@ def frame_rows(groups: list[Any], binding_mode_id: str = "") -> list[dict[str, A
                         "strict": False,
                         "distance_a": None,
                         "angle_deg": None,
+                        "angles_json": None,
+                        "observation_id": None,
                         "protein_atoms": "",
                         "ligand_atoms": "",
                         "point_atoms": "",

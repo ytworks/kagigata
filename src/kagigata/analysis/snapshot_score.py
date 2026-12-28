@@ -32,9 +32,7 @@ from ..config.cutoffs import PRESENCE_CUTOFFS, STRICT_CUTOFFS
 
 #: 角度の窓を持つカットオフの鍵。**種ごとに名前が違う。**
 #:
-#: `FrameRecord.angle_deg` は 1 つの数なので、窓が 2 つある種（`XBDonor` は
-#: `AXD_angle` と `XAR_angle`）では**どちらの角度か決められない**。その場合は
-#: 距離だけで測る（推測して間違えるより、使わない）。
+#: 複数の窓を持つ相互作用では FrameRecord.angles に保存した名前で照合する。
 _ANGLE_KEYS: Final[tuple[str, ...]] = (
     "DHA_angle",
     "angle",
@@ -88,7 +86,9 @@ def _angle_margin(
     return max(0.0, min(1.0, (p_hi - angle) / span)) if span > 0 else 1.0
 
 
-def geometry_margin(interaction: str, distance: float, angle: float) -> float | None:
+def geometry_margin(
+    interaction: str, distance: float, angle: float, angles: tuple[tuple[str, float], ...] = ()
+) -> float | None:
     """1 観測の窓の中心度。**距離と角度の弱い方を採る**（保守側）。
 
     カットオフの表に無い種（再出力で版が動いた場合）は `None`。
@@ -106,13 +106,19 @@ def geometry_margin(interaction: str, distance: float, angle: float) -> float | 
             margins.append(value)
 
     p_windows, s_windows = _angle_windows(presence), _angle_windows(strict)
-    # **窓が 1 つのときだけ角度を使う。** 2 つある種では `angle_deg` が
-    # どちらの角度か決められない（推測して間違えるより使わない）。
+    measured = dict(angles)
     if len(p_windows) == 1 and len(s_windows) == 1:
         value = _angle_margin(float(angle), p_windows[0], s_windows[0])
         if value is not None:
             margins.append(value)
-
+    elif len(p_windows) > 1:
+        for key, window in presence.items():
+            if not key.endswith("_angle") or key not in strict:
+                continue
+            value = _angle_margin(measured.get(key, float("nan")), window, strict[key])
+            if value is None:
+                return None
+            margins.append(value)
     return min(margins) if margins else None
 
 
@@ -154,6 +160,15 @@ def group_metrics(group: Any) -> dict[str, Any]:
     種をまたぐ順位付けそのものになる。列には出す（素の値を見せる）。
     """
     records = list(getattr(group, "records", ()) or ())
+    # 同一の原子対が二つの点を決めても観測は一つ。
+    records = list(
+        {
+            (getattr(r, "run_id", ""), getattr(r, "frame", 0), r.observation_id)
+            if getattr(r, "observation_id", None) is not None
+            else ("legacy", i): r
+            for i, r in enumerate(records)
+        }.values()
+    )
     interaction = str(getattr(group, "interaction", "") or "")
     out: dict[str, Any] = {"n_pair_observations": len(records)}
 
@@ -161,7 +176,10 @@ def group_metrics(group: Any) -> dict[str, Any]:
         out["Q_strict"] = round(sum(1 for r in records if r.strict) / len(records), 6)
         margins = [
             value
-            for value in (geometry_margin(interaction, r.distance_a, r.angle_deg) for r in records)
+            for value in (
+                geometry_margin(interaction, r.distance_a, r.angle_deg, getattr(r, "angles", ()))
+                for r in records
+            )
             if value is not None
         ]
         if margins:

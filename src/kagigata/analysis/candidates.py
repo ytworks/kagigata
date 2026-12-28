@@ -353,6 +353,9 @@ def _make_candidate(
     )
     group.identity_unresolved = source.identity_unresolved
     group.points = points
+    group.point_runs = [run_id] * len(points)
+    group.point_definitions = [definition] * len(points)
+    group.point_directions = [None] * len(points)
     group.point_fdef_flags = [True] * len(points)
     group.points_by_run = {run_id: list(points)}
     group.frames_by_run = {run_id: kept}
@@ -384,7 +387,10 @@ def _make_candidate(
         #
         # `records` を読むのは `analysis/snapshot_score` だけなので、MD 経路の
         # 数値は動かない（`ANALYSIS_VERSION` は据え置き）。
-        group.records = list(observed.records)
+        from dataclasses import replace
+
+        indices = {frame: i for i, frame in enumerate(kept)}
+        group.records = [replace(r, point_index=indices.get(r.frame)) for r in observed.records]
     else:
         # **観測されていない族。** 占有率 0。接触を 1 件も数えない。
         group.series_by_run = {run_id: np.zeros(int(n_frames), dtype=bool)}

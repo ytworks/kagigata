@@ -290,35 +290,25 @@ def _residue_shape(
 
 
 def _pocket_states(fits: list[float], config: Config) -> dict[str, Any]:
-    """fit RMSD からポケットの状態を数える。
+    """フレーム診断と同じ二峰性の判定を使用する。"""
+    from ..frame.diagnostics import bimodal_split
 
-    **二峰性なら単一の平均点を出すのは誤りである**（計画 §2）。ここでは
-    1 本の run の中での分布を見て、状態の数と各フレームの所属を返す。
-
-    判定は `frame` の閾値を再利用する: GREEN の閾値を**状態の分かれ目**として
-    使い、それを跨ぐ分布なら 2 状態と見る。独立な閾値を増やさないのは、
-    「どの fit RMSD を別の状態と見るか」の基準を 1 箇所に保つため。
-    """
     if not fits:
         return {"n_states": 0, "state_of_frame": {}}
     values = np.asarray(fits, dtype=float)
-    threshold = float(config.frame.verdict_green_a)
-    above = values >= threshold
-    fraction = float(above.mean())
-    minimum = float(config.analysis.subsite_min_fraction)
-    # **両側が `subsite_min_fraction` 以上を占めたときだけ 2 状態と見る。**
-    # 片側が僅かなら、それは外れフレームであって別の状態ではない。
-    if minimum <= fraction <= 1.0 - minimum:
+    threshold = bimodal_split(values, config.frame.pocket_state_min_fraction)
+    if threshold is not None:
+        above = values >= threshold
         return {
             "n_states": 2,
             "threshold_a": threshold,
-            "fraction_above": round(fraction, 4),
-            "state_of_frame": {index: int(flag) for index, flag in enumerate(above.tolist())},
+            "fraction_above": round(float(above.mean()), 4),
+            "state_of_frame": dict(enumerate(above.astype(int).tolist())),
         }
     return {
         "n_states": 1,
         "threshold_a": threshold,
-        "fraction_above": round(fraction, 4),
+        "fraction_above": None,
         "state_of_frame": dict.fromkeys(range(len(values)), 0),
     }
 

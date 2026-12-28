@@ -41,8 +41,7 @@ from ..config.schema import Config
 from ..frame import RigidCore, rigid_core_from_reference, superpose
 from ..frame.diagnostics import not_superposed, summarise
 from ..frame.inputframe import fill_identities_from_prep, spread_identities_within_residues
-from ..frame.rigidcore import core_for_run
-from ..prep.membrane import is_lipid
+from ..frame.rigidcore import core_for_run, shared_indices
 
 
 @dataclass
@@ -142,6 +141,8 @@ def build_rigid_core(
     *,
     input_frame: Any | None = None,
     anchor_positions: np.ndarray | None = None,
+    receptor_chains: tuple[str, ...] = (),
+    allowed_indices: set[int] | None = None,
 ) -> RigidCore:
     """剛直コアを決める。**参照座標は入力 PDB から取る。**
 
@@ -157,12 +158,6 @@ def build_rigid_core(
     reference = (
         input_frame.reference_positions() if input_frame is not None else atoms.positions.copy()
     )
-    # **脂質を剛直コアに入れてはいけない**（計画 §6.6）。脂質は動くので、
-    # 重ね合わせの土台にすると座標系が揺れてポケットの座標がずれる。
-    # 配位子と同じ扱い（候補から外す）にする。
-    excluded = np.concatenate(
-        [np.asarray(ligand_indices, dtype=int), _lipid_indices(universe)]
-    ).astype(int)
     # **残基の鍵は入力 PDB の同定から作る。** トポロジ側は挿入コードを
     # 持たないので、`113` と `113A` が同じ鍵になる（レビュー指摘 [P1]）。
     identity_of: dict[int, tuple[str, int, str, str, str]] = {}
@@ -180,7 +175,10 @@ def build_rigid_core(
         residue_numbers=[int(resid) for resid in atoms.resids],
         residue_keys=[identity_key_of(atom, identity_of) for atom in atoms],
         elements=[_element_of(atom) for atom in atoms],
-        ligand_indices=excluded,
+        ligand_indices=ligand_indices,
+        residue_names=[str(atom.resname) for atom in atoms],
+        receptor_chains=receptor_chains,
+        allowed_indices=allowed_indices,
         anchor_positions=anchor_positions,
         cutoff_a=config.frame.rigid_core_cutoff_a,
         backbone_only=config.frame.backbone_only,
@@ -279,15 +277,6 @@ def _fill_absent_runs(groups: Any, frames_by_run: dict[str, int]) -> None:
                 group.series_by_run[run_id] = padded
 
 
-def _lipid_indices(universe: Any) -> np.ndarray:
-    """脂質の原子番号。剛直コアから外す。"""
-
-    return np.array(
-        [int(atom.index) for atom in universe.atoms if is_lipid(str(atom.resname))],
-        dtype=int,
-    )
-
-
 def analyze_trajectory(
     inputs: TrajectoryInput,
     config: Config,
@@ -346,6 +335,7 @@ def analyze_trajectory(
                 config,
                 input_frame=inputs.input_frame,
                 anchor_positions=inputs.anchor_positions,
+                receptor_chains=inputs.protein_chains,
             )
         )
     )
@@ -354,14 +344,15 @@ def analyze_trajectory(
     # なり、入力 PDB に重ねられない。だから検出には復元済みの座標を渡す。
     restored: dict[int, np.ndarray] = {}
     fits: list[float] = []
-    for frame in universe.trajectory:
+    stride = 1 if inputs.coordinates_already_restored else config.analysis.stride
+    for logical, frame in enumerate(universe.trajectory[::stride]):
         if rigid is None:
             # 座標はそのまま。**フィット値も作らない** — 恒等変換の 0.0 は
             # 算術的には真だが、認識的には「測っていない」である。
-            restored[int(frame.frame)] = frame.positions.copy()
+            restored[logical] = frame.positions.copy()
             continue
         coordinates, fit = superpose(frame.positions, rigid.indices, rigid.reference)
-        restored[int(frame.frame)] = coordinates
+        restored[logical] = coordinates
         fits.append(fit)
 
     # **残基の同定は入力 PDB から取る。** 解析が読む部分集合トポロジは PDB
@@ -396,14 +387,30 @@ def analyze_trajectory(
     diagnostics = (
         not_superposed(len(restored))
         if rigid is None
-        else summarise(fits, config.frame.verdict_green_a, config.frame.verdict_amber_a)
+        else summarise(
+            fits,
+            config.frame.verdict_green_a,
+            config.frame.verdict_amber_a,
+            min_fraction=config.frame.pocket_state_min_fraction,
+        )
     )
     # **相手側に使った鎖を記録する。** 脂質接触を出す設定では脂質の鎖が増える
     # ので、成果物を見ただけで「脂質が相手だったか」が分かるようにする。
     diagnostics["partner_chains"] = list(partner_chains)
+    if rigid is not None:
+        diagnostics["rigid_core"] = dict(
+            rigid.selection, residues=list(rigid.residues), pooled=config.frame.pooled_core
+        )
     # **電荷の割り当てを記録に残す。** これが無いと「塩橋が出ない」と
     # 「塩橋が検出できない」を区別できない（`analysis/charges.py` に実測の経緯）。
     # 結合次数が知覚されなかった残基はここに名前で出る。
+    diagnostics["sampling"] = {
+        "source_count": len(universe.trajectory),
+        "stride": stride,
+        "source_indices": list(range(0, len(universe.trajectory), stride)),
+        "source_interval_ps": config.md.save_interval_ps if rigid is not None else None,
+        "effective_interval_ps": config.md.save_interval_ps * stride if rigid is not None else None,
+    }
     diagnostics["charges"] = _charge_record(templates, inputs)
     # **残基ごとの側鎖の揺らぎ。** 出力列 `protein_sidechain_rmsf`。
     # `rmsf`（ファーマコフォア点の揺らぎ）とは別の量で、「その残基の側鎖が
@@ -422,11 +429,24 @@ def analyze_trajectory(
     # （レビュー指摘 [P1]）。離脱した軌道が占有率を静かに引き下げていた。
     # **投入ポーズの座標を渡す。** 渡さないと基準が最初の保存フレームになり、
     # 平衡化中に動いた分が見えない（レビュー指摘 [P1]）。
-    diagnostics["qc"] = pose_qc_of(
-        inputs, config, fingerprint, restored, ligand_template, reference
-    )
     groups = _group_observations(
         fingerprint, restored, universe, inputs, config, reference, ligand_template
+    )
+    contact_frames = {
+        int(frame)
+        for group in groups
+        if group.candidate_of is None
+        for series in group.series_by_run.values()
+        for frame in np.flatnonzero(series)
+    }
+    diagnostics["qc"] = pose_qc_of(
+        inputs,
+        config,
+        fingerprint,
+        restored,
+        ligand_template,
+        reference,
+        contact_frames=contact_frames,
     )
     # **配位子フィーチャの局所環境。** 出力列 `ligand_feature_env_smiles`。
     # どの原子かは `ligand_atom_names` で分かるが、**その原子が何に付いているか**
@@ -449,7 +469,7 @@ def analyze(
 ) -> AnalyzeResult:
     """複数 run を解析して順位付けまで行う。
 
-    **剛直コアは最初の run から決めて全 run で共有する。** run ごとに決めると
+    **剛直コアは全 run に共通する入力原子から選ぶ。** run ごとに決めると
     `sigma_between_run` が違う物差しの比較になる。
     """
     import MDAnalysis as mda
@@ -466,8 +486,7 @@ def analyze(
         if runs[0].input_frame is not None
         else reference_universe.atoms.positions.copy()
     )
-    # **戻す必要が無ければプールしたコアも作らない。** 全 run で共有するのは
-    # `sigma_between_run` を比較可能にするためで、run が 1 本なら意味が無い。
+    # 入力座標系にある構造には重ね合わせが不要。
     shared_core = None
     if not runs[0].coordinates_already_restored:
         first_templates = load_templates(runs[0].topology)
@@ -477,6 +496,8 @@ def analyze(
             config,
             input_frame=runs[0].input_frame,
             anchor_positions=runs[0].anchor_positions,
+            receptor_chains=runs[0].protein_chains,
+            allowed_indices=shared_indices(runs),
         )
 
     merged: dict[tuple[Any, ...], GroupedObservations] = {}
@@ -533,14 +554,14 @@ def analyze(
     _fill_absent_runs(merged.values(), frames_by_run)
 
     worst = max(
-        (str(value.get("verdict", "GREEN")) for value in diagnostics.values()),
+        (value["verdict"] for value in diagnostics.values() if value.get("verdict") is not None),
         key=lambda verdict: {"GREEN": 0, "AMBER": 1, "RED": 2}.get(verdict, 0),
-        default="GREEN",
+        default=None,
     )
     ranked = rank_groups(
         list(merged.values()),
         config,
-        frame_interval_ns=config.md.save_interval_ps / 1000.0,
+        frame_interval_ns=config.md.save_interval_ps * config.analysis.stride / 1000.0,
         md_ns_per_run=md_ns_per_run,
         frame_verdict=worst,
     )

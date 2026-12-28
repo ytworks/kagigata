@@ -55,6 +55,9 @@ class FrameRecord:
     #: 問いは「**そのフレームでこの座標を決めたのはどの原子か**」なので、
     #: それをここに残す。fdef 由来でない点では空。
     point_atoms: str = ""
+    observation_id: int | None = None
+    angles: tuple[tuple[str, float], ...] = ()
+    point_index: int | None = None
 
 
 @dataclass
@@ -86,6 +89,9 @@ class GroupedObservations:
     points_by_run: dict[str, list[np.ndarray]] = field(default_factory=dict)
     #: 方向ベクトル（定義できる種のみ）。
     directions: list[np.ndarray] = field(default_factory=list)
+    point_directions: list[np.ndarray | None] = field(default_factory=list)
+    point_runs: list[str] = field(default_factory=list)
+    point_definitions: list[str] = field(default_factory=list)
     distances: list[float] = field(default_factory=list)
     angles: list[float] = field(default_factory=list)
     #: **観測単位の生記録。** `frames.parquet` の素。`distances` / `angles` と

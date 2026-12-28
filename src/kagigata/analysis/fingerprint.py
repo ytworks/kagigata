@@ -58,6 +58,7 @@ class Observation:
     distance: float = float("nan")
     angle: float = float("nan")
     strict: bool = False
+    angles: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass
@@ -83,13 +84,23 @@ def interaction_names(config: Config) -> list[str]:
     return [name for name in BY_INTERACTION if name in PRESENCE_CUTOFFS]
 
 
-def _angle_of(metadata: dict[str, Any]) -> float:
-    """角度の指標。相互作用ごとに鍵の名前が違う。NaN は「測っていない」の意味。"""
-    for key in ("DHA_angle", "angle", "AXD_angle", "XAR_angle"):
-        value = metadata.get(key)
-        if value is not None:
-            return float(value)
-    return float("nan")
+def _angles_of(interaction: str, metadata: dict[str, Any]) -> tuple[tuple[str, float], ...]:
+    """カットオフと同じ名前・順で測定角を返す。先頭が CSV の代表角。
+
+    ProLIF は環の法線を使う角を 0〜90° に畳んで検出する一方、記録には
+    0〜180° の生の角を返す。環の原子順で角度の平均や Q_geom が変わらない
+    よう、ここで検出と揃える。水素結合とハロゲン結合の角度は向きを保つ。
+    """
+    ring = interaction in ("FaceToFace", "EdgeToFace", "CationPi", "PiCation")
+    found = []
+    for key in PRESENCE_CUTOFFS[interaction]:
+        if not key.endswith("angle") or metadata.get(key) is None:
+            continue
+        angle = float(metadata[key])
+        if ring and 90.0 < angle <= 180.0:
+            angle = 180.0 - angle
+        found.append((key, angle))
+    return tuple(found)
 
 
 def _residue_of(identifier: Any) -> tuple[str, int, str]:
@@ -164,6 +175,46 @@ def run_fingerprint(
     出力で `9999` になる。ProLIF の残基ラベルはそのトポロジ由来なので、
     入力 PDB の同定で上書きする。
     """
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+
+    requested = config.analysis.n_jobs
+    available = (
+        len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    )
+    jobs = min(len(frames), requested or min(4, available, max(1, len(frames) // 256)))
+    if jobs > 1:
+        # 独立したプロセスに連続区間を割り当て、提出順に回収する。
+        # 親の OpenMM コンテキストやネイティブスレッドを継承しない。
+        serial = config.model_copy(
+            update={"analysis": config.analysis.model_copy(update={"n_jobs": 1})}
+        )
+        indices = sorted(frames)
+        with ProcessPoolExecutor(max_workers=jobs, mp_context=get_context("spawn")) as pool:
+            results = [
+                pool.submit(
+                    run_fingerprint,
+                    ligand,
+                    protein,
+                    {
+                        i: frames[i]
+                        for i in indices[len(indices) * j // jobs : len(indices) * (j + 1) // jobs]
+                    },
+                    serial,
+                    ligand_is_protein=ligand_is_protein,
+                    identity_of=identity_of,
+                )
+                for j in range(jobs)
+            ]
+            result = results[0].result()
+            for future in results[1:]:
+                part = future.result()
+                result.observations.extend(part.observations)
+                result.n_frames += part.n_frames
+        result.parameters["n_jobs"] = jobs
+        return result
+
     import MDAnalysis
     import prolif
 
@@ -222,6 +273,7 @@ def run_fingerprint(
             ligand_chain, ligand_resseq, ligand_icode, ligand_resname = identified_residue(
                 identity_of, ligand_atoms, (ligand_chain, ligand_resseq, ligand_resname)
             )
+            angles = _angles_of(str(interaction), metadata)
             observations.append(
                 Observation(
                     frame=int(frame),
@@ -255,7 +307,8 @@ def run_fingerprint(
                     ligand_resseq=ligand_resseq if ligand_is_protein else 0,
                     ligand_resname=ligand_resname if ligand_is_protein else "",
                     distance=float(metadata.get("distance", float("nan"))),
-                    angle=_angle_of(metadata),
+                    angle=angles[0][1] if angles else float("nan"),
+                    angles=angles,
                     strict=_atom_pair_key(interaction, ligand_residue, protein_residue, metadata)
                     in strict_keys,
                 )
@@ -269,6 +322,7 @@ def run_fingerprint(
             "strict": _jsonable(strict),
             "vicinity_cutoff_a": config.analysis.vicinity_cutoff_a,
             "count": config.analysis.count_all_combinations,
+            "n_jobs": 1,
             "ligand_is_protein": ligand_is_protein,
             "bond_orders": "RDKit の残基テンプレート（MDAnalysis の推測は使わない）",
         },

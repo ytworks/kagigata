@@ -14,7 +14,7 @@ GMM の BIC を使う手もあるが、点が 3 次元で数百個という規�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -77,6 +77,8 @@ class Subsite:
     #: 中心からの距離の 68 / 90 パーセンタイル（Å）。許容半径になる。
     r68_a: float
     r90_a: float
+    metrics: dict[str, Any] = field(default_factory=dict, compare=False)
+    records: tuple[Any, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -123,39 +125,71 @@ def _pairwise_max_distance(points: np.ndarray) -> float:
     n = len(points)
     if n < 2:
         return 0.0
+    from scipy.spatial import ConvexHull, QhullError
+    from scipy.spatial.distance import cdist
+
+    if n > MAX_POINTS_FOR_FULL_MATRIX:
+        # 最遠対は凸包の頂点にある。退化した点群では通常の分割計算に戻る。
+        try:
+            points = points[ConvexHull(points).vertices]
+            n = len(points)
+        except QhullError:
+            pass
     largest = 0.0
     for start in range(0, n, DIAMETER_CHUNK):
         block = points[start : start + DIAMETER_CHUNK]
         # (塊, 全点) の距離だけを作る。全点 × 全点は作らない。
-        distances = np.sqrt(((block[:, None, :] - points[None, :, :]) ** 2).sum(axis=-1))
+        distances = cdist(block, points)
         largest = max(largest, float(distances.max()))
     return largest
 
 
-def _spread(points: np.ndarray) -> float:
-    """平均位置からの二乗平均距離（位置の RMSF）。"""
-    if len(points) == 0:
+def run_weights(runs: list[str]) -> np.ndarray:
+    """寄与した各 run の総重みを等しくする。"""
+    from collections import Counter
+
+    counts = Counter(runs)
+    return np.array([1.0 / (len(counts) * counts[name]) for name in runs])
+
+
+def _spread(points: np.ndarray, weights: np.ndarray | None = None) -> float:
+    if not len(points):
         return 0.0
-    centre = points.mean(axis=0)
-    return float(np.sqrt(np.mean(np.sum((points - centre) ** 2, axis=1))))
+    centre = np.average(points, axis=0, weights=weights)
+    return float(np.sqrt(np.average(np.sum((points - centre) ** 2, axis=1), weights=weights)))
 
 
-def _make_subsite(points: np.ndarray, members: np.ndarray, n_total: int) -> Subsite:
-    """塊から Subsite を作る。広がりと許容半径もここで測る。"""
+def _make_subsite(
+    points: np.ndarray, members: np.ndarray, runs: list[str], weights: np.ndarray
+) -> Subsite:
     chosen = points[members]
-    centre = chosen.mean(axis=0)
+    w = run_weights([runs[i] for i in members])
+    centre = np.average(chosen, axis=0, weights=w)
     distances = np.linalg.norm(chosen - centre, axis=1)
+    if np.allclose(w, w[0]):
+        radii = np.percentile(distances, [68, 90])
+    else:
+        order = np.argsort(distances)
+        radii = np.interp([0.68, 0.9], np.cumsum(w[order]) - w[order] / 2, distances[order])
     return Subsite(
-        centre=centre,
-        members=members,
-        fraction=float(len(members) / n_total),
-        spread_a=round(_spread(chosen), 4),
-        r68_a=round(float(np.percentile(distances, 68)), 4),
-        r90_a=round(float(np.percentile(distances, 90)), 4),
+        centre,
+        members,
+        float(weights[members].sum()),
+        round(_spread(chosen, w), 4),
+        round(float(radii[0]), 4),
+        round(float(radii[1]), 4),
     )
 
 
-def _kmedoids(points: np.ndarray, k: int, seed: int = 0) -> np.ndarray:
+def _medoid(points: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    from scipy.spatial.distance import cdist
+
+    return points[np.argmin(cdist(points, points) @ weights)]
+
+
+def _kmedoids(
+    points: np.ndarray, k: int, seed: int = 0, weights: np.ndarray | None = None
+) -> np.ndarray:
     """k-medoids（PAM の簡易版）。ラベルの配列を返す。
 
     k-means ではなく medoids にするのは、中心が**実際に観測された点**になるため。
@@ -163,13 +197,13 @@ def _kmedoids(points: np.ndarray, k: int, seed: int = 0) -> np.ndarray:
     モジュールが避けたい失敗を中心の決め方で再現してしまう。
     """
     n = len(points)
-    rng = np.random.default_rng(seed)
+    if weights is None:
+        weights = np.ones(n) / n
 
     # **点が多いときは代表点でクラスタリングし、全点は最近傍で割り当てる。**
     #
     # 全点 × 全点の距離行列は `(n, n)` の float64 で、既定 100 ns（10,000
-    # フレーム）だと 800 MB になる（レビュー指摘 [P1]）。代表点を等間隔に
-    # 取れば形は保たれる — サブサイトの判定に要るのは**塊の位置と大きさ**で、
+    # フレーム）だと 800 MB になる（レビュー指摘 [P1]）。サブサイトの判定に要るのは**塊の位置と大きさ**で、
     # 1 点ごとの所属は最近傍で復元できる。
     if n > MAX_POINTS_FOR_FULL_MATRIX:
         # **等間隔に取ってはいけない。**
@@ -184,20 +218,17 @@ def _kmedoids(points: np.ndarray, k: int, seed: int = 0) -> np.ndarray:
         # 固定シードの無作為抽出なら、入力の並び方と無関係になる。
         # 決定性は保たれる（同じ入力・同じシードで同じ標本）。
         sample_indices = np.sort(
-            np.random.default_rng(seed).choice(n, size=MAX_POINTS_FOR_FULL_MATRIX, replace=False)
+            np.random.default_rng(seed).choice(
+                n, size=MAX_POINTS_FOR_FULL_MATRIX, replace=False, p=weights
+            )
         )
         sample = points[sample_indices]
         sample_labels = _kmedoids(sample, k, seed=seed)
-        # **空のクラスタで NaN を作らない。** 標本が退化していると
-        # `mean` が NaN を返し、中心が「存在しない座標」になる。
+        # 実際に存在する塊の medoid だけを使う。空の塊は呼出側が棄却する。
         centres = np.stack(
             [
-                (
-                    sample[sample_labels == index].mean(axis=0)
-                    if np.any(sample_labels == index)
-                    else sample[int(np.argmax(sample_labels == index)) % len(sample)]
-                )
-                for index in range(k)
+                _medoid(sample[sample_labels == index], np.ones(np.sum(sample_labels == index)))
+                for index in np.unique(sample_labels)
             ]
         )
         # 全点を最近傍の中心へ。**分割して計算する**（ここでも一時配列を作らない）。
@@ -208,10 +239,12 @@ def _kmedoids(points: np.ndarray, k: int, seed: int = 0) -> np.ndarray:
             labels[start : start + DIAMETER_CHUNK] = np.argmin(to_centres, axis=1)
         return labels
 
-    distances = np.sqrt(((points[:, None, :] - points[None, :, :]) ** 2).sum(axis=-1))
+    from scipy.spatial.distance import cdist
+
+    distances = cdist(points, points)
 
     # 初期の medoid は最も離れた点から順に取る（k-means++ の発想）。
-    medoids = [int(np.argmax(distances.sum(axis=1)))]
+    medoids = [int(np.argmax(distances @ weights))]
     while len(medoids) < k:
         nearest = distances[:, medoids].min(axis=1)
         medoids.append(int(np.argmax(nearest)))
@@ -223,8 +256,8 @@ def _kmedoids(points: np.ndarray, k: int, seed: int = 0) -> np.ndarray:
         for index in range(k):
             members = np.flatnonzero(labels == index)
             if members.size == 0:
-                members = np.array([int(rng.integers(0, n))])
-            within = distances[np.ix_(members, members)].sum(axis=1)
+                continue
+            within = distances[np.ix_(members, members)] @ weights[members]
             best = int(members[int(np.argmin(within))])
             if best != medoids[index]:
                 medoids[index] = best
@@ -241,6 +274,9 @@ def split_point_cloud(
     min_separation_a: float = MIN_SEPARATION_A,
     max_subsites: int = MAX_SUBSITES,
     seed: int = 0,
+    runs: list[str] | None = None,
+    snapshot: bool = False,
+    source_flags: list[bool] | None = None,
 ) -> ClusterResult:
     """点群を 1〜`max_subsites` 個のサブサイトに分ける。
 
@@ -255,7 +291,9 @@ def split_point_cloud(
     if n == 0:
         return ClusterResult([], False, {"reason": "点が無い"})
 
-    spread = _spread(points)
+    runs = runs or [""] * n
+    weights = run_weights(runs)
+    spread = _spread(points, weights)
     extent = _pairwise_max_distance(points)
     diagnostics: dict[str, Any] = {
         "n_points": n,
@@ -263,11 +301,13 @@ def split_point_cloud(
         "max_extent_a": round(extent, 4),
     }
 
-    single = [_make_subsite(points, np.arange(n), n)]
+    single = [_make_subsite(points, np.arange(n), runs, weights)]
+
+    unresolved = False
 
     def single_result(reason: str) -> ClusterResult:
         """分けないときの答え。広がりが大きければ「1点として信じるな」と言う。"""
-        localized = spread <= LOCALIZED_SPREAD_A
+        localized = not unresolved and spread <= LOCALIZED_SPREAD_A
         return ClusterResult(
             single,
             localized,
@@ -280,48 +320,60 @@ def split_point_cloud(
 
     # 端から端が最小分離に届かないなら、条件を満たす2つのサブサイトは作れない。
     # 点が `MIN_POINTS_PER_SUBSITE` の 2 倍に届かないなら 2 つに割れない。
-    if n < 2 * MIN_POINTS_PER_SUBSITE or spread <= 1e-9 or extent < min_separation_a:
+    minimum = 1 if snapshot else MIN_POINTS_PER_SUBSITE
+    if n < 2 * minimum or spread <= 1e-9 or extent < min_separation_a:
         return single_result("分けるほどの広がりが無い")
 
     # 分けてみる。**群内の広がりが十分縮むか**で判断する。
     best: ClusterResult | None = None
     best_gain = 0.0
-    for k in range(2, min(max_subsites, n) + 1):
-        labels = _kmedoids(points, k, seed=seed)
-        groups = [np.flatnonzero(labels == index) for index in range(k)]
-        if any(group.size == 0 for group in groups):
-            continue
 
+    def consider(labels: np.ndarray, k: int, *, by_source: bool = False) -> None:
+        nonlocal best, best_gain, unresolved
+        groups = [np.flatnonzero(labels == index) for index in range(k)]
         # **塊ごとに点が 2 個以上あること。** 割合だけでは、点が少ないときに
         # 外れ値 1 個がサブサイトになる（`MIN_POINTS_PER_SUBSITE`）。
-        if min(group.size for group in groups) < MIN_POINTS_PER_SUBSITE:
-            continue
-        fractions = [group.size / n for group in groups]
-        if min(fractions) < min_fraction:
-            continue
+        if min(group.size for group in groups) < minimum:
+            return
+        fractions = [float(weights[group].sum()) for group in groups]
 
-        centres = np.array([points[group].mean(axis=0) for group in groups])
+        sites = [_make_subsite(points, g, runs, weights) for g in groups]
+        centres = np.array([site.centre for site in sites])
         separations = [
             float(np.linalg.norm(centres[a] - centres[b]))
             for a in range(k)
             for b in range(a + 1, k)
         ]
         if min(separations) < min_separation_a:
-            continue
+            return
 
         # 群内の広がりの、点数で重み付けした平均。
-        within = sum(group.size * _spread(points[group]) for group in groups) / n
+        within = sum(site.fraction * site.spread_a for site in sites)
         gain = spread / max(within, 1e-9)
         if gain < SPLIT_GAIN:
-            continue
+            # 小さい峰でも、分離軸上で群内標準偏差の 3 倍以上離れていれば残す。
+            if k != 2:
+                return
+            axis = (centres[0] - centres[1]) / separations[0]
+            widths = [np.std(points[g] @ axis) for g in groups]
+            if separations[0] < 3 * max(widths):
+                return
 
-        if gain > best_gain:
+        if min(fractions) + 1e-12 < min_fraction:
+            # 報告できない小さな峰でも、離れた二峰の中点を局在としない。
+            unresolved = True
+            return
+
+        if by_source or gain > best_gain:
+            sites.sort(key=lambda site: (-site.fraction, *site.centre))
+            fractions = [site.fraction for site in sites]
             best_gain = gain
             best = ClusterResult(
-                [_make_subsite(points, groups[index], n) for index in range(k)],
-                True,
+                sites,
+                all(site.spread_a <= LOCALIZED_SPREAD_A for site in sites),
                 {
                     **diagnostics,
+                    **({"partition": "point_source"} if by_source else {}),
                     "reason": f"{k} 個のサブサイトに分けた（群内の広がりが {gain:.2f} 倍縮む）",
                     "split_gain": round(gain, 4),
                     "within_spread_a": round(within, 4),
@@ -330,9 +382,26 @@ def split_point_cloud(
                 },
             )
 
+    for k in range(2, min(max_subsites, n) + 1):
+        consider(_kmedoids(points, k, seed=seed, weights=weights), k)
+
+    # 化学的に異なる由来の点が二峰を作るとき、揺らぎで境界を越えた数点が
+    # 隣の峰の定義を消してしまう。幾何だけでも二峰が成立し、各峰の多数を
+    # 占める由来が逆のときに限り、由来別の割当を同じ基準でもう一度検定する。
+    # 単峰を割ったり、少数点を捨てたり、由来のない点に定義を補ったりしない。
+    if best is not None and best.n_subsites == 2 and source_flags is not None:
+        sources = np.asarray(source_flags, dtype=bool)
+        if sources.shape != (n,):
+            raise ValueError("点の由来と座標の件数が異なる")
+        a, b = (np.average(sources[s.members], weights=weights[s.members]) for s in best.subsites)
+        if (a - 0.5) * (b - 0.5) < 0 and (0 < a < 1 or 0 < b < 1):
+            consider(sources, 2, by_source=True)
+
     if best is not None:
         return best
 
+    if unresolved:
+        return single_result("分離した峰の占有割合が最低条件を満たさない")
     # 分けられなかった。単峰か、塊が小さすぎるか近すぎる。
     return single_result("群内の広がりが十分に縮まないので、単一の分布として扱う")
 

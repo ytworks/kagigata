@@ -54,6 +54,7 @@ from ..prep.snapshot_reuse import (
     POSE_INDEX,
     REPLICA_INDEX,
     check_snapshot_reusable,
+    snapshot_selection,
 )
 from ..prep.store import META_JSON, POSITIONS_NPY, SYSTEM_DIRNAME, TOPOLOGY_PDB
 from ..prep.system import prepare_protein
@@ -157,7 +158,7 @@ def prepare_snapshot(
 
     # **配位子を足す前に原子対応を取る**（`prep_ppi` と同じ順）。受容体の重原子は
     # ほぼ 100% 対応するので、ここで落ちたら本当に鎖の指定か入力が違う。
-    frame = build_input_frame(topology, row.pdb_path)
+    frame = build_input_frame(topology, row.pdb_path, cofactor_resnames=row.cofactor_resnames)
 
     if posed is None:
         ligand_chains, receptor_chains = resolve_complex_chains(
@@ -179,7 +180,13 @@ def prepare_snapshot(
     # **合成後のトポロジで対応を取り直す。** `n_topology_atoms` を合わせないと
     # 参照座標の長さが合わない。低分子では配位子原子が未対応（参照で NaN）になり、
     # **だからアンカーが要る**（PPI ではリガンド鎖も対応するのでこの穴が無い）。
-    frame = build_input_frame(topology, row.pdb_path, sha256=frame.input_pdb_sha256)
+    frame = build_input_frame(
+        topology,
+        row.pdb_path,
+        sha256=frame.input_pdb_sha256,
+        cofactor_resnames=row.cofactor_resnames,
+        original_atom_count=frame.n_topology_atoms,
+    )
     frame.save(system_dir)
 
     # **埋没度は `LIGAND_RESID_RANGE` を当てた配位子で測る。**
@@ -322,6 +329,7 @@ def _write_structure(
         "prep": prep_info,
         "snapshot": {
             "shape": "chains" if posed is None else "posed_ligand",
+            "selection": snapshot_selection(row),
             # **鎖を残す。** 再利用のときに `pose.json`（パイプラインが後で書く）に
             # 頼らず、この記録だけから `PoseSpec` を組み直せるようにする。
             "receptor_chains": list(receptor_chains),

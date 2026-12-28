@@ -21,10 +21,6 @@ from typing import Any
 
 import numpy as np
 
-#: 自己相関の和を打ち切る規則。自己相関が最初に非正になったところで止める
-#: （initial positive sequence 法）。素朴に全ラグを足すと雑音が溜まって発散する。
-_MIN_LAGS = 1
-
 #: ブロック長 = tau_int × これ。2 倍にするのは、ブロック内に相関が収まるようにするため。
 BLOCK_LENGTH_FACTOR = 2.0
 
@@ -35,7 +31,7 @@ MIN_BLOCK_LENGTH = 10
 def integrated_autocorrelation_time(series: np.ndarray | list[float]) -> float:
     """積分自己相関時間。白色雑音で 1、相関が強いほど大きい。
 
-    打ち切りは initial positive sequence 法（自己相関が最初に非正になるまで足す）。
+    打ち切りは initial positive sequence 法（隣接ラグの対和が最初に非正になるまで足す）。
     全ラグを足すと推定の雑音が溜まって値が暴れる。
     """
     values = np.asarray(series, dtype=float)
@@ -52,15 +48,11 @@ def integrated_autocorrelation_time(series: np.ndarray | list[float]) -> float:
     size = 1 << (2 * n - 1).bit_length()
     spectrum = np.fft.rfft(centred, size)
     autocovariance = np.fft.irfft(spectrum * np.conjugate(spectrum), size)[:n]
-    autocorrelation = autocovariance / autocovariance[0]
-
-    total = 0.0
-    for lag in range(1, n):
-        rho = float(autocorrelation[lag])
-        if rho <= 0.0 and lag > _MIN_LAGS:
-            break
-        total += rho
-    return float(max(1.0, 1.0 + 2.0 * total))
+    # 各ラグの組数で規格化し、隣接ラグの対和が非正になった所で止める。
+    autocovariance /= np.arange(n, 0, -1)
+    pairs = autocovariance[: n // 2 * 2].reshape(-1, 2).sum(axis=1)
+    end = next((i for i, value in enumerate(pairs) if value <= 0), len(pairs))
+    return float(np.clip(2 * pairs[:end].sum() / autocovariance[0] - 1, 1, n))
 
 
 def _is_constant(values: np.ndarray) -> bool:
@@ -178,7 +170,7 @@ def block_length_for(series: np.ndarray | list[float]) -> int:
     tau = integrated_autocorrelation_time(series)
     length = round(BLOCK_LENGTH_FACTOR * tau)
     n = len(series)
-    return int(max(MIN_BLOCK_LENGTH, min(length, max(1, n // 2))))
+    return int(min(max(MIN_BLOCK_LENGTH, length), max(1, n // 2)))
 
 
 def moving_block_bootstrap(
@@ -362,7 +354,9 @@ def occupancy_with_ci_by_run(
     返り値には `n_runs`（実 run 数）と `n_time_blocks`（物理時間ブロック数）を
     **別に**入れる。1 本の軌道に `n_runs_analysed=3` と出す誤解を避けるため。
     """
-    usable = {name: np.asarray(series, dtype=float) for name, series in series_by_run.items()}
+    usable = {
+        name: np.asarray(series, dtype=float) for name, series in sorted(series_by_run.items())
+    }
     usable = {name: series for name, series in usable.items() if series.size}
     if not usable:
         return {
@@ -436,7 +430,7 @@ def occupancy_with_ci_by_run(
             "ci_basis": "between_run_only",
             "ci_method": "run_bootstrap",
         }
-        if n_eff < min_n_eff:
+        if n_eff < min_runs_for_between_run:
             # **区間を出さない。** 2 本の run が 0 と 1 に割れているとき、
             # 「0.50 ± 何か」と言える根拠は無い。`n_eff` と
             # `occupancy_per_run` を見れば、割れていること自体は分かる。
@@ -464,13 +458,7 @@ def occupancy_with_ci_by_run(
     # `reproducibility_basis` でそれが分かる）。
     rng = np.random.default_rng(seed)
     names = list(usable)
-    lengths = {
-        name: max(
-            MIN_BLOCK_LENGTH,
-            min(round(BLOCK_LENGTH_FACTOR * (tau or 1.0)), max(1, series.size // 2)),
-        )
-        for name, series in usable.items()
-    }
+    lengths = {name: block_length_for(series) for name, series in usable.items()}
 
     def block_mean(name: str) -> float:
         """run 内の自己相関を保った再標本の平均。"""
@@ -489,42 +477,17 @@ def occupancy_with_ci_by_run(
     # 振るのが筋である。
     between_run = len(usable) >= min_runs_for_between_run
 
-    samples = np.empty(n_resamples, dtype=float)
-    for index in range(n_resamples):
-        if between_run:
-            # 外側で run を復元抽出 → run 間のばらつきが区間に入る。
-            drawn = [names[position] for position in rng.integers(0, len(names), size=len(names))]
-        else:
-            # **run は固定。** 観測した run の集合に条件付けた区間で、
-            # 振るのは run 内の時間ブロックだけ。
-            drawn = list(names)
-        samples[index] = float(np.mean([block_mean(name) for name in drawn]))
-
-    # **区間の根拠が run 間なら、有効標本数は run の数である。**
-    #
-    # レビュー指摘 [P1]: `n_eff` が常に時間ブロック数だったので、**独立 2 本でも
-    # `n_eff=20` になり `min_n_eff` の門を通っていた**。各 run が等確率で 90% か
-    # 10% を取るモデル（真の平均 0.50）で全 4 通りを測ると、区間が真値を含むのは
-    # 2/4 — つまり 95% 区間として機能していない。2 本では run 間のばらつきの
-    # 精度を評価できないので、区間を出さないのが正しい。
-    #
-    # run が 1 本のときは run 間の問いが立たない。そのときの区間は
-    # **run 内の時間ブロックに基づく**もので、根拠を `ci_basis` で明示する
-    # （既定の「各ポーズ 1 レプリカ」はこの経路）。
-    # **run 間の主張をするには run の数が要る。** 足りないときは
-    # **run 内の時間ブロックに基づく区間**として出し、`ci_basis` でそう言う。
-    # 「run 間のばらつきを含む 95% 区間」と称さないのが要点で、黙って
-    # 区間を消すと主たる出力（core ティア）が出なくなる。
-    # **門は根拠ごとに違う。** `min_n_eff` は時間ブロックの有効標本数に対する
-    # 門なので、run 間の区間に当てると「10 本以上のレプリカが要る」ことに
-    # なってしまう（5 本でも区間が出ない）。run 間の根拠では run の数が標本数で、
-    # その門は `min_runs_for_between_run` 自身である。
     if between_run:
         n_eff = float(len(usable))
         result_basis = "nested_run_then_block"
         enough = True
     else:
-        n_eff = float(n_time_blocks)
+        # run 平均を等重みで合わせた平均の有効標本数。長い run が短い run の
+        # 情報不足を覆い隠さないよう、各 run の有効数の調和平均を使う。
+        independent = [
+            effective_sample_size(x) if not _is_constant(x) else x.size for x in usable.values()
+        ]
+        n_eff = min(n_time_blocks, len(independent) ** 2 / sum(1 / n for n in independent))
         # **名前どおりの計算になっている**（run は固定、ブロックだけ振る）。
         result_basis = (
             "within_run_time_blocks"
@@ -548,6 +511,17 @@ def occupancy_with_ci_by_run(
     }
     if not enough:
         return result
+    samples = np.empty(n_resamples, dtype=float)
+    for index in range(n_resamples):
+        if between_run:
+            # 外側で run を復元抽出 → run 間のばらつきが区間に入る。
+            drawn = [names[position] for position in rng.integers(0, len(names), size=len(names))]
+        else:
+            # **run は固定。** 観測した run の集合に条件付けた区間で、
+            # 振るのは run 内の時間ブロックだけ。
+            drawn = list(names)
+        samples[index] = float(np.mean([block_mean(name) for name in drawn]))
+
     tail = (1.0 - confidence) / 2.0 * 100.0
     lo = float(np.percentile(samples, tail))
     hi = float(np.percentile(samples, 100.0 - tail))
@@ -564,6 +538,11 @@ def occupancy_with_ci_by_run(
         # 退化の事実に上書きされた表示を見ることになる（レビュー指摘 [P1]:
         # 計算と表示が一致していない、の別の形）。
         result["ci_method"] = "exact_binomial_degenerate_resample"
+    if not between_run and len(usable) > 1:
+        # 少数 run の条件付き区間を、実測した run 間の食い違いまで広げる。
+        lo = min(lo, min(per_run.values()))
+        hi = max(hi, max(per_run.values()))
+        result["ci_method"] += "_run_envelope"
     result["ci_lo"] = lo
     result["ci_hi"] = hi
     return result
