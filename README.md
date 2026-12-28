@@ -46,11 +46,13 @@ own version constant, and the CSV header carries a different claims paragraph.
 | `--mode ppi` | `ID,PDB,LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,MD_NS,REPLICAS,NOTES` |
 | `--mode snapshot` | `ID,PDB` ＋ `LIGAND_SDF` **or** `LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,NOTES` |
 
-Residue names in `COFACTOR` are case-insensitive. Chain IDs are case-sensitive. Trajectories
-retain selected metals from the input structure and exclude ions added during solvation.
-If an older trajectory is missing a selected metal and the prepared system still contains it,
-repeat the original `run` with `--force-rerun md`. If the prepared system is also missing the
-metal, start in a new output directory.
+Residue names in `COFACTOR` are case-insensitive. Chain IDs are case-sensitive. Equilibration
+restrains selected input metals and trajectories retain them. Both exclude ions added during
+solvation. If an older trajectory lacks a selected metal, repeat the original `run` with
+`--force-rerun md` only if the prepared system contains the metal and, for small molecules,
+the saved poses include its chain. Start in a new output directory if the prepared system
+lacks the metal or if a metal-only chain such as `M` is missing from `receptor_chains` in
+the saved `docking.json` or `pose.json`.
 
 `--mode snapshot` runs no MD, so it takes none of the MD columns — writing `MD_NS`, `REPLICAS`,
 `N_POSES`, `CHAIN` or `SMILES` is refused rather than ignored, and exactly one of `LIGAND_SDF`
@@ -249,6 +251,13 @@ computed and nothing was written), `3` partial success (results were written; re
 `4` environment not ready, `5` resource refused, `6` run-directory conflict, `7` scientifically
 empty, `130` interrupted and resumable. `kagigata schema errors` prints each code's meaning, and
 the JSON shape is identical on success and on partial failure, so one parser is enough.
+
+**To resume an interrupted forced run**, use the same input, settings and row selection,
+omitting both `--force-rerun md` and `--no-resume`. Resume first if reanalysis or cleanup
+returns exit code 6 because attempts are waiting to be archived. Reducing the replica count
+moves surplus replicas to `previous.*/rows/` under the output directory. For older runs
+that did not record reset instructions for later rows, check `status` and the job logs.
+Use `--rows ID --force-rerun md` only for rows confirmed to have missed the rerun.
 
 ## Documentation
 

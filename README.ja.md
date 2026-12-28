@@ -47,9 +47,12 @@ CSV のヘッダには別の但し書きが入る。
 | `--mode snapshot` | `ID,PDB` ＋ `LIGAND_SDF` **か** `LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,NOTES` |
 
 `COFACTOR` の残基名は大文字・小文字を区別しない。鎖 ID は区別する。入力構造で指定した
-金属は軌道に残し、溶媒化で加えた同名イオンは除外する。旧軌道から指定金属が抜けていたら、
-調製済みの系に金属がある場合は元の `run` に `--force-rerun md` を付けて再計算する。
-調製時点で抜けていた場合は新しい出力先で調製からやり直す。
+金属は平衡化で位置拘束し、軌道に残す。溶媒化で加えた同名イオンは除く。
+旧軌道から指定金属が抜けていても、調製済みの系に残っていれば元の `run` に
+`--force-rerun md` を付けて再計算できる。低分子では対象ポーズの鎖指定も確認する。
+調製済みの系に金属がない場合や、金属の単独鎖（例 `M`）が保存済みの
+`docking.json` や `pose.json` の `receptor_chains` から抜けた場合は、
+新しい出力先で調製からやり直す。
 
 `--mode snapshot` は MD を流さないので MD 関係の列を 1 つも取らない —— `MD_NS` / `REPLICAS` /
 `N_POSES` / `CHAIN` / `SMILES` は**無視せず拒否する**。`LIGAND_SDF`（入力 PDB の外にある配置済みの
@@ -241,6 +244,13 @@ kagigata [--format json|text] [--progress none|jsonl|text] [--debug] [--no-color
 `5` 資源の拒否、`6` run ディレクトリの衝突、`7` 科学的に空、`130` 中断（再開可能）。
 `kagigata schema errors` が各コードの意味を出す。**JSON の形は成功時と部分失敗時で同一**
 なので、パーサは1つで足りる。
+
+**強制再実行の中断から再開するには**、同じ入力・設定・対象行で
+`--force-rerun md` と `--no-resume` を外して `run` を実行する。
+退避待ちの行で再解析や掃除が終了コード 6 になった場合も、先に再開する。
+本数を減らしたとき、対象外の旧レプリカは出力先直下の `previous.*/rows/` に残る。
+旧版で未着手行に退避指示が記録されなかった場合は、`status` と実行記録を確認し、
+未着手と確認できた行だけを `--rows ID --force-rerun md` で再計算する。
 
 ## 文書
 
