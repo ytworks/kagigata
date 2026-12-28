@@ -48,12 +48,15 @@ def molecule_from_smiles(smiles: str, seed: int = 0) -> Any:
         )
     molecule = Chem.AddHs(molecule)
 
+    from ..seeds import MAX_SEED
+
     parameters = AllChem.ETKDGv3()
-    parameters.randomSeed = int(seed) or 1
+    first_seed = ((int(seed) or 1) - 1) % MAX_SEED + 1
+    parameters.randomSeed = first_seed
     if AllChem.EmbedMolecule(molecule, parameters) != 0:
         # 失敗したら種を変えて繰り返す。環が多い分子で起きる。
         for attempt in range(2, EMBED_ATTEMPTS + 1):
-            parameters.randomSeed = (int(seed) or 1) * attempt
+            parameters.randomSeed = (first_seed + attempt - 2) % MAX_SEED + 1
             if AllChem.EmbedMolecule(molecule, parameters) == 0:
                 break
         else:

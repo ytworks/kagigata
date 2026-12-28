@@ -40,6 +40,7 @@ def validate_file(
     *,
     strict: bool = False,
     check_disk: bool = False,
+    config_for_row: dict[str, Config] | None = None,
 ) -> ValidationReport:
     """CSV を読んで全行を検査する。例外は投げない。"""
     settings = config or Config()
@@ -59,8 +60,13 @@ def validate_file(
     report.n_rows = len(records)
     seen_ids: dict[str, int] = {}
     for offset, record in enumerate(records):
-        parsed = _validate_row(record, offset + 2, mode, settings, seen_ids, report)
-        if parsed is not None:
+        row_id = (record.get("ID") or "").strip()
+        row_settings = (config_for_row or {}).get(row_id, settings)
+        start = len(report.issues)
+        parsed = _validate_row(record, offset + 2, mode, row_settings, seen_ids, report)
+        if parsed is not None and not any(
+            issue.severity == "error" for issue in report.issues[start:]
+        ):
             report.rows.append(parsed)
 
     if check_disk:

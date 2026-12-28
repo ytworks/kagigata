@@ -24,7 +24,6 @@ from typing import Any
 
 from ..frame.rigidcore import RigidCore
 from ..pharm.mapping import DirectionKind, mapping_for
-from ..pharm.points import mean_direction
 from .rank import GroupedObservations
 from .residue_context import (
     chain_break_termini,
@@ -32,6 +31,7 @@ from .residue_context import (
     runs_with_trusted_map,
 )
 from .residue_metrics import BACKBONE_ATOM_NAMES, residue_key
+from .sites import direction_metrics
 
 
 def summarise_directions(group: GroupedObservations, kind: DirectionKind) -> dict[str, Any]:
@@ -40,19 +40,7 @@ def summarise_directions(group: GroupedObservations, kind: DirectionKind) -> dic
     **`axial`（環法線）は単純なベクトル平均をしてはいけない** — 裏返る環が
     打ち消し合ってゼロになる。配向テンソルの主軸を取る（`pharm/points.py`）。
     """
-    import numpy as np
-
-    if not group.directions:
-        return {}
-    axis, cone = mean_direction(np.array(group.directions), kind)
-    if axis is None:
-        return {"dir_cone_halfangle_deg": cone}
-    return {
-        "direction_x": round(float(axis[0]), 4),
-        "direction_y": round(float(axis[1]), 4),
-        "direction_z": round(float(axis[2]), 4),
-        "dir_cone_halfangle_deg": cone,
-    }
+    return direction_metrics(group, kind)
 
 
 def annotate(
@@ -79,8 +67,11 @@ def annotate(
     core_residues = set(core.residues) if core is not None else set()
     # フレームごとの fit RMSD は run ごとに出ている。**最悪の run の値を使う。**
     # 平均にすると、1 本だけ座標系が怪しい run が薄まって見えなくなる。
-    local_frame_rmsd = max(
-        (float(value.get("mean_a") or 0.0) for value in diagnostics.values()), default=0.0
+    import math
+
+    means = [v.get("mean_a") for v in diagnostics.values() if v.get("superposed", True)]
+    local_frame_rmsd = (
+        max(means) if means and all(x is not None and math.isfinite(x) for x in means) else None
     )
     # **残基の同定は入力 PDB から取る**（トポロジ側は挿入コードを持たない）。
     identity_of: dict[int, tuple[str, int, str, str, str]] = {}
@@ -129,7 +120,9 @@ def annotate(
         # 潰すと設計指示が失われる（計画 §1.3）。合成版の `PiStacking` を使わず
         # 下位種を別の相互作用として取っているので、ここに写すだけでよい。
         item.metrics["interaction_subtype"] = mapping.subtype
-        item.metrics["local_frame_rmsd"] = round(local_frame_rmsd, 4)
+        item.metrics["local_frame_rmsd"] = (
+            round(local_frame_rmsd, 4) if local_frame_rmsd is not None else None
+        )
         # **挿入コードまで入れた残基 ID で引く。** レビュー指摘 [P1]:
         # 鎖と整数番号だけで引いていたので、`113` の値が `113A` の行に付いた
         # （実測: 実際に動いた側鎖の RMSF 1.0026 Å が 0.0048 Å に見え、
@@ -306,7 +299,11 @@ def _pose_behaviour(group: Any, diagnostics: dict[str, Any]) -> dict[str, Any]:
     寄与した run が分からない（記録が無い）列は空のままにする — 0 を入れると
     「動いていない」と読まれる。
     """
-    contributing = [str(key) for key in getattr(group, "series_by_run", {}) or {}]
+    contributing = [
+        str(key)
+        for key, values in (getattr(group, "series_by_run", {}) or {}).items()
+        if any(values)
+    ]
     found: dict[str, Any] = {}
     drifted = False
     for run_id in contributing:

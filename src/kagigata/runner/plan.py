@@ -1,24 +1,20 @@
 """`--dry-run` が出すジョブ計画と、実時間・ディスクの見積り。
 
-**これが、AI エージェントが 5 日の計算に踏み込む前にコストを知る唯一の手段。**
-
-2 GPU × 3 レプリカ × 20 ns という既定は、低分子 1 行で約 13 時間、10 行で約 5 日に
-なる。研究としては妥当だが対話的な反復には向かないので、着手前に数字を見せる。
-対策も計画に添える（top_n を下げる / jobs_per_gpu を上げる / 短い MD で篩う）。
-
-見積りは当たらなくてよい。桁を外さないことが目的で、`doctor` が測った実測値でも
-置き換えられるようにしてある。
+既定では低分子 1 行につき最大 4 ポーズ、PPI は 1 ポーズで、
+各ポーズに 1 レプリカ × 100 ns を見込む。ドッキングで選ばれたポーズが
+上限に満たない場合、実際のジョブ数は計画より少なくなる。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Final
 
 from ..config.schema import Config
 from ..errors import UsageError
 from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow, SnapshotRow
 from ..seeds import seed_for
+from .docking import DockingPool
 
 #: **実測値**。RTX PRO 6000 Blackwell 1枚、TIP3P 水箱、PME 1.0 nm、HBonds 拘束、
 #: 4 fs、混合精度、OpenMM 8.4（stock CUDA プラットフォーム）で測った ns/day。
@@ -207,10 +203,14 @@ class RunPlan:
     ns_per_day_per_gpu: float = 0.0
     assumed_system_atoms: int = DEFAULT_SYSTEM_ATOMS
     advice: list[str] = field(default_factory=list)
+    docking: DockingPool | None = None
+    job_disk_gb: dict[str, float] = field(default_factory=dict)
+    snapshot_disk_gb: dict[str, float] = field(default_factory=dict)
 
     def to_payload(self) -> dict[str, Any]:
         return {
             "mode": self.mode,
+            **({"docking": asdict(self.docking)} if self.docking else {}),
             "n_rows": self.n_rows,
             "n_md_jobs": len(self.jobs),
             "gpu_uuids": self.gpu_uuids,
@@ -375,13 +375,15 @@ def build_plan(
     見積るのはディスクだけである。
     """
     if mode == "snapshot":
+        sizes = {row.row_id: _snapshot_disk_gb([row]) for row in rows}
         plan = RunPlan(
             mode=mode,
             n_rows=len(rows),
             jobs=[],
             gpu_uuids=[],
             slots=0,
-            disk_gb=_snapshot_disk_gb(rows),
+            disk_gb=sum(sizes.values()),
+            snapshot_disk_gb=sizes,
             hours=0.0,
             waves=0,
             backend="",
@@ -438,22 +440,20 @@ def build_plan(
     hours = total_ns / ns_per_hour if ns_per_hour > 0 else 0.0
     waves = -(-len(jobs) // slots) if slots else 0
 
+    atoms = subset_atoms_for(
+        rows,
+        keep_lipids=config.membrane.enabled and not config.membrane.exclude_lipid_interactions,
+    )
+    estimates = {job.job_id: disk_gb_for([job], config, atoms) for job in jobs}
     plan = RunPlan(
         mode=mode,
         n_rows=len(rows),
         jobs=jobs,
         gpu_uuids=uuids,
         slots=slots,
-        disk_gb=disk_gb_for(
-            jobs,
-            config,
-            subset_atoms_for(
-                rows,
-                # 脂質接触を出す設定なら脂質も軌道に入る（実測で約 11 倍）。
-                keep_lipids=config.membrane.enabled
-                and not config.membrane.exclude_lipid_interactions,
-            ),
-        ),
+        disk_gb=sum(estimates.values()),
+        job_disk_gb=estimates,
+        docking=DockingPool.resolve(config, len(rows)) if mode == "small-molecule" else None,
         hours=hours,
         waves=waves,
         backend=config.md.backend,

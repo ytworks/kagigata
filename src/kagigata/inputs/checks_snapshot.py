@@ -29,7 +29,7 @@ from typing import Any
 
 from ..config.schema import Config
 from ..errors import ErrorCode
-from ..specs import LIGAND_CHAIN_ID
+from ..specs import LIGAND_CHAIN_ID, LIGAND_RESNAME
 from .checks import (
     check_complex_chains,
     check_resid_range,
@@ -39,7 +39,7 @@ from .checks import (
 from .contacts import MIN_INTERFACE_CONTACTS, count_contacts_near, min_distance_to
 from .ligand_file import LigandFileError, PosedLigand, read_posed_ligand
 from .report import Issue, ValidationReport
-from .rows import LIGAND_SDF_COLUMN, SnapshotRow, split_chains
+from .rows import LIGAND_SDF_COLUMN, SnapshotRow, normalized_cofactors, split_chains
 from .structure import StructureInfo
 
 #: これ未満の最短距離は**原子が重なっている**（Å）。
@@ -67,7 +67,7 @@ def build_row(
     """
     sdf_raw = (record.get(LIGAND_SDF_COLUMN) or "").strip()
     ligand_chains = split_chains(record.get("LIGAND_CHAINS") or "")
-    cofactor_resnames = split_chains(record.get("COFACTOR") or "")
+    cofactor_resnames = normalized_cofactors(split_chains(record.get("COFACTOR") or ""))
     receptor_chains = split_chains(record.get("RECEPTOR_CHAINS") or "")
     resid_range = check_resid_range(record, row_number, row_id, report)
 
@@ -76,7 +76,13 @@ def build_row(
     posed: PosedLigand | None = None
     if ligand_chains and not sdf_raw:
         receptor_chains, chains_ok = check_complex_chains(
-            ligand_chains, receptor_chains, structure, row_number, row_id, report
+            ligand_chains,
+            receptor_chains,
+            structure,
+            row_number,
+            row_id,
+            report,
+            cofactor_resnames=cofactor_resnames,
         )
         if not chains_ok:
             ok = False
@@ -112,7 +118,7 @@ def build_row(
 
         if structure is not None:
             resolved, chains_ok = _check_receptor_chains(
-                receptor_chains, structure, row_number, row_id, report
+                receptor_chains, structure, row_number, row_id, report, cofactor_resnames
             )
             receptor_chains = resolved
             if not chains_ok or (
@@ -215,8 +221,9 @@ def _check_receptor_chains(
     row_number: int,
     row_id: str,
     report: ValidationReport,
+    cofactor_resnames: tuple[str, ...],
 ) -> tuple[tuple[str, ...], bool]:
-    """低分子の形の受容体鎖。空なら**全ポリマー鎖**に解決して返す。
+    """低分子の形の受容体鎖。空ならポリマー鎖と明示保持した金属の鎖を返す。
 
     **空のまま下流に渡してはいけない。** 近さの計算では `()` が「どの鎖も選ばない」
     を意味するので（`heavy_atoms` と同じ規約）、界面の検査が必ず 0 件になる。
@@ -225,13 +232,15 @@ def _check_receptor_chains(
     頭部が足した配位子と同じ鎖になり、解析が鎖で切り出すときに混ざる。
     """
     present = tuple(structure.chain_names)
-    if LIGAND_CHAIN_ID in present:
+    if LIGAND_CHAIN_ID in present or (
+        LIGAND_RESNAME in cofactor_resnames and LIGAND_RESNAME in structure.hetero_resnames
+    ):
         report.add(
             Issue(
                 ErrorCode.INVALID_CHAINS,
-                f"入力 PDB に鎖 {LIGAND_CHAIN_ID} がある。"
-                f"配位子を置く鎖 ID と衝突するので、解析が両者を区別できない",
-                f"受容体の鎖 {LIGAND_CHAIN_ID} を別の ID に書き換えること",
+                f"入力 PDB の鎖 {LIGAND_CHAIN_ID} または保持する残基 {LIGAND_RESNAME} が"
+                "配位子と衝突するので、解析が両者を区別できない",
+                "受容体の鎖 X または残基 LIG の名前を変更すること",
                 row=row_number,
                 column="PDB",
                 row_id=row_id,
@@ -256,7 +265,7 @@ def _check_receptor_chains(
             return receptor_chains, False
         return receptor_chains, True
 
-    resolved = tuple(structure.polymer_chain_names)
+    resolved = structure.default_receptor_chains(cofactor_resnames)
     if not resolved:
         report.add(
             Issue(

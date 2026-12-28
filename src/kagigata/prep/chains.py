@@ -22,37 +22,61 @@ from typing import Any
 import numpy as np
 
 from ..errors import ErrorCode, KagigataError
+from ..frame.subset import excluded_from_trajectory
 
 
 class ChainResolutionError(KagigataError):
     """鎖の指定を調製後の構造に突き合わせられない。"""
 
 
-def chains_present(topology: Any) -> tuple[str, ...]:
+def chains_present(
+    topology: Any, *, retained_metals: frozenset[int] = frozenset()
+) -> tuple[str, ...]:
     """調製後トポロジにある鎖 ID（出現順、重複なし）。
 
     **空の鎖 ID は `A` と読む。** PDB の桁が空のときの既定であり、解析側
     （`frame/inputframe.py`）と同じ規則にしておかないと、鎖欄が空の単鎖 PDB で
     片方だけが `A` を名乗って突き合わせが外れる。
     """
-    return tuple(dict.fromkeys(str(chain.id or "A").strip() for chain in topology.chains()))
+    return tuple(
+        dict.fromkeys(
+            str(chain.id or "").strip() or "A"
+            for chain in topology.chains()
+            if not hasattr(chain, "residues")
+            or any(
+                not excluded_from_trajectory(residue.name)
+                or (
+                    retained_metals
+                    and any(atom.index in retained_metals for atom in residue.atoms())
+                )
+                for residue in chain.residues()
+            )
+        )
+    )
 
 
-def chain_atom_indices(topology: Any, chains: tuple[str, ...]) -> np.ndarray:
+def chain_atom_indices(
+    topology: Any, chains: tuple[str, ...], *, retained_metals: frozenset[int] = frozenset()
+) -> np.ndarray:
     """指定した鎖の原子番号（調製後トポロジでの番号）。"""
     wanted = {chain.strip() for chain in chains}
     return np.array(
         [
             atom.index
             for atom in topology.atoms()
-            if str(atom.residue.chain.id or "A").strip() in wanted
+            if (str(atom.residue.chain.id or "").strip() or "A") in wanted
+            and (atom.index in retained_metals or not excluded_from_trajectory(atom.residue.name))
         ],
         dtype=int,
     )
 
 
 def receptor_chains_of(
-    wanted: tuple[str, ...], topology: Any, *, ligand_chain_id: str
+    wanted: tuple[str, ...],
+    topology: Any,
+    *,
+    ligand_chain_id: str,
+    retained_metals: frozenset[int] = frozenset(),
 ) -> tuple[str, ...]:
     """受容体側の鎖。`wanted` が空なら**配位子の鎖以外の全鎖**。
 
@@ -62,7 +86,7 @@ def receptor_chains_of(
     受容体側のテンプレートが作れない（実測で、解析のずっと先で
     `'NoneType' object has no attribute 'GetNumAtoms'` になった）。
     """
-    present = chains_present(topology)
+    present = chains_present(topology, retained_metals=retained_metals)
     if wanted:
         asked = tuple(chain.strip() for chain in wanted)
         missing = [chain for chain in asked if chain not in present]
@@ -88,13 +112,15 @@ def resolve_complex_chains(
     topology: Any,
     ligand_chains: tuple[str, ...],
     receptor_chains: tuple[str, ...],
+    *,
+    retained_metals: frozenset[int] = frozenset(),
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """(リガンド鎖, 受容体鎖) を決める。複合体がそのまま入力である形で使う。
 
     `receptor_chains` が空なら「リガンド以外の全鎖」。**水と脂質は入らない**
     （調製で水は落としており、脂質は膜オプションのときだけ現れる）。
     """
-    present = chains_present(topology)
+    present = chains_present(topology, retained_metals=retained_metals)
     ligand = tuple(chain.strip() for chain in ligand_chains)
 
     missing = [chain for chain in ligand if chain not in present]
@@ -117,6 +143,13 @@ def resolve_complex_chains(
             ErrorCode.INVALID_CHAINS,
             f"受容体側の鎖が無い（リガンド {', '.join(ligand)}、ある鎖 {', '.join(present)}）",
             "LIGAND_CHAINS が全鎖を指していないか確かめること。PPI には相互作用する相手が要る",
+        )
+    missing = [chain for chain in receptor if chain not in present]
+    if missing:
+        raise ChainResolutionError(
+            ErrorCode.INVALID_CHAINS,
+            f"RECEPTOR_CHAINS の鎖 {', '.join(missing)} が調製後の構造に無い",
+            "鎖 ID と、保持する補因子の COFACTOR 指定を確かめること",
         )
     overlap = set(ligand) & set(receptor)
     if overlap:

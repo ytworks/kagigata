@@ -177,6 +177,8 @@ def test_the_hydrophobic_criteria_know_the_current_family_names() -> None:
     def row(family: str) -> dict[str, str]:
         return {
             "ligand_resseq": "19",
+            "ligand_atom_names": "CD2",
+            "protein_resseq": "62",
             "ligand_resname": "PHE",
             "interaction_type": "Hydrophobic",
             "pharmacophore_type": family,
@@ -204,9 +206,9 @@ def test_the_barnase_criterion_rejects_a_backbone_oxygen() -> None:
     def row(ligand_atoms: str, interaction: str = "HBAcceptor") -> dict[str, str]:
         return {
             "protein_chain": "A",
-            "protein_resseq": "7",
-            "protein_resname": "SER",
-            "protein_atoms": "OG",
+            "protein_resseq": "83",
+            "protein_resname": "ARG",
+            "protein_atoms": "NH2",
             "ligand_chain": "B",
             "ligand_resseq": "39",
             "ligand_resname": "ASP",
@@ -270,3 +272,222 @@ def test_atoms_any_and_atoms_mean_different_things() -> None:
     row = {"ligand_resseq": "39", "ligand_atom_names": "OD1", "interaction_type": "Anionic"}
     assert not both.matches(row), "`atoms` が「いずれか」になっている"
     assert either.matches(row), "`atoms_any` が「全部」になっている"
+
+
+def test_mandatory_rows_need_geometry_and_the_right_chemical_family():
+    module = _module()
+    for expectation in module.EXPECTATIONS.values():
+        for criterion in expectation.must:
+            assert criterion.interactions and criterion.pharmacophores, criterion.label
+            assert criterion.atoms or criterion.atoms_any, criterion.label
+    expected = module.EXPECTATIONS["barnase"]
+    atoms, _, _ = module._reference("barnase")
+    point = atoms[("D", "39", "", "ASP")]["OD1"]
+    partner = atoms[("A", "83", "", "ARG")]["NH2"]
+    import math
+
+    row = dict(
+        tier="core",
+        protein_chain="A",
+        protein_resseq="83",
+        protein_resname="ARG",
+        ligand_chain="D",
+        ligand_resseq="39",
+        ligand_resname="ASP",
+        protein_atoms="NH2",
+        ligand_atom_names="OD1",
+        point_atoms="OD1",
+        interaction_type="HBAcceptor",
+        pharmacophore_type="Acceptor",
+        frame_verdict="GREEN",
+        localized="true",
+        point_from_fdef="true",
+        r68="0.5",
+        occupancy="0.91",
+        occupancy_ci95_lo="0.7",
+    )
+    for j, k in enumerate("xyz"):
+        row[k] = str(point[j])
+        row["direction_" + k] = str((partner[j] - point[j]) / math.dist(point, partner))
+    assert module.check(expected, [row])[0]
+    # 同順位の別の峰が先頭でも、照合に通った点の所在を報告する。
+    passed, report = module.check(
+        expected,
+        [
+            row | dict(binding_mode_id="pose_0", subsite_index="0", point_from_fdef="false"),
+            row | dict(binding_mode_id="pose_0", subsite_index="1"),
+        ],
+    )
+    assert passed and "[pose_0 1]" in "\n".join(report)
+    assert module.check(expected, [row | {"point_atoms": "N|OD1+OD2"}])[0]
+    assert not module.check(expected, [row | {"point_atoms": "N|OD2"}])[0]
+    for invalid in (
+        {"frame_verdict": "RED"},
+        {"z": "nan"},
+        {"x": "900"},
+        {"localized": "false"},
+        {"point_from_fdef": "false"},
+        {"r68": "inf"},
+        {"direction_x": ""},
+        {"protein_resseq": "500"},
+        {"point_atoms": "N"},
+        {"occupancy_ci95_lo": ""},
+        {"candidate_of": "other"},
+        {"interaction_type": "Hydrophobic"},
+        {"pharmacophore_type": "Donor"},
+        {"direction_" + k: str(-float(row["direction_" + k])) for k in "xyz"},
+    ):
+        assert not module.check(expected, [row | invalid])[0], invalid
+
+
+def test_missing_empty_and_unregistered_outputs_fail(tmp_path, monkeypatch):
+    module = _module()
+    for name in ("negative", "unregistered"):
+        root = tmp_path / name
+        monkeypatch.setattr(sys, "argv", ["compare_validation", str(root)])
+        assert module.main() != 0
+        folder = root / "rows" / name / "exports"
+        folder.mkdir(parents=True)
+        path = folder / "pharmacophores.csv"
+        path.write_text("tier,frame_verdict,occupancy\n")
+        assert module.main() != 0
+        path.write_text("tier,frame_verdict,occupancy\nmarginal,GREEN,0.1\n")
+        assert (module.main() == 0) == (name == "negative")
+        monkeypatch.setattr(
+            sys, "argv", ["compare_validation", "--require-default-sampling", str(root)]
+        )
+        assert module.main() != 0
+
+
+def test_control_metadata_and_salt_bridge_chemistry():
+    module = _module()
+    expected = module.EXPECTATIONS["trypsin"]
+    atoms, _, _ = module._reference("trypsin")
+    side = atoms[("A", "189", "", "ASP")]
+    # 側鎖両酸素の中点を通り、その間を結ぶ線に垂直な方向に 3 Å 動かす。
+    import math
+
+    a, b = side["OD1"], side["OD2"]
+    perp = (a[1] - b[1], b[0] - a[0], 0)
+    row = {k: str((a[i] + b[i]) / 2 + 3 * perp[i] / math.hypot(*perp)) for i, k in enumerate("xyz")}
+    row.update(
+        source_mode="small-molecule",
+        coord_frame="input_pdb",
+        frame_verdict="GREEN",
+        tier="core",
+        occupancy="1",
+        occupancy_ci95_lo="0.5",
+        protein_chain="A",
+        protein_resseq="189",
+        protein_resname="ASP",
+        protein_atoms="OD1;OD2",
+        ligand_atom_names="N1;N3",
+        interaction_type="Cationic",
+        pharmacophore_type="PosIonizable",
+        point_definition="PosN",
+        point_atoms="N3",
+        localized="true",
+        point_from_fdef="true",
+        r68="0.6",
+    )
+    assert module.default_control("trypsin", [row])
+    assert module.check(expected, [row])[0]
+    for wrong in (
+        {"point_definition": ""},
+        {"point_atoms": "C4"},
+        {"point_atoms": "N9"},
+        {"coord_frame": "solvated_pdb"},
+    ):
+        assert not module.check(expected, [row | wrong])[0]
+    # イオン性の接触が出た時点で陰性対照は失敗。族の誤記でも見逃さない。
+    assert not module.check(module.EXPECTATIONS["decoy"], [row | {"pharmacophore_type": "Donor"}])[
+        0
+    ]
+    for wrong in (
+        {"source_mode": "ppi"},
+        {"coord_frame": "solvated_pdb"},
+        {"occupancy_ci95_lo": "0.499999"},
+        {"occupancy_ci95_lo": "nan"},
+        {"tier": "marginal"},
+    ):
+        assert not module.default_control("trypsin", [row | wrong])
+    assert module.default_control("negative", [row | {"source_mode": "ppi"}])
+
+
+def test_default_controls_plan_nine_100ns_jobs():
+    import csv
+
+    from kagigata.config import Config
+    from kagigata.inputs import validate_file
+    from kagigata.runner.plan import build_plan
+
+    config = Config()
+    assert config.md.save_interval_ps == 10
+    assert config.analysis.stride == 1
+    assert not config.retention.decimate_after_analysis
+    for system, count in (("trypsin", 4), ("decoy", 4), ("negative", 1)):
+        path = ROOT / "examples" / "validation100" / f"{system}.csv"
+        with path.open() as source:
+            columns = next(csv.reader(source))
+        assert {"REPLICAS", "MD_NS", "N_POSES"}.isdisjoint(columns)
+        mode = "ppi" if system == "negative" else "small-molecule"
+        report = validate_file(str(path), mode, config)
+        assert [row.row_id for row in report.rows] == [system]
+        plan = build_plan(report.rows, config, mode)
+        assert [(job.job_id, job.ns) for job in plan.jobs] == [
+            (f"{system}/pose_{i}/rep_0", 100) for i in range(count)
+        ]
+
+
+def test_default_controls_require_all_source_frames(tmp_path):
+    import json
+
+    module = _module()
+    exports = tmp_path / "rows" / "negative" / "exports"
+    exports.mkdir(parents=True)
+    coverage = exports / "frames_coverage.json"
+    table = exports / "pharmacophores.csv"
+    run_id = "negative/pose_0/rep_0"
+    runs = {run_id: 10000}
+    row = {
+        "ID": "negative",
+        "binding_mode_id": "pose_0",
+        "n_poses": "1",
+        "n_replicas": "1",
+        "n_frames_analyzed": "10000",
+        "md_ns_per_run": "100.0",
+    }
+    sample = {
+        "source_count": 10000,
+        "source_indices": list(range(10000)),
+        "stride": 1,
+        "source_interval_ps": 10,
+        "effective_interval_ps": 10,
+    }
+    data = {"runs": runs, "runs_by_mode": {"pose_0": runs}, "sampling": {run_id: sample}}
+    coverage.write_text(json.dumps(data))
+    assert module.default_sampling(table, [row])
+    # 出力同士で件数が揃っていても、低分子の 4 ポーズ中 1 本だけでは足りない。
+    for system in ("trypsin", "decoy"):
+        single = tmp_path / "rows" / system / "exports"
+        single.mkdir(parents=True)
+        (single / coverage.name).write_text(json.dumps(data).replace("negative", system))
+        assert not module.default_sampling(single / table.name, [row | {"ID": system}])
+    for key, value in [
+        ("ID", "decoy"),
+        ("binding_mode_id", "pose_1"),
+        ("n_poses", "2"),
+        ("n_replicas", "3"),
+        ("n_frames_analyzed", "200"),
+        ("md_ns_per_run", "2"),
+    ]:
+        assert not module.default_sampling(table, [row, row | {key: value}])
+    for key, value in [
+        ("source_count", 200),
+        ("source_interval_ps", 500),
+        ("stride", 50),
+        ("source_indices", [0, 1]),
+    ]:
+        data["sampling"][run_id] = sample | {key: value}
+        coverage.write_text(json.dumps(data))
+        assert not module.default_sampling(table, [row])

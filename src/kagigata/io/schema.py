@@ -11,7 +11,7 @@
 読んでしまうので、**順位付けに使った全ての量を独立した列として出し、式にバージョンを
 付ける**。複合値は利便性であり、**列こそが成果物**。
 
-ただし 90 列を人間が横に読むのは無理なので、`core=True` の列に印を付けてある。
+人間が要点を読めるように `core=True` の列に印を付けてある。
 `--format text` や要約表示はそちらだけを見せ、CSV には全部書く。
 
 ## 列を追加・変更するとき
@@ -68,7 +68,7 @@ _PROTEIN: Final[tuple[Column, ...]] = (
     _c("protein_resseq", "int", "protein", "タンパク質側の残基番号（入力 PDB の番号）", core=True),
     _c("protein_icode", "string", "protein", "挿入コード。無ければ空", nullable=True),
     _c("protein_resname", "string", "protein", "タンパク質側の残基の種類", core=True),
-    _c("protein_atoms", "string", "protein", "関与したタンパク質側の原子名（カンマ区切り）"),
+    _c("protein_atoms", "string", "protein", "関与したタンパク質側の原子名（セミコロン区切り）"),
 )
 
 _INTERACTION: Final[tuple[Column, ...]] = (
@@ -154,7 +154,7 @@ _PHARMACOPHORE: Final[tuple[Column, ...]] = (
         "ligand_atom_names",
         "string",
         "pharmacophore",
-        "代表フレームでの原子名（カンマ区切り）",
+        "代表フレームでの原子名（セミコロン区切り）",
         nullable=True,
     ),
     # --- 以下は PPI モード専用。低分子モードでは空 ---
@@ -239,8 +239,9 @@ _GEOMETRY: Final[tuple[Column, ...]] = (
         "sigma_between_run",
         "float",
         "geometry",
-        "run 間の中心のばらつき。**これを落とすと位置の不確かさを 2-3 倍過小評価する**",
+        "run 間の中心のばらつき。1 本では空",
         "Å",
+        nullable=True,
     ),
     _c("anisotropy", "float", "geometry", "点群の非等方性。1 に近いほど一方向に伸びている"),
     _c("cov_axis1_x", "float", "geometry", "点群の第1主軸", nullable=True),
@@ -309,12 +310,19 @@ _METRICS: Final[tuple[Column, ...]] = (
         "occupancy_ci95_lo",
         "float",
         "metrics",
-        "移動ブロックブートストラップの 95% 下限。n_eff < 10 では空",
+        "95% 下限。推定方法と独立標本の根拠は ci_method と ci_basis に記録する",
         core=True,
         nullable=True,
     ),
     _c("occupancy_ci95_hi", "float", "metrics", "同 95% 上限", nullable=True),
-    _c("tau_int_ns", "float", "metrics", "指標系列の積分自己相関時間", "ns"),
+    _c(
+        "tau_int_ns",
+        "float",
+        "metrics",
+        "指標系列の積分自己相関時間。定数列では空",
+        "ns",
+        nullable=True,
+    ),
     _c(
         "n_eff",
         "float",
@@ -326,12 +334,12 @@ _METRICS: Final[tuple[Column, ...]] = (
     _c("reproducibility", "float", "metrics", "run 間の再現性（0-1）", core=True),
     _c(
         "reproducibility_basis",
-        "str",
+        "string",
         "metrics",
         "再現性を測った軸。`runs` = 独立レプリカ間（本来の意味）。"
         "`time_blocks` = 1 本の軌道を時間で割ったブロック間（`md.replicas: 1` のとき）。"
         "**`time_blocks` の保証は弱い**: 同じ軌道から来るので初期条件依存性を検出できず、"
-        "`sigma_between_run` は真の run 間σを過小評価する",
+        "1 本では run 間の標準偏差は測れない",
         core=True,
     ),
     _c(
@@ -356,10 +364,16 @@ _METRICS: Final[tuple[Column, ...]] = (
         "独立標本として数えた**物理時間ブロック**の数"
         "（`analysis.independent_block_ns` で割った長さ）。"
         "**フレーム数ではない** — 保存間隔を細かくしても増えない。"
-        "信頼区間の `n_eff` はこれと実 run 数から決まる",
+        "信頼区間の `n_eff` は物理時間、実 run 数、自己相関と推定方法で決まる",
         nullable=True,
     ),
-    _c("occupancy_between_run_sd", "float", "metrics", "run 間の占有率の標準偏差"),
+    _c(
+        "occupancy_between_run_sd",
+        "float",
+        "metrics",
+        "実 run 間の占有率の標本標準偏差。1 本では空",
+        nullable=True,
+    ),
     _c(
         "occupancy_per_run",
         "json",
@@ -417,9 +431,8 @@ _METRICS: Final[tuple[Column, ...]] = (
         "median_lifetime_ns",
         "float",
         "metrics",
-        "寿命の中央値（Kaplan-Meier）。**生存曲線が 0.5 に届かなければ空欄**"
-        "（打ち切りが多い＝強い相互作用ほど届かない。空欄は「測れなかった」で、"
-        "0 とは違う）",
+        "寿命の中央値（Kaplan-Meier）。生存率 0.5 の区間は両端の時刻の中点。"
+        "観測終了までに 0.5 未満に下がらなければ空欄",
         "ns",
         nullable=True,
     ),
@@ -492,7 +505,7 @@ COLUMNS: Final[tuple[Column, ...]] = (
 #: 列名だけの組。CSV のヘッダであり、テストが凍結する対象。
 COLUMN_NAMES: Final[tuple[str, ...]] = tuple(column.name for column in COLUMNS)
 
-#: 人間が最初に見る列。90 列を横に読むのは無理なので要約表示はこれだけ見せる。
+#: 人間が最初に見る列。要約表示はこれだけ見せる。
 CORE_COLUMN_NAMES: Final[tuple[str, ...]] = tuple(column.name for column in COLUMNS if column.core)
 
 #: 名前から列を引く。

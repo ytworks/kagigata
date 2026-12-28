@@ -61,6 +61,14 @@ def read_rows(csv_path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader([line for line in handle if not line.startswith("#")]))
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _disk_space():
+    """検証環境の空き容量に依存させない。投入拒否は別のテストで検める。"""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("kagigata.runner.resources.free_disk_gb", lambda path: 100.0)
+        yield
+
+
 @pytest.fixture(scope="module")
 def finished(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """1 回だけ走らせて、全ての検査がその結果を読む。"""
@@ -597,7 +605,9 @@ def test_the_geometric_score_orders_the_rows(finished_smallmol: dict[str, Any]) 
     primaries = [row for row in rows if not row["candidate_of"]]
     assert primaries
 
-    ranks = sorted(int(row["snapshot_rank"]) for row in primaries)
+    all_ranks = [int(row["snapshot_rank"]) for row in rows if row["snapshot_rank"]]
+    assert all_ranks == sorted(all_ranks)
+    ranks = [int(row["snapshot_rank"]) for row in primaries]
     assert ranks == sorted(set(ranks)), "順位が重複している"
     assert min(ranks) == 1
 
@@ -877,7 +887,7 @@ def test_a_row_with_no_contacts_keeps_its_promises_on_re_export(
     jsonio.reset_for_tests()
     code = main(["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)])
     capsys.readouterr()
-    assert code == ExitCode.OK
+    assert code == ExitCode.EMPTY
 
     exports = out / "rows" / "ins1" / "exports"
     assert read_rows(exports / "pharmacophores.csv") == [], (
@@ -1385,6 +1395,53 @@ def test_both_known_donors_of_mdm2_are_detected(
     assert any("PHE19" in name for name in realigned), "主鎖アミドを直していない"
 
 
+def test_unaffected_snapshot_from_conditioning_3_and_analysis_47_can_resume(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("prolif")
+    from kagigata import jsonio
+
+    out = tmp_path / "run"
+    assert _run(tmp_path, out) == ExitCode.OK
+    capsys.readouterr()
+    pose = next(out.glob("rows/*/md/pose_0"))
+    meta_path, spec_path = pose / "system/system.json", pose / "pose.json"
+    meta, spec = json.loads(meta_path.read_text()), json.loads(spec_path.read_text())
+    for stored in (meta, spec["provenance"]["system"]):
+        stored["snapshot"].update(conditioning_version="3", burial_analysis_version="47")
+        stored["prep"].pop("cofactor_resnames", None)
+    meta_path.write_text(json.dumps(meta))
+    spec_path.write_text(json.dumps(spec))
+    table = pose.parents[1] / "exports/pharmacophores.csv"
+    original = table.read_bytes()
+    before = meta_path.read_bytes()
+    # 2 記録のうち一方が古い世代の水素配置なら再解析を許可しない。
+    original_spec = spec_path.read_bytes()
+    spec["provenance"]["system"]["snapshot"]["conditioning_version"] = "2"
+    spec_path.write_text(json.dumps(spec))
+    jsonio.reset_for_tests()
+    assert main(["analyze", "--output", str(out), "--reanalyze"]) != ExitCode.OK
+    assert "conditioning_records_disagree" in capsys.readouterr().err
+    assert table.read_bytes() == original
+    spec_path.write_bytes(original_spec)
+    # 移行可否よりも元の参照と鎖選択の照合が先。通常再開で上書きしない。
+    meta["snapshot"]["selection"]["ligand_chains"] = ["Q"]
+    meta_path.write_text(json.dumps(meta))
+    altered = meta_path.read_bytes()
+    assert _run(tmp_path, out) != ExitCode.OK
+    assert "manifest_mismatch" in capsys.readouterr().err
+    assert meta_path.read_bytes() == altered and table.read_bytes() == original
+    meta_path.write_bytes(before)
+    jsonio.reset_for_tests()
+    code, _ = cli(capsys, "analyze", "--output", str(out), "--reanalyze")
+    assert code == ExitCode.OK
+    assert table.read_bytes() == original
+    assert _run(tmp_path, out) == ExitCode.OK
+    assert "prep_snapshot_reuse" in capsys.readouterr().err
+    assert meta_path.read_bytes() == before
+    assert table.read_bytes() == original
+
+
 def test_a_structure_from_another_conditioning_version_is_rebuilt(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1861,3 +1918,28 @@ def test_every_force_rerun_hint_names_a_real_stage() -> None:
                     found.setdefault(name, []).append(f"{path.name}:{number}")
 
     assert found == {}, f"実在しないステージを案内している: {found}"
+
+
+def test_snapshot_ranks_are_ordered_and_prep_seed_is_recorded(finished: dict[str, Any]) -> None:
+    from kagigata.seeds import seed_for
+
+    manifest = json.loads((finished["run_dir"] / "manifest.json").read_text())
+    assert manifest["row_ids"] == ["ins1"]
+    assert manifest["derived_seeds"] == {
+        "ins1/prep_snapshot": seed_for(manifest["seed"], "ins1", 0, 0, stage="prep_snapshot")
+    }
+    rows = read_rows(finished["exports"] / "pharmacophores.csv")
+    ranks = [int(row["snapshot_rank"]) for row in rows if row["snapshot_rank"]]
+    assert ranks and ranks == sorted(ranks)
+
+
+def test_rank_refuses_all_skipped_snapshot(
+    finished: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv = finished["exports"] / "pharmacophores.csv"
+    before = csv.read_bytes()
+    code, result = cli(capsys, "rank", "--output", str(finished["run_dir"]))
+    assert code == ExitCode.FAILURE
+    assert result["ok"] is False
+    assert result["skipped_rows"]
+    assert csv.read_bytes() == before

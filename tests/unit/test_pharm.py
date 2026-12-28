@@ -179,7 +179,7 @@ def test_graph_symmetry_alone_would_not_fold_the_carboxylate() -> None:
     [
         ("ニトロ", "c1ccccc1[N+](=O)[O-]", "O", 2),
         ("スルホナート", "CS(=O)(=O)[O-]", "O", 3),
-        ("グアニジニウム", "CCCNC(=[NH2+])N", "N", 3),
+        ("グアニジニウム", "CCCNC(=[NH2+])N", "N", 2),
         ("リン酸", "COP(=O)([O-])[O-]", "O", 3),
     ],
 )
@@ -193,6 +193,8 @@ def test_resonance_groups_fold(name: str, smiles: str, element: str, expected_at
     for index in indices:
         groups.setdefault(classes[index], []).append(index)
     largest = max(len(members) for members in groups.values())
+    if name == "グアニジニウム":
+        assert classes[indices[0]] != classes[indices[1]] == classes[indices[2]]
     assert largest >= expected_atoms, f"{name}: {expected_atoms} 原子が畳まれていない"
 
 

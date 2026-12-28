@@ -35,11 +35,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import isfinite
 from typing import Any
 
-from .cooccurrence import _is_true
-from .ligand_atoms import PI_INTERACTIONS, names_of, residue_label, text_of
+from .cooccurrence import _is_true, frame_number
+from .ligand_atoms import PI_INTERACTIONS, float_of, names_of, residue_label, text_of
 
 #: 辺の端点。非 π は描かれる原子の番号、π は環の定義原子のラベル。
 EndpointKey = int | str
@@ -86,10 +85,12 @@ class Index:
     """ある成果物（1 ポーズ）の辺ごとの記録と、照合の結果。"""
 
     edges: dict[EdgeKey, EdgeFrames] = field(default_factory=dict)
-    #: 記録を実測として使えるか。偽なら呼び出し側は CSV から推定する。
+    #: 記録が全群・全 run を覆うか。真でも unresolved の群は実測に使えない。
     trustworthy: bool = False
     #: 使えない理由（記録に残す）。
     reason: str = ""
+    #: 端点を決められない記録が混じった (残基, 相互作用種)。
+    unresolved: set[tuple[str, str]] = field(default_factory=set)
 
 
 def _coverage_of(record: dict[str, Any]) -> tuple[str, str, str]:
@@ -214,6 +215,7 @@ def build(
     endpoint_of: Any,
     declared: dict[str, int] | None,
     expected_groups: set[tuple[str, str, str]] | None = None,
+    single_frame: bool = False,
 ) -> Index:
     """フレーム記録を**辺ごと**に畳む。
 
@@ -225,6 +227,9 @@ def build(
 
     `expected_groups` は出力 CSV の主の行が名乗る特徴群。**記録が丸ごと無い群を
     捕まえるのに要る**（`coverage_keys_of_rows`）。
+
+    `single_frame` は旧呼び出しとの互換のために受け取る。記録の照合は MD と
+    スナップショットで共通で、辺の太さの意味は描画時に決める。
     """
     index = Index()
     if not declared:
@@ -238,11 +243,13 @@ def build(
     # （レビュー指摘 [P2]: 辺の鍵で網羅性を見ると、ある群の欠損が別の群の
     # 不成立行に隠れた）。
     seen: dict[tuple[str, str, str], dict[str, set[int]]] = {}
-    unattributable = ""
     bad_frame = ""
     for record in records:
         group = _group_of(record)
         run = text_of(record.get("run_id"))
+        if run not in declared:
+            index.reason = f"宣言に無い run {run} の記録がある"
+            return index
         frame = frame_number(record.get("frame"))
         if frame is None:
             # **丸めない・落とさない。** 落としても数が変わるので、
@@ -256,14 +263,14 @@ def build(
             continue
         found = endpoint_of(record, group[1])
         if found is None:
-            unattributable = f"端点を決められない記録がある（{group[0]} {group[1]}）"
+            index.unresolved.add(group)
             continue
         endpoint, atoms = found
         edge = index.edges.setdefault((group[0], group[1], endpoint), EdgeFrames())
         edge.hits.setdefault(run, set()).add(frame)
         if atoms:
             edge.tuples[atoms] = edge.tuples.get(atoms, 0) + 1
-        distance = _float_of(record.get("distance_a"))
+        distance = float_of(record.get("distance_a"))
         if distance is not None:
             edge.distances.append(distance)
 
@@ -277,41 +284,14 @@ def build(
             )
             break
 
-    problem = bad_frame or unattributable or missing_group or _coverage_problem(seen, declared)
+    # 端点不明の影響は同じ (残基, 種) の和集合に限る。網羅性の欠損は
+    # 分母や群の対応を保証できないため、従来どおり記録全体を実測から外す。
+    problem = bad_frame or missing_group or _coverage_problem(seen, declared)
     if problem:
         index.reason = problem
         return index
     index.trustworthy = True
     return index
-
-
-def frame_number(value: Any) -> int | None:
-    """フレーム番号。**有限で整数を表す値だけを受ける。** それ以外は `None`。
-
-    レビュー指摘 [P3]: `int(float(...))` で丸めていたので、番号を
-    `[0, 1, 2, 3.5]` にして 0 と 3.5 に成立記録を置くと **3.5 が 3 に変わり**、
-    4 フレームの宣言と一致した扱いになって CSV の 25% が実測 50% になった。
-    `inf` を混ぜると `OverflowError: cannot convert float infinity to integer` で
-    `report` ごと停止した。
-
-    **丸めない。落としもしない。** 落とすと数が変わるので、呼び出し側は
-    「記録を信用しない」（推定に倒す）という扱いにする。
-    """
-    number = _float_of(value)
-    if number is None or not isfinite(number) or not float(number).is_integer():
-        return None
-    return int(number)
-
-
-def _float_of(value: Any) -> float | None:
-    text = text_of(value)
-    if not text:
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    return None if number != number else number
 
 
 __all__ = [

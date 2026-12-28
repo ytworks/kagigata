@@ -26,8 +26,10 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import Any, Final
 
+from ..io.columns import flag_names
 from ..io.single_frame import BLANK
 from ..io.vocabulary import SNAPSHOT_MODE
 
@@ -119,11 +121,7 @@ def strip_md_flags(flags: Any) -> str:
     空にした列について主張する印を残すと、列が空であることの意味が壊れる
     （`lifetime_mostly_censored` は 1 フレームでは全行に必ず付く）。
     """
-    text = str(flags if flags is not None else "").strip()
-    if not text:
-        return ""
-    kept = [part for part in text.split(";") if part.strip() and part.strip() not in MD_ONLY_FLAGS]
-    return ";".join(kept)
+    return ";".join(flag for flag in flag_names(flags) if flag not in MD_ONLY_FLAGS)
 
 
 def finalise(
@@ -153,21 +151,24 @@ def finalise(
     # あちらは `for item in ranked: for subsite in (subsites or [None])` で
     # 行を出すので、同じ数だけ item を並べれば 1 対 1 になる。添字や鍵で
     # 突き合わせようとすると、サブサイトが 2 つある接触でずれる。
-    paired: list[Any] = []
+    paired: list[tuple[Any, Any]] = []
     for item in ranked:
-        paired.extend([item] * max(1, len(getattr(item.cluster, "subsites", None) or [])))
-    for row, item in zip(rows, paired, strict=False):
+        for site in getattr(item.cluster, "subsites", None) or [None]:
+            paired.append((item, site))
+    for row, (item, site) in zip(rows, paired, strict=False):
         if is_snapshot_row(row):
-            _apply_score(row, item, config, burial_a2 or {})
+            group = getattr(item, "group", None)
+            if group is not None and getattr(site, "records", None):
+                group = replace(group, records=list(site.records))
+            _apply_score(row, group, config, burial_a2 or {})
     _assign_snapshot_ranks(rows)
 
 
-def _apply_score(row: dict[str, Any], item: Any, config: Any, burial_a2: dict[str, float]) -> None:
+def _apply_score(row: dict[str, Any], group: Any, config: Any, burial_a2: dict[str, float]) -> None:
     """1 行に `Q_*` と `snapshot_score` を入れる。"""
     from .snapshot_score import burial_of, group_metrics, score_of
 
     metrics: dict[str, Any] = {}
-    group = getattr(item, "group", None)
     if group is not None:
         metrics.update(group_metrics(group))
     quality, area = burial_of(row, burial_a2, config.snapshot.burial_saturate_a2)
@@ -255,8 +256,18 @@ def _assign_snapshot_ranks(rows: list[dict[str, Any]]) -> None:
         # **親の順位を受け継ぐ。** 親が引けないときは空のまま（推測しない）。
         for source, name in ((ranks, "snapshot_rank"), (within, "snapshot_rank_within_type")):
             value = source.get(parent)
-            if value is not None:
-                row[name] = value
+            row[name] = value if value is not None else ""
+
+    # 採番後に並べる。先に動かすと finalise で ranked との対応が壊れる。
+    # 同順位では主のサブサイトが先、次に候補。親不明は末尾に置く。
+    snapshot_rows.sort(
+        key=lambda row: (
+            row.get("snapshot_rank") or len(rows) + 1,
+            bool(row.get("candidate_of")),
+        )
+    )
+    ordered_rows = iter(snapshot_rows)
+    rows[:] = [next(ordered_rows) if is_snapshot_row(row) else row for row in rows]
 
 
 def _primary_key_of(row: dict[str, Any]) -> str:

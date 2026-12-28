@@ -37,6 +37,7 @@ from typing import Any
 
 from ..files import atomic_write
 from . import edge_occupancy
+from .cooccurrence import _is_true
 from .ligand_atoms import (
     DONOR_INTERACTIONS,
     MIN_RING_ATOMS,
@@ -133,6 +134,8 @@ def _ligand_atoms_for(
     if interaction in PI_INTERACTIONS:
         # 環の重心を計算させるので**環の全原子**が要る。接触原子（環のうち
         # 触った 1〜2 個）では重心が環の中心にならない。
+        if not definition and text_of(row.get("point_from_fdef")).lower() == "false":
+            return (), "環の重心を決める定義原子が無い"
         names = definition or contacts
     else:
         # **接触原子だけを使い、定義原子で並べ替える。**
@@ -244,6 +247,7 @@ def records_for(
     min_occupancy: float = 0.1,
     frame_records: list[dict[str, Any]] | None = None,
     expected_frames: dict[str, int] | None = None,
+    single_frame: bool = False,
 ) -> Drawn:
     """出力 CSV の行から `LigNetwork` の DataFrame の素を作る。
 
@@ -277,9 +281,10 @@ def records_for(
             ring = edge_occupancy.pi_endpoint(record)
             if ring is None:
                 return None
-            indices = tuple(
-                by_name[name.upper()] for name in ring.split("+") if name.upper() in by_name
-            )
+            names = ring.upper().split("+")
+            if len(set(names)) < MIN_RING_ATOMS or any(name not in by_name for name in names):
+                return None
+            indices = tuple(by_name[name] for name in names)
             return (ring, indices)
         atoms = _endpoint_for(
             names_of(record.get("ligand_atoms"), ";"), interaction, molecule, by_name
@@ -295,7 +300,10 @@ def records_for(
         declared=expected_frames,
         # **「有るべき群が有るか」を検める**（レビュー指摘 [P2]: 記録の側から
         # 回すだけでは、丸ごと無い群が現れず照合が空振りした）。
-        expected_groups=edge_occupancy.coverage_keys_of_rows(rows, protein_label),
+        expected_groups=edge_occupancy.coverage_keys_of_rows(
+            [row for row in rows if not single_frame or _is_true(row.get("snapshot_detected"))],
+            protein_label,
+        ),
     )
     # **記録を渡されたのに使えなかったときだけ理由を残す。** 渡されていない
     # ときは何も落ちていない（推定であることは `estimated_occupancy` が言う）。
@@ -303,7 +311,11 @@ def records_for(
         drawn.dropped.append(
             {
                 "reason": f"記録を実測として使えない（{index.reason}）。"
-                "出力 CSV の群の占有率を使った（推定）",
+                + (
+                    "出力 CSV の検出を使った"
+                    if single_frame
+                    else "出力 CSV の群の占有率を使った（推定）"
+                ),
                 "what": "",
                 "occupancy": None,
             }
@@ -313,12 +325,22 @@ def records_for(
         if text_of(row.get("candidate_of")):
             n_candidates += 1
             continue
+        if single_frame and not _is_true(row.get("snapshot_detected")):
+            drawn.dropped.append(
+                {
+                    "reason": "投入構造で未検出",
+                    "what": text_of(row.get("interaction_id")),
+                    "occupancy": None,
+                }
+            )
+            continue
         interaction = text_of(row.get("interaction_type"))
         label = protein_label(row)
         fallback = float_of(row.get("occupancy"))
         distance = float_of(row.get("mean_distance_a")) or 0.0
 
         measured = _measured_edges(index, label, interaction, expected_frames)
+        estimated = measured is None and not single_frame
         if measured is not None:
             # **記録から出す辺は (残基, 種) ごとに 1 回だけ。** 記録は
             # `ligand_feature_id` を畳んであるので、同じ (残基, 種) の行が複数
@@ -329,8 +351,6 @@ def records_for(
             emitted.add((label, interaction))
         if measured is None:
             # **記録から辺ごとに分けられない。** 群の値で 1 本引き、推定と言う。
-            if fallback is not None:
-                drawn.estimated_occupancy = True
             indices, problem = _ligand_atoms_for(row, interaction, molecule, by_name)
             measured = [] if problem is not None else [(indices, fallback, distance)]
             if problem is not None:
@@ -339,7 +359,10 @@ def records_for(
                 )
 
         for indices, occupancy, edge_distance in measured:
-            if occupancy is None or occupancy < min_occupancy:
+            if single_frame:
+                # 検出済みの辺の表示幅。軌道のない入力で占有率は読まない。
+                occupancy = 1.0
+            elif occupancy is None or occupancy < min_occupancy:
                 drawn.dropped.append(
                     {
                         "reason": f"占有率が {min_occupancy} 未満（または未測定）",
@@ -359,6 +382,7 @@ def records_for(
                 # いたので、3.50 Å と 4.50 Å の接触がどちらも `4.25Å` と出た）。
                 "distance": edge_distance,
                 "weight": occupancy,
+                "estimated_occupancy": estimated,
             }
             existing = seen.get(key)
             if existing is None:
@@ -385,6 +409,7 @@ def records_for(
     # **並びを鍵から決める。** 入力の行順に依らせると、同じ成果物から作った図の
     # 辺の順序が経路（`run` と `report`）で変わり得る。
     drawn.edges = _without_colliding_centroids([seen[key] for key in sorted(seen)], drawn)
+    drawn.estimated_occupancy = any(edge["estimated_occupancy"] for edge in drawn.edges)
     return drawn
 
 
@@ -405,7 +430,7 @@ def _measured_edges(
     ので、同じ (残基, 種, 描かれる原子) に入った記録は `edge_occupancy` が
     和集合にしてある。**閾値はその統合後の値に当たる。**
     """
-    if not index.trustworthy or not declared:
+    if not index.trustworthy or not declared or (label, interaction) in index.unresolved:
         return None
     found: list[tuple[tuple[int, ...], float | None, float]] = []
     for key in sorted(index.edges, key=str):
@@ -506,6 +531,7 @@ def write_lignetwork(
         min_occupancy=min_occupancy,
         frame_records=frame_records,
         expected_frames=expected_frames,
+        single_frame=single_frame,
     )
     target = Path(path)
     if not drawn.edges:
@@ -540,9 +566,7 @@ def write_lignetwork(
         "図を右クリックして保存する"
     )
     if drawn.estimated_occupancy and not single_frame:
-        payload["note"] += (
-            "。**占有率は推定値**（フレーム記録が無いので原子ごとに分けられず、群の値を使った）"
-        )
+        payload["note"] += "。**推定値を含む**（原子ごとに分けられない辺には群の占有率を使った）"
     return target, payload
 
 

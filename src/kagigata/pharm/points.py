@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..stats.cluster import run_weights
 from .mapping import DirectionKind, PointRule
 
 
@@ -85,13 +86,20 @@ def orient_towards(vector: np.ndarray, target: np.ndarray, origin: np.ndarray) -
 
 
 def mean_direction(
-    vectors: np.ndarray, kind: DirectionKind
+    vectors: np.ndarray,
+    kind: DirectionKind,
+    weights: np.ndarray | None = None,
+    *,
+    runs: list[str] | None = None,
 ) -> tuple[np.ndarray | None, float | None]:
     """方向の平均と、ばらつき（円錐の半角、度）。
 
     `AXIAL` では**単純なベクトル平均をしない**。符号に意味が無いので、裏返った
     ベクトルが打ち消し合ってゼロになる。配向テンソル `mean(v vᵀ)` の最大固有値に
     対応する固有ベクトルを取れば、符号に依らず軸が出る。
+
+    `runs` を渡した場合は有効な方向を持つ run の寄与を等しくする。
+    個別に重みを指定する場合は `weights` だけを渡す。
     """
     if kind is DirectionKind.NONE:
         return None, None
@@ -101,13 +109,21 @@ def mean_direction(
         return None, None
 
     norms = np.linalg.norm(array, axis=1, keepdims=True)
-    usable = norms[:, 0] > 1e-9
+    usable = (norms[:, 0] > 1e-9) & np.isfinite(norms[:, 0])
     if not usable.any():
         return None, None
     unit = array[usable] / norms[usable]
 
+    if runs is not None:
+        # 無効な方向を除いた後で各 run の寄与を揃える。
+        if weights is not None:
+            raise ValueError("方向の重みと run は同時に指定できない")
+        w = run_weights([run for run, ok in zip(runs, usable, strict=True) if ok])
+    else:
+        w = np.ones(len(unit)) if weights is None else np.asarray(weights)[usable]
+    w = w / w.sum()
+    mean = np.average(unit, axis=0, weights=w)
     if kind is DirectionKind.POLAR:
-        mean = unit.mean(axis=0)
         length = float(np.linalg.norm(mean))
         if length < 1e-9:
             # 向きが揃っていない。方向を主張できない。
@@ -118,14 +134,19 @@ def mean_direction(
         return axis, round(cone, 3)
 
     # AXIAL: 配向テンソルの主軸。
-    tensor = np.einsum("ij,ik->jk", unit, unit) / len(unit)
+    tensor = np.einsum("i,ij,ik->jk", w, unit, unit)
     eigenvalues, eigenvectors = np.linalg.eigh(tensor)
-    axis = eigenvectors[:, int(np.argmax(eigenvalues))]
+    if np.isclose(eigenvalues[-1], eigenvalues[-2]):
+        return None, None
+    axis = eigenvectors[:, -1]
+    orientation = float(axis @ mean)
+    if orientation < 0 or (orientation == 0 and axis[np.argmax(abs(axis))] < 0):
+        axis = -axis
     axis = axis / np.linalg.norm(axis)
     # 各ベクトルと軸の角度（符号を無視）の二乗平均から半角を出す。
     cosines = np.abs(unit @ axis)
     angles = np.degrees(np.arccos(np.clip(cosines, -1.0, 1.0)))
-    return axis, round(float(np.sqrt(np.mean(angles**2))), 3)
+    return axis, round(float(np.sqrt(np.average(angles**2, weights=w))), 3)
 
 
 def position_statistics(points: np.ndarray) -> dict[str, float]:

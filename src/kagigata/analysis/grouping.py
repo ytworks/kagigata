@@ -108,7 +108,8 @@ def _group_observations(
     # （オーナーの要求仕様 2026-12-01: 勝手な理由で黙って消さない）。
     excluded_unmapped: dict[str, int] = {}
     excluded_without_coordinates = 0
-    for observation in fingerprint.observations:
+    point_indices = {}
+    for obs_id, observation in enumerate(fingerprint.observations):
         try:
             mapping = mapping_for(observation.interaction)
         except KeyError:
@@ -207,7 +208,7 @@ def _group_observations(
         # **点と、その点を決めた定義原子**を対で持つ（`frames.parquet` に書く）。
         # 接触原子（`ligand_atoms`）とは別の量で、「同じ点か」の判定はこちらに
         # 依る（`analysis/groups.py` の `FrameRecord.point_atoms` に実測）。
-        record_points: list[tuple[tuple[float, float, float], str]] = []
+        record_points = []
         for point, geometry_family, defining in _points_for(
             mapping.point_rule,
             coordinates,
@@ -216,10 +217,14 @@ def _group_observations(
             features_by_atom,
             mapping.pharmacophore_type,
         ):
+            mark = (key, inputs.run_id, int(observation.frame), defining)
+            point_index = point_indices.setdefault(mark, len(group.points))
+            definition = definitions.get((geometry_family, defining), "") if geometry_family else ""
             record_points.append(
                 (
                     (float(point[0]), float(point[1]), float(point[2])),
                     ";".join(sorted(names_of(defining))) if geometry_family else "",
+                    point_index,
                 )
             )
             # **点が fdef のフィーチャから出たか。** 出ていなければ検索用の
@@ -229,7 +234,9 @@ def _group_observations(
                 # **どの定義で点を置いたかを残す。** 族名だけでは座標が決まらない
                 # （`PosN` と `Guanidine` はどちらも `PosIonizable` で 1.2 Å 違う）。
                 group.point_feature_atoms.add((geometry_family, defining))
-                group.point_definition = definitions.get((geometry_family, defining), "")
+                group.point_definition = ";".join(
+                    sorted(set(filter(None, [*group.point_definition.split(";"), definition])))
+                )
             # 幾何に使った族を束に残す（出力する族名がこれになる）。
             if geometry_family and geometry_family != mapping.pharmacophore_type:
                 group.geometry_family = geometry_family
@@ -240,6 +247,8 @@ def _group_observations(
                 continue
             points_seen.add(mark)
             group.points.append(point)
+            group.point_runs.append(inputs.run_id)
+            group.point_definitions.append(definition)
             # **点ごとに fdef 由来かを残す。** サブサイトごとに判定するため
             # （レビュー指摘 [P1]: 束のフラグが一致しなかったサブサイトにも
             # 複写されていた）。
@@ -263,6 +272,7 @@ def _group_observations(
             # どのフレームの点かも持つ（`frames.parquet` に座標を書くため）。
             group.frames_by_run.setdefault(inputs.run_id, []).append(int(observation.frame))
             direction = _direction_for(mapping.direction, coordinates, observation, point)
+            group.point_directions.append(direction)
             if direction is not None:
                 group.directions.append(direction)
 
@@ -308,7 +318,7 @@ def _group_observations(
                 if 0 <= int(i) < len(universe.atoms)
             )
         )
-        for record_point, defining_names in record_points or [(None, "")]:
+        for record_point, defining_names, point_index in record_points or [(None, "", None)]:
             group.records.append(
                 FrameRecord(
                     run_id=inputs.run_id,
@@ -320,6 +330,9 @@ def _group_observations(
                     protein_atoms=protein_atom_names,
                     ligand_atoms=ligand_atom_names,
                     point_atoms=defining_names,
+                    point_index=point_index,
+                    observation_id=obs_id,
+                    angles=getattr(observation, "angles", ()),
                 )
             )
 

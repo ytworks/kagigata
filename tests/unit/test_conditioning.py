@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import math
 from pathlib import Path
 
@@ -226,8 +227,8 @@ def test_serial_numbers_never_overflow_their_column() -> None:
 
     assert _serial_field(1) == "    1"
     assert _serial_field(99999) == "99999"
-    assert len(_serial_field(100000)) == 5
-    assert len(_serial_field(250001)) == 5
+    with pytest.raises(ValueError, match="5 桁"):
+        _serial_field(100000)
 
 
 def test_the_record_says_what_was_done(tmp_path: Path) -> None:
@@ -553,6 +554,26 @@ def _chain_with_mid_ter(path: Path) -> Path:
             lines.append(f"TER   {serial:5d}      GLY A   2\n")
     path.write_text("".join(lines) + "END\n")
     return path
+
+
+@pytest.mark.parametrize(("seq", "atom"), [(2, "C"), (3, "N")])
+def test_ter_with_missing_peptide_atom_has_null_distance(tmp_path: Path, seq, atom) -> None:
+    source = _chain_with_mid_ter(tmp_path / "missing.pdb")
+    source.write_text(
+        "".join(
+            line
+            for line in source.read_text().splitlines(keepends=True)
+            if not (
+                line.startswith("ATOM") and int(line[22:26]) == seq and line[12:16].strip() == atom
+            )
+        )
+    )
+    result = condition_pdb(source, Config())
+    (boundary,) = result.breaks
+    assert "declared_ter" in boundary.reason
+    assert boundary.distance_a is None
+    record = json.loads(json.dumps(result.as_record(), allow_nan=False))
+    assert record["chain_breaks"][0]["distance_a"] is None
 
 
 def test_an_input_ter_is_carried_through_as_a_chain_boundary(tmp_path: Path) -> None:

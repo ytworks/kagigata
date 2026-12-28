@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,7 @@ from ..errors import ErrorCode
 from ..files import free_disk_gb
 from .contacts import MIN_INTERFACE_CONTACTS, count_interface_contacts
 from .report import Issue, ValidationReport
-from .rows import ID_PATTERN
+from .rows import ID_PATTERN, normalized_cofactors
 from .structure import (
     AMINO_ACID_NAMES,
     StructureInfo,
@@ -134,7 +135,7 @@ def check_pdb(
 
 #: 数値の任意列と、その条件。(列名, 変換, 条件, 条件の説明)
 _NUMERIC_OPTIONAL: tuple[tuple[str, Callable[[str], Any], Callable[[Any], bool], str], ...] = (
-    ("MD_NS", float, lambda v: v > 0, "正の値"),
+    ("MD_NS", float, lambda v: np.isfinite(v) and v > 0, "正の有限な値"),
     ("REPLICAS", int, lambda v: v >= 1, "1 以上の整数"),
     ("N_POSES", int, lambda v: v >= 1, "1 以上の整数"),
 )
@@ -233,23 +234,42 @@ def warn_about_metals(
     )
 
 
-def check_disk(config: Config, n_rows: int, report: ValidationReport) -> None:
+def check_disk(
+    config: Config,
+    n_rows: int,
+    report: ValidationReport,
+    *,
+    estimated_gb: float | None = None,
+    output: str | Path = ".",
+) -> None:
     """投入前にディスクを見る。
 
     run の開始時だけでは足りない（共有ファイルシステムなので途中で消える）ので、
     MD ジョブ側でも検査する。ここはあくまで入口の確認。
     """
-    runs = n_rows * config.docking.top_n * config.md.replicas
-    needed = runs * PER_RUN_GB
+    needed = estimated_gb
+    if needed is None:
+        needed = n_rows * config.docking.top_n * config.md.replicas * PER_RUN_GB
+    if needed > config.retention.max_project_gb:
+        report.add(
+            Issue(
+                ErrorCode.DISK_BUDGET_EXCEEDED,
+                f"見積り {needed:.4g} GB が retention.max_project_gb を超える",
+                "出力先を分けるか、計画を縮小すること",
+            )
+        )
+    directory = Path(output).resolve()
+    while not directory.exists() and directory != directory.parent:
+        directory = directory.parent
     try:
-        free = free_disk_gb(Path.cwd())
+        free = free_disk_gb(directory)
     except OSError:
         return
     if free - needed < config.retention.min_free_gb:
         report.add(
             Issue(
                 ErrorCode.DISK_SPACE_LOW,
-                f"見積り {needed:.1f} GB（{runs} run）に対し空きが {free:.1f} GB しかない"
+                f"見積り {needed:.1f} GB（{n_rows} 行）に対し空きが {free:.1f} GB しかない"
                 f"（下限 {config.retention.min_free_gb:.1f} GB を確保できない）",
                 "空きを作るか、docking.top_n か md.replicas を下げるか、"
                 "output.keep を results にすること",
@@ -297,6 +317,7 @@ def warn_about_preparation(
     except OSError:
         return
 
+    cofactor_resnames = normalized_cofactors(cofactor_resnames)
     keepable = keepable_residue_names(config.prep.keep_waters, cofactor_resnames)
     kept = [residue for residue in residues if residue.name in keepable]
     if site_points is not None and len(site_points):
@@ -353,6 +374,7 @@ def warn_about_preparation(
             for residue in kept
             if residue.name in substitutable_residue_names()
             and residue.name not in AMINO_ACID_NAMES
+            and residue.name not in cofactor_resnames
         }
     )
     if replaced:
@@ -396,11 +418,13 @@ def check_complex_chains(
     row_number: int,
     row_id: str,
     report: ValidationReport,
+    *,
+    cofactor_resnames: tuple[str, ...] = (),
 ) -> tuple[tuple[str, ...], bool]:
     """複合体の鎖を両側に分けて、界面があることまで確かめる。
 
     返すのは (解決した受容体鎖, 全部通ったか)。**`RECEPTOR_CHAINS` が空なら
-    「リガンド以外の全ポリマー鎖」**に解決して返す — 空のまま下流に渡すと、
+    「リガンド以外のポリマー鎖と明示保持した金属の鎖」**に解決する。空のまま下流に渡すと、
     近さの計算で受容体が空集合になり界面が必ず 0 件になる。
 
     PPI と、MD を流さないスナップショットの PPI 形が共有する。**同じ閾値・同じ
@@ -422,10 +446,7 @@ def check_complex_chains(
         ok = False
 
     if structure is not None and not receptor_chains:
-        # 既定は「リガンド以外の全ポリマー鎖」。
-        receptor_chains = tuple(
-            name for name in structure.polymer_chain_names if name not in ligand_chains
-        )
+        receptor_chains = structure.default_receptor_chains(cofactor_resnames, ligand_chains)
 
     overlap = set(ligand_chains) & set(receptor_chains)
     if overlap:
@@ -504,10 +525,8 @@ def check_resid_range(
     raw = (record.get("LIGAND_RESID_RANGE") or "").strip()
     if not raw:
         return None
-    parts = raw.replace("..", "-").split("-")
-    try:
-        first, last = int(parts[0]), int(parts[1])
-    except (ValueError, IndexError):
+    match = re.fullmatch(r"([+-]?\d+)\s*(?:-|\.\.)\s*([+-]?\d+)", raw)
+    if match is None:
         report.add(
             Issue(
                 ErrorCode.INPUT_ROW_INVALID,
@@ -519,6 +538,7 @@ def check_resid_range(
             )
         )
         return None
+    first, last = map(int, match.groups())
     if first > last:
         report.add(
             Issue(

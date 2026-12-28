@@ -36,6 +36,12 @@ from kagigata.runner.supervisor import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _available_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    # GPU と同じく、偽ジョブのディスク判定もテスト機の空き容量に依存させない。
+    monkeypatch.setattr("kagigata.runner.supervisor.free_disk_gb", lambda _: 100.0)
+
+
 def gpu(config_id: str, index: int = 0) -> PooledGpu:
     return PooledGpu(
         config_id=config_id,
@@ -870,3 +876,38 @@ def test_a_plugin_crash_does_not_fall_back_when_already_stock(tmp_path: Path) ->
     summary = supervisor_under_test.run([job], made_from={})
     assert summary["n_failed"] == 1
     assert job.job_id not in supervisor_under_test._fallback_to_stock
+
+
+def test_force_once_does_not_reset_again_on_resume(tmp_path: Path) -> None:
+    from kagigata.runner.jobs import md_made_from
+
+    sup = supervisor(tmp_path, [gpu("0")], allow_busy_gpus=True)
+    task = job(tmp_path)
+    task.job_dir.mkdir(parents=True)
+    trajectory = task.job_dir / "traj.000.xtc"
+    trajectory.write_bytes(b"previous")
+    canonical = md_made_from(Config())
+    task.write_state(state="done", made_from=canonical, completed_ns=20.0, checkpoint_sha256="old")
+    assert sup.run([task], canonical, force=True)["n_done"] == 1
+    assert task.read_state()["made_from"] == canonical
+    assert task.read_state()["checkpoint_sha256"] is None
+    assert not trajectory.exists()
+    trajectory.write_bytes(b"current")
+    assert sup.run([task], canonical)["n_skipped"] == 1
+    assert trajectory.read_bytes() == b"current"
+    assert [p.read_bytes() for p in task.job_dir.glob("previous.*/traj.000.xtc")] == [b"previous"]
+
+
+def test_one_running_job_honours_deadline(tmp_path: Path) -> None:
+    sup = Supervisor(
+        Config(resources={"allow_busy_gpus": True}),
+        [gpu("0")],
+        run_dir=tmp_path,
+        deadline=time.monotonic() + 0.5,
+        executable=[sys.executable, "-c", "import time; time.sleep(15)", "--"],
+    )
+    task = job(tmp_path)
+    summary = sup.run([task], made_from={})
+    assert summary["stopped"] and summary["n_interrupted"] == 1
+    assert task.read_state()["state"] == "interrupted"
+    assert task.read_state()["attempts"] == 1

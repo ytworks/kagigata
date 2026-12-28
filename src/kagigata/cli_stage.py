@@ -85,6 +85,10 @@ def stage_md_run(
         if resolved and not config_path
         else load_config(resolved, overrides)
     )
+    if config.resources.numa_pin:
+        from .runner.resources import pin_md_process
+
+        pin_md_process()
     try:
         payload = run_md_job(output_dir, job_id, config)
     except JobInterrupted as interrupted:

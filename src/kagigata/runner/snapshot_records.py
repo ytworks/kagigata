@@ -21,9 +21,15 @@ from typing import Any
 
 from ..config.schema import Config
 from ..files import read_json
+from ..inputs.ligand_file import read_posed_ligand
+from ..inputs.rows import SnapshotRow
 from ..io.versions import ANALYSIS_VERSION, PREP_CONDITIONING_VERSION
 from ..prep.reference import check_snapshot_conditions_unchanged
-from ..prep.snapshot_reuse import check_snapshot_reusable_seed
+from ..prep.snapshot_reuse import (
+    check_snapshot_reusable_seed,
+    check_snapshot_selection,
+    compatible_snapshot_versions,
+)
 from .recorded import recorded_burial_of
 from .retention import PostRunError
 
@@ -88,7 +94,9 @@ def check_recorded_formula(exports_dir: Any, config: Config, *, row_id: str) -> 
     )
 
 
-def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str) -> None:
+def check_snapshot_reanalyzable(
+    poses: list[Any], config: Config, *, row_id: str, row: SnapshotRow
+) -> None:
     """保存した記録で再解析してよいか。**駄目なら名指しで拒否する。何も書かない。**"""
     # **整形条件も検める**（レビュー指摘 [P1]）。
     #
@@ -101,6 +109,7 @@ def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str
     # `run` 側は書く前に同じ門を通すようにしたが、設定ファイルは
     # 人が手で直せるので、読む側でも検める。
 
+    posed = read_posed_ligand(row.ligand_sdf) if row.ligand_sdf is not None else None
     for pose in poses:
         # **採点に使う面積と、その版を同じ記録から読む**
         # （レビュー指摘 3 巡目 [P2]）。
@@ -152,10 +161,17 @@ def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str
         # `analyze --reanalyze` は 59 行のまま成功し、両方が解析版 45 を名乗った）。
         #
         # こちらは作り直せないので、名指しで拒否して再調製を案内する。
-        conditioning = str(
-            (stored_meta or used).get("snapshot", {}).get("conditioning_version") or ""
-        )
-        if conditioning != str(PREP_CONDITIONING_VERSION):
+        snapshot = (stored_meta or used).get("snapshot", {})
+        conditioning = str(snapshot.get("conditioning_version") or "")
+        pose_conditioning = str((used.get("snapshot") or {}).get("conditioning_version") or "")
+        if pose_conditioning != conditioning:
+            raise PostRunError(
+                "conditioning_records_disagree",
+                f"行 {row_id} の整形版が pose.json と system.json で一致しない",
+                "run --mode snapshot --force-rerun prep_snapshot で再調製すること",
+            )
+        structure_ok, burial_ok = compatible_snapshot_versions(row, snapshot)
+        if not structure_ok:
             raise PostRunError(
                 "stale_hydrogens",
                 f"行 {row_id} の保存した構造は整形の版 {conditioning or '不明'} で"
@@ -164,7 +180,7 @@ def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str
                 "`kagigata run --mode snapshot --force-rerun prep_snapshot` で"
                 "構造を作り直すこと（数秒で終わる）",
             )
-        if was != str(ANALYSIS_VERSION):
+        if not burial_ok:
             raise PostRunError(
                 "stale_burial",
                 f"行 {row_id} の保存した埋没度は解析版 {was or '不明'} で"
@@ -187,8 +203,21 @@ def check_snapshot_reanalyzable(poses: list[Any], config: Config, *, row_id: str
         # （レビュー指摘 5 巡目 [P2]）。`system.json` だけを退避すると、
         # `pose.json` に pH 7.4 が残っているのに再解析が成功し、来歴に pH 5.0 を
         # 書いていた。採点が読むのは `pose.json` なので、**そちらが最後の砦**である。
-        check_snapshot_conditions_unchanged(stored_meta or used, config, row_id=row_id)
-        check_snapshot_reusable_seed(stored_meta or used, config, row_id=row_id)
+        for meta in [used, stored_meta] if stored_meta else [used]:
+            check_snapshot_conditions_unchanged(meta, config, row_id=row_id)
+            check_snapshot_reusable_seed(meta, config, row_id=row_id)
+            check_snapshot_selection(row, posed, meta.get("snapshot") or {})
+        selected = used.get("snapshot") or {}
+        if (
+            tuple(selected["receptor_chains"]) != pose.receptor_chains
+            or tuple(selected["ligand_chains"]) != pose.ligand_chains
+            or row.ligand_resid_range != pose.ligand.resid_range
+        ):
+            raise PostRunError(
+                "input_changed",
+                f"{row_id}: ポーズの選択が保存構造と一致しない",
+                "run --mode snapshot --force-rerun prep_snapshot で再調製すること",
+            )
 
 
 __all__ = ["check_recorded_formula", "check_snapshot_reanalyzable"]

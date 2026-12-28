@@ -64,6 +64,13 @@ class Config(BaseModel):
 
     @model_validator(mode="after")
     def _check_consistency(self) -> Config:
+        if not self.md.hmr_solute_only and self.md.timestep_fs > 2.0:
+            raise ValueError("md.hmr_solute_only=false では md.timestep_fs は 2.0 以下が必要")
+        if self.retention.decimate_after_analysis and self.analysis.stride != 1:
+            raise ValueError("retention.decimate_after_analysis=true には analysis.stride=1 が必要")
+        d = self.docking
+        if d.cpu_budget is not None and d.workers * d.threads_per_worker > d.cpu_budget:
+            raise ValueError("docking.workers × threads_per_worker が docking.cpu_budget を超える")
         if self.analysis.water_bridge:
             # **提供できない機能を黙って受け取らない。**
             #

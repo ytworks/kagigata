@@ -8,12 +8,26 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Final, Literal
 
 from .vocabulary import SOURCE_MODES
 
 DType = Literal["string", "int", "float", "bool", "json"]
+
+
+def flag_names(value: object) -> list[str]:
+    """内部表現と旧 CSV のセミコロン区切り、現行 CSV の JSON 配列を受ける。"""
+    flags = value or []
+    if isinstance(flags, str):
+        if flags.lstrip().startswith("["):
+            flags = json.loads(flags)
+        else:
+            flags = [mark.strip() for mark in flags.split(";") if mark.strip()]
+    if not isinstance(flags, list) or not all(isinstance(mark, str) for mark in flags):
+        raise ValueError("flags は文字列の配列が必要")
+    return flags
 
 
 @dataclass(frozen=True)
@@ -96,7 +110,13 @@ HONESTY: Final[tuple[Column, ...]] = (
         "kagiana は同じ fdef で候補分子のフィーチャを探すので、その族が fdef に"
         "無い化学（例: フェノキシドの NegIonizable）には原理的に当たらない",
     ),
-    _c("flags", "json", "honesty", "品質上の注意（配列）", nullable=True),
+    _c(
+        "flags",
+        "json",
+        "honesty",
+        "品質上の注意（文字列の JSON 配列）。印が無いときは []",
+        nullable=True,
+    ),
     _c("notes", "string", "honesty", "人間向けの但し書き", nullable=True),
     # **ポーズの挙動。測定であって判定ではない**（計画 §5）。棄却は無いので、
     # この値がいくつでも行は出る。読み手がこれを見て自分で重みを付ける。

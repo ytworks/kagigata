@@ -46,7 +46,7 @@ SNAPSHOT_CLAIMS: Final[str] = (
     "点は 1 構造の座標そのもので点群の平均ではないので r68 は無く、許容半径は測定では"
     "なく宣言値である。座標は入力 PDB のものそのままで重ね合わせをしていないので、"
     "frame_verdict と local_frame_rmsd も空である。種をまたいだ順位付けは支持できない"
-    "（rank_within_type を見ること）。MD の run が出した score と snapshot の出力を"
+    "（snapshot_rank_within_type を見ること）。MD の run が出した score と snapshot の出力を"
     "同じ尺度で比べてはいけない。複合値は利便性であり、列こそが成果物である。"
 )
 

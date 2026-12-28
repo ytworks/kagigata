@@ -53,10 +53,10 @@ def prepare_receptor_pdbqt(
             pdb_text,
             chem_templates=ResidueChemTemplates.create_from_defaults(),
             mk_prep=MoleculePreparation(),
-            # **非標準残基で黙って止めない。** 補因子や修飾残基は実構造に普通に
-            # あるので、落とさず進めて記録する（除くかどうかは利用者の判断）。
-            allow_bad_res=True,
+            # 調製で保持した補因子などを黙って落とすと、MD と異なる受容体になる。
+            allow_bad_res=False,
         )
+        pdbqt, problem = PDBQTWriterLegacy.write_string_from_polymer(polymer)
     except Exception as error:
         raise ReceptorPrepError(
             ErrorCode.RECEPTOR_PREPARATION_FAILED,
@@ -65,7 +65,6 @@ def prepare_receptor_pdbqt(
             "COFACTOR 列で明示するか、入力 PDB から除くこと",
         ) from error
 
-    pdbqt, problem = PDBQTWriterLegacy.write_string_from_polymer(polymer)
     if not pdbqt or not pdbqt.strip():
         raise ReceptorPrepError(
             ErrorCode.RECEPTOR_PREPARATION_FAILED,
@@ -73,15 +72,31 @@ def prepare_receptor_pdbqt(
             "入力 PDB に水素が付いているか（prepare_protein を通したか）確かめること",
         )
 
-    n_atoms = sum(1 for line in pdbqt.splitlines() if line.startswith(("ATOM", "HETATM")))
+    # Meeko がエラーを返さずに残基を省いた場合にも、欠けたまま探索させない。
+    atoms = [line for line in pdbqt.splitlines() if line.startswith(("ATOM", "HETATM"))]
+    n_heavy = sum(line.split()[-1].upper() not in {"H", "HD", "HS"} for line in atoms)
+    expected = sum(
+        str(getattr(atom.element, "symbol", "")).upper() not in {"H", "D", "T"}
+        for atom in topology.atoms()
+    )
+    if n_heavy != expected:
+        raise ReceptorPrepError(
+            ErrorCode.RECEPTOR_PREPARATION_FAILED,
+            f"受容体の重原子数が PDBQT 作成で変わった（{expected} → {n_heavy}）",
+            "保持した補因子を含め、Meeko が扱える残基か確かめること",
+        )
+    n_atoms = len(atoms)
     return pdbqt, {
         "n_pdbqt_atoms": n_atoms,
-        "n_input_atoms": sum(1 for line in pdb_text.splitlines() if line.startswith("ATOM")),
+        "n_heavy_atoms": n_heavy,
+        "n_input_atoms": sum(
+            1 for line in pdb_text.splitlines() if line.startswith(("ATOM", "HETATM"))
+        ),
         # **非極性水素は統合される**ので、PDBQT の原子数は入力より少ない。
         # 数が合わないことを異常と読まないよう、両方記録する。
         "note": "Meeko が非極性水素を統合するので PDBQT の原子数は入力より少ない",
         "meeko_problem": str(problem or ""),
-        "allow_bad_res": True,
+        "allow_bad_res": False,
         "ph": config.prep.ph,
     }
 

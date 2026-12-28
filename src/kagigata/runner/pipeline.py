@@ -11,7 +11,7 @@
                                                              → pharmacophore → report
 
 両頭部が `list[PoseSpec]` を出すので、ここから下は**どちらが走ったか知らない**。
-いま実装されているのは B の頭部で、A（ドッキング）は未実装。
+低分子の頭部は CPU ワーカーで複数行を同時に調製できる。
 
 **部分失敗は形を変えない。** 行ごとに失敗を抱えても JSON の形は成功時と同一で、
 呼び出し側は `n_failed` と `failed[]` を読む（ankyra の規約）。
@@ -25,14 +25,18 @@ from typing import Any
 
 from .. import jsonio
 from ..config.schema import Config
-from ..errors import ExitCode
+from ..errors import ExitCode, Interrupted
 from ..files import atomic_write_json, read_json
 from ..inputs.rows import Mode, PpiRow, SmallMoleculeRow, SnapshotRow
 from ..io.vocabulary import SNAPSHOT_MODE
 from ..seeds import seed_for
 from ..specs import PoseSpec
+from .decimation import reuse_decimated
+from .docking import DockingBatches
 from .failure import PipelineError, _no_inputs_error
+from .jobs import md_made_from
 from .md_job import SYSTEM_DIRNAME
+from .reset import require_dispatched
 from .restore import (
     _anchor_for,
     _box_of,
@@ -98,12 +102,12 @@ def load_pose_specs(row_md_dir: Path) -> list[PoseSpec]:
     無いので、`analyze` 側で「作り直しが要る」と言えるようにする。
     """
     found: list[PoseSpec] = []
-    for pose_dir in sorted(row_md_dir.glob("pose_*")):
+    for pose_dir in row_md_dir.glob("pose_*"):
         path = pose_dir / POSE_SPEC_NAME
         if not path.exists():
             continue
         found.append(PoseSpec.from_payload(read_json(path)))
-    return found
+    return sorted(found, key=lambda pose: pose.pose_index)
 
 
 def md_jobs_of(poses: list[PoseSpec], row: Row, config: Config, run_dir: RunDir) -> list[MDJob]:
@@ -140,39 +144,20 @@ def md_jobs_for(poses: list[PoseSpec], row: Row, config: Config, run_dir: RunDir
     jobs = md_jobs_of(poses, row, config, run_dir)
     for job in jobs:
         job.job_dir.mkdir(parents=True, exist_ok=True)
-        existing = job.read_state()
-        fields: dict[str, Any] = {"target_ns": job.target_ns, "seed": job.seed}
-        if not existing.get("completed_ns"):
-            fields |= {
-                "state": str(JobState.PENDING),
-                "completed_ns": 0.0,
-                "attempts": 0,
-            }
-        job.write_state(**fields)
+        # 既存記録の種や目標は、実際に投入するまで変更しない。取止め・再利用の
+        # 際に、新しい条件で旧試行の記録や heartbeat を塗り替えてはいけない。
+        if not job.state_path.exists():
+            job.write_state(target_ns=job.target_ns, seed=job.seed, made_from=md_made_from(config))
     return jobs
 
 
 def trajectory_inputs(
     poses: list[PoseSpec], jobs: list[MDJob], config: Config
 ) -> dict[int, list[Any]]:
-    """完了した MD から解析の入力を作る。**ポーズごとに分けて返す。**
-
-    **ポーズをまたいでプールしない**（計画 §4.1）。理由は 2 つあり、どちらも重い:
-
-    - 収束していないポーズをまたいで平均すると、**どの軌道でも真でない
-      キメラのファーマコフォア**が出る。ポーズが違えば結合モードが違う。
-    - 剛直コアは全 run で共有するが、**ポーズごとに部分集合トポロジが違う**
-      （保存するのはポケット 10 Å 以内の残基なので、ポーズが動けば中身が変わる）。
-      原子番号は共有できない。実測で `IndexError: index 416 is out of bounds
-      for axis 0 with size 416` になった。
-
-    レプリカ同士は同じ系・同じ部分集合なので、ポーズの中ではプールできる。
-
-    **軌道の部分集合トポロジを読む**（全系ではない）。`frame.json` を渡すのが要点で、
-    これが無いと出力座標が入力 PDB の座標系にならない。
-    """
+    """完了したレプリカだけを、部分集合トポロジと原子対応が共通のポーズ別に返す。"""
     from ..frame.inputframe import InputFrame
     from ..stages.analyze import TrajectoryInput
+    from .decimation import require_originals
 
     by_pose = {pose.pose_index: pose for pose in poses}
     inputs: dict[int, list[Any]] = {}
@@ -183,6 +168,7 @@ def trajectory_inputs(
         pose = by_pose.get(job.pose)
         if pose is None:
             continue
+        require_originals(job.job_dir)
         segments = sorted(job.job_dir.glob("traj.*.xtc"))
         topology = job.job_dir / "subset_topology.pdb"
         if not segments or not topology.exists():
@@ -196,13 +182,7 @@ def trajectory_inputs(
                 topology=topology,
                 # MDAnalysis は軌道のリストを受けるので、セグメントは論理的に連結できる。
                 #
-                # **`str` に直して渡す。** `Path` のリストを渡すと MDAnalysis が
-                # 形式を判定できず落ちる（実測: `Cannot find an appropriate
-                # coordinate reader for file '[PosixPath(...), PosixPath(...)]'`）。
-                # 1 本のときは `Path` でも通るので、**再開してセグメントが 2 本に
-                # なった run だけが落ちていた** — つまりこの経路は一度も通って
-                # いなかった。中断・再開は製品の中核機能なので、そこが解析できない
-                # のは致命的だった。
+                # 複数ファイルのときも MDAnalysis に渡す名前は文字列にする。
                 trajectory=(
                     str(segments[0]) if len(segments) == 1 else [str(path) for path in segments]
                 ),  # type: ignore[arg-type]
@@ -233,13 +213,31 @@ def run_row(
     supervisor: Supervisor,
     *,
     made_from: dict[str, Any],
+    force: bool = False,
+    docking: DockingBatches | None = None,
 ) -> dict[str, Any]:
     """1 行を端から端まで通す。例外は呼び出し側が行の失敗として扱う。"""
     started = time.perf_counter()
-    poses = head_poses(row, config, run_dir)
+    require_dispatched(run_dir.row_dir(row.row_id))
+    if not force:
+        previous = reuse_decimated(run_dir.row_dir(row.row_id), config, row)
+        if previous is not None:
+            return previous
+    poses = (
+        docking.poses(row)
+        if docking and isinstance(row, SmallMoleculeRow)
+        else head_poses(row, config, run_dir)
+    )
     jobs = md_jobs_for(poses, row, config, run_dir)
 
-    md_summary = supervisor.run(jobs, made_from=made_from)
+    md_summary = supervisor.run(jobs, made_from=made_from, force=force)
+    if md_summary.get("stopped") or md_summary.get("n_interrupted"):
+        raise Interrupted(
+            "interrupted",
+            f"{row.row_id}: MD を中断した",
+            "強制再実行の指定を外し、同じ出力先で再開すること",
+            details={"md": md_summary},
+        )
 
     inputs = trajectory_inputs(poses, jobs, config)
     if not inputs:
@@ -294,7 +292,7 @@ def analyse_and_export(
         write_coverage,
         write_frames,
     )
-    from ..io.versions import ANALYSIS_VERSION, RANKING_VERSION
+    from ..io.versions import ANALYSIS_VERSION, RANKING_VERSION, SNAPSHOT_SCORE_VERSION
     from ..stages.analyze import analyze
     from .viewer import rows_by_mode_of, write_viewer_outputs
 
@@ -411,7 +409,18 @@ def analyse_and_export(
     # 突き合わせてから軌道を消す（レビュー指摘 [P1]: 記録に run ID があるか
     # だけを見ていたので、40 フレームの軌道にフレーム 0 だけの記録でも
     # 消せた）。**解析した全ての run が入る**（棄却は無い）。
-    write_coverage(exports / COVERAGE_NAME, coverage, segments, runs_by_mode=coverage_by_mode)
+    write_coverage(
+        exports / COVERAGE_NAME,
+        coverage,
+        segments,
+        runs_by_mode=coverage_by_mode,
+        sampling={
+            rid: run["sampling"]
+            for bundle in diagnostics.values()
+            for rid, run in bundle.items()
+            if "sampling" in run
+        },
+    )
 
     # **kagiana のクエリは結合モードごとに出す。** 1 つにまとめると、
     # ポーズごとに 1 から振り直した順位が混ざり、**実際には共存しなかった点が
@@ -457,6 +466,7 @@ def analyse_and_export(
         # **いま書いた版をそのまま渡す**（`write_csv` と同じ値）。
         analysis_version=str(ANALYSIS_VERSION),
         ranking_version=str(RANKING_VERSION),
+        snapshot_score_version=str(SNAPSHOT_SCORE_VERSION) if row.mode == SNAPSHOT_MODE else "",
         # 解析時の参照 PDB の sha。`report` でページを作り直すときの照合に使う。
         # **ポーズごとに集める**（矛盾していたら照合できないので、畳まない）。
         expected_sha256=frozenset(
@@ -546,30 +556,35 @@ def run_pipeline(
     pool: list[Any],
     *,
     made_from: dict[str, Any],
+    force: bool = False,
     max_runtime_s: float | None = None,
 ) -> tuple[dict[str, Any], ExitCode]:
-    """全行を通す。**部分失敗でも形は変えない。**
-
-    ループと payload は `runner/rowloop.py` が持つ（スナップショットの run と
-    **構造で形を揃える**ため。2 か所に書くと静かにずれる）。
-    """
+    """行の成否と中断はスナップショットと同じ collect_rows で集計する。"""
     from .rowloop import collect_rows
 
-    supervisor = Supervisor(config, pool, run_dir=run_dir.path)
+    deadline = time.monotonic() + max_runtime_s if max_runtime_s is not None else None
+    supervisor = Supervisor(config, pool, run_dir=run_dir.path, deadline=deadline)
 
-    def timeout() -> None:
-        from .control import cancel
-
-        cancel(run_dir.path)
-
+    if force:
+        supervisor.force_rows = rows
+    docking = None
+    if mode == "small-molecule":
+        docking = DockingBatches(
+            [row for row in rows if isinstance(row, SmallMoleculeRow)],
+            config,
+            run_dir,
+            force=force,
+            should_stop=supervisor.stop_requested,
+        )
     return collect_rows(
         rows,
         mode=mode,
         run_dir=run_dir,
         gpu_uuids=[getattr(gpu, "uuid", str(gpu)) for gpu in pool],
-        run_one=lambda row: run_row(row, config, run_dir, supervisor, made_from=made_from),
-        max_runtime_s=max_runtime_s,
-        on_timeout=timeout,
+        run_one=lambda row: run_row(
+            row, config, run_dir, supervisor, made_from=made_from, force=force, docking=docking
+        ),
+        should_stop=supervisor.stop_requested,
     )
 
 

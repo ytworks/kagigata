@@ -118,6 +118,7 @@ MAPPINGS: Final[tuple[InteractionMapping, ...]] = (
         PointRule.RING_CENTROID,
         DirectionKind.AXIAL,
         role="mutual",
+        has_angle=True,
         subtype="FaceToFace",
         note="環を平行に重ねる。EdgeToFace とは環の置き方が違うので潰さない",
     ),
@@ -127,6 +128,7 @@ MAPPINGS: Final[tuple[InteractionMapping, ...]] = (
         PointRule.RING_CENTROID,
         DirectionKind.AXIAL,
         role="mutual",
+        has_angle=True,
         subtype="EdgeToFace",
         note="環を T 字に置く。FaceToFace とは環の置き方が違うので潰さない",
     ),
@@ -166,7 +168,7 @@ MAPPINGS: Final[tuple[InteractionMapping, ...]] = (
         "XBDonor",
         "Hydrophobe",
         PointRule.HEAVY_ATOM,
-        DirectionKind.AXIAL,
+        DirectionKind.POLAR,
         role="ligand_halogen",
         has_angle=True,
         note="ハロゲン結合。RDKit の fdef にハロゲン族が無いので Hydrophobe に寄せ、"
@@ -185,14 +187,14 @@ MAPPINGS: Final[tuple[InteractionMapping, ...]] = (
         "ZnBinder",
         PointRule.GROUP_CENTROID,
         DirectionKind.NONE,
-        role="ligand_chelates",
+        role="ligand_chelated",
     ),
     InteractionMapping(
         "MetalAcceptor",
         "ZnBinder",
         PointRule.GROUP_CENTROID,
         DirectionKind.NONE,
-        role="ligand_chelated",
+        role="ligand_chelates",
     ),
 )
 

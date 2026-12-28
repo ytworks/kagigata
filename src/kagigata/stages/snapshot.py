@@ -48,26 +48,18 @@ from ..inputs.ligand_file import PosedLigand, read_posed_ligand
 from ..inputs.rows import SnapshotRow
 from ..io.versions import ANALYSIS_VERSION, PREP_CONDITIONING_VERSION
 from ..prep.chains import chain_atom_indices, receptor_chains_of, resolve_complex_chains
-from ..prep.ligand_topology import ANCHOR_NPY, add_ligand, save_ligand_sdf
+from ..prep.ligand_topology import ANCHOR_NPY, add_ligand, check_ligand_ids, save_ligand_sdf
 from ..prep.snapshot_reuse import (
     FRAME_PDB,
     POSE_INDEX,
     REPLICA_INDEX,
     check_snapshot_reusable,
+    snapshot_selection,
 )
 from ..prep.store import META_JSON, POSITIONS_NPY, SYSTEM_DIRNAME, TOPOLOGY_PDB
 from ..prep.system import prepare_protein
 from ..seeds import seed_for
 from ..specs import LIGAND_CHAIN_ID, LIGAND_RESNAME, LigandSpec, PoseSpec
-
-# **番号とトポロジの名前は `prep/snapshot_reuse` が持つ。**
-# 再開の門があれを使い、`stages/*` は互いを import できないので、下の層に置いて
-# ある。ここから再公開するのは、既存の import 元（`runner/snapshot_run` など）を
-# 壊さないためである。
-#
-# `POSE_INDEX` は 0（投入した構造そのものしかない）、`REPLICA_INDEX` は 0
-# （`MDJob.job_id` と同じ形の run ID を作るために使う）、`FRAME_PDB` は
-# 「解析が読むトポロジ」の唯一の名前（これを glob するものが全部動く）。
 
 #: この行が MD ジョブではないことを残す。**`job.json` という名前にしない** —
 #: `status` が `rep_*/job.json` を glob するので、MD ジョブとして数えられてしまう。
@@ -155,20 +147,27 @@ def prepare_snapshot(
         align_planar_nh=True,
     )
 
+    if posed is not None:
+        check_ligand_ids(topology, row.row_id, SnapshotPrepError)
     # **配位子を足す前に原子対応を取る**（`prep_ppi` と同じ順）。受容体の重原子は
     # ほぼ 100% 対応するので、ここで落ちたら本当に鎖の指定か入力が違う。
-    frame = build_input_frame(topology, row.pdb_path)
+    frame = build_input_frame(topology, row.pdb_path, cofactor_resnames=row.cofactor_resnames)
 
     if posed is None:
         ligand_chains, receptor_chains = resolve_complex_chains(
-            topology, row.ligand_chains, row.receptor_chains
+            topology, row.ligand_chains, row.receptor_chains, retained_metals=frame.retained_metals
         )
-        ligand_indices = chain_atom_indices(topology, ligand_chains)
+        ligand_indices = chain_atom_indices(
+            topology, ligand_chains, retained_metals=frame.retained_metals
+        )
         anchor: np.ndarray | None = None
     else:
         ligand_chains = (LIGAND_CHAIN_ID,)
         receptor_chains = receptor_chains_of(
-            row.receptor_chains, topology, ligand_chain_id=LIGAND_CHAIN_ID
+            row.receptor_chains,
+            topology,
+            ligand_chain_id=LIGAND_CHAIN_ID,
+            retained_metals=frame.retained_metals,
         )
         topology, positions = add_ligand(topology, positions, posed.molecule)
         ligand_indices = _ligand_residue_indices(topology, row.row_id)
@@ -179,7 +178,13 @@ def prepare_snapshot(
     # **合成後のトポロジで対応を取り直す。** `n_topology_atoms` を合わせないと
     # 参照座標の長さが合わない。低分子では配位子原子が未対応（参照で NaN）になり、
     # **だからアンカーが要る**（PPI ではリガンド鎖も対応するのでこの穴が無い）。
-    frame = build_input_frame(topology, row.pdb_path, sha256=frame.input_pdb_sha256)
+    frame = build_input_frame(
+        topology,
+        row.pdb_path,
+        sha256=frame.input_pdb_sha256,
+        cofactor_resnames=row.cofactor_resnames,
+        original_atom_count=frame.n_topology_atoms,
+    )
     frame.save(system_dir)
 
     # **埋没度は `LIGAND_RESID_RANGE` を当てた配位子で測る。**
@@ -322,6 +327,7 @@ def _write_structure(
         "prep": prep_info,
         "snapshot": {
             "shape": "chains" if posed is None else "posed_ligand",
+            "selection": snapshot_selection(row),
             # **鎖を残す。** 再利用のときに `pose.json`（パイプラインが後で書く）に
             # 頼らず、この記録だけから `PoseSpec` を組み直せるようにする。
             "receptor_chains": list(receptor_chains),

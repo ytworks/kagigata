@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import fcntl
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from types import TracebackType
-from typing import IO
+from typing import IO, Any
 
 import yaml
 
@@ -46,6 +48,7 @@ class RunDir:
 
     path: Path
     _handle: IO[str] | None = None
+    postrun: bool = False
 
     # -- 場所 -------------------------------------------------------------
     @property
@@ -140,7 +143,7 @@ class RunDir:
                 actual = sha256_of(input_path)
             except OSError:
                 actual = ""
-            if actual and actual != manifest.input_sha256:
+            if actual != manifest.input_sha256:
                 raise RunDirConflict(
                     ErrorCode.MANIFEST_MISMATCH,
                     f"入力 {wanted} の中身が変わっている"
@@ -195,7 +198,8 @@ class RunDir:
             ) from None
         handle.seek(0)
         handle.truncate()
-        handle.write(f"{os.getpid()}\n")
+        role = " postrun" if self.postrun else ""
+        handle.write(f"{os.getpid()}{role}\n")
         handle.flush()
         self._handle = handle
 
@@ -228,6 +232,24 @@ def _read_holder(lock_path: Path) -> str:
     except OSError:
         return ""
     return f"（pid {pid}）" if pid else ""
+
+
+def exclusive_postrun(operation: Callable[..., Any]) -> Callable[..., Any]:
+    """公開の後処理だけがロックを取る。run 内から呼ぶ処理では取り直さない。"""
+
+    @wraps(operation)
+    def locked(run_dir: str | Path, *args: Any, **kwargs: Any) -> Any:
+        from .retention import PostRunError
+
+        root = Path(run_dir)
+        if not root.is_dir():
+            raise PostRunError(
+                "no_run_dir", f"{root} が無い", "既存の run ディレクトリを指定すること"
+            )
+        with RunDir(root, postrun=True):
+            return operation(root, *args, **kwargs)
+
+    return locked
 
 
 __all__ = [

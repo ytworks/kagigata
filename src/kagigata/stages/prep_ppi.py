@@ -28,6 +28,7 @@ from ..config.schema import Config
 from ..errors import ErrorCode, KagigataError
 from ..inputs.rows import PpiRow
 from ..prep.chains import chain_atom_indices, resolve_complex_chains
+from ..prep.cofactors import check_cofactors_reusable
 from ..specs import LigandSpec, PoseSpec
 
 #: PPI はポーズが 1 種類しかない。
@@ -38,13 +39,17 @@ class PpiPrepError(KagigataError):
     """PPI の複合体を準備できない。"""
 
 
-def resolve_chains(topology: Any, row: PpiRow) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def resolve_chains(
+    topology: Any, row: PpiRow, *, retained_metals: frozenset[int] = frozenset()
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """(リガンド鎖, 受容体鎖) を決める。規約は `prep/chains.py` が持つ。
 
     MD を流さないスナップショットの PPI 形も同じ規約で鎖を決めるので、
     判定は 1 か所に置いてある（`stages/*` は互いを import しない）。
     """
-    return resolve_complex_chains(topology, row.ligand_chains, row.receptor_chains)
+    return resolve_complex_chains(
+        topology, row.ligand_chains, row.receptor_chains, retained_metals=retained_metals
+    )
 
 
 def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpec:
@@ -61,6 +66,7 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
     )
     from ..prep.store import META_JSON, load_built, save_built
     from ..prep.system import build_system, prepare_protein
+    from ..seeds import seed_for
 
     system_dir = Path(system_dir)
     if (system_dir / META_JSON).exists() and (system_dir / FRAME_JSON).exists():
@@ -81,7 +87,8 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
         # 照合側が鍵を見つけられず黙って読み飛ばす（レビュー指摘 [P1]:
         # `provenance.solvation.salt_molar` を 1 段浅く渡していた）。
         check_prep_conditions_unchanged(None, config, row_id=row.row_id, meta=meta)
-        ligand_chains, receptor_chains = resolve_chains(built.topology, row)
+        metals = check_cofactors_reusable(row, system_dir)
+        ligand_chains, receptor_chains = resolve_chains(built.topology, row, retained_metals=metals)
         jsonio.progress(
             "prep_ppi_reuse",
             row=row.row_id,
@@ -99,16 +106,22 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
         config,
         site_chains=row.ligand_chains,
         cofactor_resnames=row.cofactor_resnames,
+        seed=seed_for(config.seed, row.row_id, POSE_INDEX, 0, stage="prep_complex"),
+        force_cpu=True,
     )
-    ligand_chains, receptor_chains = resolve_chains(topology, row)
 
     # **原子対応は溶媒化の前に取る。** 溶媒化すると水が加わって原子番号が伸びるが、
     # 溶質側の番号は変わらないので、どちらで取っても同じ写像になる。先に取るのは、
     # 失敗したときに重い溶媒化を無駄にしないため。
-    frame = build_input_frame(topology, row.pdb_path)
+    frame = build_input_frame(topology, row.pdb_path, cofactor_resnames=row.cofactor_resnames)
+    ligand_chains, receptor_chains = resolve_chains(
+        topology, row, retained_metals=frame.retained_metals
+    )
 
     built = build_system(topology, positions, config, get_backend(config.md.backend))
-    ligand_indices = chain_atom_indices(built.topology, ligand_chains)
+    ligand_indices = chain_atom_indices(
+        built.topology, ligand_chains, retained_metals=frame.retained_metals
+    )
     if len(ligand_indices) == 0:
         raise PpiPrepError(
             ErrorCode.INVALID_CHAINS,
@@ -120,7 +133,13 @@ def prepare_pose(row: PpiRow, config: Config, system_dir: str | Path) -> PoseSpe
     # **溶媒化後のトポロジで対応を取り直す。** 溶質の番号は変わらないが、
     # `n_topology_atoms` を溶媒化後の値にしておかないと `reference_positions()` の
     # 長さが軌道と合わない。
-    frame = build_input_frame(built.topology, row.pdb_path, sha256=frame.input_pdb_sha256)
+    frame = build_input_frame(
+        built.topology,
+        row.pdb_path,
+        sha256=frame.input_pdb_sha256,
+        cofactor_resnames=row.cofactor_resnames,
+        original_atom_count=topology.getNumAtoms(),
+    )
     frame.save(system_dir)
 
     jsonio.progress(

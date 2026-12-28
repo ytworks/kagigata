@@ -35,6 +35,10 @@ from .prep.snapshot_reuse import PREP_STAGE
 #: `--max-runtime` も入れてある。投入するものが無いので、上限に達する前に
 #: 終わるか、達しても止めるものが無い（**効かないフラグを受けない**）。
 REFUSED_FLAGS: Final[dict[str, tuple[str, str]]] = {
+    "keep": (
+        "--mode snapshot には削除する MD の軌道が無いので --keep は効かない",
+        "--keep を外すこと",
+    ),
     "gpu_ids": (
         "--mode snapshot は GPU を使わないので --gpu-ids は受け付けない",
         "--gpu-ids を外すこと。MD を流すなら --mode ppi か --mode small-molecule を使うこと",
@@ -74,12 +78,11 @@ REFUSED_FLAGS: Final[dict[str, tuple[str, str]]] = {
 def refuse_md_flags(params: dict[str, Any]) -> None:
     """MD 専用のフラグが来ていたら拒否する。**生の `ctx.params` を見る。**
 
-    `None` と `False` を「指定されていない」と読む（click の既定）。
-    `--no-mps` は `False` なので通る — MPS を切るのは何も要求していないのと同じ。
+    三値の mps は False も明示指定である。
     """
     for key, (reason, hint) in REFUSED_FLAGS.items():
         value = params.get(key)
-        if value is None or value is False:
+        if value is None or (key == "allow_busy_gpus" and value is False):
             continue
         raise UsageError(ErrorCode.CONFLICTING_ARGUMENTS, reason, hint)
 
@@ -171,6 +174,7 @@ def snapshot_run(
     from .files import atomic_write_json
     from .runner.control import write_manifest
     from .runner.plan import build_plan
+    from .runner.resources import check_run_disk
     from .runner.rundir import RunDir
     from .runner.snapshot_run import run_snapshot_pipeline
 
@@ -210,8 +214,6 @@ def snapshot_run(
             )
             return
 
-        directory.prepare()
-
         # **保存した構造を書く前に検める。** 拒否は何も書かずに終わる（家の方針）。
         #
         # レビュー指摘 [P1]: 設定を書いてから頭部が条件の違いに気付いていたので、
@@ -223,10 +225,19 @@ def snapshot_run(
         reuse = resume and not _forcing_prep(params.get("force_rerun"))
         if reuse:
             check_stored_conditions(rows, config, directory)
+        check_run_disk(directory, config, plan, force=not reuse)
 
+        directory.prepare()
         directory.write_resolved_config(config)
         atomic_write_json(directory.plan_path, plan.to_payload())
-        write_manifest(directory, "snapshot", Path(input_path), config, plan)
+        write_manifest(
+            directory,
+            "snapshot",
+            Path(input_path),
+            config,
+            plan,
+            snapshot_ids=[row.row_id for row in rows],
+        )
 
         payload, code = run_snapshot_pipeline(rows, config, directory, reuse=reuse)
     jsonio.emit(jsonio.ok(payload), fmt=settings.fmt)

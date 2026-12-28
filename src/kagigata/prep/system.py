@@ -25,6 +25,7 @@ import numpy as np
 from ..config.schema import Config
 from ..engines.backend import REQUIRED_EWALD_TOLERANCE, Backend, StockOpenMM
 from ..errors import ErrorCode, KagigataError
+from ..inputs.rows import normalized_cofactors
 from .ligandff import register_ligand
 
 
@@ -206,7 +207,8 @@ def _solvate_or_name_the_failure(call: Any, *args: Any, **kwargs: Any) -> Any:
         raise SystemBuildError(
             ErrorCode.SYSTEM_BUILD_FAILED,
             f"力場を割り当てられない: {type(error).__name__}: {error}",
-            "当たらなかった残基を入力から除くか、COFACTOR 列で明示すること。"
+            "COFACTOR 列は補因子を保持する。補因子用の力場テンプレートは生成しないため、"
+            "使う力場で扱える残基か確かめること。"
             "**配位子のパラメータを作れないなら `prep.ligand_forcefield` を"
             "もう一方に変えて試すこと**（黙ってもう一方に落ちることはしない）。"
             "キャップ残基（ACE / NME / NH2）と鎖の切断の扱いは "
@@ -221,6 +223,7 @@ def prepare_protein(
     site_chains: Sequence[str] = (),
     site_points: Sequence[Sequence[float]] = (),
     cofactor_resnames: Sequence[str] = (),
+    chains: Sequence[str] = (),
     seed: int | None = None,
     force_cpu: bool = False,
     align_planar_nh: bool = False,
@@ -274,18 +277,17 @@ def prepare_protein(
     from pdbfixer import PDBFixer
 
     from .conditioning import condition_pdb
-
-    # **別名で入れる。** 引数が `align_planar_nh` なので、同じ名前で import すると
-    # **引数を上書きする**（一度そうなって、MD の経路でも向きを直していた）。
     from .hydrogens import align_planar_nh as realign_nh
     from .hydrogens import deterministic_placement, hydrogen_identities, openmm_seed
 
+    cofactor_resnames = normalized_cofactors(cofactor_resnames)
     conditioned = condition_pdb(
         pdb_path,
         config,
         site_chains=site_chains,
         site_points=site_points,
         cofactor_resnames=cofactor_resnames,
+        chains=chains,
     )
     not_built = _survey_unobserved_residues(pdb_path)
     platform = None
@@ -299,6 +301,11 @@ def prepare_protein(
         fixer.findMissingResidues()
         fixer.missingResidues = {}
         fixer.findNonstandardResidues()
+        fixer.nonstandardResidues = [
+            pair
+            for pair in fixer.nonstandardResidues
+            if pair[0].name.strip().upper() not in cofactor_resnames
+        ]
         replaced = sorted(
             f"{residue.chain.id}:{residue.name}{residue.id} -> {new_name}"
             for residue, new_name in fixer.nonstandardResidues
@@ -360,6 +367,7 @@ def prepare_protein(
         "hydrogen_seed": seed,
         "hydrogen_platform": "CPU" if force_cpu else "auto",
         "keep_waters": config.prep.keep_waters,
+        "cofactor_resnames": list(cofactor_resnames),
         "n_titratable_residues": len(titratable),
         "titratable_residues": titratable[:50],
         "conditioning": conditioned.as_record(),
@@ -509,12 +517,10 @@ def build_system(
     # 副産物として、同じ系を両バックエンドで流せる。
     stock = StockOpenMM()
     barostat = (
-        stock.make_membrane_barostat(
-            1.0 * unit.bar, config.md.temperature_k * unit.kelvin, 25, config.seed
-        )
+        stock.make_membrane_barostat(1.0 * unit.bar, config.md.temperature_k * unit.kelvin, 25, 1)
         if config.membrane.enabled
         else stock.make_isotropic_barostat(
-            1.0 * unit.bar, config.md.temperature_k * unit.kelvin, 25, config.seed
+            1.0 * unit.bar, config.md.temperature_k * unit.kelvin, 25, 1
         )
     )
     system.addForce(barostat)

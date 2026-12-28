@@ -26,6 +26,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..errors import ErrorCode, KagigataError
+
 # **鎖 ID と残基名は `specs.py` が持つ。** 入力検証（`inputs/`）も衝突を見るので、
 # `inputs` から `prep` を import できない層の順序の下で 3 者が共有できる置き場は
 # あそこだけである。ここからは再公開する（この規約の実装がここに在るので）。
@@ -36,6 +38,20 @@ ANCHOR_NPY = "anchor_positions.npy"
 
 #: 配位子の化学を残すファイル名。解析がこれを読む。
 LIGAND_SDF = "ligand.sdf"
+
+
+def check_ligand_ids(topology: Any, row_id: str, error: type[KagigataError]) -> None:
+    """受容体の調製後に、配位子の鎖 ID と残基名がどちらも空いていることを確認する。"""
+    if any(
+        str(residue.chain.id).strip() == LIGAND_CHAIN_ID
+        or str(residue.name).strip().upper() == LIGAND_RESNAME
+        for residue in topology.residues()
+    ):
+        raise error(
+            ErrorCode.INVALID_CHAINS,
+            f"{row_id}: 配位子の鎖・残基名が衝突する",
+            "受容体の鎖 X または残基 LIG の名前を変更すること",
+        )
 
 
 def add_ligand(topology: Any, positions: Any, molecule: Any) -> tuple[Any, Any]:
@@ -106,5 +122,6 @@ __all__ = [
     "LIGAND_RESNAME",
     "LIGAND_SDF",
     "add_ligand",
+    "check_ligand_ids",
     "save_ligand_sdf",
 ]

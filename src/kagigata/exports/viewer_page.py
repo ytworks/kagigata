@@ -48,11 +48,14 @@ def _network_section(data: dict[str, Any], exports_dir: Path) -> str:
         # 「太さが占有率」とだけ書くと、群の値を実測値として読まれる。
         estimated = bool(record.get("estimated_occupancy"))
         caption = (
-            "辺の太さは<strong>推定値</strong>（フレーム単位の記録から原子ごとに"
-            "分けられなかったので、その接触の群全体の占有率を使っている）"
+            "フレーム単位の記録から原子ごとに分けられなかった辺には、"
+            "群全体の占有率を<strong>推定値</strong>として使っている"
             if estimated
             else "辺 1 本が 1 つの端点で、<strong>太さは成立フレームの割合</strong>"
         )
+        if data["single_frame"]:
+            estimated = False
+            caption = "投入した 1 構造で検出した接触を示す。<strong>辺の太さは一定</strong>"
         frames.append(
             f"<h2>{html.escape(mode)}</h2>"
             + ('<div class="banner AMBER">推定値を含む図です。</div>' if estimated else "")
@@ -98,13 +101,19 @@ def render_page(data: dict[str, Any], exports_dir: Path) -> str:
         for pose in data["poses"]
     )
     return assets.PAGE % {
-        "title": f"kagigata — {data['row_id']}",
+        "title": html.escape(f"kagigata — {data['row_id']}"),
         "heading": html.escape(f"kagigata — {data['row_id']} のファーマコフォア"),
         "row_id": html.escape(data["row_id"]),
         "source_mode": html.escape(data["source_mode"] or "（不明）"),
         "coord_frame": html.escape(data["coord_frame"]),
         "analysis_version": html.escape(str(data["analysis_version"])),
-        "ranking_version": html.escape(str(data["ranking_version"])),
+        "score_version": (
+            "幾何スコア版 " + html.escape(str(data["snapshot_score_version"]))
+            if data["single_frame"]
+            else "順位付け版 " + html.escape(str(data["ranking_version"]))
+        ),
+        "hide_md": " hidden" if data["single_frame"] else "",
+        "about": assets.SNAPSHOT_ABOUT if data["single_frame"] else assets.MD_ABOUT,
         "reference_source": html.escape(data["reference"]["source"] or "（記録なし）"),
         "frame_verdict": html.escape(data["frame_verdict"]),
         "verdict_note": html.escape(data["verdict_note"]),
@@ -120,9 +129,7 @@ def render_page(data: dict[str, Any], exports_dir: Path) -> str:
         # **スクリプトを閉じ得る綴りを逃がす。** `</script>` はページを途中で
         # 終わらせ、`<!--` は HTML のスクリプトデータの状態遷移を起こす。
         # PDB にも SDF にも出ない綴りだが、出たらページ全体が壊れる。
-        "data": json.dumps(data, ensure_ascii=False)
-        .replace("</", "<\\/")
-        .replace("<!--", "<\\!--"),
+        "data": json.dumps(data, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c"),
     }
 
 

@@ -20,12 +20,9 @@ CLI は人間よりもプログラムが使うことを前提にしている。�
 オブジェクト1個、それ以外はすべて標準エラー出力、終了コードは安定、対話的な問い返しは無く、
 `schema` コマンドが契約そのものを出す。
 
-> **状態。** 両経路が端から端まで動く。検証系 5 件を本番の長さ（100 ns）で流し、**必須条件は
-> すべて満たした** — どの系でも既知の正解が最上位のティアに出ている
-> （[`docs/validation.md`](docs/validation.md)）。研究用のコードである: CLI の契約と終了
-> コードは安定しているが、出力の列とスコア式はバージョン付きでまだ動く。
-> **座標は `frame_verdict` と併せて読むこと** — 上記 5 系のうち 2 件は RED で、
-> これは書き出した座標が 2 Å 以上ずれていることを意味する。
+> **検証状況。** 追加の対照 3 系は 100 ns の軌道 9 本を既定の 10 ps 間隔で保存した。
+> 過去の PPI 5 系は 500 ps 保存で、うち 2 系の座標診断は RED だった。
+> [検証の詳細](docs/validation.md)を参照。
 
 ## 何をするか
 
@@ -48,6 +45,14 @@ CSV のヘッダには別の但し書きが入る。
 | `--mode small-molecule` | `ID,PDB,SMILES,X,Y,Z,DX,DY,DZ` | `CHAIN,REF_LIGAND,COFACTOR,N_POSES,MD_NS,REPLICAS,NOTES` |
 | `--mode ppi` | `ID,PDB,LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,MD_NS,REPLICAS,NOTES` |
 | `--mode snapshot` | `ID,PDB` ＋ `LIGAND_SDF` **か** `LIGAND_CHAINS` | `RECEPTOR_CHAINS,LIGAND_RESID_RANGE,COFACTOR,NOTES` |
+
+`COFACTOR` の残基名は大文字・小文字を区別しない。鎖 ID は区別する。入力構造で指定した
+金属は平衡化で位置拘束し、軌道に残す。溶媒化で加えた同名イオンは除く。
+旧軌道から指定金属が抜けていても、調製済みの系に残っていれば元の `run` に
+`--force-rerun md` を付けて再計算できる。低分子では対象ポーズの鎖指定も確認する。
+調製済みの系に金属がない場合や、金属の単独鎖（例 `M`）が保存済みの
+`docking.json` や `pose.json` の `receptor_chains` から抜けた場合は、
+新しい出力先で調製からやり直す。
 
 `--mode snapshot` は MD を流さないので MD 関係の列を 1 つも取らない —— `MD_NS` / `REPLICAS` /
 `N_POSES` / `CHAIN` / `SMILES` は**無視せず拒否する**。`LIGAND_SDF`（入力 PDB の外にある配置済みの
@@ -124,13 +129,14 @@ kagigata status --output runs/tryp     # 副作用なし。進捗と ETA
 
 ## 出力
 
-成果物は**行ごと**に `runs/tryp/rows/<ID>/exports/` へ出る。表は `pharmacophores.csv` で、
-相互作用1件が1行、ティア順・次にスコア順、110 列。消費する側が「読めない版」を拒否できる
-ように、版を先頭に書いてある。
+成果物は各入力行の `runs/tryp/rows/<ID>/exports/` に保存する。
+`pharmacophores.csv` は接触・サブサイトごとに 1 行、全 120 列。MD では `rank` 順、
+スナップショットでは `snapshot_rank` 順で、候補は主の行に続く。
+`flags` は JSON 配列、`occupancy_per_run` は MD では JSON オブジェクトで、スナップショットでは空欄。
 
 ```text
 # kagigata pharmacophores.csv
-# analysis_version=42 ranking_version=3
+# analysis_version=46 ranking_version=4
 # coord_frame=input_pdb
 ```
 
@@ -153,8 +159,9 @@ kagigata status --output runs/tryp     # 副作用なし。進捗と ETA
 併せて出るもの: `provenance.json`（版数・シード・全カットオフ・スコア式）、
 `pharmacophores.pml`（入力 PDB にファーマコフォアを置く PyMOL スクリプト。座標がポケットに
 落ちていることを確かめる最短の方法）、`pharmacophores.html`、`kagiana_query.csv` と
-`query_map.csv`（検索点から元の接触・残基・構成原子へ戻る対応表）、そして `frames.parquet`
-（MD を流し直さずに全統計を再計算できる）。
+`query_map.csv`。`kagiana_query.csv` は `feature_type,X,Y,Z` の 4 列で、
+対応表には元の接触と許容半径（Å）、測定できた方向を記録する。
+`frames.parquet` は接触の記録であり、検出のやり直しには元の軌道を使う。
 
 ### 目で見る
 
@@ -164,8 +171,8 @@ kagigata status --output runs/tryp     # 副作用なし。進捗と ETA
 `exports/` を移しても送っても動き、CDN から読むのは 3Dmol.js だけである。読むためではなく
 操作するために作ってあり、結合モードを選び、ティアと族を切り替え、占有率の下限をつまみで
 動かし、表を並べ替えて行をたどれる。`frame_verdict` は最上段の帯なので、RED の run は何を
-読む前にそう言う。低分子では LigPlot 風の 2D 図（ProLIF の `LigNetwork`）も入り、**辺1本が
-主の CSV 行1行で、太さが占有率**である。
+読む前にそう言う。低分子では LigPlot 風の 2D 図（ProLIF の `LigNetwork`）も入り、残基・相互作用・表示するリガンド原子または環ごとに辺をまとめる。
+MD の太さは実測または推定した占有率で決め、スナップショットでは一定とする。
 
 どちらも `run` が書き、終わった run にも軌道を読み直さずに後から足せる:
 
@@ -185,9 +192,14 @@ kagigata report --output runs/tryp --viewer --lignetwork
 
 ## 検証
 
-5 系を既定のまま（100 ns・1 レプリカ・cuPotential）流した。必須条件は結果を見る前に
-`scripts/compare_validation.py` に固定したものである。5 系すべてが失敗 0 で通った。期待値と
-その出所は [`docs/validation.md`](docs/validation.md) にある。
+既定の 10 ps 保存で、陽性対照のトリプシンは pose_0 で Asp189 の塩橋が 1 位
+（`core`、占有率 1.000、95% 信頼下限 0.741134）。検索点から Asp189 OD1 まで 2.89 Å。
+中性のベンズアミドは 4 ポーズとも同じ塩橋が出なかった。PPI 陰性対照は主の 53 行で
+`core` が 0 件だった。各ポーズ 100 ns × 1 本で測定した。[実測値と留意点](docs/validation.md#controls-10ps)を参照。
+
+過去の PPI 5 系は各 100 ns・1 レプリカ・**500 ps 保存**（200 フレーム、既定の 50 倍の間隔）。
+当時の判定は既知の接触を回収できたかを調べたもの。現行の判定では化学種と 3D 幾何も照合する。
+当時の集計には GIPR の Gln19 の実測値がない。10 ps 間隔の追加対照は[検証手順](docs/validation.md)に記載した。
 
 | 系 | 既知の正解 | 実測 | `frame_verdict` |
 |---|---|---|---|
@@ -233,6 +245,13 @@ kagigata [--format json|text] [--progress none|jsonl|text] [--debug] [--no-color
 `kagigata schema errors` が各コードの意味を出す。**JSON の形は成功時と部分失敗時で同一**
 なので、パーサは1つで足りる。
 
+**強制再実行の中断から再開するには**、同じ入力・設定・対象行で
+`--force-rerun md` と `--no-resume` を外して `run` を実行する。
+退避待ちの行で再解析や掃除が終了コード 6 になった場合も、先に再開する。
+本数を減らしたとき、対象外の旧レプリカは出力先直下の `previous.*/rows/` に残る。
+旧版で未着手行に退避指示が記録されなかった場合は、`status` と実行記録を確認し、
+未着手と確認できた行だけを `--rows ID --force-rerun md` で再計算する。
+
 ## 文書
 
 **下記の文書は日本語で書かれている。** 英語の入口はこの README の英語版と `CONTRIBUTING.md`。
@@ -252,7 +271,7 @@ kagigata [--format json|text] [--progress none|jsonl|text] [--debug] [--no-color
 [`CONTRIBUTING.md`](CONTRIBUTING.md)（英語）と [`CONTRIBUTING.ja.md`](CONTRIBUTING.ja.md) にある。
 
 ```bash
-scripts/in_docker.sh python -m pytest -q          # tests/unit。929 件、CPU のみ、MD を流さない
+scripts/in_docker.sh python -m pytest -q          # tests/unit。GPU 不要
 scripts/in_docker.sh --gpus 6,7 python -m pytest tests/gpu -q
 scripts/lint.sh
 ```

@@ -9,31 +9,20 @@
 動く。「Leu26 は 0.19 だったが惜しいので当たりとする」のような読み方は、
 検証を検証でなくする。期待値をコードに置いて、**結果を見る前に固定する**。
 
-**期待値は `docs/validation.md` と計画 §14 から取っている。** ここで新しく
-決めてはいない。判定は 3 つだけ:
-
-    必須（must）      core に入っていなければ失敗
-    禁止（must_not）  core に入っていたら失敗
-    注目（watch）     失敗にはしないが必ず表示する（判断が要る項目）
-
-## 新旧を比べるときの注意
-
-既定が変わったので、**同じ指標の比較にならない**（`docs/validation.md`）:
-
-- `reproducibility` の意味が変わった（1 レプリカなので時間ブロックで代用）
-- `sigma_between_run` は空になる
-- `ANALYSIS_VERSION` / `RANKING_VERSION` が 1 → 2
-
-したがって「core の件数の増減」は判定に使わない。**既知の正解が core に
-入っているか**だけを見る。
+接触の条件と構造の照合範囲は docs/validation.md に記載する。
+必須は core で接触と座標の両方を照合し、禁止は core にあれば失敗とする。
+注目項目は合否に使わない。過去の実測値を読む場合は解析版と保存間隔を確認する。
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
+import math
 import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -201,12 +190,8 @@ class Expectation:
     must: tuple[Criterion, ...] = ()
     must_not: tuple[Criterion, ...] = ()
     watch: tuple[Criterion, ...] = ()
-    #: `frame_verdict` がこの集合に入っていること。空なら問わない。
-    #: **使わない**（2026-12-01 の決着）。`frame_verdict` は座標のずれの大きさを
-    #: 言う測定値で、合否の条件ではない。占有率・寿命・再現性は MD 自身の座標系で
-    #: 測っているので残差とは独立に正しい。値は報告に必ず出す（下の `check`）。
-    #: 既存の呼び出しを壊さないために残してあるが、空のままにすること。
-    frame_verdicts: tuple[str, ...] = ()
+    #: 入力座標系での検証条件。MD の接触順位と tier はこの条件で変更しない。
+    frame_verdicts: tuple[str, ...] = ("GREEN", "AMBER")
     #: core が 0 件であること（陰性対照）。
     expect_no_core: bool = False
     notes: tuple[str, ...] = field(default_factory=tuple)
@@ -250,6 +235,21 @@ EXPECTATIONS: dict[str, Expectation] = {
             # 主鎖水素結合で当たりにしてはいけない。
             Criterion(
                 label="p53 Trp23 の疎水・芳香（溝に入る側鎖）",
+                interactions=("Hydrophobic", "PiStacking", "FaceToFace", "EdgeToFace"),
+                atoms_any=(
+                    "CB",
+                    "CG",
+                    "CD1",
+                    "CD2",
+                    "CE1",
+                    "CE2",
+                    "CE3",
+                    "CZ",
+                    "CH2",
+                    "CZ2",
+                    "CZ3",
+                ),
+                counterpart_resseqs=(54, 57, 58, 61, 91, 93, 99, 103),
                 side="ligand",
                 resseq=23,
                 resname="TRP",
@@ -257,6 +257,21 @@ EXPECTATIONS: dict[str, Expectation] = {
             ),
             Criterion(
                 label="p53 Phe19 の疎水・芳香（溝に入る側鎖）",
+                interactions=("Hydrophobic", "PiStacking", "FaceToFace", "EdgeToFace"),
+                atoms_any=(
+                    "CB",
+                    "CG",
+                    "CD1",
+                    "CD2",
+                    "CE1",
+                    "CE2",
+                    "CE3",
+                    "CZ",
+                    "CH2",
+                    "CZ2",
+                    "CZ3",
+                ),
+                counterpart_resseqs=(58, 61, 62, 67, 72, 75, 93),
                 side="ligand",
                 resseq=19,
                 resname="PHE",
@@ -313,6 +328,9 @@ EXPECTATIONS: dict[str, Expectation] = {
                 # どちらの酸素が報告されるかは相互作用の種によるので
                 # `atoms_any` を使う（`atoms` だと側鎖の偽陰性を作る）。
                 label="barstar Asp35 / Asp39 の側鎖カルボキシラート（OD1 または OD2）",
+                counterpart_resseqs=(27, 59, 60, 83, 87, 102, 103),
+                counterpart_atoms_any=("NZ", "NH1", "NH2", "NE", "NE2", "ND1", "N", "OH"),
+                pharmacophores=("NegIonizable", "Acceptor"),
                 side="ligand",
                 resseqs=(35, 39),
                 resname="ASP",
@@ -359,6 +377,9 @@ EXPECTATIONS: dict[str, Expectation] = {
                 # 既知の二量体界面は ILE76 ↔ ILE76 の自己対称接触である
                 # （`docs/validation.md` の陽性対照 2）。
                 label="ILE76.A ↔ ILE76.B（既知の二量体界面の中心）",
+                atoms_any=("CB", "CG1", "CG2", "CD1"),
+                counterpart_atoms_any=("CB", "CG1", "CG2", "CD1"),
+                pharmacophores=("Hydrophobe", "LumpedHydrophobe"),
                 resseq=76,
                 resname="ILE",
                 counterpart_resseq=76,
@@ -406,6 +427,7 @@ EXPECTATIONS: dict[str, Expectation] = {
         must=(
             Criterion(
                 label="ヒンジ Leu83 の主鎖（N または O）との H 結合",
+                atoms_any=("N", "O"),
                 resseq=83,
                 resname="LEU",
                 interactions=("HBDonor", "HBAcceptor"),
@@ -434,14 +456,13 @@ EXPECTATIONS: dict[str, Expectation] = {
     ),
     "decoy": Expectation(
         run_name="decoy",
-        description="トリプシン S1 + ベンズアミド（陰性対照。電荷だけを外した）",
+        description="トリプシン S1 + ベンズアミド（Asp189 塩橋の陰性対照）",
         must_not=(
             Criterion(
                 label="Asp189 の塩橋（**出てはいけない**）",
                 resseq=189,
                 resname="ASP",
                 interactions=("Cationic",),
-                pharmacophores=("PosIonizable",),
             ),
         ),
         watch=(
@@ -452,7 +473,7 @@ EXPECTATIONS: dict[str, Expectation] = {
             ),
         ),
         notes=(
-            "受容体と箱は examples/trypsin と完全に同一（md5 一致）。変数はリガンドの電荷だけ",
+            "受容体の ATOM 行と箱は trypsin と同一。アミジニウムを中性のアミドに替えた",
             "塩橋が core に出たら、形式電荷の処理か ProLIF のイオン性判定が"
             "形だけで成立している疑いになる",
         ),
@@ -461,13 +482,13 @@ EXPECTATIONS: dict[str, Expectation] = {
         run_name="hivpr",
         description="HIV-1 プロテアーゼ二量体 + ダルナビル",
         must=(
-            # 触媒 Asp の**側鎖カルボキシラート**との二座水素結合が正解。
+            # 触媒 Asp の**側鎖カルボキシラート**のどちらかの酸素との水素結合が正解。
             # 主鎖との接触で当たりにしない。
             Criterion(
                 label="Asp25 / Asp25' 側鎖カルボキシラートとの H 結合",
                 resseq=25,
                 resname="ASP",
-                atoms=("OD1", "OD2"),
+                atoms_any=("OD1", "OD2"),
                 interactions=("HBDonor", "HBAcceptor"),
                 pharmacophores=("Donor", "Acceptor"),
             ),
@@ -502,8 +523,10 @@ EXPECTATIONS: dict[str, Expectation] = {
                 # **残基を名指しする。** ラベルだけに書いて条件に入れないと
                 # 「Bak のどこかの疎水接触」で通ってしまう（barnase と同じ退行）。
                 label="Bak h1-h4 の疎水残基 Leu78 / Ile81 / Ile85",
+                counterpart_resseqs=(97, 100, 101, 104, 105, 108, 126, 130, 142, 146),
+                atoms_any=("CB", "CG", "CD1", "CD2", "CG1", "CG2"),
                 side="ligand",
-                resseqs=(78, 81, 85),
+                resseqs=(578, 581, 585),  # 同梱 PDB の鎖 B では残基番号が +500
                 interactions=("Hydrophobic",),
                 pharmacophores=("Hydrophobe", "LumpedHydrophobe"),
             ),
@@ -533,6 +556,9 @@ EXPECTATIONS: dict[str, Expectation] = {
                 # **両側を名指しする** — Asp24 の側鎖カルボキシラートと
                 # Arg8 のグアニジニウムの対で、主鎖接触では当たりにしない。
                 label="Peptide-43 Arg8 - PAC1R Asp24 の側鎖イオン性接触",
+                interactions=("Cationic",),
+                pharmacophores=("PosIonizable",),
+                atoms_any=("NH1", "NH2", "NE"),
                 side="ligand",
                 resseq=8,
                 resname="ARG",
@@ -543,6 +569,21 @@ EXPECTATIONS: dict[str, Expectation] = {
             Criterion(
                 # 2 番目に埋没（22）。Phe110 / Tyr109 の芳香箱に入る。
                 label="Peptide-43 Phe7 の疎水・芳香（Phe110 / Tyr109 の箱）",
+                interactions=("Hydrophobic", "PiStacking", "FaceToFace", "EdgeToFace"),
+                atoms_any=(
+                    "CB",
+                    "CG",
+                    "CD1",
+                    "CD2",
+                    "CE1",
+                    "CE2",
+                    "CE3",
+                    "CZ",
+                    "CH2",
+                    "CZ2",
+                    "CZ3",
+                ),
+                counterpart_resseqs=(109, 110),
                 side="ligand",
                 resseq=7,
                 resname="PHE",
@@ -580,6 +621,9 @@ EXPECTATIONS: dict[str, Expectation] = {
                 # 結晶で最も埋没（29）。Arg190（R2.60b）と Tyr148 / Tyr152 の
                 # 極性ネットワークに入る。**両側を名指しする。**
                 label="チルゼパチド Glu3 - GLP-1R Arg190 の側鎖イオン性接触",
+                interactions=("Anionic",),
+                pharmacophores=("NegIonizable",),
+                counterpart_atoms_any=("NH1", "NH2", "NE"),
                 side="ligand",
                 resseq=3,
                 resname="GLU",
@@ -592,6 +636,20 @@ EXPECTATIONS: dict[str, Expectation] = {
                 # （16 対）。**両側を名指しする** — 疎水・芳香の接触であって、
                 # 主鎖の水素結合で当たりにしない。
                 label="チルゼパチド Trp25 - GLP-1R His212 の疎水・芳香",
+                interactions=("Hydrophobic", "PiStacking", "FaceToFace", "EdgeToFace"),
+                atoms_any=(
+                    "CB",
+                    "CG",
+                    "CD1",
+                    "CD2",
+                    "CE1",
+                    "CE2",
+                    "CE3",
+                    "CZ",
+                    "CH2",
+                    "CZ2",
+                    "CZ3",
+                ),
                 side="ligand",
                 resseq=25,
                 resname="TRP",
@@ -643,6 +701,9 @@ EXPECTATIONS: dict[str, Expectation] = {
                 # Arg183 / Tyr145。**同じペプチドの同じ残基が両受容体で
                 # 保存された相手を掴む**という対照になる。
                 label="チルゼパチド Glu3 - GIPR Tyr145 OH / Arg183 の極性接触",
+                interactions=("Anionic", "HBAcceptor"),
+                pharmacophores=("NegIonizable", "Acceptor"),
+                counterpart_atoms_any=("OH", "NH1", "NH2", "NE"),
                 side="ligand",
                 resseq=3,
                 resname="GLU",
@@ -654,6 +715,9 @@ EXPECTATIONS: dict[str, Expectation] = {
                 # ECD 側の主鎖（Gln30 / Thr31 / Ala32）と極性接触を作る。
                 # 7JQD と同じ規則（上位 2 残基を必須）に揃えてある。
                 label="チルゼパチド Gln19 の側鎖極性接触（ECD 側、最も埋没）",
+                interactions=("HBDonor", "HBAcceptor"),
+                pharmacophores=("Donor", "Acceptor"),
+                counterpart_atoms_any=("O", "N", "OG1", "OE1", "NE2"),
                 side="ligand",
                 resseq=19,
                 resname="GLN",
@@ -690,10 +754,11 @@ def resolve_name(dir_name: str) -> str:
     （`trypsin` より `trypsin_salt` のような鍵があれば、そちらを優先する）。
     """
     stem = dir_name.removeprefix("val100_")
+    stem = {"neg1": "negative", "tryp1": "trypsin", "gpa1": "gpa", "bb1": "barnase"}.get(stem, stem)
     if stem in EXPECTATIONS:
         return stem
     for key in sorted(EXPECTATIONS, key=len, reverse=True):
-        if stem.startswith(key):
+        if stem.startswith(key + "_"):
             return key
     return stem
 
@@ -738,17 +803,165 @@ def _describe(row: dict[str, str]) -> str:
     protein = f"{row.get('protein_resname', '')}{row.get('protein_resseq', '')}"
     ligand = f"{row.get('ligand_resname', '')}{row.get('ligand_resseq', '')}".strip()
     side = f" ↔ {ligand}" if ligand else ""
+    site = " ".join(
+        value for value in (row.get("binding_mode_id"), row.get("subsite_index")) if value
+    )
+    location = f" [{site}]" if site else ""
     return (
         f"rank {row.get('rank', '?'):>3} {row.get('tier', ''):<10} "
-        f"{protein}{side} {row.get('interaction_type', '')} "
+        f"{protein}{side} {row.get('interaction_type', '')}{location} "
         f"occ={row.get('occupancy', '')[:5]} ci_lo={row.get('occupancy_ci95_lo', '') or '空'}"
     )
+
+
+@lru_cache
+def _reference(name: str) -> tuple[dict, str, str]:
+    """同梱した独立な入力 PDB の重原子だけを使う。出力が指す任意のパスは開かない。"""
+    folder = ROOT / "examples" / ("membrane" if name == "gpa" else name)
+    with (folder / "input.csv").open(encoding="utf-8") as handle:
+        source = next(csv.DictReader(handle))
+    atoms = {}
+    for line in (ROOT / source["PDB"]).read_text().splitlines():
+        if not line.startswith("ATOM") or line[16] not in " A" or line[76:78].strip() == "H":
+            continue
+        key = (line[21].strip(), line[22:26].strip(), line[26].strip(), line[17:20].strip())
+        atoms.setdefault(key, {})[line[12:16].strip()] = tuple(
+            float(line[i : i + 8]) for i in (30, 38, 46)
+        )
+    return atoms, source.get("RECEPTOR_CHAINS", ""), source.get("LIGAND_CHAINS", "")
+
+
+def geometry_matches(expectation: Expectation, row: dict[str, str], criterion: Criterion) -> bool:
+    """点と相手の向きを入力座標系で照合。低分子には受容体しかないので距離窓を使う。"""
+    if row.get("frame_verdict") not in expectation.frame_verdicts:
+        return False
+    if row.get("coord_frame", "input_pdb") != "input_pdb":
+        return False
+    if any(str(row.get(k)).lower() != "true" for k in ("localized", "point_from_fdef")):
+        return False
+    kind = row.get("interaction_type")
+    families = {
+        "HBDonor": {"Donor"},
+        "HBAcceptor": {"Acceptor"},
+        "Anionic": {"NegIonizable"},
+        "Cationic": {"PosIonizable"},
+        "Hydrophobic": {"Hydrophobe", "LumpedHydrophobe", "Aromatic"},
+        "FaceToFace": {"Aromatic"},
+        "EdgeToFace": {"Aromatic"},
+        "PiStacking": {"Aromatic"},
+    }
+    if row.get("pharmacophore_type") not in families.get(kind, set()):
+        return False
+    if expectation.run_name == "trypsin" and kind == "Cationic":
+        # BaseFeatures.fdef の PosN はベンザミジニウムの正電荷を持つ N 1 原子。
+        atom = row.get("point_atoms") or ""
+        if (
+            row.get("point_definition") != "PosN"
+            or not atom.startswith("N")
+            or atom not in Criterion._atom_names(row.get("ligand_atom_names", ""))
+        ):
+            return False
+    try:
+        xyz = tuple(float(row[k]) for k in "xyz")
+        if not all(map(math.isfinite, xyz)) or not 0 <= float(row["r68"]) <= 1.5:
+            return False
+        atoms, receptor, ligand = _reference(expectation.run_name)
+
+        def residue(side):
+            return atoms[
+                tuple(
+                    str(row.get(f"{side}_{k}", "")).strip()
+                    for k in ("chain", "resseq", "icode", "resname")
+                )
+            ]
+
+        if receptor and row.get("protein_chain") != receptor:
+            return False
+        protein = residue("protein")
+        contact_names = Criterion._atom_names(row["protein_atoms"])
+        target = (
+            (criterion.atoms or criterion.atoms_any)
+            if criterion.side == "protein"
+            else (criterion.counterpart_atoms or criterion.counterpart_atoms_any)
+        )
+        if target:
+            contact_names.intersection_update(target)
+        partners = [protein[n] for n in contact_names if n in protein]
+        if not partners:
+            return False
+        reference_sites = []
+        if ligand:
+            if row.get("ligand_chain") != ligand:
+                return False
+            group = residue("ligand")
+            expected = (
+                (criterion.atoms or criterion.atoms_any)
+                if criterion.side == "ligand"
+                else (criterion.counterpart_atoms or criterion.counterpart_atoms_any)
+            )
+            # 「+」は同じ定義を作る原子、「|」は別の定義。別定義を平均しない。
+            for definition in row["point_atoms"].split("|"):
+                names = Criterion._atom_names(definition.replace("+", ";"))
+                if not names or (expected and names.isdisjoint(expected)):
+                    continue
+                coords = [group[n] for n in sorted(names)]
+                centre = tuple(sum(v) / len(coords) for v in zip(*coords, strict=True))
+                if math.dist(centre, xyz) <= 1.5:
+                    reference_sites.append(coords)
+            if not reference_sites:
+                return False
+        elif not 1.8 <= min(math.dist(xyz, p) for p in partners) <= 4.5:
+            return False
+        if kind in {"HBDonor", "HBAcceptor", "FaceToFace", "EdgeToFace", "PiStacking"}:
+            direction = tuple(float(row[f"direction_{k}"]) for k in "xyz")
+            if not math.isclose(math.hypot(*direction), 1, abs_tol=0.01):
+                return False
+
+            def aligned(target, axial=False):
+                length = math.hypot(*target)
+                dot = sum(x * y for x, y in zip(target, direction, strict=True))
+                return length > 1e-6 and (abs(dot) if axial else dot) >= 0.5 * length
+
+            if kind in {"HBDonor", "HBAcceptor"}:
+                return any(aligned(tuple(p[i] - xyz[i] for i in range(3))) for p in partners)
+            for coords in reference_sites:
+                if len(coords) < 3:
+                    continue
+                u, v = ([p[i] - coords[0][i] for i in range(3)] for p in coords[1:3])
+                normal = [u[i - 2] * v[i - 1] - u[i - 1] * v[i - 2] for i in range(3)]
+                if aligned(normal, axial=True):
+                    return True
+            return False
+        return True
+    except (KeyError, ValueError, TypeError, OSError, StopIteration):
+        return False
 
 
 def check(expectation: Expectation, rows: list[dict[str, str]]) -> tuple[bool, list[str]]:
     """期待値と照合する。(通ったか, 行ごとの報告)。"""
     lines: list[str] = []
-    core = [row for row in rows if row.get("tier") == "core"]
+    if not rows or any(row.get("tier") not in ("core", "supporting", "marginal") for row in rows):
+        return False, ["  **失敗** MD の行または tier が無い"]
+    try:
+        if not all(0 <= float(row["occupancy"]) <= 1 for row in rows):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        return False, ["  **失敗** 占有率が不正または欠測"]
+    primary = [
+        row
+        for row in rows
+        if not row.get("candidate_of")
+        and "candidate_not_observed" not in str(row.get("flags", ""))
+        and "alternative_point_definition" not in str(row.get("flags", ""))
+    ]
+    if not primary:
+        return False, ["  **失敗** 主の行が無い"]
+    core = [row for row in primary if row["tier"] == "core"]
+    try:
+        if any(not 0 <= float(row["occupancy_ci95_lo"]) <= float(row["occupancy"]) for row in core):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        return False, ["  **失敗** core の信頼下限が不正または欠測"]
     ok = True
 
     basis = {row.get("reproducibility_basis", "(列が無い)") for row in rows}
@@ -760,9 +973,10 @@ def check(expectation: Expectation, rows: list[dict[str, str]]) -> tuple[bool, l
         f"reproducibility_basis {sorted(basis)}、frame_verdict {sorted(verdicts)}"
         f"（残差 {sorted(rmsds)} Å）"
     )
-    # **どの行がどの根拠でティアに入ったかを出す。** 下限で裏打ちされた行と、
-    # 点推定で入った行を読み分ける材料（2026-12-01 の決着）。
     lines.append(f"  ci_basis {sorted(ci_basis)}")
+    if not verdicts.issubset(expectation.frame_verdicts):
+        lines.append("  **失敗** 座標系の品質が検証条件外。接触の順位と座標の合否は別に報告する")
+        ok = False
 
     if expectation.expect_no_core:
         if core:
@@ -778,7 +992,15 @@ def check(expectation: Expectation, rows: list[dict[str, str]]) -> tuple[bool, l
         hits = [row for row in core if criterion.matches(row)]
         if hits:
             lines.append(f"  OK   必須: {criterion.label}")
-            lines.append(f"       {_describe(hits[0])}")
+            matched = next((h for h in hits if geometry_matches(expectation, h, criterion)), None)
+            lines.append(f"       {_describe(matched or hits[0])}")
+            if matched is not None:
+                lines.append("       3D 座標・方向の照合 OK")
+            else:
+                ok = False
+                lines.append(
+                    "       **失敗** 基準構造との距離・方向・局在性または座標系の品質が条件外"
+                )
         else:
             ok = False
             near = [row for row in rows if criterion.matches(row)]
@@ -809,10 +1031,6 @@ def check(expectation: Expectation, rows: list[dict[str, str]]) -> tuple[bool, l
         else:
             lines.append(f"  注目 出ていない: {criterion.label}")
 
-    # **`frame_verdict` を合否条件にしない**（2026-12-01 の決着）。残差は座標の
-    # ずれの大きさで、占有率・寿命・再現性は MD 自身の座標系で測るので独立。
-    # 値は上の報告行に必ず出している。
-
     # **プロトン化の曖昧さは必ず表示する。** 仮定が結果を支配する項目なので、
     # 失敗にはしないが見逃させない。
     flagged = [
@@ -825,11 +1043,84 @@ def check(expectation: Expectation, rows: list[dict[str, str]]) -> tuple[bool, l
     return ok, lines
 
 
+def default_control(name: str, rows: list[dict[str, str]]) -> bool:
+    """既定条件の 3 系に対し、解析モード、座標系と core 判定を独立に照合する。"""
+    if name not in ("trypsin", "decoy", "negative"):
+        return True
+    mode = "ppi" if name == "negative" else "small-molecule"
+    for row in rows:
+        if row.get("source_mode") != mode or row.get("coord_frame") != "input_pdb":
+            return False
+        if row.get("candidate_of"):
+            continue
+        try:
+            lower = row.get("occupancy_ci95_lo")
+            if lower not in (None, "") and not 0 <= float(lower) <= 1:
+                return False
+            is_core = lower not in (None, "") and float(lower) >= 0.5
+        except (ValueError, TypeError):
+            return False
+        if (row.get("tier") == "core") != is_core:
+            return False
+    return True
+
+
+def default_sampling(path: Path, rows: list[dict[str, str]]) -> bool:
+    """各ポーズ 1 本、100 ns、元軌道の全 10,000 フレームを読んだ記録を照合する。"""
+    try:
+        data = json.loads((path.parent / "frames_coverage.json").read_text())
+        runs = data["runs"]
+        modes = data["runs_by_mode"]
+        samples = data["sampling"]
+        row_id = path.parents[1].name
+        required_poses = {"trypsin": 4, "decoy": 4, "negative": 1}.get(resolve_name(row_id))
+        # 接触がないポーズは CSV に現れないことがある。総数を全行と照合し、
+        # それぞれのポーズに属する元軌道を確認する。
+        if (
+            not rows
+            or not modes
+            or (required_poses is not None and len(modes) != required_poses)
+            or any(
+                row["ID"] != row_id
+                or row["binding_mode_id"] not in modes
+                or int(row["n_poses"]) != len(modes)
+                or int(row["n_replicas"]) != 1
+                or int(row["n_frames_analyzed"]) != 10000
+                or float(row["md_ns_per_run"]) != 100
+                for row in rows
+            )
+        ):
+            return False
+        expected = {f"{row_id}/pose_{i}/rep_0": 10000 for i in range(len(modes))}
+        if runs != expected or set(samples) != set(expected):
+            return False
+        indices = list(range(10000))
+        for i, run_id in enumerate(expected):
+            sample = samples[run_id]
+            if (
+                modes[f"pose_{i}"] != {run_id: 10000}
+                or sample["source_count"] != 10000
+                or sample["source_indices"] != indices
+                or sample["stride"] != 1
+                or sample["source_interval_ps"] != 10
+                or sample["effective_interval_ps"] != 10
+            ):
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_dirs", nargs="*", type=Path, help="run ディレクトリ。")
     parser.add_argument("--list", action="store_true", help="期待値を一覧する。")
     parser.add_argument("--auto", action="store_true", help="runs/val100_* を全部見る。")
+    parser.add_argument(
+        "--require-default-sampling",
+        action="store_true",
+        help="100 ns・10 ps・1 レプリカの網羅性も必須にする",
+    )
     arguments = parser.parse_args()
 
     if arguments.list:
@@ -854,27 +1145,36 @@ def main() -> int:
     missing: list[str] = []
     for run_dir in run_dirs:
         csvs = find_csvs(run_dir)
+        if csvs:
+            for directory in sorted((run_dir / "rows").iterdir()):
+                if (
+                    directory.is_dir()
+                    and not (directory / "exports" / "pharmacophores.csv").is_file()
+                ):
+                    missing.append(f"{run_dir.name}/{directory.name}")
+                    print(f"  **失敗** {directory} に出力 CSV が無い")
         if not csvs:
             name = resolve_name(run_dir.name)
             missing.append(name)
             print(f"\n===== {name}: 出力がまだ無い")
             continue
         for row_id, csv_path in csvs:
-            # **期待値は行の ID で引く。** run ディレクトリの名前は手で付けるので
-            # 当てにならない（`runs/glp1r-v4` は `glp1r_tirzepatide` に当たらず
-            # 「期待値が未登録」になった）。1 つの run に複数行あるときは行ごとに
-            # 違う期待値が要るので、ディレクトリ名は後ろの手段にする。
+            # 系名は行の ID で決める。同じディレクトリの別の系で代用しない。
             name = resolve_name(row_id)
             expectation = EXPECTATIONS.get(name)
-            if expectation is None:
-                name = resolve_name(run_dir.name)
-                expectation = EXPECTATIONS.get(name)
             print(f"\n===== {name}: {expectation.description if expectation else '期待値が未登録'}")
             if expectation is None:
+                failures.append(f"{name}/{row_id}")
                 print("  期待値が登録されていない（scripts/compare_validation.py に足すこと）")
                 continue
             rows = read_rows(csv_path)
             ok, lines = check(expectation, rows)
+            if arguments.require_default_sampling and not default_sampling(csv_path, rows):
+                ok = False
+                lines.append("  **失敗** 既定の保存間隔・解析フレーム・レプリカ数を確認できない")
+            if arguments.require_default_sampling and not default_control(name, rows):
+                ok = False
+                lines.append("  **失敗** 解析モード・入力座標系・既定の core 判定が一致しない")
             print(f"  [{row_id}] {csv_path}")
             print(f"  {versions_of(csv_path)}")
             for line in lines:
@@ -886,7 +1186,7 @@ def main() -> int:
     print(f"  照合した系: {len(run_dirs)}、出力が無い: {len(missing)}、**失敗: {len(failures)}**")
     if failures:
         print(f"  失敗した系: {', '.join(failures)}")
-    return 1 if failures else 0
+    return 1 if failures or missing else 0
 
 
 if __name__ == "__main__":

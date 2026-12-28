@@ -37,6 +37,7 @@ from ..prep.ligand_topology import (
     LIGAND_RESNAME,
     LIGAND_SDF,
     add_ligand,
+    check_ligand_ids,
     save_ligand_sdf,
 )
 from ..prep.store import SYSTEM_DIRNAME
@@ -52,9 +53,7 @@ def _site_points(row: SmallMoleculeRow) -> tuple[tuple[float, float, float], ...
 
     低分子では配位子が入力 PDB に無いので、ドッキングボックスの中心を使う。
 
-    **`prepare_protein` を呼ぶ入口が 2 つある**（`prepare_poses` と
-    `build_pose_system`）。片方だけに渡すとトポロジが黙って違うものになるので、
-    基準は 1 か所で決めて両方から引く。
+    受容体の調製は 1 回だけ行い、全ポーズに共有する。
     """
     return (row.box.center,)
 
@@ -67,12 +66,21 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
     """
     from ..engines.poses import select_poses
     from ..engines.vina_engine import dock_ligands
+    from ..files import atomic_write_json, sha256_of
+    from ..frame.inputframe import FRAME_JSON
     from ..prep.ligand import prepare_ligand_pdbqt
     from ..prep.receptor import prepare_receptor_pdbqt
+    from ..prep.reference import check_smallmol_reusable, smallmol_conditions
+    from ..prep.store import META_JSON, POSITIONS_NPY, SYSTEM_XML, TOPOLOGY_PDB
     from ..prep.system import prepare_protein
     from ..seeds import seed_for
 
     pose_root = Path(pose_root)
+    cached = check_smallmol_reusable(row, config, pose_root)
+    if cached is not None:
+        jsonio.progress("prep_smallmol_reuse", row=row.row_id, n_poses=len(cached))
+        return cached
+    conditions = smallmol_conditions(row, config)
     seed = seed_for(config.seed, row.row_id, 0, 0, stage="dock")
 
     topology, positions, prep_info = prepare_protein(
@@ -80,7 +88,11 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
         config,
         site_points=_site_points(row),
         cofactor_resnames=row.cofactor_resnames,
+        chains=row.receptor_chains,
+        seed=seed_for(config.seed, row.row_id, 0, 0, stage="prep_receptor"),
+        force_cpu=True,
     )
+    check_ligand_ids(topology, row.row_id, SmallMoleculePrepError)
     receptor_pdbqt, receptor_info = prepare_receptor_pdbqt(topology, positions, config)
 
     # 受容体の PDBQT はファイルで渡す（Vina の `set_receptor` がパスを取る）。
@@ -92,9 +104,8 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
 
     centre = row.box.center
     size = row.box.size
-    results = dock_ligands(
-        receptor_path, centre, size, [(row.row_id, ligand_pdbqt)], config, seed=seed
-    )
+    dock = {"vina": dock_ligands}[config.docking.engine]
+    results = dock(receptor_path, centre, size, [(row.row_id, ligand_pdbqt)], config, seed=seed)
     docked = results[0]
     # **行単位の `N_POSES` を効かせる。** `runner/plan.py` の見積りは
     # `row.n_poses or top_n` を読むので、ここで全体設定だけを見ると
@@ -120,11 +131,28 @@ def prepare_poses(row: SmallMoleculeRow, config: Config, pose_root: str | Path) 
                 ligand_molecule=ligand_molecule,
                 ligand_info=ligand_info,
                 receptor_info=receptor_info,
+                receptor_topology=topology,
+                receptor_positions=positions,
                 prep_info=prep_info,
                 docking_provenance=docked.provenance,
                 charge_cache=charge_cache,
             )
         )
+    # 全ポーズの必須ファイルを書き終えてから、最後に一つの完了記録を置く。
+    names = (META_JSON, FRAME_JSON, SYSTEM_XML, TOPOLOGY_PDB, POSITIONS_NPY, ANCHOR_NPY, LIGAND_SDF)
+    atomic_write_json(
+        pose_root / "docking.json",
+        {
+            "conditions": conditions,
+            "poses": [spec.to_payload() for spec in specs],
+            "files": {
+                spec.system_dir.parent.name: {
+                    name: sha256_of(spec.system_dir / name) for name in names
+                }
+                for spec in specs
+            },
+        },
+    )
     return specs
 
 
@@ -134,6 +162,8 @@ def _build_pose(
     system_dir: Path,
     *,
     pose: Any,
+    receptor_topology: Any,
+    receptor_positions: Any,
     ligand_molecule: Any,
     ligand_info: dict[str, Any],
     receptor_info: dict[str, Any],
@@ -148,53 +178,12 @@ def _build_pose(
     """
     from ..engines.backend import get_backend
     from ..engines.poses import pose_coordinates, pose_to_rdkit
-    from ..files import read_json
-    from ..frame.inputframe import FRAME_JSON, InputFrame, build_input_frame
+    from ..frame.inputframe import build_input_frame
     from ..prep.ligandff import ligand_tempdir
-    from ..prep.reference import (
-        check_prep_conditions_unchanged,
-        check_reference_unchanged,
-    )
-    from ..prep.store import META_JSON, save_built
-    from ..prep.system import build_system, prepare_protein
+    from ..prep.store import save_built
+    from ..prep.system import build_system
 
-    # アンカーはポケットの位置を示すだけなので PDBQT の座標で足りる。
     anchor = pose_coordinates(pose.pose.pdbqt)
-    # **鎖は調製後の構造から決める。** 再開の経路でも同じ答えが要るので、
-    # 系を読み直すより軽い `prepare_protein` のトポロジで決める。
-    receptor_topology, receptor_positions, prep_again = prepare_protein(
-        row.pdb_path,
-        config,
-        site_points=_site_points(row),
-        cofactor_resnames=row.cofactor_resnames,
-    )
-    receptor_chains = _receptor_chains(row, receptor_topology)
-
-    if (system_dir / META_JSON).exists() and (system_dir / FRAME_JSON).exists():
-        frame = InputFrame.load(system_dir)
-        # **参照構造が変わっていたら使い回さない**（レビュー指摘 [P1]）。
-        check_reference_unchanged(
-            frame, row.pdb_path, row_id=row.row_id, what="保存した系と原子対応"
-        )
-        # **調製条件も照合する**（PPI と同じ理由。レビュー指摘 [P1]）。
-        stored_meta = read_json(system_dir / META_JSON) if (system_dir / META_JSON).exists() else {}
-        # 保存した辞書をそのまま渡す（階層を崩さない。PPI と同じ理由）。
-        check_prep_conditions_unchanged(None, config, row_id=row.row_id, meta=stored_meta)
-        jsonio.progress(
-            "prep_smallmol_reuse", row=row.row_id, pose=pose.pose_index, system_dir=str(system_dir)
-        )
-        return _spec(
-            row,
-            pose,
-            receptor_chains,
-            system_dir,
-            frame,
-            anchor,
-            ligand_info,
-            receptor_info,
-            prep_info,
-            docking_provenance,
-        )
 
     # **系の組み立てには水素まで戻した分子が要る。** PDBQT は重原子＋極性水素しか
     # 持たないので、そのまま使うと力場の割り当てが通らない（実測で
@@ -207,11 +196,26 @@ def _build_pose(
             "Meeko の往復が失敗している。--debug で再実行して報告すること",
         )
 
+    from rdkit import Chem
+
+    if Chem.MolToSmiles(Chem.RemoveHs(posed), isomericSmiles=True) != Chem.MolToSmiles(
+        Chem.RemoveHs(ligand_molecule), isomericSmiles=True
+    ):
+        raise SmallMoleculePrepError(
+            ErrorCode.LIGAND_PREPARATION_FAILED,
+            f"{row.row_id}: PDBQT 往復後に構造・形式電荷・立体化学が一致しない",
+            "SMILES の電荷と立体指定を確認すること",
+        )
     topology, positions = receptor_topology, receptor_positions
     # **配位子を受容体のトポロジに足す。** 鎖 ID と残基名を固定するので、
     # 解析が鎖で切り出せる（`analysis/molecules.py` は鎖でテンプレートを作る）。
     combined_topology, combined_positions = add_ligand(topology, positions, posed)
-    frame = build_input_frame(topology, row.pdb_path)
+    frame = build_input_frame(
+        topology, row.pdb_path, chains=row.receptor_chains, cofactor_resnames=row.cofactor_resnames
+    )
+    receptor_chains = _receptor_chains(
+        row, receptor_topology, retained_metals=frame.retained_metals
+    )
 
     offmol = _openff_molecule(posed, charge_cache=charge_cache)
     # **一時ファイルを溜めない**（レビュー指摘 [P3]）。GAFF のテンプレート生成は
@@ -239,7 +243,7 @@ def _build_pose(
             "配位子のトポロジ結合に失敗している。--debug で再実行して報告すること",
         )
 
-    save_built(built, system_dir, ligand_indices=ligand_indices, prep=prep_again)
+    save_built(built, system_dir, ligand_indices=ligand_indices, prep=prep_info)
     # **配位子の化学を SDF で残す。** 解析は部分集合トポロジ（PDB）から分子を
     # 復元するが、**PDB は形式電荷も結合次数も持たない**。`LIG` は残基
     # テンプレートに無いので距離だけの単結合で組まれ、実測でベンザミジンが
@@ -254,7 +258,14 @@ def _build_pose(
     # 保存した 10 Å 部分集合の受容体主鎖が全部フィット対象になり、
     # `frame.rigid_core_cutoff_a` を変えても選択が変わらない（レビュー指摘 [P1]）。
     np.save(system_dir / ANCHOR_NPY, np.asarray(anchor, dtype=float))
-    frame = build_input_frame(built.topology, row.pdb_path, sha256=frame.input_pdb_sha256)
+    frame = build_input_frame(
+        built.topology,
+        row.pdb_path,
+        sha256=frame.input_pdb_sha256,
+        chains=row.receptor_chains,
+        cofactor_resnames=row.cofactor_resnames,
+        original_atom_count=topology.getNumAtoms(),
+    )
     frame.save(system_dir)
 
     jsonio.progress(
@@ -279,9 +290,16 @@ def _build_pose(
     )
 
 
-def _receptor_chains(row: SmallMoleculeRow, topology: Any) -> tuple[str, ...]:
+def _receptor_chains(
+    row: SmallMoleculeRow, topology: Any, *, retained_metals: frozenset[int] = frozenset()
+) -> tuple[str, ...]:
     """受容体側の鎖。規約は `prep/chains.py` が持つ（4 つの頭部で共有）。"""
-    return receptor_chains_of(row.receptor_chains, topology, ligand_chain_id=LIGAND_CHAIN_ID)
+    return receptor_chains_of(
+        row.receptor_chains,
+        topology,
+        ligand_chain_id=LIGAND_CHAIN_ID,
+        retained_metals=retained_metals,
+    )
 
 
 def _spec(

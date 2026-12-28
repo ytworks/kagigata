@@ -6,7 +6,9 @@ README に書くだけでは足りない。CSV を直接開いた人にも届く
 
 from __future__ import annotations
 
+import ast
 import csv
+import json
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ import numpy as np
 from ..analysis.rank import RankedInteraction
 from ..analysis.snapshot import redact_row, was_detected
 from ..files import atomic_write
+from ..io.columns import flag_names
 from ..io.schema import (
     ANALYSIS_VERSION,
     CLAIMS,
@@ -97,6 +100,8 @@ def rows_for(
                     "notes": mapping.note,
                 }
             )
+            _apply_metrics(row, item.metrics)
+            _apply_extra(row, item.group.extra)
             if subsite is not None:
                 row.update(
                     {
@@ -109,8 +114,13 @@ def rows_for(
                         "subsite_occupancy": round(subsite.fraction, 4),
                     }
                 )
-            _apply_metrics(row, item.metrics)
-            _apply_extra(row, item.group.extra)
+                # 群全体の指標よりも、この行が表すサブサイトの指標を優先する。
+                _apply_metrics(row, getattr(subsite, "metrics", {}))
+                # 注釈は群単位なので、局在する主峰に別の峰の警告を付けない。
+                if row["localized"] and not item.cluster.localized:
+                    row["flags"] = ";".join(
+                        flag for flag in flag_names(row.get("flags")) if flag != "not_localized"
+                    )
             _mark_candidate(row, item)
             # **保険。** 本線は `analyse_and_export` の `finalise` だが、
             # `rank_groups → rows_for` を直に呼ぶ経路があるので行の
@@ -141,8 +151,7 @@ def _mark_candidate(row: dict[str, Any], item: RankedInteraction) -> None:
     # （`query_points._unusable_reason` が `candidate_not_observed` を落とす）。
     observed = was_detected(row)
     mark = "alternative_point_definition" if observed else "candidate_not_observed"
-    current = str(row.get("flags") or "")
-    row["flags"] = f"{current};{mark}" if current else mark
+    row["flags"] = ";".join([*flag_names(row.get("flags")), mark])
 
 
 def _subsite_from_fdef(item: RankedInteraction, subsite: Any) -> bool:
@@ -253,6 +262,22 @@ def _apply_extra(row: dict[str, Any], extra: dict[str, Any]) -> None:
             row[name] = value
 
 
+def _csv_row(row: dict[str, Any]) -> dict[str, Any]:
+    """JSON 列はファイル境界で一度だけ符号化する。旧 CSV の再順位付けも通る。"""
+    cells = {**row, "flags": json.dumps(flag_names(row.get("flags")), ensure_ascii=False)}
+    runs = row.get("occupancy_per_run")
+    if runs not in (None, ""):
+        if isinstance(runs, str):
+            try:
+                runs = json.loads(runs)
+            except ValueError:
+                runs = ast.literal_eval(runs)  # 旧 CSV の辞書表記
+        if not isinstance(runs, dict):
+            raise ValueError("occupancy_per_run は run ごとの辞書が必要")
+        cells["occupancy_per_run"] = json.dumps(runs, allow_nan=False, sort_keys=True)
+    return cells
+
+
 def write_csv(
     path: str | Path,
     rows: list[dict[str, Any]],
@@ -287,7 +312,7 @@ def write_csv(
         writer = csv.DictWriter(handle, fieldnames=list(COLUMN_NAMES), extrasaction="ignore")
         writer.writeheader()
         for row in rows:
-            writer.writerow(row)
+            writer.writerow(_csv_row(row))
     return target
 
 

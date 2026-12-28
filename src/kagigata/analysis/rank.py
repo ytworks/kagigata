@@ -25,6 +25,7 @@ from .groups import (
     GroupedObservations,
     RankedInteraction,
 )
+from .sites import measure_sites, pair_statistics, point_runs, position_spread
 
 
 def pooled_occupancy(series_by_run: dict[str, np.ndarray]) -> tuple[float, np.ndarray]:
@@ -74,10 +75,7 @@ def replicate_axis(group: GroupedObservations, n_blocks: int) -> tuple[dict[str,
     **run が 1 本のときは、その軌道を時間ブロックに割って代用する。** これは
     既定（上位 4 ポーズ・各 1 レプリカ・100 ns）で必要になる経路である。各ポーズの軌道が
     1 本ずつなので、ポーズを 4 本にしても独立レプリカにはならない。
-    `tier_of` が `n_runs_observed >= 2` を要求するので、代用が無いと
-    **どの相互作用も `core` にも `supporting` にも入れず、全部 `marginal` になる**
-    （ティアは計画 §4.3 の主たる出力なので、それでは出力が無意味になる）。
-
+    一つの軌道の中の非定常性を確認する。
     **保証は弱い。黙って同じ列に入れてはいけない。** 時間ブロックは
     同じ初期条件・同じ 1 本の軌道から来るので:
 
@@ -131,7 +129,9 @@ def reproducibility(series_by_run: dict[str, np.ndarray], threshold: float = 0.1
         "reproducibility": len(observed) / len(per_run),
         "n_runs_observed": len(observed),
         "n_runs_analysed": len(per_run),
-        "occupancy_between_run_sd": float(np.std(list(per_run.values()))),
+        "occupancy_between_run_sd": float(np.std(list(per_run.values()), ddof=1))
+        if len(per_run) > 1
+        else None,
         "occupancy_per_run": {name: round(value, 4) for name, value in per_run.items()},
     }
 
@@ -156,64 +156,15 @@ def geometric_quality(group: GroupedObservations, n_present: int) -> float:
     """strict のカットオフでも成立した割合。幾何が窓の中心に寄っているかの代理。"""
     if n_present <= 0:
         return 0.0
-    return float(min(1.0, group.n_strict / n_present))
+    from collections import Counter
 
-
-def position_spread(
-    points_by_run: dict[str, list[np.ndarray]], all_points: np.ndarray
-) -> dict[str, Any]:
-    """位置のばらつきを **run 内と run 間に分けて**出す。
-
-    **分けるのが要点である。** run 内のばらつきだけを位置の不確かさとして報告すると
-    2–3 倍過小評価する（計画 §1.3）。設計で同じ点に見えても、別の軌道では
-    数 Å 違う場所に座ることがある。
-
-    - `sigma_within_run`: 各 run の中での中心からの RMS を、run 間で平均したもの
-    - `sigma_between_run`: run ごとの中心が互いにどれだけ散っているか
-
-    併せて共分散の主軸（`cov_axis1_*`）と非等方性も出す。H 結合の点群は結合の
-    向きに伸びるので、等方な半径だけでは形が伝わらない。
-    """
-    out: dict[str, Any] = {}
-    per_run_centres: list[np.ndarray] = []
-    within: list[float] = []
-    for run_points in points_by_run.values():
-        array = np.asarray(run_points, dtype=float)
-        if array.ndim != 2 or len(array) == 0:
-            continue
-        centre = array.mean(axis=0)
-        per_run_centres.append(centre)
-        if len(array) > 1:
-            within.append(float(np.sqrt(np.mean(np.sum((array - centre) ** 2, axis=1)))))
-
-    if within:
-        out["sigma_within_run"] = round(float(np.mean(within)), 4)
-    if len(per_run_centres) > 1:
-        centres = np.asarray(per_run_centres, dtype=float)
-        grand = centres.mean(axis=0)
-        out["sigma_between_run"] = round(
-            float(np.sqrt(np.mean(np.sum((centres - grand) ** 2, axis=1)))), 4
-        )
-    elif per_run_centres:
-        # **1 run では run 間のばらつきを測れない。** 0 と書くと「ばらつきが無い」に
-        # 読めるので、空のままにする（偽の精度を出さない）。
-        out["sigma_between_run"] = ""
-
-    array = np.asarray(all_points, dtype=float)
-    if array.ndim == 2 and len(array) >= 3:
-        centred = array - array.mean(axis=0)
-        covariance = (centred.T @ centred) / len(centred)
-        values, vectors = np.linalg.eigh(covariance)
-        axis = vectors[:, -1]
-        total = float(values.sum())
-        largest = float(values[-1])
-        out["anisotropy"] = (
-            round(1.0 - (total - largest) / (2.0 * largest), 4) if largest > 1e-12 else 0.0
-        )
-        out["cov_axis1_x"] = round(float(axis[0]), 4)
-        out["cov_axis1_y"] = round(float(axis[1]), 4)
-        out["cov_axis1_z"] = round(float(axis[2]), 4)
-    return out
+    strict = Counter(name for name, _ in group.strict_frames)
+    ratios = [
+        min(1.0, strict[name] / count)
+        for name, series in group.series_by_run.items()
+        if (count := int(np.count_nonzero(series)))
+    ]
+    return float(np.mean(ratios)) if ratios else 0.0
 
 
 def _trajectory_length_ns(value: Any) -> float | None:
@@ -259,8 +210,12 @@ def score_of(metrics: dict[str, Any], config: Config) -> tuple[float | None, dic
     persistence = None if md_ns is None else float(min(1.0, lifetime / md_ns))
 
     geometry = float(metrics.get("geom_quality") or 0.0)
-    rmsf = float(metrics.get("rmsf") or 0.0)
-    precision = 1.0 / (1.0 + (rmsf / 1.5) ** 2)
+    rmsf = metrics.get("rmsf")
+    precision = (
+        0.0
+        if rmsf in (None, "") or not np.isfinite(float(rmsf))
+        else 1.0 / (1.0 + (float(rmsf) / 1.5) ** 2)
+    )
 
     components: dict[str, Any] = {
         "S_occ": round(occupancy, 6),
@@ -285,48 +240,16 @@ def score_of(metrics: dict[str, Any], config: Config) -> tuple[float | None, dic
 
 
 def tier_of(metrics: dict[str, Any], config: Config) -> str:
-    """ティア。**これが主たる出力。**
-
-    **計算できた指標だけで決める**（オーナーの要求仕様 2026-12-01: 計算できなかった
-    指標は使わず、計算できた指標だけで優先順位をつける）。下限（`occupancy_ci95_lo`）
-    が出せたならそれで切り、出せなかったなら点推定（`occupancy`）で切る。
-    **どちらを使ったかは `ci_basis` 列に出る。**
-
-    ## なぜ 3 つのゲートを外したか（実測）
-
-    以前は `core` に「下限が存在すること」「`n_runs_observed >= 2`」
-    「`frame_verdict != RED`」の 3 つが掛かっていた。手元の 9 run を調べたら
-    **全部 core 0 件**で、`occupancy_ci95_lo` は **553 行すべて空**だった。
-
-    - barnase は **3 レプリカ・600 フレーム**・残差 1.1 Å でも core 0。
-      レプリカ数も fit 残差も原因ではなかった
-    - その結果 **既知の正解が主たる出力に入らなかった** — barnase の
-      Asp39 ↔ Arg87 / Arg83 / Lys27（占有率 0.998–1.0）、グリコフォリン A の
-      ILE76 ↔ ILE76（既知の二量体界面）
-
-    `frame_verdict` は**入力 PDB への重ね合わせ残差**（出力座標がその分ずれる）で、
-    占有率・寿命・再現性は MD 自身の座標系で測っているので**残差とは独立**。
-    座標のずれを理由に順位を下げる根拠が無い（列は出し続ける）。
-
-    `n_runs_observed` は独立単位の数で、1 レプリカでは時間ブロックで代用される
-    設計なのに、弱い接触では代用が 0 になる（`reproducibility` が run 内占有率
-    0.1 以上を「観測」と数えるため。実測で 30/96 行が 0）。再現性そのものは
-    `reproducibility` 列と `reproducibility_basis` 列に出る。
-
-    ## 短い run でここが何を返すか
-
-    下限は独立観測数で決まる（`independent_block_ns`、既定 10 ns）。
-    2 ns なら独立観測 1 個でゼロ失敗の 95% 下限は 0.05、100 ns なら 10 個で 0.741。
-    **短い run で `core` に入らないのは統計として正しい挙動**であって欠陥ではない
-    （`docs/protocol.md`）。短い run の結果を「この接触は重要でない」と読まないこと。
-    """
+    """信頼下限が存在する場合だけ core にする。座標残差と離脱は別に報告する。"""
     ranking = config.ranking
     ci_lo = metrics.get("occupancy_ci95_lo")
     occupancy = float(metrics.get("occupancy") or 0.0)
-    # **使えるうちで最も保守的な下限。** 下限が出ていればそれ、無ければ点推定。
-    bound = float(ci_lo) if ci_lo is not None else occupancy
-
-    if bound >= ranking.tier_core_ci_lo:
+    if (
+        ci_lo is not None
+        and ci_lo != ""
+        and np.isfinite(float(ci_lo))
+        and float(ci_lo) >= ranking.tier_core_ci_lo
+    ):
         return "core"
     if occupancy >= ranking.tier_supporting_occupancy:
         return "supporting"
@@ -376,6 +299,9 @@ def rank_groups(
                 points,
                 min_fraction=config.analysis.subsite_min_fraction,
                 min_separation_a=config.analysis.subsite_min_separation_a,
+                runs=point_runs(group),
+                source_flags=group.point_fdef_flags or None,
+                snapshot=md_ns_per_run == 0,
                 seed=config.seed,
             )
             if len(points)
@@ -389,7 +315,7 @@ def rank_groups(
             "occupancy_strict": strict_occupancy_by_run(group),
             "occupancy_ci95_lo": ci["ci_lo"],
             "occupancy_ci95_hi": ci["ci_hi"],
-            "tau_int_ns": (ci["tau_int"] or 0.0) * frame_interval_ns,
+            "tau_int_ns": None if ci["tau_int"] is None else ci["tau_int"] * frame_interval_ns,
             "n_eff": ci["n_eff"],
             # **実 run 数と物理時間ブロック数を別に出す。** 1 本の軌道に
             # `n_runs_analysed=3` と出す誤解を避ける（レビュー指摘 [P1]）。
@@ -398,7 +324,6 @@ def rank_groups(
             # 分かるようにする（レビュー指摘 [P1]）。
             "ci_basis": ci.get("ci_basis", ""),
             "ci_method": ci.get("ci_method", ""),
-            "occupancy_per_run": ci.get("occupancy_per_run", {}),
             "n_frames_analyzed": len(joined),
             "geom_quality": geometric_quality(group, n_present),
             "mean_distance_a": float(np.mean(group.distances)) if group.distances else float("nan"),
@@ -417,13 +342,17 @@ def rank_groups(
             # 軌道に 3 と出た**。
             #
             # ブロックの数は `n_time_blocks` に、観測されたブロック／run の数は
-            # `n_runs_observed` に出る（後者はティア判定の入力なので代用の値で
-            # 正しい。`reproducibility_basis` でどちらかが分かる）。
+            # `n_runs_observed` に出る。`reproducibility_basis` で軸が分かる。
             "n_runs_analysed": len([s for s in group.series_by_run.values() if len(s)]),
             "reproducibility_basis": basis,
             **convergence(group.series_by_run),
             **lifetime,
         }
+        metrics.update(pair_statistics(group.records))
+        measure_sites(group, cluster)
+        actual = reproducibility(group.series_by_run)
+        for name in ("occupancy_per_run", "occupancy_between_run_sd"):
+            metrics[name] = actual[name]
         if cluster.subsites:
             metrics["rmsf"] = cluster.subsites[0].spread_a
         # **位置のばらつきは実際の run で測る。** ブロックで測ると
@@ -454,9 +383,9 @@ def _nanmean(values: list[float]) -> float:
     return float(np.mean(usable)) if usable else float("nan")
 
 
-def _nanstd(values: list[float]) -> float:
-    usable = [value for value in values if not np.isnan(value)]
-    return float(np.std(usable)) if usable else float("nan")
+def _nanstd(values: list[float]) -> float | None:
+    usable = [value for value in values if np.isfinite(value)]
+    return float(np.std(usable)) if len(usable) >= 2 else None
 
 
 #: ティアの並び順。出力はこの順に並ぶ。

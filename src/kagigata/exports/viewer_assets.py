@@ -24,7 +24,7 @@ from typing import Final
 # **CSS とページの骨組みは `viewer_skin.py` にある**（行数の上限で切り出した。
 # 線は「データ契約を持つか」で、`DATA_KEYS` と JS は対なのでここに残す）。
 # ここから再公開し続ける — `viewer_page.py` が `assets.CSS` / `assets.PAGE` で引く。
-from .viewer_skin import CSS, PAGE
+from .viewer_skin import CSS, MD_ABOUT, PAGE, SNAPSHOT_ABOUT
 
 #: 3Dmol.js の取得元。**版を固定する**（描画と選択の意味が版で動く）。
 THREEDMOL_URL: Final[str] = "https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.4.2/3Dmol-min.js"
@@ -42,6 +42,7 @@ DATA_KEYS: Final[tuple[str, ...]] = (
     "coord_frame",
     "analysis_version",
     "ranking_version",
+    "snapshot_score_version",
     "frame_verdict",
     "local_frame_rmsd",
     "verdict_note",
@@ -103,6 +104,7 @@ function selectedPoints() {
     if (point.tier && tiers.indexOf(point.tier) < 0) { return false; }
     if (types.indexOf(point.type) < 0) { return false; }
     if (!showCandidates && point.candidate) { return false; }
+    if (!showUnobserved && point.snapshot_detected === false) { return false; }
     // **`null` は「測っていない」。** 0 と同じに畳むと、占有率の無い点が
     // 「一度も成立しなかった候補」の扱いで隠れる（真実と逆の意味の箱を
     // 押させることになる）。
@@ -122,6 +124,8 @@ function colourOf(point) {
 function buildModels() {
   viewer.removeAllModels();
   var models = 0;
+  var metals = ["Zn", "Mg", "Ca", "Fe", "Mn", "Cu", "Na", "K", "Co", "Ni"];
+  metals = metals.concat(metals.map(function (elem) { return elem.toUpperCase(); }));
   if (DATA.reference.text) {
     viewer.addModel(DATA.reference.text, "pdb");
     viewer.setStyle({model: 0}, {cartoon: {color: "#d9d9d9", opacity: 0.7}});
@@ -130,6 +134,8 @@ function buildModels() {
       viewer.setStyle({model: 0, chain: DATA.ligand_chains[i]},
                       {cartoon: {color: "#5fa8d3"}});
     }
+    // 単原子の金属には cartoon も stick もない。
+    viewer.addStyle({model: 0, elem: metals}, {sphere: {scale: 0.45}});
     models = 1;
   }
   var sdf = DATA.ligands[byId("pose").value];
@@ -137,6 +143,7 @@ function buildModels() {
     // 低分子は入力 PDB に無いので別モデルとして重ねる。
     viewer.addModel(sdf, "sdf");
     viewer.setStyle({model: models}, {stick: {colorscheme: "cyanCarbon", radius: 0.16}});
+    viewer.addStyle({model: models, elem: metals}, {sphere: {scale: 0.45}});
     models += 1;
   }
   return models;
@@ -177,7 +184,8 @@ function draw() {
     var point = points[k];
     var colour = colourOf(point);
     var opacity = DATA.opacity[point.tier];
-    if (opacity === undefined) { opacity = 0.3; }
+    if (opacity === undefined) { opacity = 0.65; }
+    if (point.snapshot_detected === false || point.occupancy === 0) { opacity = 0.2; }
     // **半径の予備値はページが持つ。** 点群が無い成果物（投入構造 1 つ）では
     // `r68` が空なので、検索クエリが使う宣言値を描く — 0.5 Å の予備値だと
     // 「許容半径はこれ」という読みと食い違う。
@@ -188,7 +196,7 @@ function draw() {
       // **`false` だけを「平均点に意味が無い」と読む。** `null` は
       // 「多峰性を検めていない」（1 点では検査が走らない）なので、小さく薄く
       // 描くと検めた結果のように見える。
-      radius: point.localized === false ? 0.2 : Math.max(radius, 0.25),
+      radius: DATA.single_frame ? radius : (point.localized === false ? 0.2 : Math.max(radius, 0.25)),
       color: chosen ? "#ff00ff" : colour,
       opacity: point.localized === false ? Math.min(opacity, 0.25) : opacity
     }));
@@ -301,9 +309,14 @@ var COLUMNS = DATA.single_frame ? SNAPSHOT_COLUMNS : MD_COLUMNS;
 function renderTable(points) {
   var sorted = points.slice().sort(function (a, b) {
     var left = a[sortKey], right = b[sortKey];
+    if (left === right) {
+      if (a.rank === b.rank) { return a.id - b.id; }
+      if (a.rank === null) { return 1; }
+      if (b.rank === null) { return -1; }
+      return a.rank - b.rank;
+    }
     if (left === null || left === undefined) { return 1; }
     if (right === null || right === undefined) { return -1; }
-    if (left === right) { return a.rank - b.rank; }
     return (left < right ? -1 : 1) * (sortAsc ? 1 : -1);
   });
   // **セルの中身は textContent で入れる。** 保存済み CSV の文字列
@@ -440,4 +453,4 @@ window.addEventListener("load", start);
 
 #: ページの骨。`%(name)s` を `viewer_html.py` が埋める。
 #: **`%` は書式指定なので、CSS と JS の中に素の `%` を置かないこと。**
-__all__ = ["CSS", "DATA_KEYS", "JS", "PAGE", "THREEDMOL_URL"]
+__all__ = ["CSS", "DATA_KEYS", "JS", "MD_ABOUT", "PAGE", "SNAPSHOT_ABOUT", "THREEDMOL_URL"]

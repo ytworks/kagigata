@@ -37,6 +37,18 @@ def merge_into(
         existing.points_by_run.update(group.points_by_run)
         existing.frames_by_run.update(group.frames_by_run)
         existing.directions.extend(group.directions)
+        existing.point_directions.extend(group.point_directions)
+        existing.point_runs.extend(group.point_runs)
+        existing.point_definitions.extend(group.point_definitions)
+        existing.point_definition = ";".join(
+            sorted(
+                set(
+                    filter(
+                        None, (existing.point_definition + ";" + group.point_definition).split(";")
+                    )
+                )
+            )
+        )
         existing.distances.extend(group.distances)
         existing.angles.extend(group.angles)
         existing.strict_frames |= group.strict_frames
@@ -49,7 +61,13 @@ def merge_into(
         # `frames.parquet` に 1 本目の run しか入らず、`gc --level results`
         # が「記録に無い run の軌道がある」と言って拒否する
         # （そして記録自体も「全ての統計を再計算できる」を満たさない）。
-        existing.records.extend(group.records)
+        from dataclasses import replace
+
+        offset = len(existing.points) - len(group.points)
+        existing.records.extend(
+            replace(r, point_index=r.point_index + offset) if r.point_index is not None else r
+            for r in group.records
+        )
         # 幾何に使った族と、fdef 由来かどうか。**どの run で測っても
         # 同じ化学なので同じ値になる**が、1 本目が点を作れなかった場合に
         # 落ちないよう or で束ねる。

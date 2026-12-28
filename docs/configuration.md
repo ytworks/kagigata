@@ -10,6 +10,9 @@
 
 ## 既定値
 
+`resources.gpu_ids` の `6,7` は記入例。実行時には既定値がないので、
+実行環境から見える空き GPU を選んで指定する。
+
 <!-- GENERATED: scripts/check_config_docs.py が検査する。手で書き換えないこと -->
 ```yaml
 analysis:
@@ -100,7 +103,7 @@ resources:
   mps: false
   numa_pin: true
 retention:
-  decimate_after_analysis: true
+  decimate_after_analysis: false
   max_project_gb: 20.0
   min_free_gb: 20.0
 seed: 0
@@ -122,12 +125,16 @@ snapshot:
 | `gpu_ids` | **無し（必須）** | もっともらしい既定（`0,1`）はこの箱で走っている別ジョブ（cuFEP）に正面衝突する。どの経路からも未設定なら `run` は usage エラーで拒否する |
 | `jobs_per_gpu` | 1 | **実測。** 本番が支配する長さで、MPS 無しの 2 ジョブは 0.67 倍（33% の損失）。さらに cuPotential が Xid 43 で落ちた。MPS 有りなら 1.4〜2.2 倍 |
 | `mps` | false | MPS は**マシン全体の共有状態**。明示的に有効にすること。`jobs_per_gpu > 1` には必須 |
+| `numa_pin` | true | Linux の MD 子プロセスで、GPU に近い CPU と使用許可された CPU の共通部分に固定する。利用できない場合は進捗に理由を残す |
 | `min_free_vram_gb` | 8 | 他テナントが本当に仕事をしていれば、ここが下限を割る。**使用率では判定しない**（合間に 0% に見え、Xid のあと 100% に張り付く） |
 
 ### `docking` — ドッキング（Vina 1.2.7、CPU のみ）
 
 | 項目 | 既定 | 根拠 |
 |---|---|---|
+| `engine` | vina | Vina だけを受け付ける。`scoring` は vina または vinardo |
+| `workers` | 16 | 低分子のドッキングを同時実行する行数の上限。実効値は計画に出す |
+| `cpu_budget` | null | 自動なら利用可能 CPU の半分を目安に並列数とスレッド数を制限する。明示する場合は workers × threads_per_worker 以上が必要 |
 | `top_n` | 4 | MD に回すポーズ数（上位 N）。**2.0 Å RMSD クラスタの代表**から採る（スコア上位をそのまま採ると近接重複で MD 予算の大半が同じポーズの再計算になる）。既定 4 はオーナーの判断。**この 4 本は別々の結合仮説であって、同じ仮説のレプリカではない** — 解析は `binding_mode_id` ごとに分け、異なるポーズをプールしない（混ぜるとどの軌道でも真でないキメラのファーマコフォアが出る）。したがってポーズを増やしても `reproducibility` は独立レプリカの意味にならない |
 | `pose_rmsd_cluster_a` | 2.0 | スコア上位 N をそのまま流すと MD 予算の大半が同じポーズの再計算に消える。これが `reproducibility` を意味のある指標にする条件 |
 | `threads_per_worker` | 4 | **`Vina(cpu=0)` は「全コアを使う」。** 既定のまま 16 ワーカーを立てると 128 コアに約 2,000 スレッドを張ってスラッシングする |
@@ -141,16 +148,16 @@ snapshot:
 | `ns` | 100.0 | 1 run の長さ。20 ns では**ループ・側鎖の再配置を分解できない**。実測スループット（cuPotential、49k 原子で 3300 ns/day）なら 1 GPU で約 45 分 |
 | `replicas` | 1 | **1 ポーズあたりの**レプリカ数。既定 1 はオーナーの判断で、予算をレプリカ数ではなく 1 本の長さに寄せたもの。`top_n` で増えるのはポーズなので、ここが 1 だと**どの結合仮説も軌道が 1 本**になる。**`reproducibility` が独立な軌道間の一致ではなくなる**ので `analysis.reproducibility_blocks` が時間ブロックで代用し、`reproducibility_basis` 列に `time_blocks` と出る。`sigma_between_run` は**計算できない（空のまま）**。2 以上にすれば全部本来の意味に戻る |
 | `equilibration_ns` | 1.1 | 平衡化の合計。`stages/md.py` の `EQUILIBRATION_STAGES`（拘束 10 → 2 → 0 kcal/mol/Å² を 0.1 / 0.4 / 0.6 ns）に比例配分される。既定はその段の合計そのもので、**設定を足す前と同じ挙動**（単体テストで縛っている）。膜があるときは代わりに `membrane.equilibration_ns` を使う。**設定にした理由**: 以前は固定値で抜け道が膜の経路だけだった。4 fs 刻みで 275,000 ステップ相当なので、短い本番だけ試したいテストが平衡化の全額を払っていた（実測で 1 件が単体スイートの 97% を占めた） |
-| `independent_equilibration` | true | **共有平衡化から分岐させてはいけない。** 分岐させると再現性指標が同語反復に膨れる |
+| `independent_equilibration` | true | レプリカごとに独立に平衡化する。平衡化の共有は再現性を過大評価するため false は設定時に拒否する |
 | `save_interval_ps` | 10.0 | 占有率の精度は独立サンプル数で決まるので 20 ps でも足りるが、**寿命とイベント数の分解能は保存間隔が床になる**。部分集合化で 10 ps でも 1 run 約 30 MB |
-| `hmr_solute_only` | true | **HMR を水に適用してはいけない。** 水の再配向が約 1.5 倍遅くなり、水媒介解析が壊れる |
+| `hmr_solute_only` | true | 水に HMR を適用しない。false では HMR を使わないため timestep_fs は 2 以下とする |
 
 ### `membrane` — 脂質二重膜（既定で無効）
 
 | 項目 | 既定 | 根拠 |
 |---|---|---|
 | `enabled` | **false** | **自動判定しない。** 構造から推測して外すと「なぜか結果が変わる」という最悪の形で間違える |
-| `orientation` | auto | `auto` は 2 手法の合意を要求する。**一致しないなら拒否する** — 外れた配向は膜を斜めに入れ、タンパク質が貫通しないまま平衡化が進む。**OPM/PDBTM 由来なら `input` が確実** |
+| `orientation` | auto | auto は slab と transfer の合意を要求する。配向済みの構造には input を指定する。memembed は使用できない |
 | `equilibration_ns` | 10.0 | 脂質の再配列は遅く、短いと膜の面積が落ち着かないまま本番に入る。水系の 1 ns では足りない |
 | `exclude_lipid_interactions` | true | 脂質はリガンドの周りに大量にあり、設計の制約にならない接触で順位付けが埋まる。実測（グリコフォリン A、0.05 ns × 2）— `false` にすると 88 行のうち **75 行**が脂質になる。`false` のときは脂質を軌道に残し、相手側の鎖にも入れる（膜は受容体の鎖を決めたあとに組むので、明示的に足さないと相手にならない）。相手に使った鎖は `provenance.json` の `partner_chains` に出る |
 
@@ -178,13 +185,15 @@ snapshot:
 |---|---|---|
 | `count_all_combinations` | true | ProLIF の既定（`count=False`）は残基ペア×相互作用あたり最初の原子組み合わせのみ保持するため、**「別のリガンド基が同じ相互作用を満たしている」事実が静かに失われる** |
 | `vicinity_cutoff_a` | 6.0 | ProLIF が近傍とみなす範囲 |
+| `stride` | 1 | 全セグメントを通したフレーム 0 からの解析間隔。時間換算は save_interval_ps × stride。元のフレーム番号と実効間隔は frames_coverage.json の sampling に記録する |
+| `n_jobs` | null | フレームを連続区間に分けて ProLIF を実行する。自動では 256 フレーム単位で最大 4 並列。1 で直列 |
 | `water_bridge` | false | **false 以外を受け付けない（設定検証で拒否する）。** この版は水媒介を提供できない — 軌道に残すのはリガンドとポケット残基だけで水を保存しておらず、ProLIF に渡す水の選択も、水媒介接触の別出力も無い。`true` を黙って受け取ると、**100 ns の MD が終わってから「水媒介が 1 件も出ない」と気づく**ことになるので、設定を読んだ時点で落とす。提供するには水を保存する経路と検出器の配線が先に要る（水は保存間隔と水への HMR に敏感なので、どちらも既定の設計判断を変える） |
 | `bootstrap_resamples` | 1000 | **移動ブロックブートストラップ。** 素朴な i.i.d. ブートストラップは CI を約 10 倍狭くし、しかもそれが見えない |
 | `independent_block_ns` | 10.0 | **独立標本 1 個と見なす物理時間。** 自己相関が推定できない列（全フレーム成立など）で独立標本数をここから数える。**フレーム数で数えてはいけない** — 以前はそうしていたので、保存間隔を細かくするだけで信頼区間が狭くなった（実測: 全期間 ON の 10 ns 軌道を 10 ps 保存で n_eff=100、下限 0.970。物理は何も変わっていない）。既定 10 ns は側鎖の再配置がだいたい分解される長さ |
 | `min_n_eff_for_ci` | 10.0 | **`n_eff` がこれを下回ると CI を印字しない。** 偽の精度を出さない。**run 内の時間ブロックに基づく区間にだけ当てる** — run 間の区間では標本数が run の数なので、この門を当てると「10 本以上のレプリカが要る」ことになってしまう |
 | `min_runs_for_between_run_ci` | 5 | **「run 間のばらつきを含む区間」と称するのに要る独立 run の数。** これ未満では run 内の時間ブロックに基づく区間として出し、`ci_basis` 列でそう言う。独立 2 本では run 間の精度を評価できない（実測: 各 run が等確率で 90% か 10% を取るモデルで、全 4 通りのうち区間が真値 0.50 を含むのは 2 通り）。**区間自体を消さないのは、`core` ティアが区間の下限を要求するため** — 消すと「レプリカを増やした人だけ core が出ない」という逆転が起きる。run 間の情報は `occupancy_per_run` と `occupancy_between_run_sd` に出る |
 | `flicker_frames` | 1 | **フリッカーフィルタ。** 硬いカットオフでの無加工のイベント計数は `n_events` を 10〜100 倍に膨らませ、測っているのはカットオフのちらつきになる |
-| `reproducibility_blocks` | 3 | **`md.replicas: 1` のときに再現性を測る時間ブロック数。** `tier_of` は `n_runs_observed >= 2` を要求するので、代用が無いと 1 レプリカでは**全ての相互作用が `marginal` になる**（ティアは主たる出力）。レプリカが 2 本以上あるときは使われない。**保証は弱い**: 非定常性は検出できるが初期条件依存性は検出できず、`sigma_between_run` を過小評価する。どちらの軸で測ったかは `reproducibility_basis` 列に出る。1 にすると代用しない |
+| `reproducibility_blocks` | 3 | 1 レプリカのとき再現性だけを時間ブロックで代用する。1 で無効。実 run の占有率と run 間の標準偏差は時間ブロックで置き換えない |
 | `subsite_min_separation_a` | 2.0 | **多峰の雲を平均すると、フィーチャが一度も存在しない座標を出す。** そこに基を設計すると衝突する |
 
 ### `frame` — 入力座標系への復元（**本プロダクトの中核**）
@@ -193,10 +202,15 @@ snapshot:
 |---|---|---|
 | `backbone_only` | true | **側鎖を入れてはいけない**（ポケットの動きが座標系を回す）。**リガンドを入れたら測定そのものが壊れる**。脂質も入れない（動くので） |
 | `rigid_core_cutoff_a` | 8.0 | 結合サイト近傍に限る。全タンパク質主鎖でフィットするとポケットが 1〜1.5 Å 無警告で滑る |
-| `pooled_core` | true | **全 run をプールして一度決める。** run ごとに決めると `sigma_between_run` が違う物差しの比較になる |
-| `verdict_green_a` / `verdict_amber_a` | 1.0 / 2.0 | フレームごと fit RMSD の判定（GREEN / AMBER / RED）。出力列 `frame_verdict` |
+| `pocket_state_min_fraction` | 0.2 | フィット残差の二峰性を判定するとき、各群に必要な最低割合 |
+| `pooled_core` | true | 全 run に共通する参照原子から剛直コアを選ぶ。false は設定時に拒否する |
+| `verdict_green_a` / `verdict_amber_a` | 1.0 / 2.0 | run ごとの fit RMSD の平均と 95 パーセンタイルの大きい方による判定（GREEN / AMBER / RED）。出力列 `frame_verdict` |
 
 ### `ranking` — 重要度
+
+信頼区間の下限が有限で `tier_core_ci_lo`（既定 0.5）以上なら core。
+残りは占有率が `tier_supporting_occupancy`（既定 0.2）以上なら supporting、未満なら marginal。
+RED と離脱は診断に残し、ティアを変えない。
 
 **複合スコアは利便性であり、列こそが成果物**（`docs/protocol.md`）。重みは
 設定可能・バージョン付きで、使用値を全出力に記録する。
@@ -236,7 +250,9 @@ snapshot_score = w_geometry·Q_geom + w_strict·Q_strict + w_burial·Q_burial
 | 項目 | 既定 | 根拠 |
 |---|---|---|
 | `min_free_gb` | 20 | **各 MD ジョブの前に**検査する。4 ユーザ共有のファイルシステムでは書き込み中にディスクが消え得る |
-| `keep` | analysis | 再開用の全系状態を捨てる。`results` なら軌道も捨てて約 5 MB/行 |
+| `max_project_gb` | 20 | 出力先の使用量と追加の見積もりを照合し、予算超過なら投入前に拒否する |
+| `decimate_after_analysis` | false | 明示的に true とした新規 MD で、全行成功・keep=analysis・stride=1 の場合に限り保存済み軌道を 10 フレームごとに縮小する。記録と縮小版の検証後に原本を削除する。元の時間分解能で再解析するには MD の再実行が必要。再開や旧設定の読み出しでは新たに削除しない |
+| `keep` | analysis | 明示時に完了行の保持レベルを適用する。all は全保存、analysis は再開用の全系状態を削除、results は軌道も削除する。CLI の --keep が優先 |
 | `kagiana_top_k` | 4 | kagiana は**全点一致**を要求するので、クエリは上位 K 点のみ |
 | `pymol_script` | true | 行数あたりの QC 価値が最も高い出力。座標系の取り違えを 10 秒で目視判定できる |
 | `viewer_html` | true | 自己完結の 3D ビューア（1 枚の HTML）。**低分子のリガンドが映る唯一の出力** — 入力 PDB に低分子は存在しないので、PyMOL スクリプトには受容体しか出ない。構造も点も埋め込むので**ブラウザで開くだけ**（成果物を移しても動く）。3Dmol.js だけは表示時に CDN から読む |

@@ -70,7 +70,7 @@ def _no_inputs_error(row: Row, md_summary: dict[str, Any]) -> PipelineError:
 
     - ジョブが CUDA / ドライバの失敗で落ちた → **環境の失敗**（科学的結論ではない）
     - 中断されている → 再開できる（科学的結論ではない）
-    - ジョブは完走したが解析できる軌道が無い → **ここで初めて** `no_stable_pose`
+    - 完走後に解析用ファイルが無い → 軌道の欠落（空の根拠にはならない）
     """
     failed = list(md_summary.get("failed") or [])
     n_done = int(md_summary.get("n_done") or 0)
@@ -112,9 +112,9 @@ def _no_inputs_error(row: Row, md_summary: dict[str, Any]) -> PipelineError:
             details={"md": md_summary},
         )
 
-    # ここまで来たら、ジョブは完走したのに解析できる軌道が無い。**科学的に空**。
+    # GC 済みやファイル破損を「安定ポーズなし」と解釈しない。
     return PipelineError(
-        ErrorCode.NO_STABLE_POSE,
+        ErrorCode.RESUME_STATE_MISSING,
         f"{row.row_id}: MD は完走したが、解析できる軌道が 1 本も無い{counts}。"
         "軌道が書かれていないか、捨てられている",
         "`kagigata status --output DIR` でジョブの状態を見ること。"

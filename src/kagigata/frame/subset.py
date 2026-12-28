@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 
 from .. import jsonio
-from ..inputs.structure import LIPID_RESNAMES
+from ..inputs.structure import LIPID_RESNAMES, WATER_RESIDUES
 from .pbc import (
     bond_graph,
     box_matrix,
@@ -35,7 +35,7 @@ from .pbc import (
 )
 
 #: 軌道に保存しない残基（水とイオン）。
-NON_SOLUTE_RESIDUES = frozenset({"HOH", "WAT", "TIP3", "NA", "CL", "K"})
+NON_SOLUTE_RESIDUES = WATER_RESIDUES | frozenset({"SOL", "NA", "CL", "K", "MG", "ZN", "CA"})
 
 
 def excluded_from_trajectory(residue_name: str, *, keep_lipids: bool = False) -> bool:
@@ -62,14 +62,18 @@ def solute_indices(topology: Any) -> np.ndarray:
 
     keep: list[int] = []
     for residue in topology.residues():
-        if residue.name in NON_SOLUTE_RESIDUES:
+        if residue.name.strip().upper() in NON_SOLUTE_RESIDUES:
             continue
         keep.extend(atom.index for atom in residue.atoms())
     return np_.array(sorted(set(keep)), dtype=int)
 
 
 def subset_selection(
-    topology: Any, ligand_indices: np.ndarray, *, keep_lipids: bool = False
+    topology: Any,
+    ligand_indices: np.ndarray,
+    *,
+    keep_lipids: bool = False,
+    retained_metals: frozenset[int] = frozenset(),
 ) -> np.ndarray:
     """軌道に残す原子。**タンパク質とリガンドは全部、水と脂質は出さない。**
 
@@ -98,6 +102,8 @@ def subset_selection(
         keep.extend(atom.index for atom in residue.atoms())
     # リガンドは残基名に関わらず必ず入れる（低分子の `LIG`、金属など）。
     keep.extend(int(index) for index in np_.asarray(ligand_indices, dtype=int))
+    # 溶媒化で同名のイオンが増えても、入力由来の原子だけを例外とする。
+    keep.extend(retained_metals)
     return np_.array(sorted(set(keep)), dtype=int)
 
 
@@ -108,7 +114,7 @@ def next_segment(job_dir: Path) -> tuple[Path, int]:
     軌道のリストを受けるので、セグメントは解析時に論理的に連結できる。
     """
     existing = sorted(job_dir.glob("traj.*.xtc"))
-    number = len(existing)
+    number = 1 + max((int(path.stem.split(".")[-1]) for path in existing), default=-1)
     return job_dir / f"traj.{number:03d}.xtc", number
 
 
@@ -119,7 +125,7 @@ def frames_in(segment: Path) -> int:
     try:
         with mdtraj.open(str(segment)) as handle:
             return len(handle)
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, IndexError, RuntimeError):
         # 切り詰められた XTC はここに来る。中身が信用できないので捨てる。
         return 0
 
@@ -144,11 +150,12 @@ def discard_unaccounted_segments(
     removed: list[Path] = []
     seen = 0
     for segment in sorted(job_dir.glob("traj.*.xtc")):
-        if seen >= accounted:
+        count = 0 if seen >= accounted else frames_in(segment)
+        if not count:
             segment.unlink(missing_ok=True)
             removed.append(segment)
             continue
-        seen += frames_in(segment)
+        seen += count
     if removed:
         jsonio.progress(
             "md_discard_segments",
@@ -188,6 +195,7 @@ class _PbcCorrectedXTCReporter:
         self._interval = int(interval)
         self._subset = np.asarray(subset, dtype=int)
         self._ligand = np.asarray(ligand_indices, dtype=int)
+        self._lipids = _lipid_indices(topology)
         #: 連結し直す必要がある原子（書き出す部分集合）。
         #: **ここに入らない分子は触らない。** 書き出さないので座標は使われない。
         needed = {int(index) for index in self._subset} | {int(index) for index in self._ligand}
@@ -213,6 +221,7 @@ class _PbcCorrectedXTCReporter:
         self._adjacency = bond_graph(topology)
         self._writer = mdtraj.formats.XTCTrajectoryFile(path, "w")
         self._closed = False
+        self.frames_written = 0
 
     def describeNextReport(self, simulation: Any) -> tuple[Any, ...]:
         """次の報告までのステップ数と、何が要るか。
@@ -231,7 +240,13 @@ class _PbcCorrectedXTCReporter:
         )
         box = box_matrix(state.getPeriodicBoxVectors())
         fixed = fix_frame(
-            positions, box, self._molecules, self._ligand, self._receptor, self._adjacency
+            positions,
+            box,
+            self._molecules,
+            self._ligand,
+            self._receptor,
+            self._adjacency,
+            lipid_indices=self._lipids,
         )
         # **「保存しなかった相手が近づいた」を数える必要はもう無い。**
         # タンパク質とリガンドは全部保存するので、接触し得る溶質はすべて軌道に
@@ -245,6 +260,7 @@ class _PbcCorrectedXTCReporter:
             time=state.getTime().value_in_unit(unit.picosecond),
             box=box.astype(np.float32),
         )
+        self.frames_written += 1
 
     def close(self) -> None:
         if not self._closed:
@@ -432,10 +448,32 @@ def _nanometres(positions: Any) -> np.ndarray:
     return np.asarray(positions, dtype=float)
 
 
-def _write_subset_topology(path: Path, simulation: Any, subset: np.ndarray) -> None:
-    """MD ジョブ側の入口。座標は走っている系の状態から取る。"""
-    state = simulation.context.getState(getPositions=True)
-    write_frame_pdb(path, simulation.topology, state.getPositions(), subset)
+def _lipid_indices(topology: Any) -> set[int]:
+    return {
+        atom.index
+        for atom in topology.atoms()
+        if atom.residue.name.strip().upper() in LIPID_RESNAMES
+    }
+
+
+def _write_subset_topology(
+    path: Path, simulation: Any, subset: np.ndarray, ligand_indices: np.ndarray
+) -> None:
+    """初期トポロジにも各 XTC フレームと同じ周期境界補正を行う。"""
+    state = simulation.context.getState(getPositions=True, enforcePeriodicBox=False)
+    topology = simulation.topology
+    needed = set(map(int, subset))
+    molecules = [m for m in molecule_indices(topology) if not needed.isdisjoint(m)]
+    positions = fix_frame(
+        _nanometres(state.getPositions()),
+        box_matrix(state.getPeriodicBoxVectors()),
+        molecules,
+        ligand_indices,
+        np.setdiff1d(subset, ligand_indices),
+        bond_graph(topology),
+        lipid_indices=_lipid_indices(topology),
+    )
+    write_frame_pdb(path, topology, positions, subset)
 
 
 __all__ = [

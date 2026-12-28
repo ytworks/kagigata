@@ -45,9 +45,11 @@ from .jobs import (  # 従来どおりここから import できるよう再公�
     Slot,
     _die_with_parent,
     build_slots,
+    mark_pending_resets,
     needs_running,
     quarantine_previous_attempt,
 )
+from .reset import Row, prepare_resets
 
 #: 中断時に子プロセスへ猶予を与える秒数。チェックポイントを書く時間。
 STOP_GRACE_SECONDS = 120
@@ -71,10 +73,13 @@ class Supervisor:
         *,
         run_dir: Path,
         executable: list[str] | None = None,
+        deadline: float | None = None,
     ) -> None:
         self.config = config
         self.pool = pool
         self.run_dir = run_dir
+        self.deadline = deadline
+        self.force_rows: list[Row] | None = None
         self.slots = build_slots(pool, config.resources.jobs_per_gpu)
         # 既定はこの CLI 自身。ジョブを単体で再実行できるようにするため。
         self.executable = executable or [sys.executable, "-m", "kagigata.cli"]
@@ -111,9 +116,22 @@ class Supervisor:
             return False
 
     # -- 実行 --------------------------------------------------------------
-    def run(self, jobs: list[MDJob], made_from: dict[str, Any]) -> dict[str, Any]:
+    def stop_requested(self) -> bool:
+        """行の境界と、1 ジョブを待つ間も同じ中断の判定を使う。"""
+        if not self._stopping:
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                jsonio.progress("max_runtime_reached", run_dir=str(self.run_dir))
+                self._on_signal(signal.SIGTERM, None)
+            elif self._cancel_requested():
+                jsonio.progress("md_cancel_requested", run_dir=str(self.run_dir))
+                self._on_signal(signal.SIGTERM, None)
+        return self._stopping
+
+    def run(
+        self, jobs: list[MDJob], made_from: dict[str, Any], *, force: bool = False
+    ) -> dict[str, Any]:
         """ジョブを全部流す。返すのは集計。"""
-        queue = [job for job in jobs if needs_running(job, made_from)[0]]
+        queue = [job for job in jobs if needs_running(job, made_from, force=force)[0]]
         skipped = len(jobs) - len(queue)
         jsonio.progress(
             "md_queue",
@@ -130,8 +148,10 @@ class Supervisor:
 
         previous = self._install_signal_handlers()
         try:
+            self.stop_requested()  # 調製中に届いた中断は、全 MD が完了済みでも尊重する。
             while queue or running:
-                while queue and len(running) < len(self.slots) and not self._stopping:
+                self.stop_requested()
+                while queue and len(running) < len(self.slots) and not self.stop_requested():
                     slot = self._free_slot(running)
                     if slot is None:
                         break
@@ -141,6 +161,16 @@ class Supervisor:
                     self._check_resources(
                         job, slot, own_pids=[entry.process.pid for entry in running]
                     )
+                    if force and not self.stop_requested():
+                        if self.force_rows is None:
+                            mark_pending_resets([job, *queue])
+                        elif self.force_rows:
+                            prepare_resets(self.run_dir, self.force_rows, self.config)
+                            self.force_rows = []
+                        force = False  # 再試行とバックエンド切替では進捗を維持
+                    if self.stop_requested():
+                        queue.insert(0, job)
+                        break
                     running.append(self._launch(job, slot, made_from))
 
                 if self._stopping and not self._signalled_children and running:
@@ -160,14 +190,6 @@ class Supervisor:
                     # グループで落とすのは孤児を残さないため。
                     self._kill_children(running)
 
-                # **run ディレクトリ経由の中断要求を見る。** pid では駄目だった:
-                # ロックに書かれる pid はコンテナの名前空間のもので、別コンテナから
-                # 見ると意味が無い（実測でスーパーバイザもクライアントも pid 1 だった）。
-                # GPU のインデックスと同じ問題で、対処も同じ — 共有できる識別子を使う。
-                if not self._stopping and self._cancel_requested():
-                    jsonio.progress("md_cancel_requested", run_dir=str(self._cancel_path.parent))
-                    self._stopping = True
-
                 finished = self._reap(running)
                 for entry, code in finished:
                     running.remove(entry)
@@ -176,6 +198,8 @@ class Supervisor:
                         done.append(entry.job.job_id)
                     elif outcome == JobState.INTERRUPTED:
                         interrupted.append(entry.job.job_id)
+                        if not self._stopping:
+                            self._on_signal(signal.SIGTERM, None)
                     elif self._should_fall_back_to_stock(entry):
                         # **プラグインが落ちたなら stock でやり直す。**
                         self._fallback_to_stock.add(entry.job.job_id)
@@ -232,20 +256,17 @@ class Supervisor:
         job.job_dir.mkdir(parents=True, exist_ok=True)
         state = job.read_state()
 
-        # **強制再計算と、条件が一致した中断再開を区別する。**
-        #
-        # レビュー指摘 [P1]: 完了した 10 ns のジョブで seed を替えると、
-        # `needs_running` は再投入を指示するのに、子は旧 `completed_ns=10` を
-        # 読んで**積分を一度もせず DONE を返した**。`--force-rerun md` でも
-        # 同じ経路に入り、**旧軌道に新しい seed の来歴が付く**。
-        #
+        # 強制再計算のときに旧 completed_ns を引き継ぐと、積分せずに完了してしまう。
         # 比較はここでしかできない（この直後に `made_from` を上書きするので、
         # 子が読むときには既に新しい値になっている）。一致しないなら旧
         # セグメントとチェックポイントを**退避**して 0 から走らせる。
         # 消さずに退避するのは、何が起きたか後から追えるようにするため。
         stored = state.get("made_from")
-        progressed = float(state.get("completed_ns") or 0.0) > 0.0
-        if stored is not None and stored != made_from and progressed:
+        if state.get("reset_pending") or (stored is not None and stored != made_from):
+            # 途中で止まった退避を次の起動で完了する。退避し始めたジョブを
+            # 「前回の完了」として飛ばしたり、中途のチェックポイントを読まない。
+            if not state.get("reset_pending"):
+                mark_pending_resets([job])
             moved = quarantine_previous_attempt(job)
             jsonio.progress(
                 "md_force_rerun",
@@ -253,7 +274,14 @@ class Supervisor:
                 quarantined=str(moved) if moved else None,
                 had_completed_ns=float(state.get("completed_ns") or 0.0),
             )
-            job.write_state(completed_ns=0.0, quarantined=str(moved or ""))
+            job.write_state(
+                completed_ns=0.0,
+                checkpoint_sha256=None,
+                reset_pending=False,
+                reset_archives=[],
+                made_from=made_from,
+                quarantined=str(moved or ""),
+            )
             state = job.read_state()
 
         job.write_state(
@@ -261,6 +289,7 @@ class Supervisor:
             pid=None,
             gpu_uuid=slot.gpu.uuid,
             made_from=made_from,
+            fallback_backend="openmm" if job.job_id in self._fallback_to_stock else None,
             attempts=int(state.get("attempts", 0)) + 1,
             target_ns=job.target_ns,
             seed=job.seed,
@@ -274,7 +303,6 @@ class Supervisor:
         environment["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if self.config.resources.mps:
             environment.setdefault("CUDA_MPS_PIPE_DIRECTORY", str(self.run_dir / ".mps"))
-            self._check_mps_once(environment["CUDA_MPS_PIPE_DIRECTORY"])
 
         command = [
             *self.executable,
@@ -429,15 +457,16 @@ class Supervisor:
         """
         if self._mps_checked:
             return
-        self._mps_checked = True
         if os.environ.get("KAGIGATA_SKIP_MPS_CHECK") == "1":
             # **測定用の抜け道。** `spikes/m3_mps_measure.sh` が「止めなければ
             # どうなるか」を測るために使う。製品の経路では設定しない。
             jsonio.progress("mps_check_skipped", note="KAGIGATA_SKIP_MPS_CHECK=1")
+            self._mps_checked = True
             return
         reachable, detail = mps_daemon_reachable(pipe_directory)
         if reachable:
             jsonio.progress("mps_ready", detail=detail)
+            self._mps_checked = True
             return
         raise ResourceRefused(
             ErrorCode.GPU_BUSY,
@@ -473,6 +502,10 @@ class Supervisor:
                 max_foreign_utilization_pct=self.config.resources.max_foreign_utilization_pct,
                 own_pids=own_pids,
                 mps_enabled=self.config.resources.mps,
+            )
+        if self.config.resources.mps:
+            self._check_mps_once(
+                os.environ.get("CUDA_MPS_PIPE_DIRECTORY", str(self.run_dir / ".mps"))
             )
 
     # -- 中断 --------------------------------------------------------------

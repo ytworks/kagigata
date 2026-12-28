@@ -55,18 +55,11 @@ def test_every_row_gets_a_tier() -> None:
         assert tier_of(metrics, config) in TIERS, f"ティアが付かない: {metrics}"
 
 
-def test_the_tier_uses_the_bound_when_there_is_one_and_the_estimate_otherwise() -> None:
-    """**規則が入力どおりに動くこと**だけを見る（機能のテスト）。
-
-    下限が出ていればその下限で切り、出ていなければ点推定で切る。
-    どの run 長で core に入るべきかは、ここでは問わない。
-    """
+def test_the_tier_requires_a_measured_lower_bound() -> None:
     config = _config()
     core_cut = config.ranking.tier_core_ci_lo
-
-    # 下限が無い → 点推定で切る。
-    assert tier_of({"occupancy": core_cut}, config) == "core"
-    assert tier_of({"occupancy": core_cut - 0.01}, config) != "core"
+    assert tier_of({"occupancy": 1.0}, config) == "supporting"
+    assert tier_of({"occupancy": core_cut}, config) == "supporting"
 
     # 下限がある → 下限で切る（点推定が高くても下限が低ければ core にしない）。
     assert tier_of({"occupancy": 1.0, "occupancy_ci95_lo": core_cut}, config) == "core"

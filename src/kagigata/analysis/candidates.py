@@ -55,7 +55,7 @@ DEFAULT_INTERACTION_FOR_FAMILY: dict[str, str] = {
     "LumpedHydrophobe": "Hydrophobic",
     "PosIonizable": "Cationic",
     "NegIonizable": "Anionic",
-    "ZnBinder": "MetalDonor",
+    "ZnBinder": "MetalAcceptor",
 }
 
 
@@ -328,7 +328,9 @@ def _make_candidate(
     n_frames: int,
 ) -> GroupedObservations | None:
     """候補 1 つぶんの束。点は**主の行が観測したフレーム**で計算する。"""
-    frames = list(source.frames_by_run.get(run_id) or [])
+    # 二座観測では同じフレームに複数の主点がある。候補は同じ定義・座標を
+    # 1 回だけ積み、そのフレームの全観測を 1 つの点に対応付ける。
+    frames = dict.fromkeys(source.frames_by_run.get(run_id, []))
     if not frames:
         return None
     points: list[np.ndarray] = []
@@ -353,6 +355,9 @@ def _make_candidate(
     )
     group.identity_unresolved = source.identity_unresolved
     group.points = points
+    group.point_runs = [run_id] * len(points)
+    group.point_definitions = [definition] * len(points)
+    group.point_directions = [None] * len(points)
     group.point_fdef_flags = [True] * len(points)
     group.points_by_run = {run_id: list(points)}
     group.frames_by_run = {run_id: kept}
@@ -384,7 +389,10 @@ def _make_candidate(
         #
         # `records` を読むのは `analysis/snapshot_score` だけなので、MD 経路の
         # 数値は動かない（`ANALYSIS_VERSION` は据え置き）。
-        group.records = list(observed.records)
+        from dataclasses import replace
+
+        indices = {frame: i for i, frame in enumerate(kept)}
+        group.records = [replace(r, point_index=indices.get(r.frame)) for r in observed.records]
     else:
         # **観測されていない族。** 占有率 0。接触を 1 件も数えない。
         group.series_by_run = {run_id: np.zeros(int(n_frames), dtype=bool)}

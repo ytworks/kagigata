@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import dist, isfinite
 from typing import Any
 
 from .cooccurrence import Occupancy, Occupied, _row_key, _tolerance_of
@@ -118,7 +119,7 @@ def defining_atoms(entry: Occupied, row: dict[str, Any]) -> frozenset[str]:
     Parquet にはフレームごとの原子名と座標が残っているのに読んでいなかったので、
     反転するリガンドの Donor が 1 点に潰れた）。
     """
-    if entry.atoms:
+    if entry.atoms or entry.contact_centroid:
         return entry.atoms
     recovered = single_atom_definition(row, entry.contact_atoms)
     return recovered if recovered else frozenset()
@@ -127,9 +128,10 @@ def defining_atoms(entry: Occupied, row: dict[str, Any]) -> frozenset[str]:
 def centre_of(row: dict[str, Any]) -> tuple[float, float, float] | None:
     """その行の座標。読めないときは `None`。"""
     try:
-        return (float(row["x"]), float(row["y"]), float(row["z"]))
-    except (KeyError, TypeError, ValueError):
+        centre = (float(row["x"]), float(row["y"]), float(row["z"]))
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
+    return centre if all(isfinite(value) for value in centre) else None
 
 
 @dataclass
@@ -158,13 +160,12 @@ class Place:
     @property
     def radius(self) -> float:
         """この座標の広がり（`r68`、無ければ**設定の宣言半径**）。"""
-        return max(_tolerance_of(self.rows[0], self.coord_tolerance_a), 0.0)
+        return max(_tolerance_of(row, self.coord_tolerance_a) for row in self.rows)
 
     def absorb(self, other: Place) -> None:
-        """同じフィーチャと判定した座標を畳む。**行だけを引き継ぐ。**
+        """同一性の判定が終わるまで、各フレームで観測した定義原子を全て持つ。
 
-        フレームは引き継がない。**畳んだあとに割り当てをやり直す**
-        （`attribute`）ので、記録は 1 件ずつ採用座標との距離で判定される。
+        共起を数える前に `attribute` が採用座標で割り当てをやり直す。
 
         レビュー指摘 [P1]: 相手の座標（＝その行の点の**平均位置**）が自分の
         半径内かで、そのフレームを**丸ごと**採用していた。実測（ハイドロキノン
@@ -176,6 +177,8 @@ class Place:
         で照合する。
         """
         self.rows.extend(other.rows)
+        for at, atoms in other.by_frame.items():
+            self.by_frame[at] = self.by_frame.get(at, frozenset()) | atoms
 
 
 def places_of(rows: list[dict[str, Any]], *, coord_tolerance_a: float | None = None) -> list[Place]:
@@ -190,7 +193,12 @@ def places_of(rows: list[dict[str, Any]], *, coord_tolerance_a: float | None = N
         if centre is None:
             continue
         for place in places:
-            if place.centre == centre:
+            # 復元誤差の範囲にある同じ定義の接触は、同時に比較できるよう
+            # 最初の割り当て前にまとめる。異なる定義の近接点は分けておく。
+            if place.centre == centre or (
+                dist(place.centre, centre) <= 0.1
+                and _definitions_of_place(place) & definitions_of(row)
+            ):
                 place.rows.append(row)
                 break
         else:
@@ -228,6 +236,10 @@ def attribute(places: list[Place], occupancy: Occupancy | None) -> None:
                 continue
             seen.add(key)
             for entry in occupancy.entries(key) or ():
+                # 同じ対称クラスの接触でも、fdef に当たらない原子の重心は
+                # 検索点を支持しない。近さでの割り当てや旧形式の復元に回さない。
+                if entry.contact_centroid:
+                    continue
                 atoms = defining_atoms(entry, row)
                 for index in _belongs_to(entry, atoms, places, radius):
                     target = places[index]
@@ -269,19 +281,22 @@ def _belongs_to(
 
 def _definitions_of_place(place: Place) -> set[frozenset[str]]:
     """その座標の行が挙げるフィーチャ定義（`point_atoms`、無ければ復元）。"""
+    return {definition for row in place.rows for definition in definitions_of(row)}
+
+
+def definitions_of(row: dict[str, Any] | Place) -> set[frozenset[str]]:
+    """1 行または統合後の全行が挙げる定義。環の部分一致は同一視しない。"""
+    if isinstance(row, Place):
+        return _definitions_of_place(row)
     found: set[frozenset[str]] = set()
-    for row in place.rows:
-        label = str(row.get("point_atoms") or "")
-        for definition in label.split("|"):
-            atoms = frozenset(name for name in definition.split("+") if name.strip())
-            if atoms:
-                found.add(atoms)
-        if not label:
-            recovered = single_atom_definition(
-                row, str(row.get("ligand_atom_names") or "").split(";")
-            )
-            if recovered:
-                found.add(recovered)
+    for definition in str(row.get("point_atoms") or "").split("|"):
+        atoms = frozenset(name.strip() for name in definition.split("+") if name.strip())
+        if atoms:
+            found.add(atoms)
+    if not found:
+        recovered = single_atom_definition(row, str(row.get("ligand_atom_names") or "").split(";"))
+        if recovered:
+            found.add(recovered)
     return found
 
 

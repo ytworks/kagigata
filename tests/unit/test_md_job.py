@@ -1137,3 +1137,118 @@ def test_the_restraint_reference_moves_to_the_minimised_positions() -> None:
     assert restraint_energy() == pytest.approx(0.0, abs=1e-6)
     # 参照が無いとき（拘束する原子が無い系）は何もしない。
     assert _retarget_restraint(simulation, None) == 0.0
+
+
+def test_frame_boundary_resume_keeps_nondivisible_equilibration_and_state(tmp_path: Path) -> None:
+    """平衡化 11 ステップ、保存間隔 10 ステップ。本番の 2+3 フレームを時刻で確認。"""
+    import gzip
+
+    import mdtraj
+
+    from kagigata.engines.backend import StockOpenMM
+    from kagigata.engines.md_state import restore_committed
+    from kagigata.files import sha256_of
+    from kagigata.prep.system import BuiltSystem
+    from kagigata.stages.md import run_md
+
+    config = Config.model_validate({"md": {"equilibration_ns": 0.000044, "save_interval_ps": 0.04}})
+
+    def run(start: float, stop):
+        system, topology, positions = _vacuum_system()
+        built = BuiltSystem(
+            system=system, topology=topology, positions=positions, n_atoms=system.getNumParticles()
+        )
+        return run_md(
+            tmp_path,
+            built,
+            config,
+            target_ns=0.0002,
+            seed=7,
+            ligand_indices=np.arange(10),
+            resume_from_ns=start,
+            backend=StockOpenMM(),
+            stop_requested=stop,
+        )
+
+    stop = iter([False, False, True])
+    first = run(0.0, lambda: next(stop))
+    assert first.interrupted and first.n_frames == 2
+    state = gzip.decompress(first.checkpoint.read_bytes()).decode()
+    assert openmm.XmlSerializer.deserialize(state).getStepCount() == 20
+    digest = sha256_of(first.checkpoint)
+    second = run(first.completed_ns, None)
+    assert not second.interrupted and second.n_frames == 3
+    times = np.concatenate(
+        [mdtraj.load(str(path), top=str(second.subset_topology)).time for path in second.segments]
+    )
+    np.testing.assert_allclose(times, 0.044 + np.arange(1, 6) * 0.04, atol=1e-6)
+    # 新しい状態で job.json の確定前に中断したときは前世代に戻す。
+    restore_committed(first.checkpoint, digest)
+    assert sha256_of(first.checkpoint) == digest
+    retried = run(first.completed_ns, None)
+    assert len(retried.segments) == 2 and retried.n_frames == 3
+
+
+def test_cuda_precision_is_passed_and_checked(monkeypatch):
+    from types import SimpleNamespace
+
+    from openmm import app
+
+    from kagigata.engines.md_state import simulation_for
+
+    properties = []
+    platform = SimpleNamespace(getPropertyValue=lambda context, name: context[name])
+
+    def create(topology, system, integrator, selected, props):
+        assert selected is platform
+        properties.append(dict(props))
+        return SimpleNamespace(context=props)
+
+    def lookup(name):
+        assert name == "CUDA"
+        return platform
+
+    monkeypatch.setattr(openmm.Platform, "getPlatformByName", lookup)
+    monkeypatch.setattr(app, "Simulation", create)
+    simulation_for(None, None, None, "mixed")
+    assert properties == [{"Precision": "mixed"}]
+    platform.getPropertyValue = lambda *a: "single"
+    with pytest.raises(RuntimeError, match="精度"):
+        simulation_for(None, None, None, "mixed")
+
+
+def test_barostat_seeds_are_replaced_per_replica():
+    from kagigata.engines.backend import StockOpenMM
+    from kagigata.engines.md_state import seed_barostats
+    from kagigata.seeds import seed_for
+
+    system = openmm.System()
+    for factory in (StockOpenMM().make_isotropic_barostat, StockOpenMM().make_membrane_barostat):
+        system.addForce(factory(1.0, 300.0))
+    seen = []
+    for replica in (0, 1):
+        seed = seed_for(0, "r", 0, replica)
+        expected = seed_for(seed, "barostat", 0, 0, stage="barostat")
+        seed_barostats(system, expected)
+        assert {force.getRandomNumberSeed() for force in system.getForces()} == {expected}
+        seen.append(expected)
+    assert seen[0] != seen[1] and min(seen) > 0
+
+
+def test_resume_prefix_must_end_at_segment_boundary(tmp_path):
+    import mdtraj
+
+    from kagigata.runner.md_job import _trajectory_time_span
+
+    topology = mdtraj.Topology()
+    chain = topology.add_chain()
+    residue = topology.add_residue("ALA", chain)
+    topology.add_atom("CA", mdtraj.element.carbon, residue)
+    mdtraj.Trajectory(np.zeros((1, 1, 3)), topology).save_pdb(str(tmp_path / "subset_topology.pdb"))
+    mdtraj.Trajectory(np.zeros((2, 1, 3)), topology, time=[10, 20]).save_xtc(
+        str(tmp_path / "traj.000.xtc")
+    )
+    (tmp_path / "traj.001.xtc").write_bytes(b"uncommitted")
+    assert _trajectory_time_span(tmp_path, 10, through=2)[0] == pytest.approx(0.02)
+    assert _trajectory_time_span(tmp_path, 10, through=1)[0] == 0
+    assert _trajectory_time_span(tmp_path, 10, through=3)[0] == 0

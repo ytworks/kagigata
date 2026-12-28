@@ -19,9 +19,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import numpy as np
+
+from .pdb_atoms import altloc_priority, selected_atoms
+from .rows import normalized_cofactors
 
 #: 金属とみなす元素。ポケット内にあると通常の非結合パラメータでは扱えず、
 #: 金属が流れ出して目的の相互作用の幾何が壊れるので、検証で警告する。
@@ -163,6 +166,17 @@ class StructureInfo:
     def polymer_chain_names(self) -> tuple[str, ...]:
         return tuple(chain.name for chain in self.chains if chain.is_polymer)
 
+    def default_receptor_chains(
+        self, cofactors: tuple[str, ...], ligand: tuple[str, ...] = ()
+    ) -> tuple[str, ...]:
+        """ポリマー鎖に、明示した金属が別の鎖にある場合はその鎖を加える。"""
+        polymer = [name for name in self.polymer_chain_names if name not in ligand]
+        if not polymer:
+            return ()
+        wanted = normalized_cofactors(cofactors)
+        metals = [chain for name, chain in self.metals if name in wanted and chain not in ligand]
+        return tuple(dict.fromkeys(polymer + metals))
+
     def heavy_atoms(self, chains: tuple[str, ...] | None = None) -> np.ndarray:
         """指定した鎖（省略時は全部）の重原子座標をまとめて返す。"""
         names = self.chain_names if chains is None else chains
@@ -182,11 +196,28 @@ def read_structure(path: str | Path) -> StructureInfo:
     同じファイルを複数行が参照することは普通にあるので（同一受容体に複数の SMILES）、
     結果をキャッシュする。
     """
-    return _read_cached(str(Path(path).resolve()))
+    resolved = Path(path).resolve()
+    try:
+        stat = resolved.stat()
+    except OSError as error:
+        raise StructureReadError(str(error)) from error
+    return _read_cached(str(resolved), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+
+
+def _atoms_of(residue: Any) -> list[Any]:
+    """gemmi が読む PDB と mmCIF でも調製時と同じ代替位置を選ぶ。"""
+    chosen: dict[str, Any] = {}
+    for atom in residue:
+        old = chosen.get(atom.name)
+        if old is None or altloc_priority(atom.occ, atom.altloc) < altloc_priority(
+            old.occ, old.altloc
+        ):
+            chosen[atom.name] = atom
+    return list(chosen.values())
 
 
 @lru_cache(maxsize=32)
-def _read_cached(resolved: str) -> StructureInfo:
+def _read_cached(resolved: str, _mtime_ns: int, _ctime_ns: int, _size: int) -> StructureInfo:
     try:
         import gemmi
     except ImportError as error:  # pragma: no cover - 環境の問題
@@ -201,6 +232,12 @@ def _read_cached(resolved: str) -> StructureInfo:
     if len(structure) == 0:
         raise StructureReadError("モデルが1つも入っていない")
 
+    # 調製・原子対応と同じく空鎖は A。既に A があれば座標を上書きせず結合する。
+    if any(not chain.name.strip() for chain in structure[0]):
+        for chain in structure[0]:
+            if not chain.name.strip():
+                chain.name = "A"
+        structure.merge_chain_parts()
     model = structure[0]
     chains: list[ChainInfo] = []
     coordinates: dict[str, list[list[float]]] = {}
@@ -222,13 +259,16 @@ def _read_cached(resolved: str) -> StructureInfo:
                 n_polymer_residues += 1
             elif resname not in WATER_RESIDUES:
                 hetero.add(resname)
-            for atom in residue:
+            for atom in _atoms_of(residue):
                 element = atom.element.name.strip().upper()
                 if element == "H":
                     continue
                 n_atoms += 1
                 points.append([atom.pos.x, atom.pos.y, atom.pos.z])
-                if element in METAL_ELEMENTS and (info is None or not info.is_amino_acid()):
+                # 元素欄が空の単原子金属も、調製・原子対応と同じ残基名で拾う。
+                if (element in METAL_ELEMENTS or resname in METAL_ELEMENTS) and (
+                    info is None or not info.is_amino_acid()
+                ):
                     metals.append((resname, chain.name))
 
         coordinates[chain.name] = points  # type: ignore[assignment]
@@ -308,11 +348,8 @@ def parse_residues(lines: Sequence[str]) -> tuple[list[SourceResidue], int]:
     n_models = sum(1 for line in lines if line.startswith("MODEL "))
     residues: list[SourceResidue] = []
     index: dict[tuple[str, int, str], SourceResidue] = {}
-    for position, line in enumerate(lines):
-        if line.startswith("ENDMDL"):
-            break
-        if not line.startswith(("ATOM  ", "HETATM")):
-            continue
+    for position in selected_atoms(lines):
+        line = lines[position]
         try:
             seq = int(line[22:26])
         except ValueError:
@@ -453,7 +490,7 @@ def keepable_residue_names(
     names |= set(substitutions)
     names |= set(AMINO_ACID_NAMES)
     names |= set(CAP_RESIDUES)
-    names |= {name.strip().upper() for name in cofactor_resnames if name.strip()}
+    names.update(normalized_cofactors(cofactor_resnames))
     if keep_waters:
         names |= set(WATER_RESIDUES)
     return frozenset(names)
@@ -508,7 +545,7 @@ def titratable_near(
             resname = residue.name.strip().upper()
             if resname not in TITRATABLE_RESIDUES:
                 continue
-            for atom in residue:
+            for atom in _atoms_of(residue):
                 point = np.array([atom.pos.x, atom.pos.y, atom.pos.z])
                 if float(np.linalg.norm(point - origin)) <= radius_a:
                     found.add(f"{resname}{residue.seqid.num}.{chain.name}")

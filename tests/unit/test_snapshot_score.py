@@ -43,20 +43,16 @@ def test_the_presence_boundary_is_zero_and_the_strict_boundary_is_one(
     """
     presence = float(PRESENCE_CUTOFFS[interaction]["distance"])
     strict = float(STRICT_CUTOFFS[interaction]["distance"])
-    inside = _angle_inside_strict(interaction)
-
-    assert geometry_margin(interaction, presence, inside) == pytest.approx(0.0)
-    assert geometry_margin(interaction, strict, inside) == pytest.approx(1.0)
+    angles = tuple(
+        (key, (value[0] + value[1]) / 2.0)
+        for key, value in STRICT_CUTOFFS[interaction].items()
+        if key.endswith("angle")
+    )
+    inside = angles[0][1] if angles else float("nan")
+    assert geometry_margin(interaction, presence, inside, angles) == pytest.approx(0.0)
+    assert geometry_margin(interaction, strict, inside, angles) == pytest.approx(1.0)
     middle = (presence + strict) / 2.0
-    assert geometry_margin(interaction, middle, inside) == pytest.approx(0.5)
-
-
-def _angle_inside_strict(interaction: str) -> float:
-    """strict の角度窓の中心。窓が無い種では NaN（距離だけで測られる）。"""
-    for key, value in STRICT_CUTOFFS[interaction].items():
-        if key.endswith("angle") and isinstance(value, tuple | list):
-            return (float(value[0]) + float(value[1])) / 2.0
-    return float("nan")
+    assert geometry_margin(interaction, middle, inside, angles) == pytest.approx(0.5)
 
 
 def test_deeper_than_the_strict_cutoff_saturates() -> None:
@@ -78,15 +74,91 @@ def test_the_weakest_coordinate_wins() -> None:
     assert geometry_margin("HBDonor", 3.2, 180.0) == pytest.approx(1.0)
 
 
-def test_a_type_with_two_angle_windows_uses_distance_only() -> None:
-    """**どちらの角度か決められないなら使わない。** 推測して間違えるより。
+@pytest.mark.parametrize(
+    ("interaction", "first", "second", "expected"),
+    [
+        ("XBDonor", ("AXD_angle", 140), ("XAR_angle", 110), 0.5),
+        ("XBAcceptor", ("AXD_angle", 160), ("XAR_angle", 79), 0.0),
+        ("FaceToFace", ("plane_angle", 15), ("normal_to_centroid_angle", 29), 0.5),
+        ("EdgeToFace", ("plane_angle", 55), ("normal_to_centroid_angle", 10), 0.5),
+    ],
+)
+def test_both_named_angles_are_required_and_the_weaker_one_controls_the_score(
+    interaction: str,
+    first: tuple[str, float],
+    second: tuple[str, float],
+    expected: float,
+) -> None:
+    distance = STRICT_CUTOFFS[interaction]["distance"]
+    assert geometry_margin(interaction, distance, first[1], (first,)) is None
+    assert geometry_margin(interaction, distance, first[1], (second, first)) == pytest.approx(
+        expected
+    )
 
-    `XBDonor` は `AXD_angle` と `XAR_angle` の 2 つの窓を持つが、記録に残る
-    `angle_deg` は 1 つの数である。
-    """
-    assert len([k for k in PRESENCE_CUTOFFS["XBDonor"] if k.endswith("angle")]) == 2
-    # 角度が窓の外（0 度）でも距離だけで測られるので 1.0 になる。
-    assert geometry_margin("XBDonor", 3.3, 0.0) == pytest.approx(1.0)
+
+def test_detection_folds_ring_normals_and_preserves_halogen_angles() -> None:
+    """平行・直交する正六角形と直線状のハロゲン結合を、実際の検出に通す。"""
+    pytest.importorskip("prolif")
+    import numpy as np
+    from rdkit import Chem
+
+    from kagigata.analysis.fingerprint import run_fingerprint
+    from kagigata.analysis.molecules import ChainTemplate
+
+    def check(
+        interaction: str, lig: str, left: Any, prot: str, right: Any, expected: dict[str, float]
+    ) -> None:
+        coords = np.vstack([left, right])
+        ligand = ChainTemplate("B", Chem.MolFromSmiles(lig), np.arange(len(left)))
+        protein = ChainTemplate("A", Chem.MolFromSmiles(prot), np.arange(len(left), len(coords)))
+        # 既定名 UNL1 同士を同じ残基として扱わせない。
+        for serial, template in enumerate((ligand, protein), start=1):
+            for i, atom in enumerate(template.molecule.GetAtoms()):
+                atom.SetMonomerInfo(
+                    Chem.AtomPDBResidueInfo(
+                        f" {atom.GetSymbol()}{i + 1:<2}",
+                        residueName="UNK",
+                        residueNumber=serial,
+                        chainId=template.chain,
+                    )
+                )
+        result = run_fingerprint(ligand, protein, {0: coords}, Config())
+        [obs] = [o for o in result.observations if o.interaction == interaction]
+        assert obs.strict and obs.angle == pytest.approx(next(iter(expected.values())))
+        assert dict(obs.angles) == pytest.approx(expected)
+        assert geometry_margin(interaction, obs.distance, obs.angle, obs.angles) == pytest.approx(
+            1.0
+        )
+
+    aromatic = "c1ccccc1"
+    theta = np.arange(6) * np.pi / 3
+    ring = np.column_stack((1.4 * np.cos(theta), 1.4 * np.sin(theta), np.zeros(6)))
+    for z in (-4.0, 4.0):
+        offset = [0.0, 0.0, z]
+        check(
+            "FaceToFace",
+            aromatic,
+            ring,
+            aromatic,
+            ring[::-1] + offset,
+            {"plane_angle": 0, "normal_to_centroid_angle": 0},
+        )
+        check(
+            "EdgeToFace",
+            aromatic,
+            ring,
+            aromatic,
+            ring[:, [2, 1, 0]] + offset,
+            {"plane_angle": 90, "normal_to_centroid_angle": 0},
+        )
+        check("PiCation", aromatic, ring, "[NH4+]", [offset], {"angle": 0})
+        check("CationPi", "[NH4+]", [offset], aromatic, ring, {"angle": 0})
+
+    donor = [[-1.9, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    acceptor = [[3.0, 0.0, 0.0], [3.0, 1.2, 0.0]]
+    angles = {"AXD_angle": 180.0, "XAR_angle": 90.0}
+    check("XBDonor", "CBr", donor, "O=C", acceptor, angles)
+    check("XBAcceptor", "O=C", acceptor, "CBr", donor, angles)
 
 
 def test_an_unknown_interaction_has_no_margin() -> None:

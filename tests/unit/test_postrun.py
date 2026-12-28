@@ -1613,7 +1613,7 @@ def test_the_system_physics_must_match_before_a_system_is_reused() -> None:
     )
 
     for pattern, config, meta in [
-        ("hmr_solute_only", Config(md={"hmr_solute_only": False}), water),
+        ("hmr_solute_only", Config(md={"hmr_solute_only": False, "timestep_fs": 2.0}), water),
         ("temperature_k", Config(md={"temperature_k": 310.0}), water),
         ("ligand_forcefield", Config(prep={"ligand_forcefield": "gaff2"}), water),
         (
@@ -2165,3 +2165,63 @@ def test_md_reanalysis_does_not_hint_a_stage_that_cannot_be_run(tmp_path: Path) 
     # **MD では `--force-rerun` を案内しない。** 保存した系は作り直せない。
     assert "--force-rerun" not in hint.split("`--force-rerun` は MD の")[0], hint
     assert "別の出力先" in hint, hint
+
+
+def test_rank_rebuilds_current_exports_and_preserves_source_provenance(tmp_path: Path) -> None:
+    root = _run_dir(tmp_path, SAMPLE)
+    exports = find_rows(root)[0].exports_dir
+    report(root, query=True, pymol=True, viewer=True)
+    existing = {
+        p
+        for p in exports.iterdir()
+        if p.suffix in {".html", ".pml", ".csv"} and p.name != "pharmacophores.csv"
+    }
+    assert {p.suffix for p in existing} >= {".html", ".pml", ".csv"}
+    for path in existing:
+        path.write_text("stale")
+    provenance = exports / "provenance.json"
+    provenance.write_text(json.dumps({"config": Config().dump(), "seeds": {"original": 10}}))
+    cfg = Config(ranking={"w_occupancy": 0.0, "w_reproducibility": 1.0, "profile": "custom"})
+    rerank(root, cfg)
+    updated = json.loads(provenance.read_text())
+    assert updated["seeds"] == {"original": 10}
+    assert updated["score_formula"]["weights"]["w_occupancy"] == 0.0
+    assert updated["config"]["ranking"]["profile"] == "custom"
+    assert read_rows(exports / "pharmacophores.csv")[0]["interaction_type"] == "HBDonor"
+    assert all(path.read_text() != "stale" for path in existing)
+
+
+def test_missing_ci_breaks_tie_after_zero(tmp_path: Path) -> None:
+    first = dict(SAMPLE[0], occupancy_ci95_lo="", protein_resseq="10", interaction_id="a")
+    second = dict(SAMPLE[0], occupancy_ci95_lo="0", protein_resseq="20", interaction_id="b")
+    root = _run_dir(tmp_path, [first, second])
+    rerank(root, Config())
+    assert read_rows(find_rows(root)[0].csv_path)[0]["protein_resseq"] == "20"
+
+
+def test_reanalysis_missing_input_reports_input_changed(tmp_path: Path) -> None:
+    from kagigata.runner.postrun import reanalyze
+
+    root = tmp_path / "out"
+    _synthetic_run(root)
+    (root / "in.csv").unlink()
+    with pytest.raises(PostRunError) as info:
+        reanalyze(root)
+    assert info.value.code == "input_changed"
+
+
+def test_reanalysis_skips_rows_not_started(tmp_path: Path) -> None:
+    from kagigata.runner.manifest import Manifest
+    from kagigata.runner.postrun import reanalyze
+
+    root = tmp_path / "out"
+    _synthetic_run(root)
+    source = root / "in.csv"
+    source.write_text(
+        source.read_text() + source.read_text().splitlines()[1].replace("r1,", "r2,") + "\n"
+    )
+    Manifest.for_run(mode="ppi", input_path=source, config=Config().dump()).save(root)
+    result = reanalyze(root)
+    assert [row["row_id"] for row in result["reanalyzed"]] == ["r1"]
+    assert result["skipped_rows"] == [{"row_id": "r2", "reason": "not_started"}]
+    assert not (root / "rows" / "r2").exists()
