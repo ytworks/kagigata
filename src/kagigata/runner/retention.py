@@ -34,6 +34,7 @@ from ..io.frames import (
     segment_identity,
 )
 from .decimation import REDUCED, reduced_problems
+from .reset import require_no_pending_reset
 
 #: `gc --level` が消すもの。**軽い方へ向かって消す。**
 #:
@@ -396,6 +397,8 @@ def _unfinished_job_dirs(root: Path) -> list[Path]:
     """
     unfinished: list[Path] = []
     for state_path in root.rglob("job.json"):
+        if any(part.startswith("previous.") for part in state_path.relative_to(root).parts):
+            continue
         try:
             record = read_json(state_path)
         except (OSError, ValueError):
@@ -431,6 +434,8 @@ def resume_point_problems(root: Path) -> list[str]:
     """
     problems: list[str] = []
     for state_path in sorted(root.rglob("job.json")):
+        if any(part.startswith("previous.") for part in state_path.relative_to(root).parts):
+            continue
         try:
             record = read_json(state_path)
         except (OSError, ValueError):
@@ -505,6 +510,9 @@ def collect_garbage(
 
     targets: list[Path] = []
     if level in ("analysis", "results"):
+        # 退避の指示が届いていないジョブも含めて、旧試行全体を保護する。
+        for row in [root] if _only_row else (root / ROWS_DIRNAME).glob("*"):
+            require_no_pending_reset(row, for_gc=True)
         targets.extend(_matching(root, CHECKPOINT_GLOBS))
     if level == "results":
         # **フレーム単位の記録が無い run の軌道は消さない。**

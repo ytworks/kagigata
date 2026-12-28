@@ -10,7 +10,27 @@ from ..errors import ErrorCode, RunDirConflict
 from ..files import read_json
 from ..inputs.rows import PpiRow, SmallMoleculeRow, SnapshotRow
 from ..prep.reference import check_prep_conditions_unchanged, check_reference_unchanged
+from .decimation import reuse_decimated
+from .plan import RunPlan
+from .reset import JOURNAL, Row, prepare_resets
+from .resources import check_run_disk
 from .rundir import RunDir
+
+
+def preflight_md(
+    rows: list[Row], config: Config, directory: RunDir, plan: RunPlan, *, force: bool
+) -> bool:
+    """初回投入前に中断した指示は、保存系と資源の検査後に一度だけ配布する。"""
+    recovering = (directory.path / JOURNAL).exists()
+    check_md_reusable(rows, config, directory, force=force or recovering)
+    check_run_disk(directory, config, plan, force=force or recovering)
+    if recovering:
+        prepare_resets(directory.path, rows, config, recover=True)
+        force = False
+    if not force:
+        for row in rows:
+            reuse_decimated(directory.row_dir(row.row_id), config, row)
+    return force
 
 
 def check_md_reusable(
@@ -58,7 +78,24 @@ def check_md_reusable(
             if not isinstance(state, dict):
                 raise _unreadable(path)
             stored = state.get("made_from")
-            if force or state.get("reset_pending"):
+            if force:
+                continue
+            if state.get("reset_pending", False) is not False:
+                run = f"{row.row_id}/{path.parent.parent.name}/{path.parent.name}"
+                if (
+                    state.get("reset_pending") is not True
+                    or state.get("state") != "pending"
+                    or state.get("job_id") != run
+                ):
+                    raise _unreadable(path)
+                replica = path.parent.name.removeprefix("rep_")
+                if not replica.isdecimal() or int(replica) >= (row.replicas or config.md.replicas):
+                    raise RunDirConflict(
+                        ErrorCode.MANIFEST_MISMATCH,
+                        f"{run}: 退避待ちのレプリカが今回の実行対象に含まれない",
+                        "元の本数で run を再開するか、本数を減らす場合は "
+                        f"run --force-rerun md --rows {row.row_id} で再計算すること",
+                    )
                 continue
             # 旧版の強制実行は時刻しか残さない。run 全体の最新設定からは
             # 個々のジョブの設定を復元できないため、勝手に退避して再計算しない。

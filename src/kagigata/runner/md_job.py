@@ -333,7 +333,19 @@ def _stage_cofactors(run_dir: RunDir, job: MDJob, state: dict[str, Any]) -> froz
     from ..prep.cofactors import check_cofactors_reusable
     from ..prep.store import META_JSON
     from .manifest import Manifest
+    from .reset import require_dispatched
 
+    require_dispatched(run_dir.row_dir(job.row_id))
+    if not job.state_path.exists() and any(
+        run_dir.path.glob(
+            f"previous.*/rows/{job.row_id}/md/pose_{job.pose}/rep_{job.replica}/job.json"
+        )
+    ):
+        raise RunDirConflict(
+            ErrorCode.MANIFEST_MISMATCH,
+            f"{job.job_id}: 本数を減らしたため退避済みのレプリカ",
+            "本数を増やす場合は run でレプリカ数を指定すること",
+        )
     system = system_dir_for(run_dir, job.row_id, job.pose)
     if state.get("reset_pending"):
         raise RunDirConflict(

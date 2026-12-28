@@ -32,6 +32,7 @@ from ..analysis.rank import TIER_ORDER, score_of, tier_of
 from ..config.schema import Config
 from ..io.schema import RANKING_VERSION
 from .rank_outputs import publish_rank
+from .reset import require_no_pending_reset
 from .rows import find_rows, read_analysis_version, read_rows
 from .rundir import exclusive_postrun
 
@@ -98,7 +99,10 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
     changed_rows = 0
     touched: list[str] = []
     skipped: list[dict[str, Any]] = []
-    for row_output in find_rows(run_dir):
+    outputs = find_rows(run_dir)
+    for output in outputs:
+        require_no_pending_reset(output.exports_dir.parent)
+    for row_output in outputs:
         rows = read_rows(row_output.csv_path)
         if not rows:
             skipped.append({"row_id": row_output.row_id, "reason": "no_interactions"})

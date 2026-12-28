@@ -32,6 +32,7 @@ from .recorded import (
     row_coord_tolerance,
 )
 from .rerank import rerank
+from .reset import require_no_pending_reset
 
 # **掃除は `retention.py` が持つ。** ここから再公開して、呼び出し側が
 # どちらを import しても同じものを指すようにする（`PostRunError` は
@@ -86,7 +87,10 @@ def _write_report(
     # 埋めると、別の設定で作られた成果物に今の値を書き込むことになる。
     run_coord_tolerance_a = recorded_coord_tolerance(Path(run_dir))
 
-    for row_output in outputs if outputs is not None else find_rows(run_dir):
+    targets = outputs if outputs is not None else find_rows(run_dir)
+    for output in targets:
+        require_no_pending_reset(output.exports_dir.parent)
+    for row_output in targets:
         rows = read_rows(row_output.csv_path)
         # **行が 0 件でもモードを復元する**（レビュー指摘 2 巡目 [P2]）。
         # ヘッダは成果物の自己記述なので、行が無くても残っている。
@@ -375,6 +379,12 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
         )
 
     directory = RunDir(path=root)
+    if manifest.mode != SNAPSHOT_MODE:
+        # 強制再計算中に完了済みの軌道だけで coverage を上書きすると、
+        # 退避待ちの旧試行が記録から消え、次の通常再開ができなくなる。
+        for row in rows:
+            require_no_pending_reset(directory.row_dir(row.row_id))
+
     # MD の強制実行は保存系を作り直せない。
     rebuild_stage = PREP_STAGE if manifest.mode == SNAPSHOT_MODE else None
     ready = []

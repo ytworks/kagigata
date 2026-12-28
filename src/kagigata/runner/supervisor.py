@@ -49,6 +49,7 @@ from .jobs import (  # 従来どおりここから import できるよう再公�
     needs_running,
     quarantine_previous_attempt,
 )
+from .reset import Row, prepare_resets
 
 #: 中断時に子プロセスへ猶予を与える秒数。チェックポイントを書く時間。
 STOP_GRACE_SECONDS = 120
@@ -78,6 +79,7 @@ class Supervisor:
         self.pool = pool
         self.run_dir = run_dir
         self.deadline = deadline
+        self.force_rows: list[Row] | None = None
         self.slots = build_slots(pool, config.resources.jobs_per_gpu)
         # 既定はこの CLI 自身。ジョブを単体で再実行できるようにするため。
         self.executable = executable or [sys.executable, "-m", "kagigata.cli"]
@@ -160,7 +162,11 @@ class Supervisor:
                         job, slot, own_pids=[entry.process.pid for entry in running]
                     )
                     if force and not self.stop_requested():
-                        mark_pending_resets([job, *queue])
+                        if self.force_rows is None:
+                            mark_pending_resets([job, *queue])
+                        elif self.force_rows:
+                            prepare_resets(self.run_dir, self.force_rows, self.config)
+                            self.force_rows = []
                         force = False  # 再試行とバックエンド切替では進捗を維持
                     if self.stop_requested():
                         queue.insert(0, job)
@@ -250,13 +256,7 @@ class Supervisor:
         job.job_dir.mkdir(parents=True, exist_ok=True)
         state = job.read_state()
 
-        # **強制再計算と、条件が一致した中断再開を区別する。**
-        #
-        # レビュー指摘 [P1]: 完了した 10 ns のジョブで seed を替えると、
-        # `needs_running` は再投入を指示するのに、子は旧 `completed_ns=10` を
-        # 読んで**積分を一度もせず DONE を返した**。`--force-rerun md` でも
-        # 同じ経路に入り、**旧軌道に新しい seed の来歴が付く**。
-        #
+        # 強制再計算のときに旧 completed_ns を引き継ぐと、積分せずに完了してしまう。
         # 比較はここでしかできない（この直後に `made_from` を上書きするので、
         # 子が読むときには既に新しい値になっている）。一致しないなら旧
         # セグメントとチェックポイントを**退避**して 0 から走らせる。
@@ -278,6 +278,7 @@ class Supervisor:
                 completed_ns=0.0,
                 checkpoint_sha256=None,
                 reset_pending=False,
+                reset_archives=[],
                 made_from=made_from,
                 quarantined=str(moved or ""),
             )

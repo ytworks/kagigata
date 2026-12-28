@@ -52,8 +52,7 @@ from .runner.control import clear_cancel_request, write_manifest
 from .runner.jobs import md_made_from
 from .runner.plan import check_no_override_conflict
 from .runner.postrun import GC_LEVELS
-from .runner.preflight import check_md_reusable
-from .runner.resources import check_run_disk
+from .runner.preflight import preflight_md
 
 
 @click.group(context_settings=CONTEXT_SETTINGS)
@@ -385,14 +384,11 @@ def run(
             )
             return
 
-        force = not resume or "md" in stages
-        from .runner.decimation import decimate_after_success, reuse_decimated
+        from .runner.decimation import decimate_after_success
 
-        check_md_reusable(report.rows, config, directory, force=force)
-        check_run_disk(directory, config, plan, force=force)
-        if not force:
-            for row in report.rows:
-                reuse_decimated(directory.row_dir(row.row_id), config, row)
+        force = preflight_md(
+            report.rows, config, directory, plan, force=not resume or "md" in stages
+        )
         directory.prepare()
         directory.write_resolved_config(config)
         atomic_write_json(directory.plan_path, plan.to_payload())
@@ -420,7 +416,8 @@ def run(
         decimate_after_success(directory.path, config, payload, code, fresh=fresh, rows=report.rows)
         # **部分失敗でも形は同じ。** 呼び出し側は `n_failed` と `failed[]` を読む。
         # CLI または YAML で明示したときだけ、解析後に gc と同じ掃除をする。
-        if "keep" in config.output.model_fields_set:
+        # 中断時は通常再開で完了行の軌道も再読込する。掃除は再開後に行う。
+        if code != ExitCode.INTERRUPTED and "keep" in config.output.model_fields_set:
             from .runner.postrun import collect_garbage_for_rows
 
             # **成果物が確定した行だけを掃除する。**

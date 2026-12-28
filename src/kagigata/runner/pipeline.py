@@ -36,6 +36,7 @@ from .docking import DockingBatches
 from .failure import PipelineError, _no_inputs_error
 from .jobs import md_made_from
 from .md_job import SYSTEM_DIRNAME
+from .reset import require_dispatched
 from .restore import (
     _anchor_for,
     _box_of,
@@ -217,6 +218,7 @@ def run_row(
 ) -> dict[str, Any]:
     """1 行を端から端まで通す。例外は呼び出し側が行の失敗として扱う。"""
     started = time.perf_counter()
+    require_dispatched(run_dir.row_dir(row.row_id))
     if not force:
         previous = reuse_decimated(run_dir.row_dir(row.row_id), config, row)
         if previous is not None:
@@ -563,6 +565,8 @@ def run_pipeline(
     deadline = time.monotonic() + max_runtime_s if max_runtime_s is not None else None
     supervisor = Supervisor(config, pool, run_dir=run_dir.path, deadline=deadline)
 
+    if force:
+        supervisor.force_rows = rows
     docking = None
     if mode == "small-molecule":
         docking = DockingBatches(

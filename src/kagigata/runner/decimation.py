@@ -46,7 +46,8 @@ def _conflict(path: Path, reason: str) -> RunDirConflict:
     return RunDirConflict(
         ErrorCode.MANIFEST_MISMATCH,
         f"{path}: {reason}。間引いた軌道は元の保存間隔で解析できない",
-        "同じ解析結果を使うには元の出力と設定を復元し、再計算する場合は run --force-rerun md を指定すること",
+        "同じ解析結果を使うには元の出力と設定を復元すること。"
+        "再計算は run --force-rerun md を使い、複数行なら --rows で対象行だけを指定すること",
     )
 
 
@@ -105,6 +106,7 @@ def reduced_problems(row: Path, coverage: dict[str, Any]) -> list[str]:
 def reuse_decimated(row_dir: Path, config: Config, row: Row | None = None) -> dict[str, Any] | None:
     """同一設定で全成果物を確認できた場合だけ既存の結果を再利用する。"""
     from .jobs import pending_resets
+    from .reset import retired_runs
 
     jobs = _jobs(row_dir)
     reduced = {run for run, p in jobs.items() if (p / RECORD).exists() or (p / REDUCED).exists()}
@@ -116,7 +118,8 @@ def reuse_decimated(row_dir: Path, config: Config, row: Row | None = None) -> di
             # 強制再計算の途中。新しい軌道はそのまま、待機中の旧試行だけを投入時に退避する。
             # 指示の記録途中で止まった場合、新旧の結果を混ぜず、強制再計算を案内する。
             runs = read_json(row_dir / "exports" / COVERAGE_NAME)["runs"].keys()
-            if not reduced <= pending or not reduced <= runs <= jobs.keys():
+            known = jobs.keys() | retired_runs(row_dir, pending, jobs)
+            if not reduced <= pending or not reduced <= runs <= known:
                 raise ValueError("間引いたジョブと退避の指示が一致しない")
             for run in reduced:
                 job = jobs[run]
