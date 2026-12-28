@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +13,7 @@ import pytest
 from kagigata import jsonio
 from kagigata.cli import main
 from kagigata.config import Config
-from kagigata.errors import ErrorCode, RunDirConflict
+from kagigata.errors import ErrorCode, ExitCode, RunDirConflict
 from kagigata.files import atomic_write_json, read_json
 from kagigata.frame.inputframe import FRAME_JSON, build_input_frame
 from kagigata.frame.subset import (
@@ -34,6 +35,7 @@ from kagigata.runner.pipeline import head_poses, md_jobs_for
 from kagigata.runner.postrun import reanalyze
 from kagigata.runner.preflight import check_md_reusable
 from kagigata.runner.rundir import RunDir
+from kagigata.stages import md
 from kagigata.stages.prep_smallmol import _receptor_chains
 from kagigata.stages.snapshot import SnapshotPrepError, prepare_snapshot
 
@@ -99,11 +101,86 @@ def test_input_ion_is_the_only_exception(tmp_path: Path, name: str, chain: str) 
     )
     assert subset_selection(topology, np.array([]), retained_metals=retained).tolist() == [0, 1]
     assert subset_selection(topology, np.array([])).tolist() == [0]
+    built = SimpleNamespace(topology=topology)
+    assert md._restrained_indices(built, retained_metals=retained) == [0, 1]
+    assert md._restrained_indices(built) == [0]
     if chain == "M":
         restricted = build_input_frame(
             topology, pdb, chains=("A",), cofactor_resnames=(" zn ",), original_atom_count=original
         )
         assert not restricted.retained_metals
+
+
+def test_equilibration_restraints_and_legacy_metal_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """指定 Zn と添加 Zn を共に 1 Å ずらし、拘束力の群だけのエネルギーを測る。"""
+    mm = pytest.importorskip("openmm")
+    from openmm import app, unit
+
+    from kagigata.engines.backend import StockOpenMM
+    from kagigata.prep.system import BuiltSystem
+
+    topology = app.Topology()
+    for chain, name, element in (
+        ("A", "ALA", app.element.carbon),
+        ("M", "ZN", app.element.zinc),
+        ("S", "ZN", app.element.zinc),
+    ):
+        residue = topology.addResidue(name, topology.addChain(chain))
+        topology.addAtom("CA" if name == "ALA" else name, element, residue)
+    xyz = np.array([[0.0, 0, 0], [0.2, 0, 0], [0.6, 0, 0]])
+    displaced = xyz.copy()
+    displaced[1:, 0] += 0.1
+    energies = []
+
+    class Probe(app.Simulation):
+        def step(self, steps):
+            original = self.context.getState(getPositions=True).getPositions()
+            self.context.setPositions(displaced * unit.nanometer)
+            state = self.context.getState(getEnergy=True, groups={md.RESTRAINT_FORCE_GROUP})
+            energies.append(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
+            self.context.setPositions(original)
+            super().step(steps)
+
+    def simulation_for(topology, system, integrator, precision, *, cpu):
+        return Probe(topology, system, integrator, mm.Platform.getPlatformByName("Reference"))
+
+    monkeypatch.setattr(md, "simulation_for", simulation_for)
+    config = Config.model_validate({"md": {"save_interval_ps": 0.04, "equilibration_ns": 0.0004}})
+
+    def run(directory, retained, resume=0.0):
+        system = mm.System()
+        for atom in topology.atoms():
+            system.addParticle(atom.element.mass)
+        built = BuiltSystem(
+            system=system, topology=topology, positions=xyz * unit.nanometer, n_atoms=3
+        )
+        energies.clear()
+        return md.run_md(
+            directory,
+            built,
+            config,
+            target_ns=resume + 0.00004,
+            resume_from_ns=resume,
+            seed=7,
+            ligand_indices=np.array([1]),
+            retained_metals=retained,
+            backend=StockOpenMM(),
+        )
+
+    run(tmp_path / "new", frozenset({1}))
+    # 10 → 2 → 0 kcal/mol/Å² の 3 段と、本番 1 フレーム。拘束は Zn 1 個分だけ。
+    assert energies == pytest.approx([41.84, 8.368, 0.0, 0.0])
+
+    # 旧版と同じく Zn をリガンドとして保存するが平衡化では拘束しない状態を作る。
+    legacy = tmp_path / "legacy"
+    previous = run(legacy, frozenset())
+    assert energies == pytest.approx([0.0] * 4)
+    prefix = previous.segments[0].read_bytes()
+    continued = run(legacy, frozenset({1}), resume=previous.completed_ns)
+    assert energies == pytest.approx([0.0])
+    assert len(continued.segments) == 2 and continued.segments[0].read_bytes() == prefix
 
 
 def test_separate_metal_chain_without_element_column(tmp_path: Path) -> None:
@@ -117,6 +194,73 @@ def test_separate_metal_chain_without_element_column(tmp_path: Path) -> None:
     source.write_text(f"ID,PDB,LIGAND_CHAINS,RECEPTOR_CHAINS,COFACTOR\nr,{path},B,A,zn\n")
     (row,) = validate_file(source, "ppi").rows
     assert row.receptor_chains == ("A",)
+
+
+def test_force_md_cannot_restore_a_metal_chain_missing_from_docking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """系に Zn が残っていても、MD からの再実行は低分子の鎖指定を作り直せない。"""
+    pytest.importorskip("meeko")
+    pytest.importorskip("pdbfixer")
+    from kagigata.engines.vina_engine import DockedPose, DockingResult
+    from kagigata.runner.rundir import LOCK_NAME
+
+    pdb = tmp_path / "metal.pdb"
+    receptor = (DATA / "receptor.pdb").read_text().split("END\n")[0]
+    pdb.write_text(receptor + METAL + "\nEND\n")
+    source = tmp_path / "input.csv"
+    source.write_text(
+        f"ID,PDB,SMILES,X,Y,Z,DX,DY,DZ,COFACTOR,N_POSES\nr,{pdb},O,4,18,15,18,18,18,zn,1\n"
+    )
+    (row,) = validate_file(source, "small-molecule").rows
+
+    # Vina の探索を省き、OpenMM 既定の水分子を配位子にして外部の電荷計算を省く。
+    def dock(receptor, centre, size, ligands, config, *, seed):
+        ((name, pdbqt),) = ligands
+        return [DockingResult(name, [DockedPose(0, -5.0, (), pdbqt)])]
+
+    monkeypatch.setattr("kagigata.engines.vina_engine.dock_ligands", dock)
+    monkeypatch.setattr("kagigata.stages.prep_smallmol._openff_molecule", lambda *a, **k: None)
+    monkeypatch.setattr("kagigata.cli.resolve_pool", lambda *a, **k: [SimpleNamespace(uuid="GPU")])
+    config = Config()
+    directory = RunDir.create(tmp_path / "old")
+    directory.write_resolved_config(config)
+    Manifest.for_run(mode=row.mode, input_path=source, config=config.dump()).save(directory.path)
+    (pose,) = head_poses(row, config, directory)
+    assert pose.receptor_chains == ("A", "M")
+    assert len(check_cofactors_reusable(row, pose.system_dir)) == 1
+    check_md_reusable([row], config, directory, force=True)
+
+    def saved():
+        return {
+            p: p.read_bytes()
+            for p in directory.path.rglob("*")
+            if p.is_file() and p.name != LOCK_NAME
+        }
+
+    spec = pose.system_dir.parent / "pose.json"
+    cache = spec.parent.parent / "docking.json"
+    originals = saved()
+    args = ["run", "--mode", row.mode, "--input", str(source), "--output", str(directory.path)]
+    for missing in ((spec,), (cache,), (spec, cache)):
+        for path in (spec, cache):
+            record = json.loads(originals[path])
+            if path in missing:
+                item = record if path == spec else record["poses"][0]
+                item["receptor_chains"] = ["A"]
+            atomic_write_json(path, record)
+        before = saved()
+        assert main([*args, "--force-rerun", "md"]) == ExitCode.CONFLICT
+        error = json.loads(capsys.readouterr().err.splitlines()[-1])
+        assert error["code"] == ErrorCode.MANIFEST_MISMATCH
+        assert "金属の鎖指定" in error["message"]
+        assert "別の出力先" in error["hint"] and "--force-rerun" not in error["hint"]
+        assert saved() == before
+
+    fresh = RunDir.create(tmp_path / "fresh")
+    (recovered,) = head_poses(row, config, fresh)
+    assert recovered.receptor_chains == pose.receptor_chains
+    check_md_reusable([row], config, fresh, force=True)
 
 
 def test_mse_is_retained_without_changing_chain_case(tmp_path: Path) -> None:

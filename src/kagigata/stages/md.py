@@ -198,7 +198,7 @@ def run_md(
     # 中断・再開は製品の中核機能なので、ここが落ちるのは致命的だった。
     #
     # 足すだけなら害は無い（力定数 0 で恒等）。本番に入る前に必ず 0 にする。
-    restraint = _add_position_restraint(system, built)
+    restraint = _add_position_restraint(system, built, retained_metals=retained_metals)
     simulation = simulation_for(
         built.topology,
         system,
@@ -437,9 +437,10 @@ def _equilibrate(
 
 #: 位置拘束を掛ける原子の選び方。**重原子だけ**。水素に掛けても意味が無く、
 #: 質量が小さいので積分が不安定になる。
-def _restrained_indices(built: Any) -> list[int]:
+def _restrained_indices(built: Any, *, retained_metals: frozenset[int] = frozenset()) -> list[int]:
     """拘束する原子（溶質の重原子）。水と脂質は拘束しない。
 
+    入力で指定した金属は全系の原子番号で選び、溶媒化で加えた同名イオンを除く。
     水を拘束すると溶媒が緩和できず、平衡化の意味が無くなる。脂質も同じで、
     膜の面積が落ち着かないまま本番に入る。
     """
@@ -449,12 +450,14 @@ def _restrained_indices(built: Any) -> list[int]:
     return [
         int(atom.index)
         for atom in built.topology.atoms()
-        if atom.residue.name.strip().upper() not in solvent
+        if (atom.index in retained_metals or atom.residue.name.strip().upper() not in solvent)
         and str(atom.element.symbol if atom.element else "H").upper() != "H"
     ]
 
 
-def _add_position_restraint(system: Any, built: Any) -> Any:
+def _add_position_restraint(
+    system: Any, built: Any, *, retained_metals: frozenset[int] = frozenset()
+) -> Any:
     """参照位置への調和拘束を**系に**足して返す。力定数は段ごとに更新する。
 
     **`Context` を作る前に呼ぶ。** Context を作ってから足すと
@@ -468,7 +471,7 @@ def _add_position_restraint(system: Any, built: Any) -> Any:
     import openmm
     from openmm import unit
 
-    indices = _restrained_indices(built)
+    indices = _restrained_indices(built, retained_metals=retained_metals)
     if not indices:
         return None
 

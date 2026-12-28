@@ -165,6 +165,7 @@ def check_cofactors_reusable(
             raise RunDirConflict(
                 ErrorCode.MANIFEST_MISMATCH,
                 f"{job_dir}: 保存軌道の COFACTOR を確認できない（{error}）",
-                "別の出力先を使うか、run --force-rerun md で旧試行を退避して再計算すること",
+                f"別の出力先を使うか、run --force-rerun md --rows {row.row_id} で"
+                "この行の旧試行を退避して再計算すること",
             ) from error
     return frozenset(metals)
