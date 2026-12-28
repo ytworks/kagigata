@@ -21,7 +21,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ..errors import ExitCode, KagigataError
+from ..errors import ExitCode, KagigataError, RunDirConflict
 from ..files import read_json
 from ..io.frames import (
     COVERAGE_NAME,
@@ -35,6 +35,18 @@ from ..io.frames import (
 )
 from .decimation import REDUCED, reduced_problems
 from .reset import require_no_pending_reset
+
+
+def defer_cleanup(root: Path, code: int, failed: list[dict[str, Any]]) -> bool:
+    """中断または退避待ちを含む部分成功では、再開に備えて完了行の軌道も残す。"""
+    if code == ExitCode.PARTIAL:
+        for entry in failed:
+            try:
+                require_no_pending_reset(root / ROWS_DIRNAME / entry["row_id"], for_gc=True)
+            except RunDirConflict:
+                return True
+    return code == ExitCode.INTERRUPTED
+
 
 #: `gc --level` が消すもの。**軽い方へ向かって消す。**
 #:

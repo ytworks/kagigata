@@ -119,12 +119,23 @@ def reuse_decimated(row_dir: Path, config: Config, row: Row | None = None) -> di
             # 指示の記録途中で止まった場合、新旧の結果を混ぜず、強制再計算を案内する。
             runs = read_json(row_dir / "exports" / COVERAGE_NAME)["runs"].keys()
             known = jobs.keys() | retired_runs(row_dir, pending, jobs)
-            if not reduced <= pending or not reduced <= runs <= known:
+            if not reduced <= pending or not runs <= known:
                 raise ValueError("間引いたジョブと退避の指示が一致しない")
             for run in reduced:
                 job = jobs[run]
-                if (job / RECORD).exists() and read_json(job / RECORD)["run_id"] != run:
-                    raise ValueError(f"{run}: 間引きの記録が別のジョブのもの")
+                record = None
+                if (job / RECORD).exists():
+                    record = read_json(job / RECORD)
+                    if record["run_id"] != run:
+                        raise ValueError(f"{run}: 間引きの記録が別のジョブのもの")
+                # 旧版で途中の再解析が完了分だけで coverage を上書きした場合。
+                # 新しい軌道の記録があり、退避待ちの縮小版も照合できたときだけ作り直す。
+                if run not in runs and (
+                    runs <= reduced
+                    or record is None
+                    or record["sha256"] != sha256_of(job / REDUCED)
+                ):
+                    raise ValueError(f"{run}: 旧解析の記録から漏れた縮小版を照合できない")
                 if row is None:
                     continue
                 replica = int(job.name.removeprefix("rep_"))

@@ -376,3 +376,86 @@ def test_pending_originals_cannot_be_orphaned_by_implicit_shrink(batch):
     assert before == _digests(root)
     assert run(2, *args) == ExitCode.OK
     assert launches == [("a/pose_0/rep_0", 10), ("a/pose_0/rep_1", 0)]
+
+
+@pytest.mark.parametrize("force_again", [False, True])
+def test_resume_after_legacy_partial_reanalysis(batch, monkeypatch, force_again):
+    """旧版は退避待ちの rep_1 をフレーム記録から消していた。"""
+    root, run, launches, stop = batch
+    args = ["--rows", "a"]
+    assert run(2, *args) == ExitCode.OK
+    classify = supervisor.Supervisor._classify
+
+    def cancel_after_first(self, entry, code):
+        state = classify(self, entry, code)
+        self._cancel_path.touch()
+        return state
+
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor.Supervisor, "_classify", cancel_after_first)
+        assert run(2, *args, "--force-rerun", "md") == ExitCode.INTERRUPTED
+    row = root / "rows/a"
+    path = row / "exports" / COVERAGE_NAME
+    coverage = read_json(path)
+    for section in coverage.values():
+        if isinstance(section, dict):
+            section.pop("a/pose_0/rep_1", None)
+    atomic_write_json(path, coverage)
+    job = row / "md/pose_0/rep_1"
+    state = read_json(job / "job.json")
+    state.pop("reset_archives")
+    atomic_write_json(job / "job.json", state)
+    reduced = job / "reduced.xtc"
+    old = reduced.read_bytes()
+    reduced.write_bytes(old + b"changed")
+    before = _digests(root)
+    assert run(2, *args) == ExitCode.CONFLICT
+    assert _digests(root) == before
+    reduced.write_bytes(old)
+    if force_again:
+        stop.add("a/pose_0/rep_0")
+        assert run(2, *args, "--force-rerun", "md") == ExitCode.INTERRUPTED
+    launches.clear()
+    assert run(2, *args) == ExitCode.OK
+    assert launches == ([("a/pose_0/rep_0", 10)] if force_again else []) + [("a/pose_0/rep_1", 0)]
+    assert (job / "previous.0/reduced.xtc").read_bytes() == old
+    assert read_json(path)["runs"] == {"a/pose_0/rep_0": 20, "a/pose_0/rep_1": 20}
+
+
+def test_partial_failure_with_pending_reset_preserves_other_rows(batch, monkeypatch):
+    root, run, launches, _ = batch
+    args = ["--rows", "a,b"]
+    assert run(1, *args) == ExitCode.OK
+    check = supervisor.Supervisor._check_resources
+
+    def fail_later(self, job, *args, **kwargs):
+        if job.row_id == "b":
+            raise OSError("cannot inspect resources")
+        check(self, job, *args, **kwargs)
+
+    args.extend(["--keep", "results"])
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor.Supervisor, "_check_resources", fail_later)
+        assert run(1, *args, "--force-rerun", "md") == ExitCode.PARTIAL
+    first = root / "rows/a/md/pose_0/rep_0/traj.000.xtc"
+    assert first.exists()
+    launches.clear()
+    assert run(1, *args) == ExitCode.OK
+    assert launches == [("b/pose_0/rep_0", 0)]
+    assert not first.exists()
+
+
+def test_invalid_archive_history_rejected_before_retiring_jobs(batch):
+    root, run, launches, stop = batch
+    args = ["--rows", "a"]
+    assert run(3, *args) == ExitCode.OK
+    stop.add("a/pose_0/rep_0")
+    assert run(3, *args, "--force-rerun", "md") == ExitCode.INTERRUPTED
+    path = root / "rows/a/md/pose_0/rep_1/job.json"
+    atomic_write_json(path, dict(read_json(path), reset_archives=[{}]))
+    before = _digests(root / "rows")
+    launches.clear()
+    assert run(3, *args) == ExitCode.CONFLICT
+    assert run(2, *args, "--force-rerun", "md") != ExitCode.OK
+    assert not launches and not list(root.glob("previous.*"))
+    assert _digests(root / "rows") == before

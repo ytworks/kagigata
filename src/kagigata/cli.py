@@ -53,6 +53,7 @@ from .runner.jobs import md_made_from
 from .runner.plan import check_no_override_conflict
 from .runner.postrun import GC_LEVELS
 from .runner.preflight import preflight_md
+from .runner.retention import defer_cleanup
 
 
 @click.group(context_settings=CONTEXT_SETTINGS)
@@ -416,8 +417,9 @@ def run(
         decimate_after_success(directory.path, config, payload, code, fresh=fresh, rows=report.rows)
         # **部分失敗でも形は同じ。** 呼び出し側は `n_failed` と `failed[]` を読む。
         # CLI または YAML で明示したときだけ、解析後に gc と同じ掃除をする。
-        # 中断時は通常再開で完了行の軌道も再読込する。掃除は再開後に行う。
-        if code != ExitCode.INTERRUPTED and "keep" in config.output.model_fields_set:
+        if "keep" in config.output.model_fields_set and not defer_cleanup(
+            directory.path, code, payload.get("failed", [])
+        ):
             from .runner.postrun import collect_garbage_for_rows
 
             # **成果物が確定した行だけを掃除する。**

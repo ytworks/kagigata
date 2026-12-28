@@ -81,6 +81,8 @@ def _job(row: str, path: Path) -> MDJob:
     state = _read(job.state_path)
     if state.get("job_id", job.job_id) != job.job_id:
         raise _conflict(path, "ジョブ ID が一致しない")
+    if state.get("reset_pending"):
+        _archive_history(state, path)
     if not needs_running(job, {}, force=True)[0]:
         raise _conflict(path, "ほかのプロセスが実行中")
     return job
@@ -95,15 +97,19 @@ def _jobs(parent: Path, row: str) -> dict[str, MDJob]:
     return jobs
 
 
+def _archive_history(state: dict[str, Any], path: Path) -> list[str]:
+    stored = state.get("reset_archives", [])
+    if not isinstance(stored, list) or not all(isinstance(name, str) for name in stored):
+        raise _conflict(path, "退避履歴の形式が違う")
+    return stored
+
+
 def retired_runs(row_dir: Path, pending: set[str], jobs: dict[str, Path]) -> set[str]:
     """縮小前の coverage にだけ残る run は、この退避で実際に移したものに限る。"""
     result: set[str] = set()
     archives = set()
     for run in pending:
-        stored = _read(jobs[run] / "job.json").get("reset_archives", [])
-        if not isinstance(stored, list):
-            raise _conflict(jobs[run], "退避履歴の形式が違う")
-        archives.update(stored)
+        archives.update(_archive_history(_read(jobs[run] / "job.json"), jobs[run]))
     for name in archives:
         result.update(_jobs(_archive(row_dir.parents[1], name), row_dir.name))
     return result
