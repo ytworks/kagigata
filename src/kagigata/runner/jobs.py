@@ -134,6 +134,32 @@ def build_slots(pool: list[PooledGpu], jobs_per_gpu: int) -> list[Slot]:
     return [Slot(gpu=gpu, index=index) for gpu in pool for index in range(jobs_per_gpu)]
 
 
+def mark_pending_resets(jobs: list[MDJob]) -> None:
+    """最初の投入前に、待ち行列全体へ強制再計算の指示を残す。
+
+    途中で止まっても、未投入の旧試行を「完了済み」として使い回さない。
+    旧試行の進捗、条件、軌道にはそのジョブを投入するまで手を付けない。
+    """
+    for job in jobs:
+        job.write_state(state=str(JobState.PENDING), reset_pending=True)
+
+
+def pending_resets(jobs: dict[str, Path]) -> set[str]:
+    """間引き済みの行で、退避待ちのジョブを保存記録から確認する。"""
+    pending = set()
+    for run, path in jobs.items():
+        state = read_json(path / "job.json")
+        status = JobState(state["state"])
+        reset = state.get("reset_pending", False)
+        if not isinstance(reset, bool) or state.get("job_id", run) != run:
+            raise ValueError(f"{run}: ジョブの記録が不正")
+        if reset:
+            if status != JobState.PENDING or state.get("job_id") != run:
+                raise ValueError(f"{run}: 退避の指示とジョブの状態が一致しない")
+            pending.add(run)
+    return pending
+
+
 def md_made_from(config: Config) -> dict[str, Any]:
     """科学的な条件だけを保存形式に正規化する。強制実行は一回限りの指示。"""
     return config.model_dump(mode="json", include={"md", "prep", "membrane", "seed"})

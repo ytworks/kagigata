@@ -45,6 +45,7 @@ from .jobs import (  # 従来どおりここから import できるよう再公�
     Slot,
     _die_with_parent,
     build_slots,
+    mark_pending_resets,
     needs_running,
     quarantine_previous_attempt,
 )
@@ -129,7 +130,6 @@ class Supervisor:
     ) -> dict[str, Any]:
         """ジョブを全部流す。返すのは集計。"""
         queue = [job for job in jobs if needs_running(job, made_from, force=force)[0]]
-        reset = {job.job_id for job in queue} if force else set()
         skipped = len(jobs) - len(queue)
         jsonio.progress(
             "md_queue",
@@ -159,11 +159,13 @@ class Supervisor:
                     self._check_resources(
                         job, slot, own_pids=[entry.process.pid for entry in running]
                     )
+                    if force and not self.stop_requested():
+                        mark_pending_resets([job, *queue])
+                        force = False  # 再試行とバックエンド切替では進捗を維持
                     if self.stop_requested():
                         queue.insert(0, job)
                         break
-                    running.append(self._launch(job, slot, made_from, force=job.job_id in reset))
-                    reset.discard(job.job_id)  # retry と backend 切替では進捗を維持
+                    running.append(self._launch(job, slot, made_from))
 
                 if self._stopping and not self._signalled_children and running:
                     # **走っているジョブに SIGTERM を送る。** 投入を止めるだけでは
@@ -244,9 +246,7 @@ class Supervisor:
         }
 
     # -- 1 ジョブ ----------------------------------------------------------
-    def _launch(
-        self, job: MDJob, slot: Slot, made_from: dict[str, Any], *, force: bool = False
-    ) -> Running:
+    def _launch(self, job: MDJob, slot: Slot, made_from: dict[str, Any]) -> Running:
         job.job_dir.mkdir(parents=True, exist_ok=True)
         state = job.read_state()
 
@@ -262,10 +262,11 @@ class Supervisor:
         # セグメントとチェックポイントを**退避**して 0 から走らせる。
         # 消さずに退避するのは、何が起きたか後から追えるようにするため。
         stored = state.get("made_from")
-        if force or state.get("reset_pending") or (stored is not None and stored != made_from):
+        if state.get("reset_pending") or (stored is not None and stored != made_from):
             # 途中で止まった退避を次の起動で完了する。退避し始めたジョブを
             # 「前回の完了」として飛ばしたり、中途のチェックポイントを読まない。
-            job.write_state(state=str(JobState.PENDING), reset_pending=True)
+            if not state.get("reset_pending"):
+                mark_pending_resets([job])
             moved = quarantine_previous_attempt(job)
             jsonio.progress(
                 "md_force_rerun",
@@ -301,7 +302,6 @@ class Supervisor:
         environment["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if self.config.resources.mps:
             environment.setdefault("CUDA_MPS_PIPE_DIRECTORY", str(self.run_dir / ".mps"))
-            self._check_mps_once(environment["CUDA_MPS_PIPE_DIRECTORY"])
 
         command = [
             *self.executable,
@@ -456,15 +456,16 @@ class Supervisor:
         """
         if self._mps_checked:
             return
-        self._mps_checked = True
         if os.environ.get("KAGIGATA_SKIP_MPS_CHECK") == "1":
             # **測定用の抜け道。** `spikes/m3_mps_measure.sh` が「止めなければ
             # どうなるか」を測るために使う。製品の経路では設定しない。
             jsonio.progress("mps_check_skipped", note="KAGIGATA_SKIP_MPS_CHECK=1")
+            self._mps_checked = True
             return
         reachable, detail = mps_daemon_reachable(pipe_directory)
         if reachable:
             jsonio.progress("mps_ready", detail=detail)
+            self._mps_checked = True
             return
         raise ResourceRefused(
             ErrorCode.GPU_BUSY,
@@ -500,6 +501,10 @@ class Supervisor:
                 max_foreign_utilization_pct=self.config.resources.max_foreign_utilization_pct,
                 own_pids=own_pids,
                 mps_enabled=self.config.resources.mps,
+            )
+        if self.config.resources.mps:
+            self._check_mps_once(
+                os.environ.get("CUDA_MPS_PIPE_DIRECTORY", str(self.run_dir / ".mps"))
             )
 
     # -- 中断 --------------------------------------------------------------
