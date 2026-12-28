@@ -1023,18 +1023,14 @@ def test_an_interrupted_row_is_not_reported_as_an_absent_pose(tmp_path: Path) ->
     assert "再開" in error.hint
 
 
-def test_completed_jobs_without_trajectories_are_a_scientific_result(tmp_path: Path) -> None:
-    """**ジョブが完走したのに軌道が無いときだけ** `no_stable_pose` になること。
-
-    これが本来の意味（ポーズが品質管理で棄却された）。区別が逆になると、
-    呼び出し側の分岐が全部狂う。
-    """
+def test_missing_trajectories_are_not_a_scientific_result(tmp_path: Path) -> None:
+    """軌道を読めなかったとき、安定ポーズが無かったとは判断できない。"""
     from kagigata.errors import ErrorCode
     from kagigata.runner.failure import _no_inputs_error
 
     summary = {"n_done": 3, "n_failed": 0, "n_interrupted": 0, "failed": []}
     error = _no_inputs_error(ppi("x"), summary)
-    assert error.code == ErrorCode.NO_STABLE_POSE
+    assert error.code == ErrorCode.RESUME_STATE_MISSING
     assert "完走した" in error.message
 
 

@@ -85,10 +85,9 @@ class Retention(_Block):
         default=20.0, gt=0, description="1 run ディレクトリの上限。投入時に見積って超えたら拒否"
     )
     decimate_after_analysis: bool = Field(
-        default=True,
+        default=False,
         description=(
-            "解析後に軌道を間引くか（10 ps → 100 ps、約 10 分の 1）。統計は全て "
-            "frames.parquet から再計算できる。別の検出スキームで再解析する場合のみ"
-            "元の軌道が要るので、これは意図したトレードオフ"
+            "明示した新規 MD の全行成功後、keep=analysis・stride=1 のときだけ "
+            "10 枚ごとに縮小する。原本を削除するため元の保存間隔での再解析には MD の再実行が必要"
         ),
     )

@@ -15,9 +15,9 @@ click に任せると使用法エラーも内部エラーも 1/2 に丸められ
 
 from __future__ import annotations
 
+import math
 import os
 import sys
-import time
 from typing import Any, cast
 
 import click
@@ -49,8 +49,11 @@ from .inputs import validate_file
 from .inputs.rows import Mode
 from .runner import RunDir, build_plan
 from .runner.control import clear_cancel_request, write_manifest
+from .runner.jobs import md_made_from
 from .runner.plan import check_no_override_conflict
 from .runner.postrun import GC_LEVELS
+from .runner.preflight import check_md_reusable
+from .runner.resources import check_run_disk
 
 
 @click.group(context_settings=CONTEXT_SETTINGS)
@@ -93,7 +96,7 @@ def cli(ctx: click.Context, fmt: str, progress: str, debug: bool, no_color: bool
 @click.option(
     "--gpu-ids",
     default=None,
-    help="CUDA 検査に使う device 番号（例 0,1）。省略すると OpenMM に選ばせる。",
+    help="run と同じ GPU 番号または UUID（例 0,1）。省略すると可視範囲の空き GPU を 1 枚選ぶ。",
 )
 @click.option(
     "--work-dir",
@@ -152,6 +155,7 @@ def doctor(
 @click.option(
     "--gpu-ids", default=None, help="使う GPU（例 6,7）。検証では使わないが設定の整合を見る。"
 )
+@click.option("--output", "disk_path", default=".", help="--check-disk で調べる出力先。")
 @click.option("--check-disk", is_flag=True, help="見積りディスク量が空きに収まるかも見る。")
 @click.option("--strict", is_flag=True, help="警告も失敗として扱う。")
 @click.pass_context
@@ -161,6 +165,7 @@ def validate(
     input_path: str,
     config_path: str | None,
     gpu_ids: str | None,
+    disk_path: str,
     check_disk: bool,
     strict: bool,
 ) -> None:
@@ -180,8 +185,14 @@ def validate(
         cast("Mode", mode),
         config,
         strict=strict,
-        check_disk=check_disk,
     )
+    if check_disk and report.ok:
+        from .inputs import checks
+
+        plan = build_plan(report.rows, config, report.mode, [])
+        checks.check_disk(
+            config, len(report.rows), report, estimated_gb=plan.disk_gb, output=disk_path
+        )
     jsonio.emit(jsonio.ok(report.to_payload()), fmt=settings.fmt)
     if not report.ok:
         raise SystemExit(ExitCode.USAGE)
@@ -288,12 +299,25 @@ def run(
     約 4.4 時間。見積りは仮定したバックエンド・原子数・ns/day を併記するので検算できる。
     """
     settings = settings_of(ctx)
-    config = load_config(
-        config_path, run_overrides(gpu_ids, jobs_per_gpu, mps, ns, replicas, top_n, seed)
-    )
+    overrides = run_overrides(gpu_ids, jobs_per_gpu, mps, ns, replicas, top_n, seed)
+    if allow_busy_gpus:
+        overrides.setdefault("resources", {})["allow_busy_gpus"] = True
+    if keep is not None:
+        overrides["output"] = {"keep": keep}
+    config = load_config(config_path, overrides)
     typed_mode = cast("Mode", mode)
 
-    report = validate_file(input_path, typed_mode, config, check_disk=not dry_run)
+    if typed_mode != "snapshot" and force_rerun not in (None, "md"):
+        raise UsageError(
+            ErrorCode.INVALID_ARGUMENT,
+            f"--mode {typed_mode} で強制再実行できないステージ: {force_rerun!r}",
+            "MD をやり直すなら --force-rerun md を指定すること",
+        )
+    if max_runtime is not None and (not math.isfinite(max_runtime) or max_runtime <= 0):
+        raise UsageError(
+            ErrorCode.INVALID_ARGUMENT, "--max-runtime が不正", "正の有限な秒数を指定すること"
+        )
+    report = validate_file(input_path, typed_mode, config)
     if not report.ok:
         jsonio.emit(jsonio.ok(report.to_payload()), fmt=settings.fmt)
         raise SystemExit(ExitCode.USAGE)
@@ -320,7 +344,7 @@ def run(
         config.resources.gpu_ids,
         min_free_vram_gb=config.resources.min_free_vram_gb,
         max_foreign_utilization_pct=config.resources.max_foreign_utilization_pct,
-        allow_busy=allow_busy_gpus or config.resources.allow_busy_gpus,
+        allow_busy=config.resources.allow_busy_gpus,
         mps_enabled=config.resources.mps,
     )
     # **CLI のフラグと行の指定が衝突していたら、ここで拒む。** 黙って片方を
@@ -342,9 +366,11 @@ def run(
         report.rows = [row for row in report.rows if row.row_id in wanted]
     plan = build_plan(report.rows, config, typed_mode, [gpu.uuid for gpu in pool])
 
+    if plan.docking is not None:
+        config = plan.docking.effective_config(config)
     directory = RunDir.create(output_dir)
     with directory:
-        directory.check_compatible(typed_mode, input_path)
+        fresh = directory.check_compatible(typed_mode, input_path) is None
         if dry_run:
             # **plan.json とロック以外は書かない。** 着手前の見積りが run の状態を
             # 作ってしまってはいけないので、骨組み（inputs/ rows/）もマニフェストも
@@ -358,6 +384,14 @@ def run(
             )
             return
 
+        force = not resume or force_rerun == "md"
+        from .runner.decimation import decimate_after_success, reuse_decimated
+
+        check_md_reusable(report.rows, config, directory, force=force)
+        check_run_disk(directory, config, plan, force=force)
+        if not force:
+            for row in report.rows:
+                reuse_decimated(directory.row_dir(row.row_id), config)
         directory.prepare()
         directory.write_resolved_config(config)
         atomic_write_json(directory.plan_path, plan.to_payload())
@@ -367,11 +401,7 @@ def run(
         if clear_cancel_request(directory.path):
             jsonio.progress("cancel_request_cleared", run_dir=str(directory.path))
 
-        # **マニフェストを書く。** 書かれていなかったので `check_compatible` が
-        # 常に None を返し、何も守っていなかった（実測: 低分子で作った run
-        # ディレクトリに PPI の別入力を重ねても黙って通った）。これが
-        # 「どの行がどの入力から来たのか追えなくなる」状態そのものである。
-        # `analyze` が入力とモードをここから読むので、復元の土台でもある。
+        # 再解析はここから実際の入力とモードを復元する。
         write_manifest(directory, typed_mode, input_path, config, plan)
 
         from .runner.pipeline import run_pipeline
@@ -382,28 +412,14 @@ def run(
             directory,
             typed_mode,
             pool,
-            # 再開の判定に使うフィンガープリント。**科学的な設定だけ**を入れる
-            # （`resources` は入れない。GPU を変えただけで全部やり直すのは馬鹿げている）。
-            # 再開の判定に使うフィンガープリント。**`--no-resume` と
-            # `--force-rerun md` は、意図的に一致しない値を混ぜて無効化する**
-            # （記録を消すのではなく、比較を外させる。消すと「いつ完了したか」が
-            # 失われ、後から何が起きたか追えなくなる）。
-            made_from=(
-                {
-                    "md": config.md.model_dump(),
-                    "prep": config.prep.model_dump(),
-                    "membrane": config.membrane.model_dump(),
-                    "seed": config.seed,
-                }
-                if resume and force_rerun not in ("md",)
-                else {"force_rerun": time.time()}
-            ),
+            made_from=md_made_from(config),
+            force=force,
             max_runtime_s=max_runtime,
         )
+        decimate_after_success(directory.path, config, payload, code, fresh=fresh)
         # **部分失敗でも形は同じ。** 呼び出し側は `n_failed` と `failed[]` を読む。
-        # **`--keep` の掃除は最後に。** 解析が終わってから捨てる
-        # （先に捨てると解析できない。`gc` と同じ実装を呼ぶ）。
-        if keep is not None:
+        # CLI または YAML で明示したときだけ、解析後に gc と同じ掃除をする。
+        if "keep" in config.output.model_fields_set:
             from .runner.postrun import collect_garbage_for_rows
 
             # **成果物が確定した行だけを掃除する。**
@@ -413,7 +429,9 @@ def run(
             # 必要な XTC まで消えた**（レビュー指摘 [P1]）。中断・失敗した行の
             # 軌道とチェックポイントは残す。
             done_rows = [str(entry.get("row_id")) for entry in payload.get("rows") or []]
-            payload["gc"] = collect_garbage_for_rows(directory.path, keep, row_ids=done_rows)
+            payload["gc"] = collect_garbage_for_rows(
+                directory.path, config.output.keep, row_ids=done_rows
+            )
         jsonio.emit(jsonio.ok(payload), fmt=settings.fmt)
         if code != ExitCode.OK:
             raise SystemExit(code)

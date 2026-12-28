@@ -61,6 +61,14 @@ def read_rows(csv_path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader([line for line in handle if not line.startswith("#")]))
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _disk_space():
+    """検証環境の空き容量に依存させない。投入拒否は別のテストで検める。"""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("kagigata.runner.resources.free_disk_gb", lambda path: 100.0)
+        yield
+
+
 @pytest.fixture(scope="module")
 def finished(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """1 回だけ走らせて、全ての検査がその結果を読む。"""
@@ -877,7 +885,7 @@ def test_a_row_with_no_contacts_keeps_its_promises_on_re_export(
     jsonio.reset_for_tests()
     code = main(["run", "--mode", "snapshot", "--input", str(csv_path), "--output", str(out)])
     capsys.readouterr()
-    assert code == ExitCode.OK
+    assert code == ExitCode.EMPTY
 
     exports = out / "rows" / "ins1" / "exports"
     assert read_rows(exports / "pharmacophores.csv") == [], (
@@ -1861,3 +1869,28 @@ def test_every_force_rerun_hint_names_a_real_stage() -> None:
                     found.setdefault(name, []).append(f"{path.name}:{number}")
 
     assert found == {}, f"実在しないステージを案内している: {found}"
+
+
+def test_snapshot_ranks_are_ordered_and_prep_seed_is_recorded(finished: dict[str, Any]) -> None:
+    from kagigata.seeds import seed_for
+
+    manifest = json.loads((finished["run_dir"] / "manifest.json").read_text())
+    assert manifest["row_ids"] == ["ins1"]
+    assert manifest["derived_seeds"] == {
+        "ins1/prep_snapshot": seed_for(manifest["seed"], "ins1", 0, 0, stage="prep_snapshot")
+    }
+    rows = read_rows(finished["exports"] / "pharmacophores.csv")
+    ranks = [int(row["snapshot_rank"]) for row in rows if row["snapshot_rank"]]
+    assert ranks and ranks == sorted(ranks)
+
+
+def test_rank_refuses_all_skipped_snapshot(
+    finished: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv = finished["exports"] / "pharmacophores.csv"
+    before = csv.read_bytes()
+    code, result = cli(capsys, "rank", "--output", str(finished["run_dir"]))
+    assert code == ExitCode.FAILURE
+    assert result["ok"] is False
+    assert result["skipped_rows"]
+    assert csv.read_bytes() == before

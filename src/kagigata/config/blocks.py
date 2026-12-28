@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class _Block(BaseModel):
     """設定ブロックの共通のしつけ。綴り違いを失敗にする。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
 
 class Resources(_Block):
@@ -79,9 +79,7 @@ class Docking(_Block):
     """ドッキング。AutoDock Vina 1.2.7 の Python バインディングを使う（CPU のみ）。"""
 
     engine: Literal["vina"] = Field(default="vina", description="ドッキングエンジン")
-    scoring: Literal["vina", "vinardo", "ad4"] = Field(
-        default="vina", description="Vina のスコア関数"
-    )
+    scoring: Literal["vina", "vinardo"] = Field(default="vina", description="Vina のスコア関数")
     exhaustiveness: int = Field(default=32, ge=1, description="Monte-Carlo の試行回数")
     n_poses: int = Field(
         default=20, ge=1, description="Vina に保持させるポーズ数。ここから top_n を選ぶ"
@@ -125,6 +123,7 @@ class Docking(_Block):
     )
     cpu_budget: int | None = Field(
         default=None,
+        ge=1,
         description=(
             "workers × threads_per_worker の上限。既定は利用可能コア数の半分"
             "（共有マシンなので余裕を残す）。超えると設定読み込み時に拒否する"
@@ -211,7 +210,7 @@ class Membrane(_Block):
             "どうかを推測して外すと、利用者が気付けない形で結果が変わる"
         ),
     )
-    orientation: Literal["auto", "input", "slab", "memembed"] = Field(
+    orientation: Literal["auto", "input", "slab", "transfer"] = Field(
         default="auto",
         description=(
             "膜面の決め方。auto = 組み込みの手法のうち2つ以上が一致することを要求する、"
@@ -242,7 +241,7 @@ class Membrane(_Block):
 
 
 class MD(_Block):
-    """MD。既定は 3 レプリカ × 20 ns。"""
+    """MD。既定は各ポーズ 1 レプリカ × 100 ns。"""
 
     backend: Literal["cupotential", "openmm"] = Field(
         default="cupotential",
@@ -297,7 +296,7 @@ class MD(_Block):
             "1,089 秒を占めていた）。科学的な量なので設定にあるのが本来正しい"
         ),
     )
-    independent_equilibration: bool = Field(
+    independent_equilibration: Literal[True] = Field(
         default=True,
         description=(
             "レプリカごとに独立に平衡化するか。**共有平衡化から分岐させると"
@@ -353,7 +352,7 @@ class Frame(_Block):
             "（ポケットの動きが座標系を回す）。リガンドを入れたら測定そのものが壊れる"
         ),
     )
-    pooled_core: bool = Field(
+    pooled_core: Literal[True] = Field(
         default=True,
         description=(
             "剛直コアを全 run プールで一度決めるか。**run ごとに決めると"
@@ -392,7 +391,7 @@ class Analysis(_Block):
         ),
     )
     stride: int = Field(default=1, ge=1, description="解析時のフレーム間引き。1 は全フレーム")
-    n_jobs: int | None = Field(default=None, description="ProLIF の並列数。既定は自動")
+    n_jobs: int | None = Field(default=None, ge=1, description="ProLIF の並列数。既定は自動")
     water_bridge: bool = Field(
         default=False,
         description="水媒介相互作用を検出するか。既定 false（水の保存が要り、ディスクが増える）",
@@ -431,7 +430,7 @@ class Analysis(_Block):
         default=10.0,
         gt=0,
         description=(
-            "信頼区間を出す下限の有効サンプル数。これを下回ったら**CI を空にする**。"
+            "少数 run の時間ブロック推定に必要な有効標本数。定数系列の厳密限界には適用しない。"
             "偽の精度を出さないため"
         ),
     )
@@ -448,14 +447,13 @@ class Analysis(_Block):
         ge=1,
         description=(
             "**`md.replicas: 1` のときに再現性を測る時間ブロック数。** "
-            "`tier_of` は `n_runs_observed >= 2` を要求するので、代用が無いと"
-            "1 レプリカでは**全ての相互作用が `marginal` になる**（ティアは主たる出力）。"
+            "再現性の評価にだけ使い、実 run 間の分散とは区別する。"
             "レプリカが 2 本以上あるときは使われない。"
             "**保証は独立レプリカより弱い**: 同じ 1 本の軌道から来るので初期条件依存性を"
-            "検出できず、`sigma_between_run` は真の run 間σを過小評価する。検出できるのは"
+            "検出できず、run 間の標準偏差も測れない。検出できるのは"
             "非定常性（遅いドリフト、終盤の 1 回の遷移）で、長い 1 本で最も危ないのはそこ。"
             "どちらの軸で測ったかは出力の `reproducibility_basis` 列に出る。"
-            "1 にすると代用しない（1 レプリカなら全部 marginal になる）"
+            "1 にすると代用しない。ティアの条件には使わない"
         ),
     )
     subsite_min_fraction: float = Field(

@@ -71,10 +71,12 @@ class Supervisor:
         *,
         run_dir: Path,
         executable: list[str] | None = None,
+        deadline: float | None = None,
     ) -> None:
         self.config = config
         self.pool = pool
         self.run_dir = run_dir
+        self.deadline = deadline
         self.slots = build_slots(pool, config.resources.jobs_per_gpu)
         # 既定はこの CLI 自身。ジョブを単体で再実行できるようにするため。
         self.executable = executable or [sys.executable, "-m", "kagigata.cli"]
@@ -111,9 +113,23 @@ class Supervisor:
             return False
 
     # -- 実行 --------------------------------------------------------------
-    def run(self, jobs: list[MDJob], made_from: dict[str, Any]) -> dict[str, Any]:
+    def stop_requested(self) -> bool:
+        """行の境界と、1 ジョブを待つ間も同じ中断の判定を使う。"""
+        if not self._stopping:
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                jsonio.progress("max_runtime_reached", run_dir=str(self.run_dir))
+                self._on_signal(signal.SIGTERM, None)
+            elif self._cancel_requested():
+                jsonio.progress("md_cancel_requested", run_dir=str(self.run_dir))
+                self._on_signal(signal.SIGTERM, None)
+        return self._stopping
+
+    def run(
+        self, jobs: list[MDJob], made_from: dict[str, Any], *, force: bool = False
+    ) -> dict[str, Any]:
         """ジョブを全部流す。返すのは集計。"""
-        queue = [job for job in jobs if needs_running(job, made_from)[0]]
+        queue = [job for job in jobs if needs_running(job, made_from, force=force)[0]]
+        reset = {job.job_id for job in queue} if force else set()
         skipped = len(jobs) - len(queue)
         jsonio.progress(
             "md_queue",
@@ -130,8 +146,10 @@ class Supervisor:
 
         previous = self._install_signal_handlers()
         try:
+            self.stop_requested()  # 調製中に届いた中断は、全 MD が完了済みでも尊重する。
             while queue or running:
-                while queue and len(running) < len(self.slots) and not self._stopping:
+                self.stop_requested()
+                while queue and len(running) < len(self.slots) and not self.stop_requested():
                     slot = self._free_slot(running)
                     if slot is None:
                         break
@@ -141,7 +159,11 @@ class Supervisor:
                     self._check_resources(
                         job, slot, own_pids=[entry.process.pid for entry in running]
                     )
-                    running.append(self._launch(job, slot, made_from))
+                    if self.stop_requested():
+                        queue.insert(0, job)
+                        break
+                    running.append(self._launch(job, slot, made_from, force=job.job_id in reset))
+                    reset.discard(job.job_id)  # retry と backend 切替では進捗を維持
 
                 if self._stopping and not self._signalled_children and running:
                     # **走っているジョブに SIGTERM を送る。** 投入を止めるだけでは
@@ -160,14 +182,6 @@ class Supervisor:
                     # グループで落とすのは孤児を残さないため。
                     self._kill_children(running)
 
-                # **run ディレクトリ経由の中断要求を見る。** pid では駄目だった:
-                # ロックに書かれる pid はコンテナの名前空間のもので、別コンテナから
-                # 見ると意味が無い（実測でスーパーバイザもクライアントも pid 1 だった）。
-                # GPU のインデックスと同じ問題で、対処も同じ — 共有できる識別子を使う。
-                if not self._stopping and self._cancel_requested():
-                    jsonio.progress("md_cancel_requested", run_dir=str(self._cancel_path.parent))
-                    self._stopping = True
-
                 finished = self._reap(running)
                 for entry, code in finished:
                     running.remove(entry)
@@ -176,6 +190,8 @@ class Supervisor:
                         done.append(entry.job.job_id)
                     elif outcome == JobState.INTERRUPTED:
                         interrupted.append(entry.job.job_id)
+                        if not self._stopping:
+                            self._on_signal(signal.SIGTERM, None)
                     elif self._should_fall_back_to_stock(entry):
                         # **プラグインが落ちたなら stock でやり直す。**
                         self._fallback_to_stock.add(entry.job.job_id)
@@ -228,7 +244,9 @@ class Supervisor:
         }
 
     # -- 1 ジョブ ----------------------------------------------------------
-    def _launch(self, job: MDJob, slot: Slot, made_from: dict[str, Any]) -> Running:
+    def _launch(
+        self, job: MDJob, slot: Slot, made_from: dict[str, Any], *, force: bool = False
+    ) -> Running:
         job.job_dir.mkdir(parents=True, exist_ok=True)
         state = job.read_state()
 
@@ -244,8 +262,10 @@ class Supervisor:
         # セグメントとチェックポイントを**退避**して 0 から走らせる。
         # 消さずに退避するのは、何が起きたか後から追えるようにするため。
         stored = state.get("made_from")
-        progressed = float(state.get("completed_ns") or 0.0) > 0.0
-        if stored is not None and stored != made_from and progressed:
+        if force or state.get("reset_pending") or (stored is not None and stored != made_from):
+            # 途中で止まった退避を次の起動で完了する。退避し始めたジョブを
+            # 「前回の完了」として飛ばしたり、中途のチェックポイントを読まない。
+            job.write_state(state=str(JobState.PENDING), reset_pending=True)
             moved = quarantine_previous_attempt(job)
             jsonio.progress(
                 "md_force_rerun",
@@ -253,7 +273,13 @@ class Supervisor:
                 quarantined=str(moved) if moved else None,
                 had_completed_ns=float(state.get("completed_ns") or 0.0),
             )
-            job.write_state(completed_ns=0.0, quarantined=str(moved or ""))
+            job.write_state(
+                completed_ns=0.0,
+                checkpoint_sha256=None,
+                reset_pending=False,
+                made_from=made_from,
+                quarantined=str(moved or ""),
+            )
             state = job.read_state()
 
         job.write_state(
@@ -261,6 +287,7 @@ class Supervisor:
             pid=None,
             gpu_uuid=slot.gpu.uuid,
             made_from=made_from,
+            fallback_backend="openmm" if job.job_id in self._fallback_to_stock else None,
             attempts=int(state.get("attempts", 0)) + 1,
             target_ns=job.target_ns,
             seed=job.seed,

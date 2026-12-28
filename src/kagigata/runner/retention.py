@@ -33,6 +33,7 @@ from ..io.frames import (
     read_frames,
     segment_identity,
 )
+from .decimation import REDUCED, reduced_problems
 
 #: `gc --level` が消すもの。**軽い方へ向かって消す。**
 #:
@@ -42,10 +43,10 @@ from ..io.frames import (
 GC_LEVELS = ("all", "analysis", "results")
 
 #: `analysis` で消すファイル名のパターン。再開はできなくなるが解析は通る。
-CHECKPOINT_GLOBS = ("state.xml.gz", "checkpoint.chk")
+CHECKPOINT_GLOBS = ("state.xml.gz", "state.previous.xml.gz", "checkpoint.chk")
 
 #: `results` でさらに消すパターン。
-TRAJECTORY_GLOBS = ("traj.*.xtc", ".traj.*.xtc_offsets.npz", ".traj.*.xtc_offsets.lock")
+TRAJECTORY_GLOBS = (REDUCED, "traj.*.xtc", ".traj.*.xtc_offsets.npz", ".traj.*.xtc_offsets.lock")
 
 #: 出力が置かれる場所（run ディレクトリから見た相対）。
 ROWS_DIRNAME = "rows"
@@ -231,7 +232,7 @@ def _runs_with_trajectories(row_dir: Path) -> set[str]:
     """
     protected = _unfinished_job_dirs(row_dir)
     found: set[str] = set()
-    for path in row_dir.rglob("traj.*.xtc"):
+    for path in (*row_dir.rglob("traj.*.xtc"), *row_dir.glob("md/pose_*/rep_*/reduced.xtc")):
         if any(path.is_relative_to(job_dir) for job_dir in protected):
             continue
         # <row_dir>/md/pose_<p>/rep_<r>/traj.NNN.xtc
@@ -311,6 +312,19 @@ def _frame_record_problems(root: Path, only: str | None = None) -> list[str]:
             )
             continue
 
+        problems.extend(reduced_problems(row_dir, coverage))
+        sampling = coverage.get("sampling")
+        if sampling:
+            for run_id in wanted.intersection(declared):
+                count = declared[run_id]
+                record = sampling.get(run_id, {}) if isinstance(sampling, dict) else {}
+                if (
+                    not isinstance(record, dict)
+                    or record.get("source_count") != count
+                    or record.get("stride") != 1
+                    or record.get("source_indices") != list(range(count))
+                ):
+                    problems.append(f"{run_id}: 全フレームを解析していないので軌道を残す")
         uncovered = sorted(wanted - set(declared))
         if uncovered:
             problems.append(
@@ -454,9 +468,9 @@ def _matching(root: Path, patterns: tuple[str, ...]) -> list[Path]:
                 continue
             if any(path.is_relative_to(job_dir) for job_dir in protected):
                 continue
-            if pattern.startswith(("traj.", ".traj.")) and any(
-                part.startswith("previous.") for part in path.parts
-            ):
+            if any(part.startswith("previous.") for part in path.parts):
+                continue
+            if pattern == REDUCED and not path.match("md/pose_*/rep_*/reduced.xtc"):
                 continue
             found.append(path)
     return found

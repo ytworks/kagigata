@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import click
@@ -15,7 +16,7 @@ import click
 from . import jsonio
 from .cli_support import settings_of
 from .config.load import load_config
-from .errors import UsageError
+from .errors import ExitCode, UsageError
 from .runner.postrun import GC_LEVELS
 
 #: `rank --weights` が受ける名前 → 設定のフィールド名。
@@ -55,10 +56,12 @@ def _weight_overrides(weights: str | None) -> dict[str, Any]:
             )
         try:
             ranking[field] = float(value)
+            if not math.isfinite(ranking[field]):
+                raise ValueError
         except ValueError:
             raise UsageError(
                 "bad_weight",
-                f"重み {name} の値 {value!r} が数でない",
+                f"重み {name} の値 {value!r} が有限な数でない",
                 "`occupancy=0.6` のように数を書くこと",
             ) from None
     if not ranking:
@@ -120,7 +123,13 @@ def rank_command(
 
     settings = settings_of(ctx)
     config = load_config(config_path, _weight_overrides(weights))
-    jsonio.emit(jsonio.ok(rerank(output_dir, config)), fmt=settings.fmt)
+    result = rerank(output_dir, config)
+    has_output = bool(result["reranked_rows"])
+    jsonio.emit(jsonio.ok({**result, "ok": has_output}), fmt=settings.fmt)
+    if not has_output:
+        raise SystemExit(ExitCode.FAILURE)
+    if result["skipped_rows"]:
+        raise SystemExit(ExitCode.PARTIAL)
 
 
 @click.command(name="report")
@@ -235,7 +244,11 @@ def analyze_command(
 
     settings = settings_of(ctx)
     _ = reanalyze
-    jsonio.emit(jsonio.ok(run_reanalysis(output_dir, row_id=row_id)), fmt=settings.fmt)
+    result = run_reanalysis(output_dir, row_id=row_id)
+    jsonio.emit(jsonio.ok(result), fmt=settings.fmt)
+    empty = sum(row.get("n_ranked") == 0 for row in result["reanalyzed"])
+    if empty:
+        raise SystemExit(ExitCode.EMPTY if empty == len(result["reanalyzed"]) else ExitCode.PARTIAL)
 
 
 @click.command(name="cancel")

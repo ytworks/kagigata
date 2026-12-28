@@ -80,7 +80,10 @@ def recorded_config_from(
     `resolved_config.yaml` は run に 1 つしか無く、`run --rows` で 1 行だけ
     作り直すと他の行に別の行の設定を当てることになる（レビュー指摘 3 巡目 [P1]）。
     """
-    data = dict(data)
+    # 旧版は既定 true を記録するだけだった。記録の読み取りを削除の許可にしない。
+    data = {k: dict(v) if isinstance(v, dict) else v for k, v in data.items()}
+    if isinstance(data.get("retention"), dict):
+        data["retention"]["decimate_after_analysis"] = False
     dropped: dict[str, str] = {}
     for dotted, note in RETIRED_KEYS.items():
         section, _, key = dotted.partition(".")

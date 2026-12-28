@@ -30,9 +30,10 @@ from typing import Any
 
 from ..analysis.rank import TIER_ORDER, score_of, tier_of
 from ..config.schema import Config
-from ..exports import write_csv
 from ..io.schema import RANKING_VERSION
+from .rank_outputs import publish_rank
 from .rows import find_rows, read_analysis_version, read_rows
+from .rundir import exclusive_postrun
 
 
 def _number(row: dict[str, Any], key: str) -> float | None:
@@ -57,6 +58,7 @@ def _metrics_from_row(row: dict[str, Any]) -> dict[str, Any]:
         "frame_verdict": row.get("frame_verdict", "GREEN"),
         "n_runs_observed": int(_number(row, "n_runs_observed") or 0),
         "occupancy_ci95_lo": _number(row, "occupancy_ci95_lo"),
+        "rmsf": _number(row, "rmsf"),
     }
     for key in (
         "occupancy",
@@ -64,12 +66,28 @@ def _metrics_from_row(row: dict[str, Any]) -> dict[str, Any]:
         "md_ns_per_run",
         "mean_lifetime_ns",
         "geom_quality",
-        "rmsf",
     ):
         metrics[key] = _number(row, key) or 0.0
     return metrics
 
 
+def _contact_key(row: dict[str, Any]) -> tuple[str, str]:
+    return str(row.get("binding_mode_id") or ""), _interaction_key(row)
+
+
+def _representatives(rows: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+    """順位は相互作用単位。広がりには最も多く観測したサブサイトを使う。"""
+    best = {}
+    for row in rows:
+        key = _contact_key(row)
+        if key not in best or (_number(row, "subsite_occupancy") or 0.0) > (
+            _number(best[key], "subsite_occupancy") or 0.0
+        ):
+            best[key] = row
+    return best
+
+
+@exclusive_postrun
 def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
     """**MD を再計算せずに**重みを変えて順位を付け直す。
 
@@ -83,14 +101,17 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
     for row_output in find_rows(run_dir):
         rows = read_rows(row_output.csv_path)
         if not rows:
+            skipped.append({"row_id": row_output.row_id, "reason": "no_interactions"})
             continue
         # **元の解析版を保つ。** 再順位付けは軌道を触らないので、解析版が
         # 上がるのは嘘である（レビュー指摘 [P2]: 版 30 の CSV に掛けると
         # ヘッダが 31 になり、再解析したように見えた）。
         version = read_analysis_version(row_output.csv_path)
         scored: list[tuple[dict[str, Any], dict[str, Any], float | None, str]] = []
+        representatives = _representatives(rows)
         for row in rows:
             metrics = _metrics_from_row(row)
+            metrics["rmsf"] = _number(representatives[_contact_key(row)], "rmsf")
             score, components = score_of(metrics, config)
             scored.append((row, components, score, tier_of(metrics, config)))
 
@@ -146,10 +167,12 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
         # 旧版の成果物（`candidate_of` 列が無い）で親を復元するための索引:
         # (ポーズ, 部位) → その部位の**実測の行**の鍵。
         primary_keys: dict[tuple[str, ...], set[str]] = {}
+        primary_ids = set()
         for entry in scored:
             if _is_candidate(entry[0]):
                 continue
             primary_keys.setdefault(_site_of(entry[0]), set()).add(_interaction_key(entry[0]))
+            primary_ids.add(_contact_key(entry[0]))
 
         for mode, entries in list(by_mode.items()):
             primaries: list[tuple[dict[str, Any], dict[str, Any], float, str]] = []
@@ -160,7 +183,9 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
                     # その部位に実測の行が 1 つだけなら、親は一意に決まる。
                     found = primary_keys.get(_site_of(entry[0])) or set()
                     parent = next(iter(found)) if len(found) == 1 else ""
-                if parent:
+                if parent and (mode, parent) not in primary_ids:
+                    unresolved.append(entry)
+                elif parent:
                     candidates_by_parent.setdefault((mode, parent), []).append((entry[0], entry[1]))
                 elif _is_candidate(entry[0]):
                     # 復元できない。実測の行として採番してはいけない
@@ -199,7 +224,7 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
                 key=lambda item: (
                     TIER_ORDER.get(item[3], 9),
                     -item[2],
-                    -(_number(item[0], "occupancy_ci95_lo") or -1.0),
+                    -(lo if (lo := _number(item[0], "occupancy_ci95_lo")) is not None else -1.0),
                     int(_number(item[0], "protein_resseq") or 0),
                     item[0].get("interaction_type", ""),
                 )
@@ -279,19 +304,14 @@ def rerank(run_dir: str | Path, config: Config) -> dict[str, Any]:
             ordered.extend(pending)
             entries[:] = ordered
 
-        # **親が見つからなかった候補も書き戻す**（行を落とさない）。
-        for orphans in candidates_by_parent.values():
-            by_mode.setdefault("", []).extend(
-                (row, components, 0.0, str(row.get("tier") or "marginal"))
-                for row, components in orphans
-            )
-
         scored = [entry for entries in by_mode.values() for entry in entries]
 
-        write_csv(
-            row_output.csv_path,
+        publish_rank(
+            Path(run_dir),
+            row_output,
             [row for row, _c, _s, _t in scored],
-            analysis_version=version or None,
+            config,
+            version,
         )
         touched.append(row_output.row_id)
 

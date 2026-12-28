@@ -119,6 +119,7 @@ def write_viewer_outputs(
     min_occupancy: float = 0.1,
     analysis_version: str = "",
     ranking_version: str = "",
+    snapshot_score_version: str = "",
     expected_sha256: frozenset[str] = frozenset(),
     frame_records: list[dict[str, Any]] | None = None,
     expected_frames: dict[str, dict[str, int]] | None = None,
@@ -232,6 +233,7 @@ def write_viewer_outputs(
             lignetwork=written,
             analysis_version=analysis_version,
             ranking_version=ranking_version,
+            snapshot_score_version=snapshot_score_version,
             expected_sha256=expected_sha256,
             coord_tolerance_a=coord_tolerance_a,
         )

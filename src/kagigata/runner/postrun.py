@@ -4,23 +4,6 @@
 再出力・掃除・内省を行う。`cli.py` の `rank` / `report` / `gc` / `inspect` が
 ここを呼ぶ（`cli.py` は 600 行の上限が近いので薄く保つ）。
 
-## なぜ CSV から読み直せるのか
-
-**`score_of` と `tier_of` が要求する入力はすべて出力の列にある**（実測で確認）:
-
-    score_of : occupancy, reproducibility, md_ns_per_run, mean_lifetime_ns,
-               geom_quality, rmsf
-    tier_of  : occupancy_ci95_lo, n_runs_observed, frame_verdict, occupancy
-
-これは偶然ではなく、計画 §4.4 の「全ての入力指標を列として出す」という判断の
-帰結である。**複合値だけを出していたら、重みを変える操作は MD のやり直しに
-なっていた。** 列を全部出す設計がここで配当を払う。
-
-## 何をしないか
-
-`analyze --reanalyze` のように軌道から作り直す操作はここに入れない。あれは
-`stages/analyze` の仕事で、必要な `TrajectoryInput` を run ディレクトリから
-組み直す別の問題である（`runner/pipeline.py` が持っている知識）。
 """
 
 from __future__ import annotations
@@ -56,8 +39,10 @@ from .rerank import rerank
 from .retention import (
     GC_LEVELS,
     PostRunError,
-    collect_garbage,
     collect_garbage_for_rows,
+)
+from .retention import (
+    collect_garbage as _collect_garbage,
 )
 from .rows import (
     CSV_NAME,
@@ -68,9 +53,12 @@ from .rows import (
     read_rows,
     read_versions,
 )
+from .rundir import exclusive_postrun
+
+collect_garbage = exclusive_postrun(_collect_garbage)
 
 
-def report(
+def _write_report(
     run_dir: str | Path,
     *,
     pymol: bool = False,
@@ -79,6 +67,7 @@ def report(
     viewer: bool = False,
     lignetwork: bool = False,
     min_occupancy: float = 0.1,
+    outputs: list[RowOutputs] | None = None,
 ) -> dict[str, Any]:
     """出力 CSV から副産物を書き直す。**解析も MD もやり直さない。**
 
@@ -97,7 +86,7 @@ def report(
     # 埋めると、別の設定で作られた成果物に今の値を書き込むことになる。
     run_coord_tolerance_a = recorded_coord_tolerance(Path(run_dir))
 
-    for row_output in find_rows(run_dir):
+    for row_output in outputs if outputs is not None else find_rows(run_dir):
         rows = read_rows(row_output.csv_path)
         # **行が 0 件でもモードを復元する**（レビュー指摘 2 巡目 [P2]）。
         # ヘッダは成果物の自己記述なので、行が無くても残っている。
@@ -215,6 +204,7 @@ def report(
                     min_occupancy=min_occupancy,
                     analysis_version=versions.get("analysis_version", ""),
                     ranking_version=versions.get("ranking_version", ""),
+                    snapshot_score_version=versions.get("snapshot_score_version", ""),
                     # **解析時の参照 PDB と同じ中身かを照合する**（レビュー指摘 [P1]）。
                     expected_sha256=recorded_reference_shas(row_dir),
                     # **辺ごとの占有率はフレーム記録から数える**（レビュー指摘 [P1]）。
@@ -233,6 +223,9 @@ def report(
         "rows": written,
         "csv_only": not (pymol or query or viewer or lignetwork),
     }
+
+
+report = exclusive_postrun(_write_report)
 
 
 @dataclass(frozen=True)
@@ -269,6 +262,7 @@ def _rows_by_mode(rows: list[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]
     return by_mode
 
 
+@exclusive_postrun
 def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, Any]:
     """**MD をやり直さず**、ディスクの軌道から解析と出力をやり直す。
 
@@ -321,6 +315,12 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
     # 出力処理へ渡った**。`check_reference_unchanged` は pose の provenance に
     # 記録した**古いパス**を見るので、CSV が別のファイルを指すように変わった
     # 場合は捕まえられない。manifest の SHA はまさにそのために記録してある。
+    if not Path(manifest.input_path).is_file():
+        raise PostRunError(
+            "input_changed",
+            f"記録された入力 {manifest.input_path} が無い",
+            "元の CSV を記録された場所に復元すること",
+        )
     if manifest.input_sha256:
         from ..files import sha256_of
 
@@ -328,7 +328,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
             actual = sha256_of(manifest.input_path)
         except OSError:
             actual = ""
-        if actual and actual != manifest.input_sha256:
+        if actual != manifest.input_sha256:
             raise PostRunError(
                 "input_changed",
                 f"入力 {manifest.input_path} の中身が変わっている"
@@ -342,8 +342,31 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 "直し方は 2 つある: (1) 変更後の入力を**新しい出力先**で走らせる（`--output` に別のディレクトリを渡す）。(2) 入力を**元に戻して**この出力先を再解析する。**`--force-rerun` では直らない** — あれはステージの選択で、入力の同一性の検査はその前に走る",
             )
 
-    report = validate_file(manifest.input_path, manifest.mode)
-    rows = [row for row in report.rows if row_id is None or row.row_id == row_id]
+    configs = {}
+    for exports in (root / "rows").glob("*/exports"):
+        if row_id is not None and exports.parent.name != row_id:
+            continue
+        recorded = recorded_config_of(exports)
+        if recorded is not None:
+            configs[exports.parent.name] = recorded_config_from(
+                recorded, source=str(exports / "provenance.json")
+            )
+    validation = validate_file(manifest.input_path, manifest.mode, config, config_for_row=configs)
+    errors = [
+        issue
+        for issue in validation.errors
+        if issue.row_id is None
+        or issue.row_id == row_id
+        or (row_id is None and (root / "rows" / issue.row_id).is_dir())
+    ]
+    if errors:
+        raise PostRunError(
+            "input_changed",
+            errors[0].message,
+            errors[0].hint,
+            details={"issues": [issue.to_payload() for issue in errors]},
+        )
+    rows = [row for row in validation.rows if row_id is None or row.row_id == row_id]
     if not rows:
         raise PostRunError(
             "no_such_row",
@@ -352,20 +375,15 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
         )
 
     directory = RunDir(path=root)
-    # **ヒントに出すステージ名はモードで違う**（レビュー指摘 11・13 巡目 [P3]）。
-    #
-    # snapshot には打てるステージがある（`prep_snapshot`）。**MD には無い** —
-    # `--force-rerun` は `md` 以外を黙って無視するので、保存した系は同じ出力先では
-    # 作り直せない。`None` を渡して「別の出力先を使う」だけを案内させる。
-    #
-    # 13 巡目: 11 巡目にここへ `"prep"` と書き、12 巡目に共有関数の既定を `None` に
-    # 変えたが、**明示した `"prep"` がその既定を上書きしていた**。`src/` の文字列を
-    # 走査するテストは**変数から組み立てるヒントを見られない**ので、MD の公開
-    # 再解析が返すヒント自体を検めるテストを足した。
+    # MD の強制実行は保存系を作り直せない。
     rebuild_stage = PREP_STAGE if manifest.mode == SNAPSHOT_MODE else None
-    analysed: list[dict[str, Any]] = []
+    ready = []
+    skipped = []
     for row in rows:
         md_dir = directory.row_dir(row.row_id) / "md"
+        if row_id is None and not directory.row_dir(row.row_id).exists():
+            skipped.append({"row_id": row.row_id, "reason": "not_started"})
+            continue
         poses = load_pose_specs(md_dir)
         if not poses:
             raise PostRunError(
@@ -414,12 +432,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
         # 出所**である。引けないときは run の設定に後退し、下の門で保存構造との
         # 食い違いを検める。
         row_exports = directory.row_dir(row.row_id) / "exports"
-        recorded_settings = recorded_config_of(row_exports)
-        row_config = config
-        if recorded_settings is not None:
-            row_config = recorded_config_from(
-                recorded_settings, source=str(row_exports / "provenance.json")
-            )
+        row_config = configs.get(row.row_id, config)
 
         if manifest.mode == SNAPSHOT_MODE:
             # **軌道が無いのは正常である。** `trajectory_inputs` は完了した MD
@@ -433,7 +446,7 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
             # 欠けた記録で**欠けた項目が既定値で埋まって「復元済み」になり**、
             # 既定の採点で上書きしていた。記録が完全なら自明に一致する。
             check_recorded_formula(row_exports, row_config, row_id=row.row_id)
-            check_snapshot_reanalyzable(poses, row_config, row_id=row.row_id)
+            check_snapshot_reanalyzable(poses, row_config, row_id=row.row_id, row=row)
             inputs = snapshot_inputs(poses, row)
             summary: dict[str, Any] = {
                 **SNAPSHOT_MD_SUMMARY,
@@ -466,11 +479,16 @@ def reanalyze(run_dir: str | Path, *, row_id: str | None = None) -> dict[str, An
                 "`kagigata status --output DIR` でジョブの状態を見る。"
                 "`gc --level results` で軌道を捨てていないか確かめること",
             )
-        # **採点はその行が記録した設定で行う**（上で決めた row_config）。
+        ready.append((row, poses, inputs, row_config, summary))
+    if not ready:
+        raise PostRunError("no_pose_spec", "再解析できる行が無い", "先に run を実行すること")
+    # 途中の行で照合に失敗するときも、それまでの行の出力を変えない。
+    analysed: list[dict[str, Any]] = []
+    for row, poses, inputs, row_config, summary in ready:
         result = analyse_and_export(row, poses, inputs, row_config, directory, summary)
         analysed.append({"row_id": row.row_id, "n_poses": len(poses), **result})
 
-    return {"reanalyzed": analysed, "n_rows": len(analysed)}
+    return {"reanalyzed": analysed, "n_rows": len(analysed), "skipped_rows": skipped}
 
 
 def _histogram(rows: list[dict[str, Any]], column: str) -> dict[str, int]:

@@ -103,6 +103,8 @@ def cancel(run_dir: str | Path) -> dict[str, Any]:
             "run_dir": str(root),
         }
 
+    if (root / LOCK_NAME).read_text(encoding="utf-8").strip().endswith(" postrun"):
+        return {"cancelled": False, "reason": "後処理が実行中", "run_dir": str(root)}
     atomic_write_json(marker, {"requested_at": time.time(), "requested_by": "kagigata cancel"})
     return {
         "cancelled": True,
@@ -128,7 +130,15 @@ def clear_cancel_request(run_dir: str | Path) -> bool:
     return existed
 
 
-def write_manifest(run_dir: Any, mode: str, input_path: str | Path, config: Any, plan: Any) -> Path:
+def write_manifest(
+    run_dir: Any,
+    mode: str,
+    input_path: str | Path,
+    config: Any,
+    plan: Any,
+    *,
+    snapshot_ids: list[str] | None = None,
+) -> Path:
     """run のマニフェストを書く。**書かないと `check_compatible` が何も守らない。**
 
     実測で踏んだ: `Manifest.save()` がどこからも呼ばれておらず、`manifest.json`
@@ -138,9 +148,27 @@ def write_manifest(run_dir: Any, mode: str, input_path: str | Path, config: Any,
 
     作成時刻は既にあるマニフェストから引き継ぐ（再開のたびに作り直さない）。
     """
+    from ..seeds import seed_for
     from .manifest import Manifest
 
     existing = Manifest.load(run_dir.path)
+    seeds = {job.job_id: job.seed for job in getattr(plan, "jobs", [])}
+    ids = {job.row_id for job in getattr(plan, "jobs", [])}
+    for row_id in snapshot_ids or []:
+        ids.add(row_id)
+        seeds[f"{row_id}/prep_snapshot"] = seed_for(
+            config.seed, row_id, 0, 0, stage="prep_snapshot"
+        )
+    if existing is not None:
+        # --rows で未指定の行の記録を落とさない。
+        seeds.update(
+            {
+                key: value
+                for key, value in existing.derived_seeds.items()
+                if key.partition("/")[0] not in ids
+            }
+        )
+        ids.update(existing.row_ids)
     manifest = Manifest.for_run(
         mode=mode,  # type: ignore[arg-type]
         input_path=input_path,
@@ -148,10 +176,10 @@ def write_manifest(run_dir: Any, mode: str, input_path: str | Path, config: Any,
         seed=config.seed,
         # **導出した種を全部残す。** 種無しの RNG をどこにも置かない、という
         # 設計判断は「記録されている」ことまで含めて意味を持つ。
-        derived_seeds={job.job_id: job.seed for job in getattr(plan, "jobs", [])},
+        derived_seeds=seeds,
         gpu_uuids=list(getattr(plan, "gpu_uuids", []) or []),
         allowed_busy_gpus=bool(config.resources.allow_busy_gpus),
-        row_ids=sorted({job.row_id for job in getattr(plan, "jobs", [])}),
+        row_ids=sorted(ids),
     )
     if existing is not None:
         manifest.created_at = existing.created_at
