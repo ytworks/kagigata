@@ -298,7 +298,6 @@ def records_for(
         frame_records or [],
         endpoint_of=endpoint_of,
         declared=expected_frames,
-        single_frame=single_frame,
         # **「有るべき群が有るか」を検める**（レビュー指摘 [P2]: 記録の側から
         # 回すだけでは、丸ごと無い群が現れず照合が空振りした）。
         expected_groups=edge_occupancy.coverage_keys_of_rows(
@@ -341,6 +340,7 @@ def records_for(
         distance = float_of(row.get("mean_distance_a")) or 0.0
 
         measured = _measured_edges(index, label, interaction, expected_frames)
+        estimated = measured is None and not single_frame
         if measured is not None:
             # **記録から出す辺は (残基, 種) ごとに 1 回だけ。** 記録は
             # `ligand_feature_id` を畳んであるので、同じ (残基, 種) の行が複数
@@ -351,8 +351,6 @@ def records_for(
             emitted.add((label, interaction))
         if measured is None:
             # **記録から辺ごとに分けられない。** 群の値で 1 本引き、推定と言う。
-            if fallback is not None and not single_frame:
-                drawn.estimated_occupancy = True
             indices, problem = _ligand_atoms_for(row, interaction, molecule, by_name)
             measured = [] if problem is not None else [(indices, fallback, distance)]
             if problem is not None:
@@ -384,6 +382,7 @@ def records_for(
                 # いたので、3.50 Å と 4.50 Å の接触がどちらも `4.25Å` と出た）。
                 "distance": edge_distance,
                 "weight": occupancy,
+                "estimated_occupancy": estimated,
             }
             existing = seen.get(key)
             if existing is None:
@@ -410,6 +409,7 @@ def records_for(
     # **並びを鍵から決める。** 入力の行順に依らせると、同じ成果物から作った図の
     # 辺の順序が経路（`run` と `report`）で変わり得る。
     drawn.edges = _without_colliding_centroids([seen[key] for key in sorted(seen)], drawn)
+    drawn.estimated_occupancy = any(edge["estimated_occupancy"] for edge in drawn.edges)
     return drawn
 
 
@@ -566,9 +566,7 @@ def write_lignetwork(
         "図を右クリックして保存する"
     )
     if drawn.estimated_occupancy and not single_frame:
-        payload["note"] += (
-            "。**占有率は推定値**（フレーム記録が無いので原子ごとに分けられず、群の値を使った）"
-        )
+        payload["note"] += "。**推定値を含む**（原子ごとに分けられない辺には群の占有率を使った）"
     return target, payload
 
 

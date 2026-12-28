@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from ..pharm.mapping import mapping_for
+from ..pharm.mapping import DirectionKind, mapping_for
 from ..pharm.points import mean_direction
 from ..stats.cluster import LOCALIZED_SPREAD_A, ClusterResult, run_weights
 from .groups import FrameRecord, GroupedObservations
@@ -82,7 +82,7 @@ def pair_statistics(records: list[FrameRecord]) -> dict[str, Any]:
         (r.run_id, r.frame, r.observation_id if r.observation_id is not None else i): r
         for i, r in enumerate(records)
     }
-    out = {}
+    out: dict[str, Any] = {}
     for field in ("distance_a", "angle_deg"):
         valid = [r for r in pairs.values() if np.isfinite(getattr(r, field))]
         if valid:
@@ -90,7 +90,14 @@ def pair_statistics(records: list[FrameRecord]) -> dict[str, Any]:
             weights = run_weights([r.run_id for r in valid])
             mean = np.average(values, weights=weights)
             out["mean_" + field] = float(mean)
-            out["sd_" + field] = float(np.sqrt(np.average((values - mean) ** 2, weights=weights)))
+            # 角度は原子対ごとに欠測し得る。有限な観測が 1 つでは、
+            # 全原子対が複数あっても角度のばらつきは測れない。
+            if field == "angle_deg" and len(valid) < 2:
+                out["sd_angle_deg"] = None
+            else:
+                out["sd_" + field] = float(
+                    np.sqrt(np.average((values - mean) ** 2, weights=weights))
+                )
     return out
 
 
@@ -98,6 +105,26 @@ def point_runs(group: GroupedObservations) -> list[str]:
     """明示の点対応を優先する。旧い束では run ごとの追加順で復元する。"""
     runs = group.point_runs or [run for run, points in group.points_by_run.items() for _ in points]
     return runs if len(runs) == len(group.points) else [""] * len(group.points)
+
+
+def direction_metrics(
+    group: GroupedObservations, kind: DirectionKind, members: np.ndarray | None = None
+) -> dict[str, Any]:
+    """全点・サブサイト共通の方向集計。欠測を詰める前の添字で run を引く。"""
+    directions = group.point_directions or group.directions
+    indices = range(len(directions)) if members is None else members
+    valid = [i for i in indices if directions[i] is not None]
+    if not valid:
+        return {}
+    runs = group.point_runs or point_runs(group)
+    # 旧形式で方向しか残っていない場合は、対応を推測せず各方向に等しい重みを置く。
+    aligned = [runs[i] for i in valid] if len(runs) == len(directions) else None
+    axis, cone = mean_direction(np.array([directions[i] for i in valid]), kind, runs=aligned)
+    out = {"dir_cone_halfangle_deg": cone}
+    if axis is not None:
+        for suffix, value in zip("xyz", axis, strict=True):
+            out["direction_" + suffix] = round(float(value), 4)
+    return out
 
 
 def measure_sites(group: GroupedObservations, cluster: ClusterResult) -> None:
@@ -141,15 +168,7 @@ def measure_sites(group: GroupedObservations, cluster: ClusterResult) -> None:
         if group.point_directions:
             for key in ("direction_x", "direction_y", "direction_z", "dir_cone_halfangle_deg"):
                 m[key] = None
-            valid = [j for j in site.members if group.point_directions[j] is not None]
-            if valid:
-                axis, cone = mean_direction(
-                    np.array([group.point_directions[j] for j in valid]),
-                    mapping_for(group.interaction).direction,
-                    weights=run_weights([runs[j] for j in valid]),
-                )
-                m["dir_cone_halfangle_deg"] = cone
-                if axis is not None:
-                    for suffix, value in zip("xyz", axis, strict=True):
-                        m["direction_" + suffix] = round(float(value), 4)
+            m.update(
+                direction_metrics(group, mapping_for(group.interaction).direction, site.members)
+            )
         cluster.subsites[i] = replace(site, metrics=m, records=tuple(records))

@@ -182,8 +182,9 @@ def frames_supporting(
                 conflicts.update(occupancy.conflicts(observed))
                 continue
             if not occupancy.conflicts(observed):
-                # 二座の片方が消えた場合、同じ鍵のもう一方で補わない。
-                entries = occupancy.entries(key) or []
+                # 同じ鍵の接触重心では定義原子の記録を補えない。旧形式の
+                # point_atoms 列が無い記録は残し、接触原子からの復元を試す。
+                entries = [e for e in occupancy.entries(key) or [] if not e.contact_centroid]
                 expected = definitions_of(other)
                 found = {defining_atoms(entry, other) for entry in entries}
                 if not entries or (any(found) and not expected.issubset(found)):

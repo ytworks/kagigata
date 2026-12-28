@@ -85,7 +85,7 @@ class Index:
     """ある成果物（1 ポーズ）の辺ごとの記録と、照合の結果。"""
 
     edges: dict[EdgeKey, EdgeFrames] = field(default_factory=dict)
-    #: 記録を実測として使えるか。偽なら呼び出し側は CSV から推定する。
+    #: 記録が全群・全 run を覆うか。真でも unresolved の群は実測に使えない。
     trustworthy: bool = False
     #: 使えない理由（記録に残す）。
     reason: str = ""
@@ -227,6 +227,9 @@ def build(
 
     `expected_groups` は出力 CSV の主の行が名乗る特徴群。**記録が丸ごと無い群を
     捕まえるのに要る**（`coverage_keys_of_rows`）。
+
+    `single_frame` は旧呼び出しとの互換のために受け取る。記録の照合は MD と
+    スナップショットで共通で、辺の太さの意味は描画時に決める。
     """
     index = Index()
     if not declared:
@@ -281,13 +284,9 @@ def build(
             )
             break
 
-    # 1 構造では占有率を推定しないので、端点が不明な群だけ CSV から描ける。
-    # MD では欠けた観測が辺の占有率を変えるため、記録全体を実測から外す。
-    unattributable = ""
-    if index.unresolved and not single_frame:
-        label, kind = min(index.unresolved)
-        unattributable = f"端点を決められない記録がある（{label} {kind}）"
-    problem = bad_frame or unattributable or missing_group or _coverage_problem(seen, declared)
+    # 端点不明の影響は同じ (残基, 種) の和集合に限る。網羅性の欠損は
+    # 分母や群の対応を保証できないため、従来どおり記録全体を実測から外す。
+    problem = bad_frame or missing_group or _coverage_problem(seen, declared)
     if problem:
         index.reason = problem
         return index

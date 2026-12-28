@@ -158,7 +158,8 @@ def test_folding_a_contact_preserves_evidence_for_a_second_site(tmp_path: Path, 
 
 
 @pytest.mark.parametrize(
-    "case", ["valid", "other_pose", "missing_xyz", "wrong_run", "absent", "fraction", "inf"]
+    "case",
+    ["valid", "legacy", "other_pose", "missing_xyz", "wrong_run", "absent", "fraction", "inf"],
 )
 def test_snapshot_verification_uses_records_despite_blank_occupancy(
     tmp_path: Path, case: str
@@ -168,6 +169,9 @@ def test_snapshot_verification_uses_records_despite_blank_occupancy(
         for rank, x in [(1, 0.0), (2, 5.5)]
     ]
     records = [dict(row, frame=0, run_id="rep0", present=True) for row in rows]
+    if case == "legacy":
+        for record in records:
+            record["ligand_atoms"] = record.pop("point_atoms")
     if case == "other_pose":
         records.append(dict(records[0], binding_mode_id="pose_1"))
     if case == "missing_xyz":
@@ -189,11 +193,55 @@ def test_snapshot_verification_uses_records_despite_blank_occupancy(
     assert report["n_points"] == 2
     with Path(report["map_path"]).open() as handle:
         assert [row["coord_tolerance_a"] for row in csv.DictReader(handle)] == ["2.4", "2.4"]
-    assert report["cooccurrence_verified"] is (case == "valid")
-    count = 1 if case == "valid" else None
+    valid = case in ("valid", "legacy")
+    assert report["cooccurrence_verified"] is valid
+    count = 1 if valid else None
     assert report["cooccurrence"]["n_runs_supporting"] == count
     assert report["cooccurrence"]["n_frames_all_points"] == count
     assert report["cooccurrence"]["per_run"]["rep0"]["n_frames_all_points"] == count
+
+
+@pytest.mark.parametrize("csv_fallback", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_snapshot_centroid_cannot_replace_a_missing_definition(
+    tmp_path: Path, csv_fallback: bool, missing: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.runner.postrun import report
+
+    rows = [
+        _point(i, x, source_mode="snapshot", occupancy_per_run="", snapshot_detected=True)
+        for i, x in [(1, 0.0), (2, 5.5)]
+    ]
+    first, second = [
+        dict(row, run_id="rep0", frame=0, present=True, ligand_atoms=row["point_atoms"])
+        for row in rows
+    ]
+    # 同じ鍵・座標・接触原子でも、明示的に定義原子の無い接触重心は証拠にならない。
+    records = [dict(first, point_atoms=""), second]
+    if not missing:
+        records.append(first)
+    out = tmp_path / "rows" / "r1" / "exports"
+    out.mkdir(parents=True)
+    declared = {"rep0": 1}
+    [initial] = write_queries_per_mode(
+        out, {0: rows}, top_k=4, records=records, frames_by_run=declared
+    )
+    write_csv(out / "pharmacophores.csv", rows)
+    write_coverage(out / COVERAGE_NAME, declared, runs_by_mode={"pose_0": declared})
+    if csv_fallback:
+        monkeypatch.setitem(sys.modules, "pyarrow", None)
+    write_frames(out / FRAMES_NAME, records)
+    [reloaded] = report(tmp_path, query=True)["rows"][0]["query"]["per_mode"]
+    for result in (initial, reloaded):
+        assert result["n_points"] == 2
+        assert result["cooccurrence_verified"] is (not missing)
+        assert result["cooccurrence"]["n_frames_analysed"] == 1
+        count = None if missing else 1
+        assert result["cooccurrence"]["n_frames_all_points"] == count
+        assert result["cooccurrence"]["per_run"]["rep0"]["n_frames_all_points"] == count
 
 
 def _observations(run_id: str, *, snapshot: bool, paired: bool = False) -> Any:

@@ -48,8 +48,8 @@ def _network_section(data: dict[str, Any], exports_dir: Path) -> str:
         # 「太さが占有率」とだけ書くと、群の値を実測値として読まれる。
         estimated = bool(record.get("estimated_occupancy"))
         caption = (
-            "辺の太さは<strong>推定値</strong>（フレーム単位の記録から原子ごとに"
-            "分けられなかったので、その接触の群全体の占有率を使っている）"
+            "フレーム単位の記録から原子ごとに分けられなかった辺には、"
+            "群全体の占有率を<strong>推定値</strong>として使っている"
             if estimated
             else "辺 1 本が 1 つの端点で、<strong>太さは成立フレームの割合</strong>"
         )

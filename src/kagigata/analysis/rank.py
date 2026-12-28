@@ -383,9 +383,9 @@ def _nanmean(values: list[float]) -> float:
     return float(np.mean(usable)) if usable else float("nan")
 
 
-def _nanstd(values: list[float]) -> float:
-    usable = [value for value in values if not np.isnan(value)]
-    return float(np.std(usable)) if usable else float("nan")
+def _nanstd(values: list[float]) -> float | None:
+    usable = [value for value in values if np.isfinite(value)]
+    return float(np.std(usable)) if len(usable) >= 2 else None
 
 
 #: ティアの並び順。出力はこの順に並ぶ。

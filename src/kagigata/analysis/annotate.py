@@ -24,7 +24,6 @@ from typing import Any
 
 from ..frame.rigidcore import RigidCore
 from ..pharm.mapping import DirectionKind, mapping_for
-from ..pharm.points import mean_direction
 from .rank import GroupedObservations
 from .residue_context import (
     chain_break_termini,
@@ -32,6 +31,7 @@ from .residue_context import (
     runs_with_trusted_map,
 )
 from .residue_metrics import BACKBONE_ATOM_NAMES, residue_key
+from .sites import direction_metrics
 
 
 def summarise_directions(group: GroupedObservations, kind: DirectionKind) -> dict[str, Any]:
@@ -40,19 +40,7 @@ def summarise_directions(group: GroupedObservations, kind: DirectionKind) -> dic
     **`axial`（環法線）は単純なベクトル平均をしてはいけない** — 裏返る環が
     打ち消し合ってゼロになる。配向テンソルの主軸を取る（`pharm/points.py`）。
     """
-    import numpy as np
-
-    if not group.directions:
-        return {}
-    axis, cone = mean_direction(np.array(group.directions), kind)
-    if axis is None:
-        return {"dir_cone_halfangle_deg": cone}
-    return {
-        "direction_x": round(float(axis[0]), 4),
-        "direction_y": round(float(axis[1]), 4),
-        "direction_z": round(float(axis[2]), 4),
-        "dir_cone_halfangle_deg": cone,
-    }
+    return direction_metrics(group, kind)
 
 
 def annotate(

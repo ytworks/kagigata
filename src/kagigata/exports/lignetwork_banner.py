@@ -15,8 +15,8 @@ from __future__ import annotations
 ESTIMATE_BANNER = (
     '<div style="padding:10px 14px;background:#fffaf0;color:#b7791f;'
     'font:13px sans-serif;border-bottom:1px solid #e2d8c3">'
-    "<strong>辺の太さは推定値です。</strong>"
-    "フレーム単位の記録から原子ごとに分けられなかったので、"
+    "<strong>辺の太さに推定値を含みます。</strong>"
+    "フレーム単位の記録から原子ごとに分けられなかった辺には、"
     "その接触の群全体の占有率を使っています。"
     "</div>"
 )

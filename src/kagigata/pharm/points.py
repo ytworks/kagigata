@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..stats.cluster import run_weights
 from .mapping import DirectionKind, PointRule
 
 
@@ -85,13 +86,20 @@ def orient_towards(vector: np.ndarray, target: np.ndarray, origin: np.ndarray) -
 
 
 def mean_direction(
-    vectors: np.ndarray, kind: DirectionKind, weights: np.ndarray | None = None
+    vectors: np.ndarray,
+    kind: DirectionKind,
+    weights: np.ndarray | None = None,
+    *,
+    runs: list[str] | None = None,
 ) -> tuple[np.ndarray | None, float | None]:
     """方向の平均と、ばらつき（円錐の半角、度）。
 
     `AXIAL` では**単純なベクトル平均をしない**。符号に意味が無いので、裏返った
     ベクトルが打ち消し合ってゼロになる。配向テンソル `mean(v vᵀ)` の最大固有値に
     対応する固有ベクトルを取れば、符号に依らず軸が出る。
+
+    `runs` を渡した場合は有効な方向を持つ run の寄与を等しくする。
+    個別に重みを指定する場合は `weights` だけを渡す。
     """
     if kind is DirectionKind.NONE:
         return None, None
@@ -106,7 +114,13 @@ def mean_direction(
         return None, None
     unit = array[usable] / norms[usable]
 
-    w = np.ones(len(unit)) if weights is None else np.asarray(weights)[usable]
+    if runs is not None:
+        # 無効な方向を除いた後で各 run の寄与を揃える。
+        if weights is not None:
+            raise ValueError("方向の重みと run は同時に指定できない")
+        w = run_weights([run for run, ok in zip(runs, usable, strict=True) if ok])
+    else:
+        w = np.ones(len(unit)) if weights is None else np.asarray(weights)[usable]
     w = w / w.sum()
     mean = np.average(unit, axis=0, weights=w)
     if kind is DirectionKind.POLAR:

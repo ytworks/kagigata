@@ -55,7 +55,7 @@ DEFAULT_INTERACTION_FOR_FAMILY: dict[str, str] = {
     "LumpedHydrophobe": "Hydrophobic",
     "PosIonizable": "Cationic",
     "NegIonizable": "Anionic",
-    "ZnBinder": "MetalDonor",
+    "ZnBinder": "MetalAcceptor",
 }
 
 
@@ -328,7 +328,9 @@ def _make_candidate(
     n_frames: int,
 ) -> GroupedObservations | None:
     """候補 1 つぶんの束。点は**主の行が観測したフレーム**で計算する。"""
-    frames = list(source.frames_by_run.get(run_id) or [])
+    # 二座観測では同じフレームに複数の主点がある。候補は同じ定義・座標を
+    # 1 回だけ積み、そのフレームの全観測を 1 つの点に対応付ける。
+    frames = dict.fromkeys(source.frames_by_run.get(run_id, []))
     if not frames:
         return None
     points: list[np.ndarray] = []

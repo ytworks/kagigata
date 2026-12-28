@@ -2672,3 +2672,68 @@ def test_undrawable_pi_contact_does_not_merge_other_snapshot_endpoints(ligand_sd
     )
     assert {edge["atoms"] for edge in drawn.edges} == {(3,), (4,)}
     assert any("環の重心" in drop["reason"] for drop in drawn.dropped)
+
+
+@pytest.mark.parametrize("ring", ["undrawable", "estimated", "below_threshold"])
+def test_unresolved_pi_contact_preserves_other_measured_md_edges(
+    ligand_sdf: Path, tmp_path: Path, ring: str
+) -> None:
+    pytest.importorskip("prolif")
+    from kagigata.exports.csv_out import write_csv
+    from kagigata.exports.lignetwork import write_lignetwork
+    from kagigata.io.frames import COVERAGE_NAME, FRAMES_NAME, write_coverage, write_frames
+    from kagigata.runner.postrun import report
+
+    ordinary = _row(ligand_atom_names="C4;C5", ligand_feature_id="carbons", occupancy=0.75)
+    aromatic = _row(
+        interaction_type="PiStacking",
+        pharmacophore_type="Aromatic",
+        ligand_feature_id="ring",
+        ligand_atom_names="C4;C5;C6",
+        point_atoms="" if ring == "undrawable" else "C4+C5+C6+C7+C8+C9",
+        point_from_fdef=ring != "undrawable",
+        occupancy=0.25 if ring == "below_threshold" else 0.75,
+    )
+    rows = [ordinary, aromatic]
+    # C4 の 2/4 だけが閾値を満たす。C5 と合算した群の 3/4 は使わない。
+    records = _frames(ordinary, {"C4": [0, 1], "C5": [2]}, 4)
+    hits = {"": [0]}
+    if ring == "estimated":
+        # 同じ残基・種では一部が端点不明なら、残りの 2/4 を実測値にしない。
+        hits["C4;C5;C6;C7;C8;C9"] = [1, 2]
+    records += _frames(aromatic, hits, 4)
+    declared = {"rep0": 4}
+    _, initial = write_lignetwork(
+        tmp_path / "initial.html",
+        rows,
+        ligand_sdf,
+        min_occupancy=0.5,
+        frame_records=records,
+        expected_frames=declared,
+    )
+    root = tmp_path / "rows" / "r1"
+    out = root / "exports"
+    out.mkdir(parents=True)
+    sdf = root / "md" / "pose_0" / "system" / "ligand.sdf"
+    sdf.parent.mkdir(parents=True)
+    sdf.write_bytes(ligand_sdf.read_bytes())
+    write_csv(out / "pharmacophores.csv", rows)
+    write_coverage(out / COVERAGE_NAME, declared, runs_by_mode={"pose_0": declared})
+    write_frames(out / FRAMES_NAME, records)
+    [entry] = report(tmp_path, viewer=True, lignetwork=True, min_occupancy=0.5)["rows"]
+    estimated = ring == "estimated"
+    for result in (initial, entry["lignetwork"]["pose_0"]):
+        [carbon] = [edge for edge in result["edges"] if edge["interaction"] == "Hydrophobic"]
+        assert carbon["atoms"] == (3,)
+        assert carbon["weight"] == 0.5
+        assert not carbon["estimated_occupancy"]
+        assert result["estimated_occupancy"] is estimated
+        assert ("推定値" in Path(result["path"]).read_text()) is estimated
+        if estimated:
+            [pi] = [edge for edge in result["edges"] if edge["interaction"] == "PiStacking"]
+            assert pi["estimated_occupancy"] and pi["weight"] == 0.75
+        else:
+            assert result["n_edges"] == 1
+        if ring == "undrawable":
+            assert any("環の重心" in drop["reason"] for drop in result["dropped"])
+    assert ("推定値を含む図" in Path(entry["viewer"]["path"]).read_text()) is estimated
